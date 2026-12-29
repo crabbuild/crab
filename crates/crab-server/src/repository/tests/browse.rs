@@ -3,6 +3,47 @@ use crate::tests::git::{HistoryBuilder, Item};
 use crab_metadata::capsule_protocol::{BrowseIndexes, load_browse_indexes};
 use crab_remote_git::OperationKind;
 
+/// Every index sweep opens a snapshot while pushes keep moving the refs.
+#[tokio::test]
+async fn a_snapshot_shares_what_the_open_push_log_loaded() {
+    let server = fixture().await;
+    let repo = repository(&server);
+    let history = git_history(1);
+    let root = crab_write::capsule_protocol::open_root(&repo.layout)
+        .await
+        .unwrap();
+    let tip = history.oids[0].clone();
+    publish_next(&repo, root, None, tip, Some(history.pack)).await;
+    let cancel = &server.cancellation;
+    crab_remote::checkpoint::publish_capsule_checkpoint(&repo.layout, 1, u64::MAX, cancel)
+        .await
+        .unwrap();
+    let owner = server.cells().unwrap().repository_owner(repo.id).await;
+    repo.push_log
+        .expect_push(&server, &repo, owner.unwrap().epoch);
+    let opened = async {
+        while !repo.push_log.is_open() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), opened)
+        .await
+        .unwrap();
+    let live = repo.push_log.git_view().await.unwrap().unwrap();
+
+    repo.open(&server, cancel).await.unwrap();
+    let shares = {
+        let pinned = repo.pinned.lock().await;
+        let snapshot = pinned.as_ref().unwrap().view.as_ref().unwrap();
+        std::ptr::eq(
+            snapshot.layered_checkpoint().unwrap(),
+            live.layered_checkpoint().unwrap(),
+        )
+    };
+    close(&server).await;
+    assert!(shares);
+}
+
 #[tokio::test]
 async fn metadata_preview_does_not_materialize_the_blob() {
     let mut server = fixture_without_cells().await;
@@ -157,6 +198,7 @@ async fn attribution_survives_force_push_rewind_with_retained_graph_records() {
                 runtime: Arc::clone(&server.runtime),
                 options: server.options,
                 probes: repo.browse_probes.clone(),
+                push_log: None,
             }),
         )
         .await;

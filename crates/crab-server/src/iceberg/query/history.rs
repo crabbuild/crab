@@ -3,7 +3,7 @@ use crate::cells::repository::iceberg_history::{
     BLOCK, Completion, History, IcebergRun, MAX_BACKGROUND_BYTES, ResultBlocks, State as RunState,
     WINDOW,
 };
-use crate::cells::repository::iceberg_results::Stream;
+use crate::cells::repository::iceberg_outputs::{Manifest, Stored};
 use axum::extract::Query;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -26,33 +26,23 @@ pub(super) fn owner(
 pub(super) async fn stage(
     catalog: &Catalog,
     lease: Attempt,
-    bytes: &[u8],
+    payload: Payload,
     cancel: &CancellationToken,
     comparison: bool,
-) -> Result<Vec<Stream>, CatalogError> {
-    if !comparison && bytes.len() > MAX_BACKGROUND_BYTES {
-        return Ok(Vec::new());
-    }
-    let mut encoded = if comparison {
-        Vec::new()
-    } else {
-        result_pages::pages(bytes.to_vec(), None).await?.0
+) -> Result<(Vec<u8>, Option<Manifest>), CatalogError> {
+    authorize(catalog).await?;
+    let bytes = match payload {
+        Payload::Stored(manifest) => return Ok((Vec::new(), Some(manifest))),
+        Payload::Buffered(bytes) => bytes,
     };
-    let export = (bytes.len() > BLOCK).then_some(bytes);
-    let export_blocks = export.map_or(0, |b| b.len().div_ceil(BLOCK));
-    let page_blocks = encoded
-        .iter()
-        .map(|p| p.len().div_ceil(BLOCK))
-        .sum::<usize>();
-    // Repeated dictionaries can expand the pages beyond the staging budget.
-    // Keep the export and use the same on-demand reader as unindexed results.
-    if export_blocks + page_blocks > super::super::scan_plan::DIFF_BYTES.div_ceil(BLOCK) {
-        encoded.clear();
+    if !comparison {
+        let object = output::store(catalog, lease, &bytes, cancel).await?;
+        return Ok((bytes, Some(object)));
     }
-    let mut blocks = export
-        .into_iter()
-        .chain(encoded.iter().map(Vec::as_slice))
-        .flat_map(|stream| stream.chunks(BLOCK));
+    if bytes.len() <= BLOCK {
+        return Ok((bytes, None));
+    }
+    let mut blocks = bytes.chunks(BLOCK);
     let mut start = 0;
     loop {
         let window: Vec<_> = blocks
@@ -79,17 +69,17 @@ pub(super) async fn stage(
         .await?;
         start += count;
     }
-    let streams = encoded
-        .iter()
-        .map(|page| Stream {
-            bytes: page.len(),
-            digest: blake3::hash(page).to_hex().to_string(),
-        })
-        .collect();
     if start > 0 {
         authorize(catalog).await?;
     }
-    Ok(streams)
+    Ok((bytes, None))
+}
+
+pub(super) fn check_result(run: &IcebergRun) -> Result<(), CatalogError> {
+    if run.result_expired(crate::cells::unix_now_ms().map_err(|_| busy())?) {
+        return Err(CatalogError::ResultExpired);
+    }
+    Ok(())
 }
 
 pub(super) async fn load(
@@ -97,12 +87,20 @@ pub(super) async fn load(
     repo: &Repository,
     key: &str,
     run: &IcebergRun,
-    ipc: Option<String>,
+    ipc: Option<Stored>,
 ) -> Result<Vec<u8>, CatalogError> {
     let missing = || CatalogError::NotFound("This result is no longer retained.".into());
     if run.state != RunState::Completed || !run.background {
         return Err(missing());
     }
+    let ipc = match ipc {
+        Some(Stored::Object(manifest)) if manifest.run == run.id => {
+            return output::fetch(server, repo, key, &manifest, 0).await;
+        }
+        Some(Stored::Object(_)) => return Err(busy()),
+        Some(Stored::Inline(bytes)) => Some(bytes),
+        None => None,
+    };
     let mut bytes = Vec::with_capacity(run.result_bytes);
     if run.result_bytes <= BLOCK {
         STANDARD
@@ -113,6 +111,7 @@ pub(super) async fn load(
             let blocks =
                 super::read::<ResultBlocks>(server, repo, (key.to_owned(), run.id, start)).await?;
             if blocks.is_empty() {
+                check_result(run)?;
                 return Err(missing());
             }
             for block in blocks {
@@ -131,7 +130,7 @@ pub(super) fn completion(
     background: bool,
     cancelled: bool,
     comparison: bool,
-    pages: Vec<Stream>,
+    object: Option<Manifest>,
 ) -> Completion {
     if let Ok((_, inputs, bytes)) = result
         && !cancelled
@@ -143,28 +142,41 @@ pub(super) fn completion(
                 } else {
                     MAX_BACKGROUND_BYTES
                 };
+        let result_bytes = object
+            .as_ref()
+            .and_then(|m| m.index.as_ref())
+            .and_then(|i| i.export_bytes())
+            .unwrap_or(bytes.len());
         return Completion {
-            pages: if large { Vec::new() } else { pages },
+            object,
             state: if large {
                 RunState::ResultTooLarge
             } else {
                 RunState::Completed
             },
             inputs: Some(inputs.clone()),
-            result_bytes: bytes.len(),
-            ipc: (background && !large && bytes.len() <= BLOCK).then(|| STANDARD.encode(bytes)),
+            result_bytes,
+            ipc: (comparison && background && !large && bytes.len() <= BLOCK)
+                .then(|| STANDARD.encode(bytes)),
         };
     }
     Completion {
         state: if cancelled {
             RunState::Cancelled
+        } else if background
+            && matches!(
+                result,
+                Err(CatalogError::Worker(WorkerFailure::ResultLimit))
+            )
+        {
+            RunState::ResultTooLarge
         } else {
             RunState::Failed
         },
         inputs: None,
         result_bytes: 0,
         ipc: None,
-        pages: Vec::new(),
+        object: None,
     }
 }
 
@@ -242,6 +254,12 @@ pub(in crate::iceberg) async fn read(
         (key.clone(), selection.result, selection.statements),
     )
     .await?;
+    let catalog = Arc::new(Catalog {
+        server: server.clone(),
+        repository: repo.clone(),
+        principal,
+        reference: String::new(),
+    });
     let mut next = None;
     let payload = if selection.result.is_some() {
         let run = runs
@@ -252,26 +270,37 @@ pub(in crate::iceberg) async fn read(
                     "No background SQL result is retained for this account.".into(),
                 )
             })?;
-        let data = if let Some(token) = &selection.page {
+        check_result(run)?;
+        let (data, size) = if let Some(token) = &selection.page {
             let (data, cursor) =
                 result_pages::load_page(&server, &repo, &key, run, ipc, token).await?;
             next = cursor;
-            data
+            let len = data.len();
+            (axum::body::Body::from(data), len)
+        } else if matches!(&ipc,Some(Stored::Object(m)) if m.index.is_some()) {
+            let Some(Stored::Object(m)) = ipc else {
+                return Err(busy());
+            };
+            if m.run != run.id
+                || m.index.as_ref().and_then(|i| i.export_bytes()) != Some(run.result_bytes)
+            {
+                return Err(busy());
+            }
+            (
+                streaming::export(catalog.clone(), key, m)?,
+                run.result_bytes,
+            )
         } else {
-            load(&server, &repo, &key, run, ipc).await?
+            let data = load(&server, &repo, &key, run, ipc).await?;
+            let len = data.len();
+            (axum::body::Body::from(data), len)
         };
-        Some((run, data))
+        Some((run, data, size))
     } else {
         None
     };
     let loaded = std::time::Instant::now();
-    authorize(&Catalog {
-        server,
-        repository: repo,
-        principal,
-        reference: String::new(),
-    })
-    .await?;
+    authorize(&catalog).await?;
     let finished = std::time::Instant::now();
     let timing = format!(
         "admit;dur={:.3},access;dur={:.3},history;dur={:.3},authorize;dur={:.3}",
@@ -290,9 +319,12 @@ pub(in crate::iceberg) async fn read(
         read_admission::retain(response, permit)
     };
     let no_store = (header::CACHE_CONTROL, "no-store");
-    let Some((run, bytes)) = payload else {
+    let Some((run, bytes, size)) = payload else {
         return Ok(deliver(([no_store], Json(runs)).into_response()));
     };
+    // Expiry can race a multi-window read or the final access check.
+    check_result(run)?;
+    let size = size.to_string();
     let mut response = deliver(
         (
             [
@@ -301,6 +333,8 @@ pub(in crate::iceberg) async fn read(
                     header::CONTENT_TYPE.as_str(),
                     "application/vnd.apache.arrow.stream",
                 ),
+                ("x-crab-result-bytes", size.as_str()),
+                ("content-length", size.as_str()),
                 ("x-crab-commit", run.commit.as_deref().ok_or_else(busy)?),
                 (
                     "x-crab-table-inputs",

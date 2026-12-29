@@ -97,6 +97,8 @@ struct Shared {
     opened: Instant,
     /// Done once the first client builds the pack or has left.
     first: CancellationToken,
+    /// Done once the pack is there or has failed.
+    built: CancellationToken,
 }
 
 impl Shared {
@@ -131,6 +133,7 @@ impl Clones {
                 pack: OnceCell::new(),
                 opened: Instant::now(),
                 first: CancellationToken::new(),
+                built: CancellationToken::new(),
             });
             entries.insert(key, Arc::clone(&shared));
             shared
@@ -179,6 +182,14 @@ pub(super) struct Joined {
 }
 
 impl Joined {
+    /// Wait for the pack of another client, but no longer than `time`.
+    ///
+    /// Returns whether [`Self::pack`] now answers at once.
+    pub(super) async fn is_built_within(&self, time: Duration) -> bool {
+        let built = self.shared.built.cancelled();
+        !self.is_first && tokio::time::timeout(time, built).await.is_ok()
+    }
+
     /// Wait for the pack, or run `build` if no other client builds it.
     pub(super) async fn pack(
         &self,
@@ -204,7 +215,9 @@ impl Joined {
                 Err(error) => Ok(Err(Arc::new(error))),
             }
         });
-        built.await?.clone().map_err(|error| {
+        let built = built.await?;
+        self.shared.built.cancel();
+        built.clone().map_err(|error| {
             // Clients that come later try again.
             self.clones.forget(&Arc::downgrade(&self.shared));
             GitError::Shared(error)

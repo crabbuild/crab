@@ -8,7 +8,7 @@ use crab_metadata::capsule_protocol::{
 use futures_util::{StreamExt, TryStreamExt, stream};
 
 use super::{
-    Bytes, Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction,
+    Bytes, Capsule, CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, INLINE_BYTES,
     PreparedRefHead, RefHeadSnapshot, RefHistory, RepositoryRoot, Result, RootSnapshot, Store,
     StoreLayout, WriteError, activation_id, capsule_leaf_run, commit_record, fetch_ref_head,
     holds_files, resolve_ref_head, run_pointer, validate_capsule_binding, write_ref_head,
@@ -29,7 +29,7 @@ const KNOWN_HEADS: usize = 1024;
 pub struct LoggedPublication {
     pub accepted: AcceptedPublication,
     /// The run that `accepted` names.
-    pub leaf: Bytes,
+    pub leaf: CapsuleRun,
 }
 
 /// Build a publication on the ref heads that the log owner currently shows.
@@ -85,7 +85,11 @@ pub async fn prepare_logged(
             lender: lenders.get(name).cloned(),
         });
     }
-    let run = tokio::task::spawn_blocking(move || capsule_leaf_run(capsule)).await??;
+    let run = if (capsule.bytes().len() as u64) < INLINE_BYTES {
+        capsule_leaf_run(capsule)?
+    } else {
+        tokio::task::spawn_blocking(move || capsule_leaf_run(capsule)).await??
+    };
     let accepted = AcceptedPublication {
         ref_epoch: root.ref_epoch().to_owned(),
         leaf: run_pointer(&run)?,
@@ -99,7 +103,7 @@ pub async fn prepare_logged(
     }
     Ok(LoggedPublication {
         accepted,
-        leaf: run.bytes().clone(),
+        leaf: run,
     })
 }
 
@@ -119,8 +123,8 @@ pub struct InstalledHeads(BTreeMap<String, RefHeadSnapshot>);
 #[derive(Clone, Copy)]
 pub struct LogEntry<'a> {
     pub accepted: &'a AcceptedPublication,
-    /// Bytes of the leaf, or nothing if the origin already holds it.
-    pub leaf: Option<&'a Bytes>,
+    /// Nothing if the origin already holds the leaf.
+    pub leaf: Option<&'a CapsuleRun>,
 }
 
 /// Show the refs of successive logged publications at the origin.

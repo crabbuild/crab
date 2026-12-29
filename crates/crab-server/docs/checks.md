@@ -54,6 +54,37 @@ still apply to writes.
 
 Status limits include 1,000 submissions per commit, 128 retained contexts, 140 description characters, a 2 KiB target URL, and an 8 KiB request body. Target URLs require HTTPS, except loopback HTTP during local development.
 
+## Require a dataset quality check
+
+1. Open **Datasets → Profile → Quality report** at a trusted commit.
+   Use a complete, non-empty profile with explicit JSONL or Parquet paths.
+   For uniqueness, run **Check duplicates** first and resolve duplicates.
+2. Expand **Require a quality check**. Choose daily or Monday runs at
+   05:30 UTC and an allowed increase in missing values in percentage
+   points. Choose the maximum percentage decrease in rows (default 0%).
+   Inspect the approved files in order. Download the workflow and review it before committing it to
+   `.github/workflows/dataset-quality.yml` on the default branch.
+3. Use an approved Linux runner with Python 3, SQLite, `datasets==5.2.0`
+   and PyArrow. Use a clean checkout with materialized files and no symlinks. Preview the [pull request](#pull-request-openings)
+   and [schedule](#scheduled-runs) plans. Sign the PR plan with updates
+   enabled and approve the selected cron line. Only trusted same-repository
+   branches can run the PR check.
+4. Require the approved workflow by UUID in branch protection. Open a PR
+   that removes a field. Check that merging is blocked. Restore the field
+   and check that the new comparison passes. Open **Actions → Schedule**
+   after the next run to inspect drift at the latest approved branch tip.
+
+The inline contract pins the baseline commit, observed types, missing
+counts, class names, row decrease limit, optional uniqueness rule and file
+order. The runner resolves the checked-out split from a version 1 Crab
+manifest without builder options, README configs or inferred local paths.
+A changed definition, path list, class mapping, unsupported option or
+unreadable pointer fails the job. Review and reapprove changes to membership
+or labels. The check compares top-level types and class names. It does not
+certify nested schemas or data distributions. The contract is limited
+to 6,000 bytes before encoding. Scheduled runs report drift in Actions.
+Only the PR run supplies required merge evidence.
+
 ## Require a Crab Tables quality check
 
 For scheduled checks and in-app alerts, use [native table monitoring](browser.md#monitor-a-table).

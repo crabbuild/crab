@@ -155,7 +155,7 @@ struct Owner {
     pending: PendingObjects,
     root: RootSnapshot,
     base: OriginHeads,
-    accepted: Vec<(AcceptedPublication, Option<Bytes>)>,
+    accepted: Vec<(AcceptedPublication, Option<CapsuleRun>)>,
     installed: InstalledHeads,
     requests: Arc<Requests>,
 }
@@ -268,15 +268,15 @@ impl Owner {
             let members = vec![packed; content.git_packs().len()];
             let run = CapsuleRun::leaf_with_member_oids(content, members).unwrap();
             logged.accepted.leaf = run_pointer(&run).unwrap();
-            logged.leaf = run.bytes().clone();
+            logged.leaf = run;
         }
         let path = self.layout.capsule_path(logged.accepted.leaf.hash());
+        let body = logged.leaf.bytes().clone();
         if push.is_stored {
             let store = self.origin.store();
-            store.put_direct_capsule(&path, logged.leaf).await.unwrap();
+            store.put_direct_capsule(&path, body).await.unwrap();
             self.accepted.push((logged.accepted, None));
         } else {
-            let body = logged.leaf.clone();
             self.pending.insert(&path, body).await.unwrap();
             self.accepted.push((logged.accepted, Some(logged.leaf)));
         }

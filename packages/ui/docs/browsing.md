@@ -359,9 +359,16 @@ intact. SQL literals remain in private history until deletion or rollover.
 Mark a run as a favorite, then filter by **Favorites**. Delete the finished
 run and confirm that a reload no longer offers the result or statement.
 
-Open **Quality & access**. Save a branch schedule as an administrator and
-check that **Checks** shows the next run or an alert. Confirm the new
-settings in **Audit**. With a second SQL user, verify that private results
+Open **Quality & access** as an administrator. From a snapshot, select a
+branch in **Settings** and verify that its columns appear. Choose **Test
+rule** for one full SQL scan. Change the thresholds and confirm the verdict
+updates without another query. Save the schedule and check that **Checks**
+shows the next run or an alert. Follow a linked commit to inspect the
+checked revision. Confirm the new settings in **Audit**.
+
+Edit the owner, switch tabs and reopen the dialog. Confirm the draft
+survives. Save a different owner in another session and verify the stale
+draft cannot overwrite it. With a second SQL user, verify that private results
 and the audit are hidden. Restrict new SQL runs and confirm the member
 can still browse the table but cannot run server queries.
 

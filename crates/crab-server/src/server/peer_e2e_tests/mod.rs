@@ -45,8 +45,10 @@ struct HostOptions {
     open_cells: Option<usize>,
     /// Where peers reached this node before it ended.
     address: Option<SocketAddr>,
-    /// How long it relies on an owner's last answer, if not as long as in production.
-    recent: Option<std::time::Duration>,
+    /// How long it relies on a proof of ownership.
+    limits: super::http::owner::Limits,
+    /// Whether it lets administrators add webhooks.
+    webhooks: bool,
 }
 
 pub(crate) struct Host {
@@ -159,7 +161,7 @@ impl Host {
             dataset_workers: None,
             billing: None,
         };
-        let transport = crate::peer::PeerTransport::start(&tls).await.unwrap();
+        let transport = crate::peer::PeerTransport::new(&tls).unwrap();
         let work = tokio_util::task::TaskTracker::new();
         let stop = CancellationToken::new();
         let mut peers =
@@ -216,12 +218,16 @@ impl Host {
             server.catalog = Some(catalog);
             server.cells = Some(cells.client.clone());
             server.catalog_healthy.store(true, Ordering::Release);
-            let recent = options.recent.unwrap_or(super::http::owner::RECENT);
-            let routing = super::http::owner::Routing::new(
+            let mut routing = super::http::owner::Routing::new(
                 cells.owner.clone(),
                 transport.stream_http.clone(),
             );
-            server.owner_routing = Some(routing.with_recent(recent));
+            routing.limits = options.limits;
+            server.owner_routing = Some(routing);
+            if options.webhooks {
+                let sender = super::webhooks::Sender::new(&[], Some([1; 32]), true);
+                server.webhook_sender = Some(sender.unwrap());
+            }
             {
                 server.node_healthy.store(true, Ordering::Release);
                 server.iceberg.fleet = Some(crate::iceberg::scheduler::Fleet::new(
@@ -315,7 +321,6 @@ impl Host {
         }
         self.work.close();
         self.work.wait().await;
-        self.transport.shutdown().await.unwrap();
     }
 }
 

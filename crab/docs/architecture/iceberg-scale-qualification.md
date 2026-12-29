@@ -533,10 +533,16 @@ Unix worker CPU and 660 seconds per peer RPC. The owner renews a
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
 [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
-retains up to 4 MiB per background SQL result and 16 MiB per comparison.
-Each account has 24 slots per repository, including up to six favorites. The
-[UI client](../../../packages/ui/src/features/repository/table-query.ts)
-buffers the response.
+streams local and disjoint exchange background results under a shared
+1 GiB repository budget. Foreground output retains the 4 MiB limit. Comparisons retain up to 16 MiB.
+Each account has 24 recent slots per repository, including up to six favorites.
+Completed SQL exports remain accessible by ID after rollover. Recoverable SQL
+can wait up to two minutes in a durable queue of eight jobs per repository,
+with at most two waiting per account. The Directory ranks concurrent offers across hosts
+by organization, weighted account time and age. Fleet limits still apply.
+Results expire within 24 hours. Ordinary history expires after seven days.
+The [UI client](../../../packages/ui/src/features/repository/table-query.ts)
+buffers one Arrow page at a time unless the user requests all rows.
 
 1. **Give each submission one durable ID.** Extend the existing Cell record
    with a fair queue, workload class, owner, cost ceiling, pinned inputs,
@@ -733,6 +739,14 @@ rebuilds the compaction, the test kills that peer after the storage commit
 and before acknowledgement. Both recoveries use the normal maintenance
 lease. Clients switch endpoints after each kill.
 
+For each phase the test reports complete waves over attempted waves and,
+with at least two successes, p50, p95 and p99 elapsed milliseconds for
+complete waves. A wave runs a tagged and current scan alongside two
+independent writes. The timings exclude the pause between waves. Review
+the completion counts alongside percentiles because failures do not enter
+latency samples. Each acknowledged snapshot must carry a distinct append
+ID. Uncertain writes count only if their IDs appear in published history.
+
 The local RustFS run sustained traffic for 381.8 seconds. A successful
 wave requires both writes and both reads. One wave completed before
 the first failure, 19 on the peer and 17 after the second failure.
@@ -740,6 +754,20 @@ All 74 acknowledged appends survived exactly once. The final scan returned
 78 unique rows, the tag still returned four, and history contained one
 replacement snapshot and one completed maintenance run. This test permits
 transient request failures during handoff. It does not measure uptime.
+
+A second local RustFS trial with the updated PyIceberg appender and an
+existing debug server ran for 384.7 seconds under shared host load. All
+68 acknowledged appends survived exactly once. The moving branch ended
+with 72 unique rows and the tag retained four. Four waves were incomplete.
+
+| Phase | Complete / attempted | p50 (ms) | p95 (ms) | p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Before first interruption | 1 / 2 | — | — | — |
+| Peer owns repository | 18 / 19 | 6,605 | 9,166 | 11,593 |
+| Original owner returns | 15 / 17 | 7,419 | 11,516 | 11,718 |
+
+The small sample sizes make these timings useful for diagnosing this run.
+Measure deployment latency on the target storage provider.
 
 ## Evidence required before promotion
 

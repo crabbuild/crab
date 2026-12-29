@@ -5,6 +5,32 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
+- Crab Server runs on Cellar main at `2f1bf7fbc`, which is Cellar 0.4.1 plus work
+  on Linux sandboxes that Crab does not use. `crab-server cells runtime` reports
+  `0.4.1+2f1bf7fbc`. Drain and upgrade all nodes together. Review the
+  [runtime and upgrade notes](crates/crab-server/CELLAR.md#dependency-pins)
+  before changing an existing installation.
+- Clones of the same commit share one pack on Crab Server whatever client makes
+  them. Until now only clients that request `sideband-all`, such as stock Git,
+  shared it.
+- Clones and fetches start sooner on Crab Server. Those of the same moment share
+  their access checks and the proof of the node that owns the repository, and
+  every node answers a client's first request itself. Packs of up to 4 MiB go out
+  from memory.
+  Making a repository private takes half a second longer to report success, so
+  that no later fetch can still use the public access.
+- Pushes to Crab Server no longer wait for webhook checks of earlier pushes, and
+  preparing one no longer takes longer with every push since the last checkpoint.
+  Checkpoints of a busy repository run less often, but before large pushes add up
+  to more than the server can open.
+- Pushes to a repository with more than 64 branches stay fast when they bring
+  files that another branch already has. Each one used to read what every branch
+  of the repository reaches. Fetches by clients that still have a deleted branch
+  did the same.
+- A reader who knows the ID of a removed commit can no longer get it from Crab
+  Server while an Actions run retains it. A fetch with local history, a Crab file
+  download or an Iceberg query used to return it.
+
 ## 2.0.0-alpha.4 - 2026-12-26
 
 ### Explore Blue Planet in Crab Playground

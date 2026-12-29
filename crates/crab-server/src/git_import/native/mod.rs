@@ -960,13 +960,14 @@ pub(super) async fn publish_updates(
                 .await
                 .map_err(ImportError::Setup)?;
             view.root().root().require_current_format()?;
-            // Bound each ref's capsule frontier before adding another capsule.
-            if updates.iter().any(|update| {
-                view.ref_capsule_count(&update.name)
-                    >= crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
-            }) {
+            // Bound the pending pushes before adding another one.
+            if crate::repository::maintenance::is_full(
+                &view,
+                updates.iter().map(|update| update.name.as_str()),
+                crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD,
+            ) {
                 repository
-                    .checkpoint_now(server, &cancel)
+                    .checkpoint_now(server, &view, &cancel)
                     .await
                     .map_err(ImportError::Setup)?;
                 (view, reader) = repository

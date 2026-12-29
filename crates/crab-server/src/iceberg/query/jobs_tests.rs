@@ -70,7 +70,7 @@ async fn background_cancellation_fences_publication_and_keeps_a_completed_result
         let finish = || Action::Finish {
             defer: false,
             done: Completion {
-                pages: Vec::new(),
+                object: None,
                 state: RunState::Completed,
                 inputs: Some("[]".into()),
                 result_bytes: 1,
@@ -85,6 +85,7 @@ async fn background_cancellation_fences_publication_and_keeps_a_completed_result
         let _recovered = h.server.iceberg.jobs.track(successor.lease, &replacement);
         if cancel_first {
             submit(Action::Start(Job {
+                paged: false,
                 background: true,
                 actor: actor.clone(),
                 ownership: repo.ownership_epoch,
@@ -146,5 +147,65 @@ async fn background_cancellation_fences_publication_and_keeps_a_completed_result
             assert_eq!(response.bytes().await.unwrap().as_ref(), b"a");
         }
     }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn interrupted_uploads_lose_staged_blocks_without_a_new_submission() {
+    use crate::cells::repository::iceberg_history::Age;
+    let h = Harness::with_ci_key("iceberg-abandoned-blocks").await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = app::repository_cell(&h.server, &repo).unwrap();
+    let attempt = Attempt {
+        request: Uuid::now_v7(),
+        lease: Uuid::now_v7(),
+    };
+    let submit = |action| change(&h.server, &repo, attempt, action);
+    submit(Action::Begin {
+        digest: "digest".into(),
+        commit: Some("original".into()),
+        submission: Submission {
+            comparison: None,
+            owner: "actor".into(),
+            background: true,
+            statement: None,
+            restart: None,
+            statement_hash: "hash".into(),
+        },
+    })
+    .await
+    .unwrap();
+    submit(Action::StageResult {
+        start: 0,
+        blocks: vec!["YQ==".into()],
+    })
+    .await
+    .unwrap();
+    submit(Action::Release).await.unwrap();
+    let age = |days| {
+        cell.client.command::<Age>(
+            &cell.target,
+            app::mutation_identity().unwrap(),
+            (attempt.lease, days),
+        )
+    };
+    assert_eq!(age(1).await.unwrap().output, (true, true));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while age(0).await.unwrap().output.0 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt =
+        super::super::read::<Status>(&h.server, &repo, ("actor".to_owned(), attempt.lease))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(receipt.state == RunState::Interrupted);
     h.close().await;
 }

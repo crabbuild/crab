@@ -22,7 +22,7 @@ use crab_git::{
 };
 use crab_metadata::{
     capsule_protocol::{
-        CapturedVisibility, Closure, FileCatalogEntry, PointerCatalog, PointerCatalogLookup,
+        CapturedVisibility, FileCatalogEntry, PointerCatalog, PointerCatalogLookup,
         ShardCatalogEntry, VisibilityReconciliation, XorbCatalogEntry, XorbChunkEntry,
     },
     git_visibility::GitVisibilityEdit,
@@ -1040,9 +1040,6 @@ struct Source<'a> {
     proof: Arc<CapturedVisibility>,
     /// Each new tip that is planned, and the commit beneath it. Both map to that tip.
     pushed: BTreeMap<ObjectId, Known>,
-    /// Each tip among the first `learned` closures of `proof`.
-    recorded: HashMap<ObjectId, Closure>,
-    learned: usize,
     missed_recalls: usize,
     base: &'a BTreeMap<String, ObjectId>,
     /// One ref for each tip.
@@ -1164,6 +1161,14 @@ impl GraphSource for Source<'_> {
         Ok(answers
             .map(|visible| if visible { kinds.next() } else { None })
             .collect())
+    }
+
+    fn may_hold(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {
+        let mut may_hold = Vec::with_capacity(oids.len());
+        for oids in raw(oids)?.chunks(QUESTION) {
+            may_hold.extend(self.reads.wait(self.proof.may_hold(oids))?);
+        }
+        Ok(may_hold)
     }
 
     fn read(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
@@ -1527,8 +1532,6 @@ async fn with_source<T: Send + 'static>(
             literals,
             proof,
             pushed: BTreeMap::new(),
-            recorded: HashMap::new(),
-            learned: 0,
             missed_recalls: 0,
             base: &base,
             tips,

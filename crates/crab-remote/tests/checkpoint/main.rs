@@ -104,6 +104,23 @@ async fn maintenance_reuses_committed_checkpoint_without_reloading_authority() {
 }
 
 #[tokio::test]
+async fn maintenance_folds_fewer_publications_once_they_take_enough_bytes() {
+    let (layout, _) = fixture().await;
+    let pending = view(&layout).await.frontier_bytes();
+    let maintain = async |due_bytes| {
+        let cancel = CancellationToken::new();
+        crab_remote::checkpoint::maintain_capsule_repository_observed(
+            &layout, 32, due_bytes, LIMIT, &cancel, None,
+        )
+        .await
+        .unwrap()
+        .published
+    };
+    let published = [maintain(pending + 1).await, maintain(pending).await];
+    assert_eq!(published, [false, true]);
+}
+
+#[tokio::test]
 async fn checkpoint_receipt_avoids_checkpoint_reload_under_the_same_scratch_limit() {
     let (layout, observations) = fixture().await;
     let receipt = crab_remote::checkpoint::publish_capsule_checkpoint_with_receipt(

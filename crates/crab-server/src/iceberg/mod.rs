@@ -111,6 +111,7 @@ pub(crate) struct State {
     previews: Arc<Semaphore>,
     pub(crate) queries: Arc<Semaphore>,
     background: Arc<Semaphore>,
+    exports: Arc<Semaphore>,
     pub(crate) fleet: Option<scheduler::Fleet>,
     pub(crate) table_reads: Arc<Semaphore>,
     pub(crate) table_writes: Arc<Semaphore>,
@@ -136,6 +137,7 @@ impl State {
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),
             previews: Arc::new(Semaphore::new(4)),
+            exports: Arc::new(Semaphore::new(2)),
             queries: Arc::new(Semaphore::new(_capacity.iceberg_slots())),
             // Leave one slot for interactive work on multi-slot hosts.
             background: Arc::new(Semaphore::new(

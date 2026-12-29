@@ -602,6 +602,44 @@ async fn comparison_pages_changes_beyond_preview_limit_and_releases_results() {
         send(h.http.get(&page)).send().await.unwrap().status(),
         StatusCode::NOT_FOUND
     );
+    let request = Uuid::now_v7();
+    let ack: Value = send(h.http.post(&url)).json(&json!({
+        "background":true,"request_id":request,"namespace":["analytics"],"table":"first","keys":[1],
+        "from":{"commit":base["commit"]},"to":{"commit":target["commit"],"snapshot":"1"}
+    })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let run = ack["id"].as_str().unwrap();
+    let receipt = format!("/api/repos/team/private/tables/queries/{run}");
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let state = h.json(&receipt, &alice).await;
+            if state["state"] != "running" {
+                assert_eq!(state["state"], "completed", "{state}");
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let saved = format!("{url}?id={request}&run={run}");
+    let fetch = |suffix: &str| send(h.http.get(format!("{saved}{suffix}"))).send();
+    assert_eq!(
+        fetch("&page=4000&filter=Added").await.unwrap().status(),
+        StatusCode::OK
+    );
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    cell.client
+        .command::<crate::cells::repository::iceberg_history::Age>(
+            &cell.target,
+            crate::app::mutation_identity().unwrap(),
+            (run.parse().unwrap(), 1),
+        )
+        .await
+        .unwrap();
+    // The cached comparison must obey expiry on summary, page and export.
+    for suffix in ["", "&page=4000&filter=Added", "&download=true"] {
+        assert_eq!(fetch(suffix).await.unwrap().status(), StatusCode::GONE);
+    }
     h.close().await;
 }
 
@@ -949,6 +987,7 @@ async fn map_barrier_routes_and_reclaims_buckets_only_under_the_winning_lease() 
     .await
     .unwrap();
     apply(Action::Start(Job {
+        paged: false,
         background: false,
         actor: Identity {
             issuer: "test".into(),
@@ -1319,7 +1358,10 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    let grant = json!({"revision":policy["revision"],"subject":"bob-id","grant":true});
+    for weight in [0, 9] {
+        assert_eq!(h.write(Method::PUT,&access,&alice,json!({"revision":policy["revision"],"subject":"bob-id","grant":true,"weight":weight})).await.status(),StatusCode::BAD_REQUEST);
+    }
+    let grant = json!({"revision":policy["revision"],"subject":"bob-id","grant":true,"weight":3});
     assert_eq!(
         h.write(Method::PUT, &access, &bob, grant.clone())
             .await
@@ -1338,6 +1380,7 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
         h.write(Method::PUT, &access, &alice, grant).await.status(),
         StatusCode::CONFLICT
     );
+    assert_eq!(granted["weights"]["bob-id"], 3);
     assert_eq!(h.json(&detail, &bob).await["can_compute"], true);
     let repo = h
         .server
@@ -1359,6 +1402,11 @@ async fn compute_requires_a_current_member_and_revocation_fences_peer_reads() {
         .await
         .error_for_status()
         .unwrap();
+    assert!(
+        h.json(&access, &alice).await["weights"]
+            .get("bob-id")
+            .is_none()
+    );
     assert!(check().await.is_err());
     assert_eq!(
         h.write(Method::POST, &query, &bob, request).await.status(),
@@ -1468,11 +1516,14 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
             r#"(() => {
         const buttons = [...document.querySelectorAll("button")];
         if (buttons.some(b => b.textContent.trim() === "View result")) return true;
-        if (document.querySelector("details li strong")?.textContent === "running")
+        if (document.querySelector('[aria-label="SQL workbench"] li :is([data-state="running"],[data-state="queued"])'))
             buttons.find(b => b.textContent.trim() === "Refresh history")?.click();
         return false;
     })()"#,
         ])
+        .await;
+    browser
+        .run(&["eval", "performance.clearResourceTimings()"])
         .await;
     browser
         .run(&[
@@ -1485,7 +1536,20 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
             "--exact",
         ])
         .await;
-    browser.run(&["wait","--fn",r#"Array.from(document.querySelectorAll('details .data-grid tbody tr'), r => r.cells[1].textContent).sort().join(',') === '41,42,43'"#]).await;
+    browser
+        .run(&[
+            "wait",
+            "--fn",
+            r#"(() => {
+                const rows = document.querySelectorAll('[aria-label="SQL workbench"] li .data-grid tbody tr');
+                const reads = performance.getEntriesByType("resource")
+                    .map(r => new URL(r.name))
+                    .filter(u => u.pathname.endsWith("/tables/queries") && u.searchParams.has("result"));
+                return Array.from(rows, r => r.cells[1].textContent).sort().join(",") === "41,42,43"
+                    && reads.length === 1 && reads[0].searchParams.get("page") === "first";
+            })()"#,
+        ])
+        .await;
     drop(browser);
     h.close().await;
 }
@@ -1495,11 +1559,12 @@ async fn browser_queries_pinned_rows_with_a_compute_grant() {
 #[ignore = "requires the native SQL worker"]
 async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use object_store::ObjectStoreExt;
     let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
         None,
     ));
     let store = crab_storage::Store::new(provider.clone());
-    let (h, s3, key, alice, path) =
+    let (mut h, s3, key, alice, path) =
         tables(Harness::with_ci_key_store("iceberg-paged-sql", store).await).await;
     let ids = (0..9_501_i64).collect::<Vec<_>>();
     publish_files(
@@ -1530,6 +1595,35 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
     .unwrap();
     assert_eq!(run["state"], "completed", "{run}");
     assert!(run["result_bytes"].as_u64().unwrap() > 64 << 10);
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let prefix = repo.layout.repo_path("sql-results/v1");
+    let objects = repo.store.list_prefix(&prefix).await.unwrap();
+    assert_eq!(objects.len(), 1);
+    let object = &objects[0];
+    let encrypted = repo
+        .store
+        .range_get(&object.location, 0..object.size)
+        .await
+        .unwrap();
+    assert_eq!(provider.take_output_requests().0, 1);
+    for _ in 0..24 {
+        let response = h.write(Method::POST,&format!("{root}/query"),&alice,json!({
+            "request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+            "sql":"SELECT count(*) FROM t"
+        })).await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let recent = h.json(&format!("{root}/queries"), &alice).await;
+    assert_eq!(recent.as_array().unwrap().len(), 24);
+    assert!(!recent.as_array().unwrap().iter().any(|row| row["id"] == id));
+    assert_eq!(
+        h.json(&format!("{root}/queries/{id}"), &alice).await["commit"],
+        run["commit"]
+    );
     let (status, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     provider.take_requests();
@@ -1577,7 +1671,13 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
             .headers()
             .get("x-crab-next-page")
             .map(|v| v.to_str().unwrap().to_owned());
+        let size = response.headers()["x-crab-result-bytes"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
         let bytes = response.bytes().await.unwrap();
+        assert_eq!(size, bytes.len());
         if n == 1 {
             assert_eq!(fetch(&suffix).await.bytes().await.unwrap(), bytes);
             let mut bad = page.clone().into_bytes();
@@ -1600,6 +1700,66 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
     }
     assert_eq!(rows, ids);
     assert_eq!(provider.take_requests(), (0, 0));
+    // One export, ten pages and one repeated page. No invalid cursor GET.
+    assert_eq!(provider.take_output_requests(), (0, 12));
+    assert_ne!(&encrypted[..export.len()], export.as_ref());
+    let mut damaged = encrypted.to_vec();
+    damaged[32] ^= 1;
+    // Simulate provider damage below Crab’s create-only write boundary.
+    repo.store
+        .inner()
+        .put(&object.location, damaged.into())
+        .await
+        .unwrap();
+    assert!(fetch("").await.status().is_server_error());
+    assert_eq!(fetch("&page=first").await.status(), StatusCode::OK);
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+
+    // Age the real receipt, keeping the same authenticated cursor and run.
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let age = |days| {
+        cell.client
+            .command::<crate::cells::repository::iceberg_history::Age>(
+                &cell.target,
+                crate::app::mutation_identity().unwrap(),
+                (id.parse().unwrap(), days),
+            )
+    };
+    assert_eq!(age(1).await.unwrap().output, (true, true));
+    for suffix in ["".to_owned(), "&page=first".into(), format!("&page={page}")] {
+        let response = fetch(&suffix).await;
+        assert_eq!(response.status(), StatusCode::GONE);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["reason"],
+            "RESULT_EXPIRED"
+        );
+    }
+    assert_eq!(
+        h.json(&format!("{root}/queries/{id}"), &alice).await["state"],
+        "result_expired"
+    );
+    // The alarm must reclaim the private object without another submission.
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while age(0).await.unwrap().output.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(provider.take_requests(), (0, 0));
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !repo.store.list_prefix(&prefix).await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
     let deleted = h
         .write(
             Method::DELETE,
@@ -1613,6 +1773,146 @@ async fn arrow_pages_repeat_without_rescanning_and_match_the_sealed_export() {
         fetch(&format!("&page={page}")).await.status(),
         StatusCode::NOT_FOUND
     );
+    h.server.cancellation.cancel();
+    dispatch.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_statement_expires_at_the_original_request_deadline_without_a_worker() {
+    use std::time::Duration;
+    let (h, _s3, _key, alice, _path) = setup().await;
+    let root = "/api/repos/team/private/tables";
+    let slots = &h.server.iceberg.background;
+    let hold = slots
+        .try_acquire_many(slots.available_permits() as u32)
+        .unwrap();
+    let issued = crate::cells::unix_now_ms().unwrap() - 15 * 60_000 + 15_000;
+    let request = uuid::Builder::from_unix_timestamp_millis(issued as u64, &[7; 10]).into_uuid();
+    let response = h.write(Method::POST,&format!("{root}/query?background=true&recover=true"),&alice,
+        serde_json::json!({"request_id":request,"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT id FROM t"})).await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let run = response.json::<Value>().await.unwrap();
+    let url = format!("{root}/queries/{}", run["id"].as_str().unwrap());
+    assert_eq!(h.json(&url, &alice).await["state"], "queued");
+    tokio::time::timeout(Duration::from_secs(35), async {
+        loop {
+            let status = h.json(&url, &alice).await;
+            if status["state"] != "queued" {
+                assert_eq!(status["state"], "interrupted");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap();
+    drop(hold);
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native worker and repository alarm"]
+async fn durable_sql_queue_runs_the_pinned_commit_after_capacity_returns() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+    let (mut h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[2, 3, 5]]).await;
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let slots = h.server.iceberg.background.clone();
+    let hold = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32)
+        .unwrap();
+    let root = "/api/repos/team/private/tables";
+    let url = format!("{root}/query?background=true&recover=true");
+    let submit = async |request| {
+        h.write(Method::POST,&url,&alice,json!({
+        "request_id":request,"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],
+        "sql":"SELECT count(*) FROM t"
+    })).await
+    };
+    let accept = async |request| {
+        let response = submit(request).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        response.json::<Value>().await.unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let request = Uuid::now_v7();
+    let id = accept(request).await;
+    let status = format!("{root}/queries/{id}");
+    let before = h.json(&status, &alice).await;
+    assert_eq!(before["state"], "queued");
+    let second = accept(Uuid::now_v7()).await;
+    assert_eq!(
+        submit(Uuid::now_v7()).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(accept(request).await, id);
+    let cancel = h
+        .write(
+            Method::DELETE,
+            &format!("{root}/queries/{second}"),
+            &alice,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(cancel.json::<Value>().await.unwrap()["state"], "cancelled");
+    let (removed, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    // No submit task or worker remains. Start the dispatcher after the branch
+    // moves so only the durable queued capture can provide the original rows.
+    drop(hold);
+    let recovery = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    let done = tokio::time::timeout(Duration::from_secs(55), async {
+        loop {
+            let run = h.json(&status, &alice).await;
+            if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["state"], "completed", "{done}");
+    assert_eq!(done["commit"], before["commit"]);
+    let bytes = h
+        .http
+        .get(format!("{}{root}/queries?result={id}", h.origin))
+        .header("cookie", &alice)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let batch = StreamReader::try_new(bytes.as_ref(), None)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        3
+    );
+    h.server.cancellation.cancel();
+    recovery.await.unwrap().unwrap();
     h.close().await;
 }
 
@@ -1825,6 +2125,52 @@ async fn background_retries_keep_one_private_result_and_recheck_access() {
     };
     assert_eq!(page(&alice).await.unwrap().status(), StatusCode::NOT_FOUND);
     assert_eq!(page(&bob).await.unwrap().bytes().await.unwrap(), bytes);
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+    let favorite = async |value: bool| {
+        h.write(
+            Method::PUT,
+            &format!("{history}?result={id}&favorite={value}"),
+            &bob,
+            Value::Null,
+        )
+        .await
+    };
+    assert_eq!(favorite(true).await.status(), StatusCode::NO_CONTENT);
+    let age = |days| {
+        cell.client
+            .command::<crate::cells::repository::iceberg_history::Age>(
+                &cell.target,
+                crate::app::mutation_identity().unwrap(),
+                (id.parse().unwrap(), days),
+            )
+    };
+    assert_eq!(age(7).await.unwrap().output, (true, true));
+    assert_eq!(page(&bob).await.unwrap().status(), StatusCode::GONE);
+    assert_eq!(
+        download(&alice).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let favorite_runs = h.json(&recovery, &bob).await;
+    assert_eq!(favorite_runs[0]["statement"], statements[0]["statement"]);
+    assert_eq!(favorite_runs[0]["state"], "result_expired");
+    assert_eq!(favorite(false).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(h.json(&recovery, &bob).await, json!([]));
+    assert_eq!(
+        download(&bob).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while age(0).await.unwrap().output != (false, false) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
     let mut changed = body;
     changed["sql"] = json!("SELECT id FROM data");
     assert_eq!(
@@ -1941,6 +2287,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     submit(
         replacement,
         Action::Start(Job {
+            paged: false,
             background: true,
             actor: Identity {
                 issuer: "test".into(),
@@ -1967,7 +2314,7 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     let publish = |ipc: &str| Action::Finish {
         defer: false,
         done: Completion {
-            pages: Vec::new(),
+            object: None,
             state: State::Completed,
             inputs: Some("[]".into()),
             result_bytes: 1,
@@ -1989,7 +2336,9 @@ async fn replacement_coordinator_publishes_once_to_the_original_background_run()
     )
     .unwrap();
     assert_eq!(runs.len(), 1);
-    assert_eq!(bytes.as_deref(), Some("Yg=="));
+    assert!(
+        matches!(bytes, Some(crate::cells::repository::iceberg_outputs::Stored::Inline(value)) if value == "Yg==")
+    );
     h.close().await;
 }
 
@@ -2068,7 +2417,7 @@ async fn finished_results_are_private_pinned_and_deleted_with_their_blocks() {
             assert!(submit(attempt, edit("actor", None)).await.is_err());
         }
         let done = Completion {
-            pages: Vec::new(),
+            object: None,
             state: State::Completed,
             inputs: Some("[]".into()),
             result_bytes: if i == 0 { BLOCK + 1 } else { 1 },
@@ -2148,7 +2497,7 @@ async fn mixed_history_writes_keep_accepted_siblings_and_fence_stale_finishes() 
         action: Action::Finish {
             defer: false,
             done: Completion {
-                pages: Vec::new(),
+                object: None,
                 state: State::Completed,
                 inputs: None,
                 result_bytes: 0,
@@ -2489,6 +2838,79 @@ async fn sql_alarm_refuses_a_reader_with_an_unacknowledged_provider_revision() {
 }
 
 #[cfg(unix)]
+fn monitor_settings() -> Value {
+    json!({"revision":Uuid::nil(),"rev":"refs/heads/dev","namespace":"analytics","table":"first","policy":{
+        "owner":"Data","classification":"internal","share_results":false,"admin_sql_only":true,
+        "rule":{"reference":"refs/heads/dev","namespace":"analytics","table":"first","column":"id","min_rows":5,"max_null_percent":0,"unique":true,"hours":24}
+    }})
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn monitor_save_uses_the_current_schema_after_a_column_rename() {
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-monitor-schema", store).await).await;
+    populate(&h, &s3, &key, &path, "first", &[[1, 2, 3]]).await;
+    let url = format!("{path}/first");
+    let (_, table) = call(&h, &key, Method::GET, &url, None).await;
+    let id = table["metadata"]["table-uuid"].as_str().unwrap();
+    let controls = format!("/api/repos/team/private/tables/controls?id={id}");
+    let mut settings = monitor_settings();
+    h.write(Method::PUT, &controls, &alice, settings.clone())
+        .await
+        .error_for_status()
+        .unwrap();
+    let before = h.json(&controls, &alice).await;
+    settings["revision"] = before["revision"].clone();
+
+    let mut schema = table["metadata"]["schemas"][0].clone();
+    schema["schema-id"] = json!(1);
+    schema["fields"][0]["name"] = json!("event_id");
+    let (status, answer) = call(
+        &h,
+        &key,
+        Method::POST,
+        &url,
+        Some(json!({"updates":[
+            {"action":"add-schema","schema":schema}, {"action":"set-current-schema","schema-id":-1}
+        ]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    provider.take_requests();
+    let response = h
+        .write(Method::PUT, &controls, &alice, settings.clone())
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("scheduled column is missing")
+    );
+    assert_eq!(h.json(&controls, &alice).await, before);
+
+    settings["policy"]["rule"]["column"] = json!("event_id");
+    h.write(Method::PUT, &controls, &alice, settings)
+        .await
+        .error_for_status()
+        .unwrap();
+    let saved = h.json(&controls, &alice).await;
+    assert_eq!(saved["policy"]["rule"]["column"], "event_id");
+    assert_eq!(
+        provider.take_requests(),
+        (0, 0),
+        "policy changes read table data"
+    );
+    h.close().await;
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the native SQL worker"]
 async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
@@ -2514,10 +2936,7 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     let commit = table["commit"].as_str().unwrap();
     let id = table["table"]["uuid"].as_str().unwrap();
     let path = format!("{base}/controls?id={id}");
-    let mut settings = json!({"revision":Uuid::nil(),"rev":"refs/heads/dev","namespace":"analytics","table":"first","policy":{
-        "owner":"Data","classification":"internal","share_results":false,"admin_sql_only":true,
-        "rule":{"reference":"refs/heads/dev","namespace":"analytics","table":"first","column":"id","min_rows":5,"max_null_percent":0,"unique":true,"hours":24}
-    }});
+    let mut settings = monitor_settings();
     h.write(Method::PUT, &path, &alice, settings.clone())
         .await
         .error_for_status()
@@ -2601,4 +3020,368 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     assert_eq!(latest["alerts"], json!([]));
     assert_eq!(shared["audit"], json!([]));
     h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires a native SQL worker"]
+async fn weighted_queue_promotes_the_higher_share_first_then_drains_both_accounts() {
+    use std::time::Duration;
+    let (mut h, s3, key, alice, path) = setup().await;
+    populate(&h, &s3, &key, &path, "first", &[[2, 3, 5]]).await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    let root = "/api/repos/team/private/tables";
+    let access = format!("{root}/compute");
+    let revision = h.json(&access, &alice).await;
+    h.write(
+        Method::PUT,
+        &access,
+        &alice,
+        json!({"revision":revision["revision"],"subject":"bob-id","grant":true,"weight":4}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let slots = h.server.iceberg.background.clone();
+    let mut held = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32)
+        .unwrap();
+    let submit = async |who: &str| {
+        let ack=h.write(Method::POST,&format!("{root}/query?background=true&recover=true"),who,json!({
+            "request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":"SELECT id FROM t"
+        })).await.error_for_status().unwrap().json::<Value>().await.unwrap();
+        let url = format!("{root}/queries/{}", ack["id"].as_str().unwrap());
+        assert_eq!(h.json(&url, who).await["state"], "queued");
+        url
+    };
+    let first = submit(&alice).await;
+    let second = submit(&bob).await;
+    drop(held.split(1).unwrap());
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    let wait = async |url: &str, who: &str| {
+        tokio::time::timeout(Duration::from_secs(70), async {
+            loop {
+                let run = h.json(url, who).await;
+                if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                    assert_eq!(run["state"], "completed", "{run}");
+                    break run["finished_ms"].as_i64().unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let (low, high) = tokio::join!(wait(&first, &alice), wait(&second, &bob));
+    assert!(high < low, "expected higher weight to win the only slot");
+    h.server.cancellation.cancel();
+    dispatch.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the native SQL worker"]
+async fn streamed_sql_pages_match_a_multi_object_export_and_delete_without_rescanning() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::tables(
+        None,
+    ));
+    let store = crab_storage::Store::new(provider.clone());
+    let (mut h, s3, key, alice, path) =
+        tables(Harness::with_ci_key_store("iceberg-stream", store).await).await;
+    let ids = (0..300_001i64).collect::<Vec<_>>();
+    publish_files(
+        &h,
+        &s3,
+        &key,
+        &format!("{path}/first"),
+        vec![parquet_rows(&ids)],
+        ids.len() as i64,
+        1,
+    )
+    .await;
+    let root = "/api/repos/team/private/tables";
+    let sql = "SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY id";
+    let statement = || json!({"request_id":Uuid::now_v7(),"rev":"dev","inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}],"sql":sql});
+    let foreground = h
+        .write(Method::POST, &format!("{root}/query"), &alice, statement())
+        .await;
+    assert!(!foreground.status().is_success());
+    let ack = h
+        .write(
+            Method::POST,
+            &format!("{root}/query?background=true&recover=true"),
+            &alice,
+            statement(),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let run = h.json(&format!("{root}/queries/{id}"), &alice).await;
+            if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "completed", "{run}");
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let prefix = repo.layout.repo_path("sql-results/v1");
+    assert_eq!(repo.store.list_prefix(&prefix).await.unwrap().len(), 2);
+    assert_eq!(provider.take_output_requests().0, 2);
+    let (removed, _) = call(&h, &key, Method::DELETE, &format!("{path}/first"), None).await;
+    assert_eq!(removed, StatusCode::NO_CONTENT);
+    provider.take_requests();
+    let url = format!("{root}/queries?result={id}");
+    let get = async |suffix: &str| {
+        h.http
+            .get(format!("{}{url}{suffix}", h.origin))
+            .header("cookie", &alice)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+    };
+    let bytes = get("").await.bytes().await.unwrap();
+    assert_eq!(bytes.len() as u64, run["result_bytes"].as_u64().unwrap());
+    assert!(bytes.len() > 16 << 20);
+    let decode = |data: &[u8]| {
+        let mut values = Vec::new();
+        for result in StreamReader::try_new(data, None).unwrap() {
+            let batch = result.unwrap();
+            assert_eq!(batch.num_columns(), 8);
+            values.extend_from_slice(
+                batch
+                    .column(7)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values(),
+            );
+        }
+        values
+    };
+    assert_eq!(decode(&bytes), ids);
+    let mut cursor = "first".to_string();
+    let mut values = Vec::new();
+    let mut pages = 0;
+    loop {
+        let suffix = format!("&page={cursor}");
+        let response = get(&suffix).await;
+        let next = response.headers().get("x-crab-next-page").cloned();
+        let data = response.bytes().await.unwrap();
+        if pages == 260 {
+            assert_eq!(get(&suffix).await.bytes().await.unwrap(), data);
+        }
+        let page = decode(&data);
+        assert!((1..=1000).contains(&page.len()));
+        values.extend(page);
+        pages += 1;
+        let Some(next) = next else {
+            break;
+        };
+        cursor = next.to_str().unwrap().to_string();
+    }
+    assert_eq!(values, ids);
+    assert_eq!(provider.take_output_requests(), (0, pages + 3));
+    assert_eq!(provider.take_requests(), (0, 0));
+    h.server
+        .node_healthy
+        .store(true, std::sync::atomic::Ordering::Release);
+    let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+        h.server.clone(),
+        h.sql_work.take().unwrap(),
+    ));
+    assert_eq!(
+        h.write(Method::DELETE, &url, &alice, Value::Null)
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !repo.store.list_prefix(&prefix).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    h.server.cancellation.cancel();
+    dispatch.await.unwrap().unwrap();
+    h.close().await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts two native Cell hosts and the SQL worker"]
+async fn distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    use std::time::Duration;
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let store = crab_storage::Store::new(provider.clone());
+    crate::server::peer_e2e_tests::query_cluster_on(&[2<<30],store,false,async |h,_|{
+        let (h,s3,key,alice,path)=tables(h).await;
+        let ids=(0..300_000i64).collect::<Vec<_>>();
+        let files=ids.chunks(150_000).map(parquet_rows).collect();
+        publish_files(&h,&s3,&key,&format!("{path}/first"),files,150_000,1).await;
+        let root="/api/repos/team/private/tables";
+        let sql="SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id";
+        let run=background_exchange(&h,&alice,sql,json!([{"alias":"t","namespace":["analytics"],"table":"first"}])).await;
+        let id=run["id"].as_str().unwrap();
+        let repo=h.server.repositories.get(&("team".into(),"private".into())).unwrap();
+        let prefix=repo.layout.table_upload_prefix().join("shuffle-v1");
+        tokio::time::timeout(Duration::from_secs(10),async{
+            while !repo.store.list_prefix(&prefix).await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        // Four reducer chunks need a verification and one merge read each.
+        // Up to two external maps add one verification and two bucket reads each.
+        let (gets,heads)=provider.take_requests();
+        assert!(matches!(gets,8|11|14),"shuffle GETs {gets}");
+        assert_eq!(heads,0);
+        assert_eq!(provider.take_output_requests().0,2);
+        let bytes=h.http.get(format!("{}{root}/queries?result={id}",h.origin))
+            .header("cookie",&alice).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        assert_eq!(provider.take_output_requests(),(0,2));
+        assert_eq!(provider.take_requests(),(0,0));
+        assert_eq!(bytes.len() as u64,run["result_bytes"].as_u64().unwrap());
+        assert!(bytes.len()>16<<20);
+        let mut values=Vec::new();
+        for batch in StreamReader::try_new(bytes.as_ref(),None).unwrap(){
+            let batch=batch.unwrap();
+            let column=|i|batch.column(i).as_any().downcast_ref::<Int64Array>().unwrap().values();
+            assert!(column(7).iter().all(|n|*n==1));
+            values.extend_from_slice(column(0));
+        }
+        values.sort_unstable();
+        assert_eq!(values,ids);
+        h.close().await;
+    }).await;
+}
+
+#[cfg(unix)]
+async fn background_exchange(h: &Harness, alice: &str, sql: &str, inputs: Value) -> Value {
+    use std::time::Duration;
+    let root = "/api/repos/team/private/tables";
+    let ack = h
+        .write(
+            Method::POST,
+            &format!("{root}/query?background=true&recover=true"),
+            alice,
+            json!({
+                "request_id":Uuid::now_v7(),"rev":"dev","sql":sql,"inputs":inputs
+            }),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id = ack["id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            let run = h.json(&format!("{root}/queries/{id}"), alice).await;
+            if !matches!(run["state"].as_str(), Some("queued" | "running")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "completed", "{run}");
+    let inputs: Value = serde_json::from_str(run["inputs"].as_str().unwrap()).unwrap();
+    assert_eq!(inputs[0]["scan"]["remote_tasks"], 1, "{inputs}");
+    assert_eq!(inputs[0]["scan"]["remote_reducers"], 1, "{inputs}");
+
+    run
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts two native Cell hosts and the SQL worker"]
+async fn distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        for name in ["first", "second"] {
+            populate(&h, &s3, &key, &path, name, &[[7, 7, 7], [7, 7, 7]]).await;
+        }
+        let input = json!({"alias":"t","namespace":["analytics"],"table":"first"});
+        let joined = json!([input,{"alias":"u","namespace":["analytics"],"table":"second"}]);
+        for (sql, inputs, expected) in [
+            (
+                "SELECT t.id FROM t JOIN u ON t.id=u.id",
+                joined,
+                vec![7; 36],
+            ),
+            (
+                "SELECT count(*) AS n, id FROM t GROUP BY id",
+                json!([input]),
+                vec![6],
+            ),
+            (
+                "SELECT t.id FROM t JOIN u ON t.id=u.id WHERE t.id < 0",
+                json!([input,{"alias":"u","namespace":["analytics"],"table":"second"}]),
+                vec![],
+            ),
+        ] {
+            let run = background_exchange(&h, &alice, sql, inputs).await;
+            let id = run["id"].as_str().unwrap();
+            let bytes = h
+                .http
+                .get(format!(
+                    "{}/api/repos/team/private/tables/queries?result={id}",
+                    h.origin
+                ))
+                .header("cookie", &alice)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let mut values = Vec::new();
+            for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+                let batch = batch.unwrap();
+                values.extend_from_slice(
+                    batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .unwrap()
+                        .values(),
+                );
+            }
+            assert_eq!(values, expected, "{sql}");
+        }
+        h.close().await;
+    })
+    .await;
 }

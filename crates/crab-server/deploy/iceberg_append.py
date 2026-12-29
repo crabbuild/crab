@@ -91,6 +91,15 @@ class TableAppender:
 
     def _confirmed(self) -> Snapshot | None:
         snapshot = self._table.current_snapshot()
-        if snapshot and snapshot.summary and snapshot.summary.get("crab.append-id") == self._pending:
-            return snapshot
+        history = None
+        while snapshot:
+            if snapshot.summary and snapshot.summary.get("crab.append-id") == self._pending:
+                return snapshot
+            # A concurrent append can advance the head before refresh. Follow only
+            # retained parents so a rollback or another branch cannot confirm us.
+            if snapshot.parent_snapshot_id is None:
+                break
+            if history is None:
+                history = {item.snapshot_id: item for item in self._table.snapshots()}
+            snapshot = history.pop(snapshot.parent_snapshot_id, None)
         return None

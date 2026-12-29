@@ -125,8 +125,6 @@ fn aligned_window(start: u64, end: u64, alignment: u64) -> std::ops::Range<u64> 
     start / alignment * alignment..end.div_ceil(alignment).saturating_mul(alignment)
 }
 
-// Small hashes stay inline; larger bodies must yield the async executor.
-const INLINE_CHECKSUM_BYTES: usize = 64 * 1024;
 const REQUESTED_OBJECT_SIZE: &str = "requested object bytes";
 // Large object batches are cheaper to resolve from the immutable pack indexes
 // than from one metadata point read per OID. Small reads retain the catalog
@@ -1128,7 +1126,7 @@ impl RemoteGitReader {
                     self.fill_pack_index_misses(
                         &mut lookups,
                         requested,
-                        &admitted,
+                        admitted.into_values().collect(),
                         budget,
                         cancellation,
                     )
@@ -1139,7 +1137,6 @@ impl RemoteGitReader {
                     {
                         return Ok(lookups);
                     }
-                    admitted.clear();
                 }
                 if let Some(checkpoint) = &self.checkpoint_admission {
                     let (positions, missing): (Vec<_>, Vec<_>) = lookups
@@ -1159,6 +1156,7 @@ impl RemoteGitReader {
                         () = cancellation.cancelled() => return Err(Error::Cancelled),
                         members = checkpoint.object_members(&store, &missing) => members?,
                     };
+                    let mut admitted = HashMap::new();
                     for member in members.iter().flatten() {
                         let pack_id =
                             MerkleHash::from_hex(member.pack().blake3()).map_err(|_| {
@@ -1183,7 +1181,7 @@ impl RemoteGitReader {
                     self.fill_pack_index_misses(
                         &mut lookups,
                         requested,
-                        &admitted,
+                        admitted.into_values().collect(),
                         budget,
                         cancellation,
                     )
@@ -1206,7 +1204,7 @@ impl RemoteGitReader {
                     self.fill_pack_index_misses(
                         &mut lookups,
                         requested,
-                        preferred,
+                        preferred.values().copied().collect(),
                         budget,
                         cancellation,
                     )
@@ -1220,7 +1218,7 @@ impl RemoteGitReader {
                     self.fill_pack_index_misses(
                         &mut lookups,
                         requested,
-                        self.inventory.unlisted(),
+                        self.inventory.unlisted().values().copied().collect(),
                         budget,
                         cancellation,
                     )
@@ -1255,7 +1253,7 @@ impl RemoteGitReader {
                 self.fill_pack_index_misses(
                     &mut lookups,
                     requested,
-                    preferred,
+                    preferred.values().copied().collect(),
                     budget,
                     cancellation,
                 )
@@ -1270,7 +1268,7 @@ impl RemoteGitReader {
             self.fill_pack_index_misses(
                 &mut lookups,
                 requested,
-                self.inventory.entries(),
+                self.inventory.packs().copied().collect(),
                 budget,
                 cancellation,
             )
@@ -1382,7 +1380,7 @@ impl RemoteGitReader {
     ) -> Result<Vec<GitObjectLookup>> {
         self.lookup_batch_from_selected_pack_indexes(
             requested,
-            self.inventory.entries(),
+            self.inventory.packs().copied().collect(),
             budget,
             cancellation,
         )
@@ -1393,7 +1391,7 @@ impl RemoteGitReader {
         &self,
         lookups: &mut [GitObjectLookup],
         requested: &[[u8; 20]],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        packs: Vec<GitPackInventoryEntry>,
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<()> {
@@ -1406,7 +1404,7 @@ impl RemoteGitReader {
             .collect::<Vec<_>>();
         let missing_ids = missing.iter().map(|(_, oid)| *oid).collect::<Vec<_>>();
         let fallback = self
-            .lookup_batch_from_selected_pack_indexes(&missing_ids, inventory, budget, cancellation)
+            .lookup_batch_from_selected_pack_indexes(&missing_ids, packs, budget, cancellation)
             .await?;
         for ((index, _), lookup) in missing.into_iter().zip(fallback) {
             lookups[index] = lookup;
@@ -1417,7 +1415,7 @@ impl RemoteGitReader {
     async fn lookup_batch_from_selected_pack_indexes(
         &self,
         requested: &[[u8; 20]],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        mut packs: Vec<GitPackInventoryEntry>,
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<Vec<GitObjectLookup>> {
@@ -1426,7 +1424,7 @@ impl RemoteGitReader {
         }
         check_cancelled(cancellation)?;
         let mut found = index_batch::BatchLookup::new(requested)?;
-        let mut packs = inventory.values().copied().collect::<Vec<_>>();
+        let pack_count = packs.len();
         packs.sort_unstable_by_key(|pack| pack.pack_id);
         // Resident indexes answer most lookups. Read an index only for what they
         // leave open: a push names objects in few of the packs that a view has.
@@ -1463,7 +1461,7 @@ impl RemoteGitReader {
         tracing::debug!(
             locator_lookup_mode = "pack_index",
             requested_objects = requested.len(),
-            pack_count = inventory.len(),
+            pack_count,
             "immutable Git pack indexes resolved a large object batch"
         );
         Ok(found.into_lookups())
@@ -2033,6 +2031,13 @@ impl RemoteGitReader {
             }
         }
 
+        // What a delta makes has no known size yet. An entry can also hold more
+        // compressed bytes than it makes.
+        let size = entries.values().try_fold(0u64, |size, entry| {
+            entry.header.as_kind()?;
+            size.checked_add(entry.decompressed_size.max(entry.bytes.len() as u64))
+        });
+        let size = size.unwrap_or(u64::MAX);
         let mut resolver = PackedEntryResolver::new(
             entries,
             cached_bases,
@@ -2048,7 +2053,7 @@ impl RemoteGitReader {
             let max_inflated = budget.remaining(BudgetDimension::InflatedBytes).await;
             let (next_resolver, (result, inflated_bytes)) = self
                 .runtime
-                .run_cpu(cancellation, move || {
+                .run_sized(size, cancellation, move || {
                     let mut resolver = resolver;
                     let result = resolver.resolve_many(&requested_chunk, max_inflated, &token);
                     Ok((resolver, result))
@@ -2279,7 +2284,7 @@ impl RemoteGitReader {
             let reservation = self.runtime.resident.reserve(result_size)?;
             let data = self
                 .runtime
-                .run_cpu(cancellation, move || {
+                .run_sized(result_size as u64, cancellation, move || {
                     let parsed = delta::parse(&instructions, maximum)
                         .map_err(|error| map_delta_error(error, oid))?;
                     let data = delta::apply(&base_data, parsed, || token.is_cancelled())
@@ -2455,13 +2460,11 @@ impl RemoteGitReader {
         object: &GitObject,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        if object.data.len() < INLINE_CHECKSUM_BYTES {
-            return verify_object(object.oid, object.kind, &object.data);
-        }
+        let size = object.data.len() as u64;
         let object = object.clone();
         let token = cancellation.clone();
         self.runtime
-            .run_cpu(cancellation, move || {
+            .run_sized(size, cancellation, move || {
                 verify_object(object.oid, object.kind, &object.data)?;
                 check_cancelled(&token)
             })
@@ -2477,12 +2480,8 @@ impl RemoteGitReader {
         let Some(object) = self.runtime.cached_object(key).await else {
             return Ok(None);
         };
-        check_limit(
-            "decoded object bytes",
-            object.data.len() as u64,
-            max_object_bytes,
-        )?;
-        let large = object.data.len() >= INLINE_CHECKSUM_BYTES;
+        let size = object.data.len() as u64;
+        check_limit("decoded object bytes", size, max_object_bytes)?;
         let runtime = Arc::clone(&self.runtime);
         let token = cancellation.clone();
         let verify = move || {
@@ -2504,11 +2503,7 @@ impl RemoteGitReader {
             check_cancelled(&token)?;
             Ok(object)
         };
-        let result = if large {
-            self.runtime.run_cpu(cancellation, verify).await
-        } else {
-            verify()
-        };
+        let result = self.runtime.run_sized(size, cancellation, verify).await;
         if matches!(result, Err(Error::CacheCorrupt { .. })) {
             self.runtime.remove_object(key).await;
         }
@@ -2595,8 +2590,9 @@ impl RemoteGitReader {
                         .await?;
                     let decode_cancellation = shared_cancellation.clone();
                     let resident = work_runtime.resident.clone();
+                    let size = inflated_bytes.max(entry_len);
                     let packed = work_runtime
-                        .run_cpu(&shared_cancellation, move || {
+                        .run_sized(size, &shared_cancellation, move || {
                             let packed = inflate_entry(
                                 oid,
                                 pack_offset,
@@ -2741,8 +2737,9 @@ impl RemoteGitReader {
             .await?;
         let token = cancellation.clone();
         let resident = Arc::clone(&self.runtime.resident);
+        let size = inflated.max(bytes.len() as u64);
         self.runtime
-            .run_cpu(cancellation, move || {
+            .run_sized(size, cancellation, move || {
                 let packed = inflate_entry(
                     oid,
                     pack_offset,
@@ -2801,9 +2798,10 @@ impl RemoteGitReader {
             .await?;
         let token = cancellation.clone();
         let resident = self.runtime.resident.clone();
+        let size = entry.decompressed_size.max(bytes.len() as u64);
         let descriptor = self
             .runtime
-            .run_cpu(cancellation, move || {
+            .run_sized(size, cancellation, move || {
                 inspect_delta(oid, pack_offset, bytes, max_inflated, &token, &resident)
             })
             .await?;
@@ -3136,7 +3134,7 @@ impl RemoteGitReader {
                             .await?;
                         let token = shared_cancellation.clone();
                         let index = runtime
-                            .run_cpu(&shared_cancellation, move || {
+                            .run_sized(source_size, &shared_cancellation, move || {
                                 parse_pack_index(
                                     pack_id,
                                     inventory,
@@ -3265,7 +3263,7 @@ impl RemoteGitReader {
                         .await?;
                     let token = shared_cancellation.clone();
                     let index = work_runtime
-                        .run_cpu(&shared_cancellation, move || {
+                        .run_sized(size, &shared_cancellation, move || {
                             parse_pack_index(
                                 pack_id,
                                 inventory,
@@ -4052,7 +4050,7 @@ async fn read_index_window_from_store<T: Send + 'static>(
             }
             let bytes = buffer.bind_shared(bytes)?;
             runtime
-                .run_cpu(cancellation, move || {
+                .run_sized(expected, cancellation, move || {
                     check_cancelled(&token)?;
                     verify(bytes, &token)
                 })

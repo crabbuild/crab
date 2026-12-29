@@ -32,7 +32,7 @@ use crate::{
         git_publication::{Head, Hints},
     },
     local_disk::StagingReservation,
-    repository::{MaintenanceTrigger, Repository, commit_closures, settings},
+    repository::{MaintenanceTrigger, Repository, commit_closures, maintenance, settings},
     server::{Server, webhooks},
     transfer_admission::TransferPermit,
 };
@@ -44,12 +44,15 @@ const MAX_IMPORT_REF_UPDATES: usize = 100_000;
 const MAX_IMPORT_COMMAND_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RECEIVE_LOGICAL_OBJECTS: u64 = 5_000_000;
 const MAX_RECEIVE_STORAGE_REQUESTS: u64 = 6_000_000;
-/// Pushes of one logged branch that make its next checkpoint urgent. This leaves
-/// maintenance time to finish before the log has to stop taking them.
-const LOGGED_CHECKPOINT: u32 = 128;
-/// Pushes of all logged branches that do the same. Preparing the next push costs a
-/// little for each of them.
-const LOGGED_CHECKPOINTS: u64 = 1024;
+/// Pushes of one logged branch that make its next checkpoint urgent. A process that
+/// opens the repository follows the branch back to its last one, page after page.
+const LOGGED_CHECKPOINT: u32 = 1024;
+/// Pushes of all logged branches that do the same. A checkpoint costs about the same
+/// for each push, so rare ones save only their fixed part.
+const LOGGED_CHECKPOINTS: u64 = 4096;
+/// Pushes that the log takes to one branch without a checkpoint. A ref head can name
+/// four times as many.
+const MAX_LOGGED_PUSHES: u32 = 8192;
 
 pub(crate) fn repository_options(server: &Server) -> crate::Result<RepositoryOptions> {
     let mut operation = server.options.operation_limits();
@@ -731,7 +734,7 @@ async fn run_request(
                 require_fresh_native_attempt(&entry, &request).await?;
             }
             let trigger = maintenance_after(&entry, &request.updates, false);
-            return report_committed(server, &entry, &request, Some(trigger)).await;
+            return report_committed(server, &entry, &request, Some(trigger), false).await;
         }
         match crate::api::stacked_pulls::native::plan(server, &entry, &request.updates, plan).await
         {
@@ -1398,18 +1401,18 @@ async fn publish_attempt(
         && committed_request(server, entry, &request.updates, plan).await?
     {
         let trigger = maintenance_after(entry, &request.updates, logged);
-        return report_committed(server, entry, request, Some(trigger)).await;
+        return report_committed(server, entry, request, Some(trigger), logged).await;
     }
-    // Maintenance checkpoints a logged branch long before one checkpoint can no
-    // longer hold its pushes. Otherwise the direct path has to do so first.
+    // Maintenance checkpoints a logged branch long before its head can name no more
+    // pushes or nobody can open them. Otherwise the direct path has to do so first.
     let limit = if logged {
-        crab_metadata::capsule_protocol::MAX_CAPSULES_PER_RUN as u32
+        MAX_LOGGED_PUSHES
     } else {
-        crate::repository::maintenance::FOREGROUND_CAPSULE_THRESHOLD
+        maintenance::FOREGROUND_CAPSULE_THRESHOLD
     };
     let is_full = |view: &crab_read::capsule_protocol::CapsuleRepositoryView| {
-        let mut updates = request.updates.iter();
-        updates.any(|update| view.ref_capsule_count(&update.name) >= limit)
+        let names = request.updates.iter().map(|update| update.name.as_str());
+        maintenance::is_full(view, names, limit)
     };
     if logged && is_full(&view) {
         return Err(ReceiveError::Direct);
@@ -1418,7 +1421,7 @@ async fn publish_attempt(
         if !is_full(&view) {
             break;
         }
-        entry.checkpoint_now(server, cancel).await?;
+        entry.checkpoint_now(server, &view, cancel).await?;
         view = entry.open_git_view().await?;
     }
     if is_full(&view) {
@@ -1967,6 +1970,7 @@ async fn publish_attempt(
     }
     let urgent = logged
         && (view.capsule_count()? + 1 >= LOGGED_CHECKPOINTS
+            || view.frontier_bytes() >= maintenance::DUE_BYTES
             || request
                 .updates
                 .iter()
@@ -1978,7 +1982,7 @@ async fn publish_attempt(
     } else {
         Some(maintenance_after(entry, &request.updates, logged))
     };
-    let bytes = report_committed(server, entry, request, trigger).await?;
+    let bytes = report_committed(server, entry, request, trigger, logged).await?;
     // Imports, cross-repository copies and initial HEAD retargets can
     // involve writes outside this capsule's visibility proof. Pushes in the
     // log share a pin that outlives them.
@@ -2010,7 +2014,7 @@ async fn recover_native_plan(
     }
     let trigger = (!matches!(recovery, Recovery::DeferReadiness))
         .then(|| maintenance_after(entry, &request.updates, false));
-    report_committed(server, entry, request, trigger).await
+    report_committed(server, entry, request, trigger, false).await
 }
 
 /// Maintenance that a publication of these refs needs.
@@ -2034,6 +2038,7 @@ async fn report_committed(
     entry: &Repository,
     request: &receive_wire::ReceiveRequest,
     maintenance: Option<MaintenanceTrigger<'_>>,
+    logged: bool,
 ) -> Result<Vec<u8>> {
     // Every caller has durable visibility proof. Invalidate before replying.
     // Fresh Git reads verify their own snapshot and the maintenance worker
@@ -2043,6 +2048,12 @@ async fn report_committed(
         && let Err(error) = entry.schedule_maintenance(server, trigger).await
     {
         tracing::warn!(repository = %entry.id, ?error, "committed Git maintenance pending");
+    }
+    // The reply of a push may have started before it committed, or its client may be
+    // gone, so no response can wake the webhook sender for it. The log does so itself,
+    // and only for a push that queued deliveries.
+    if !logged {
+        webhooks::wake(server, entry);
     }
     let mut bytes = Vec::new();
     if request.report_status {

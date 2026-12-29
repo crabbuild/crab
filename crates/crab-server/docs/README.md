@@ -13,7 +13,7 @@ S3      → S3 API   → bucket mapping    → repository operations
 [Architecture and ownership](architecture.md) maps these paths to source
 modules.
 
-The server embeds Cellar 0.4.0. [CELLAR.md](../CELLAR.md) defines its native
+The server embeds Cellar. [CELLAR.md](../CELLAR.md) defines its native
 storage and lifecycle boundary, retired operator controls, and verification
 limitations. Only native Cellar application storage is supported.
 

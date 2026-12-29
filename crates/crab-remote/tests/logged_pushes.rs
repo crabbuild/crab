@@ -18,7 +18,7 @@ use crab_git::{
     incoming_pack::{ReceiveLimits, ScratchSpace},
     receive_plan::{GraphLimits, RefPolicy, RefUpdate},
 };
-use crab_metadata::capsule_protocol::{CapsuleRun, VisibilityReconciliation};
+use crab_metadata::capsule_protocol::{MAX_CAPSULES_PER_RUN, VisibilityReconciliation};
 use crab_read::{
     FetchNegotiation, FetchSelection,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
@@ -141,7 +141,9 @@ fn history(
         let content = blake3::hash(&(files + push).to_le_bytes())
             .to_hex()
             .repeat(16);
-        writeln!(stream, "M 100644 inline perf/{branch}/{push:06}").unwrap();
+        // A directory that grew with every push would make each one cost more.
+        let file = push / branches % 100;
+        writeln!(stream, "M 100644 inline perf/{branch}/{file:06}").unwrap();
         writeln!(stream, "data {}\n{content}", content.len()).unwrap();
     }
     let mut commits = import(directory, &stream).into_iter();
@@ -255,7 +257,8 @@ impl Session {
         let layout = self.capture.layout();
         let path = layout.capsule_path(logged.accepted.leaf.hash());
         let pending = layout.store().pending_objects().unwrap();
-        pending.insert(&path, logged.leaf.clone()).await.unwrap();
+        let body = logged.leaf.bytes().clone();
+        pending.insert(&path, body).await.unwrap();
         let next = self.capture.with_accepted([&logged.accepted]);
         self.capture = next.await.unwrap();
     }
@@ -1255,7 +1258,8 @@ async fn a_busy_branch_costs_the_origin_two_writes_for_many_pushes() {
     }
     // Nothing of a logged push waits for the origin.
     assert_eq!(writes(&reads), []);
-    let leaves: u64 = session.waiting.iter().map(|w| w.leaf.len() as u64).sum();
+    let leaves = session.waiting.iter();
+    let leaves: u64 = leaves.map(|w| w.leaf.bytes().len() as u64).sum();
     session.install().await;
     assert_eq!(writes(&reads).len(), 2);
     assert_origin(&session, "one run").await;
@@ -1271,6 +1275,38 @@ async fn a_busy_branch_costs_the_origin_two_writes_for_many_pushes() {
     // Maintenance and clones read runs up to this size with one request.
     assert!(run.size() <= 1024 * 1024 && run.size() < leaves * 5 / 4);
     session.checkpoint().await;
+    assert_origin(&session, "checkpoint").await;
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_takes_more_pushes_of_a_branch_than_one_run_holds() {
+    const PUSHES: usize = MAX_CAPSULES_PER_RUN + 8;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 10, 1, PUSHES);
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for (push, new) in std::iter::once(base).chain(commits).enumerate() {
+        let name = MAIN.to_owned();
+        let new = Some(new);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        match push {
+            0 => session.checkpoint().await,
+            _ if push % 64 == 0 => session.install().await,
+            _ => {}
+        }
+        old = new;
+    }
+    session.install().await;
+    let count = async || open_origin(&session).await.ref_capsule_count(MAIN);
+    assert_eq!(count().await as usize, PUSHES);
+    assert_origin(&session, "log").await;
+    maintain(&session.layout).await;
+    session.rebase().await;
+    let count = async || open_origin(&session).await.ref_capsule_count(MAIN);
+    assert_eq!(count().await, 0);
     assert_origin(&session, "checkpoint").await;
     session.runtime.shutdown().await;
 }
@@ -1403,8 +1439,7 @@ async fn a_branch_can_return_to_an_earlier_push_within_one_run() {
         push(topic, Some(next), None).await;
     }
     push(topic, None, Some(next)).await;
-    let packs = session.waiting.iter().map(|logged| logged.leaf.len());
-    assert_eq!(packs.count(), 8);
+    assert_eq!(session.waiting.len(), 8);
     session.install().await;
     assert_origin(&session, "one run").await;
     session.rebase().await;
@@ -1441,6 +1476,85 @@ async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
     session.runtime.shutdown().await;
 }
 
+/// Publish `base` as the default branch and each of `tips` as a branch, delete the
+/// first of these again, and fold everything into a checkpoint.
+///
+/// One question asks fewer closures than there are branches, so what only the deleted
+/// one had stays undecided.
+async fn delete_one_of_many_branches(
+    directory: &Path,
+    base: ObjectId,
+    tips: &[ObjectId],
+) -> (Session, Arc<Reads>) {
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let update = |name: String, old, new| RefUpdate { name, old, new };
+    let name = |branch| format!("refs/heads/b{branch}");
+    let branches = tips.iter().enumerate();
+    let branches = branches.map(|(branch, tip)| update(name(branch), None, Some(*tip)));
+    let main = update(MAIN.to_owned(), None, Some(base));
+    let everything = std::iter::once(main).chain(branches).collect();
+    session.push(directory, everything).await;
+    let gone = update(name(0), Some(tips[0]), None);
+    session.push(directory, vec![gone]).await;
+    session.checkpoint().await;
+    (session, reads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_a_deleted_branch_had_costs_a_push_no_more_than_a_new_one() {
+    const BRANCHES: usize = 100;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (base, tips) = history(directory, 200, BRANCHES, BRANCHES);
+    let (mut session, reads) = delete_one_of_many_branches(directory, base, &tips).await;
+    let known = format!("{}:perf/0/000000", tips[0]);
+    let known = git(directory, &["rev-parse", &known], b"");
+    let known = format!("M 100644 {} file\n", str::from_utf8(&known).unwrap().trim());
+    let mut requests = Vec::new();
+    for (push, change) in [
+        "M 100644 inline file\ndata 5\nfirst\n",
+        "M 100644 inline file\ndata 3\nnew\n",
+        known.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("refs/heads/next{push}");
+        let stream =
+            format!("commit {name}\ncommitter {PERSON}\ndata 4\nnext\nfrom {base}\n{change}");
+        git(directory, &["fast-import", "--quiet"], stream.as_bytes());
+        let tip = git(directory, &["rev-parse", &name], b"");
+        let create = RefUpdate {
+            name,
+            old: None,
+            new: Some(ObjectId::from_hex(tip.trim_ascii_end()).unwrap()),
+        };
+        reads.0.lock().unwrap().clear();
+        session.push(directory, vec![create]).await;
+        requests.push(reads.0.lock().unwrap().len());
+    }
+    assert!(requests[2] <= requests[1], "{requests:?}");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_has_a_deleted_branch_costs_a_fetch_no_more_than_others() {
+    const BRANCHES: usize = 100;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, tips) = history(directory.path(), 200, BRANCHES, BRANCHES);
+    let (session, reads) = delete_one_of_many_branches(directory.path(), base, &tips).await;
+    let (gone, want) = (tips[0], tips[1]);
+    // Its first fetch still reads pages that stay in memory.
+    plan_fetch(&session, &reads, want, &[gone, base]).await;
+    let again = plan_fetch(&session, &reads, want, &[gone, base]).await;
+    let other = plan_fetch(&session, &reads, want, &[base]).await;
+    assert_eq!(again, other);
+    session.runtime.shutdown().await;
+}
+
 /// Create an annotated tag on a commit or another tag.
 fn annotate(directory: &Path, name: &str, kind: &str, target: ObjectId) -> RefUpdate {
     let tag = format!("object {target}\ntype {kind}\ntag {name}\ntagger {PERSON}\n\n\n");
@@ -1454,8 +1568,7 @@ fn annotate(directory: &Path, name: &str, kind: &str, target: ObjectId) -> RefUp
 
 /// Count the objects that the evidence of a push lists.
 fn listed_objects(logged: &LoggedPublication) -> usize {
-    let run = CapsuleRun::decode(logged.leaf.clone()).unwrap();
-    let capsules = run.capsules().iter();
+    let capsules = logged.leaf.capsules().iter();
     let listed = capsules.map(|capsule| {
         let evidence = capsule.visibility_delta().unwrap().unwrap();
         let edits = evidence.edits().values();
@@ -1717,5 +1830,11 @@ async fn push_preparation_cost() {
     }
     println!("{files} files, {branches} branches, last 50 of {pushes} pushes");
     session.times.report(50);
+    session.install().await;
+    let started = Instant::now();
+    maintain(&session.layout).await;
+    println!("one checkpoint of all pushes: {:.1?}", started.elapsed());
+    session.rebase().await;
+    assert_origin(&session, "checkpoint").await;
     session.runtime.shutdown().await;
 }

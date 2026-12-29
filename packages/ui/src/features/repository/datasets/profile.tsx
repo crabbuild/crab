@@ -219,14 +219,18 @@ function ColumnDetails({
 }
 
 function ProfileView({
-  repositoryId,
+  definition,
+  files,
+  repo,
   data,
   selected,
   columnHref,
   filterHref,
 }: {
   data: Ready;
-  repositoryId: string;
+  repo: Repository;
+  definition: import("./model").DatasetManifest["definition"];
+  files: string[];
   selected: string | null;
   columnHref: (index: number) => string;
   filterHref: (name: string, kind: FilterKind) => string;
@@ -262,8 +266,11 @@ function ProfileView({
         )}
       </header>
       <QualityReport
+        definition={definition}
+        files={files}
         data={data}
-        repositoryId={repositoryId}
+        key={JSON.stringify([repo.id, data.commit, data.config, data.split])}
+        repo={repo}
         columnHref={columnHref}
       />
       {active ? (
@@ -342,6 +349,8 @@ function ProfileView({
 }
 
 export function SplitProfile({
+  definition,
+  files,
   repo,
   rev,
   config,
@@ -355,6 +364,8 @@ export function SplitProfile({
   rev: string;
   config: string;
   split: string;
+  definition: import("./model").DatasetManifest["definition"];
+  files: string[];
   selected: string | null;
   csrf: string;
   columnHref: (index: number) => string;
@@ -387,7 +398,9 @@ export function SplitProfile({
           data.config === config &&
           data.split === split ? (
           <ProfileView
-            repositoryId={repo.id}
+            definition={definition}
+            files={files}
+            repo={repo}
             data={data}
             selected={selected}
             columnHref={columnHref}

@@ -247,7 +247,8 @@ async fn warm_pages_cannot_bypass_inventory_binding_or_encoded_work_limits() {
     )
     .await
     .unwrap();
-    let mut inventory: HashMap<_, _> = inventory
+    let pack = inventory[0];
+    let mut inventory: SharedMap<_, _> = inventory
         .into_iter()
         .map(|pack| (pack.pack_id, pack))
         .collect();
@@ -255,14 +256,18 @@ async fn warm_pages_cannot_bypass_inventory_binding_or_encoded_work_limits() {
         .lookup(&store, &[oid(999)], &inventory)
         .await
         .unwrap();
-    inventory.get_mut(&entries[0].1.pack_id).unwrap().pack_size += 1;
+    let other = GitPackInventoryEntry {
+        pack_size: pack.pack_size + 1,
+        ..pack
+    };
+    inventory.insert(pack.pack_id, other);
     assert!(
         reader
             .lookup(&store, &[oid(999)], &inventory)
             .await
             .is_err()
     );
-    inventory.get_mut(&entries[0].1.pack_id).unwrap().pack_size -= 1;
+    inventory.insert(pack.pack_id, pack);
     reader.maximum = reader.descriptor_bytes;
     assert!(
         reader

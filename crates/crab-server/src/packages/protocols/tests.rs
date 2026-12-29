@@ -1170,6 +1170,256 @@ async fn revoked_upload_is_rejected_after_staging_and_cannot_publish() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn writer_lifetime_and_quota_apply_to_concurrent_publications_but_allow_reuse() {
+    let server = fixture().await;
+    let app = http::router(server.clone());
+    let reg = create_registry(
+        &app,
+        "acme",
+        "files",
+        "generic",
+        RegistryVisibility::Private,
+    )
+    .await;
+    let old = create_token(&app, reg.id, "publisher", TokenScope::Write).await;
+    let root = format!("/api/package-registries/{}", reg.id);
+    let policy = json!({"expected_policy_revision":reg.policy_revision, "quota_bytes":4, "short_lived_writers":true});
+    assert_eq!(
+        manage(&app, "PATCH", &root, Body::from(policy.to_string()))
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let first = "/pkg/acme/files/generic/tool/1/file";
+    let second = "/pkg/acme/files/generic/tool/2/file";
+    assert_eq!(
+        send(&app, "PUT", first, &old.secret, "same").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let tokens = format!("{root}/tokens");
+    let mut body = json!({"name":"ci", "scope":"write"});
+    assert_eq!(
+        manage(&app, "POST", &tokens, Body::from(body.to_string()))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    body["expires_at_ms"] = json!(crate::cells::unix_now_ms().unwrap() + 900_000);
+    let issued = manage(&app, "POST", &tokens, Body::from(body.to_string())).await;
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let writer: CreatedRegistryToken = serde_json::from_value(json_body(issued).await).unwrap();
+    // A PUT without a declared length reserves the maximum upload size
+    // and can exhaust admission before both clients reach the quota check.
+    let publish = |path: &str, bytes: &'static str| {
+        app.clone().oneshot(
+            Request::put(path)
+                .header("host", "localhost:8788")
+                .header(header::AUTHORIZATION, bearer(&writer.secret))
+                .header(header::CONTENT_LENGTH, bytes.len())
+                .body(Body::from(bytes))
+                .unwrap(),
+        )
+    };
+    let (a, b) = tokio::join!(publish(first, "left"), publish(second, "next"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let (loser, winner) = match (a.status(), b.status()) {
+        (StatusCode::CREATED, StatusCode::FORBIDDEN) => (second, "left"),
+        (StatusCode::FORBIDDEN, StatusCode::CREATED) => (first, "next"),
+        other => panic!("expected exactly one commit, got {other:?}"),
+    };
+    assert_eq!(
+        send(&app, "GET", loser, &old.secret, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, "PUT", loser, &writer.secret, winner)
+            .await
+            .status(),
+        StatusCode::CREATED
+    );
+    let download = send(&app, "GET", loser, &old.secret, Body::empty()).await;
+    assert_eq!(bytes_body(download).await, winner.as_bytes());
+    let metadata = json_body(manage(&app, "GET", &root, Body::empty()).await).await;
+    assert_eq!(metadata["stored_bytes"], 4);
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pausing_during_staging_blocks_commit_and_retention_until_resume() {
+    let mut server = fixture().await;
+    let requests = Arc::new(crate::tests::requests::Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    Arc::get_mut(&mut server).unwrap().package_storage = Some(
+        crate::packages::PackageStorageRoot::new(store.clone(), "test".into()),
+    );
+    let app = http::router(server.clone());
+    let (reg, secret) = three_generic_versions(&app).await;
+    let rules = json!({ "delete_after_days": 0, "keep_latest": 2 });
+    assert_eq!(save_retention(&app, &reg, rules).await, StatusCode::OK);
+    let revision = reg.policy_revision + 1;
+    let root = format!("/api/package-registries/{}", reg.id);
+    let uri = "/pkg/acme/files/generic/tool/4/tool.bin";
+    let policy = |revision: u64, paused: bool| {
+        manage(
+            &app,
+            "PATCH",
+            &root,
+            Body::from(
+                json!({
+                    "expected_policy_revision": revision, "writes_paused": paused,
+                })
+                .to_string(),
+            ),
+        )
+    };
+    requests.take();
+    requests.hold(".crab/packages/");
+    let pause = async {
+        let path = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            requests.arrival("PUT", ".crab/packages/"),
+        )
+        .await
+        .unwrap();
+        let response = policy(revision, true).await;
+        requests.release();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["writes_paused"], true);
+        path
+    };
+    let (response, path) = tokio::join!(send(&app, "PUT", uri, &secret, "new"), pause);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(matches!(
+        store.head(&object_store::path::Path::from(path)).await,
+        Err(crab_storage::StorageError::NotFound { .. })
+    ));
+    assert_eq!(
+        send(&app, "GET", uri, &secret, Body::empty())
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    crate::packages::retention::sweep(&server).await.unwrap();
+    assert_eq!(download_statuses(&app, &secret).await, [StatusCode::OK; 3]);
+    assert_eq!(policy(revision, false).await.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        manage(
+            &app,
+            "POST",
+            &format!("{root}/retention/apply"),
+            Body::empty()
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    requests.take();
+    assert_eq!(
+        send(&app, "PUT", uri, &secret, "new").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !requests
+            .take()
+            .iter()
+            .any(|(_, path)| path.contains(".crab/packages/"))
+    );
+    assert_eq!(policy(revision + 1, false).await.status(), StatusCode::OK);
+    assert_eq!(
+        send(&app, "PUT", uri, &secret, "new").await.status(),
+        StatusCode::CREATED
+    );
+    close(&server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_a_personal_token_or_browser_session_during_staging_discards_the_upload() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+    let requests = Arc::new(crate::tests::requests::Requests::default());
+    let store = crab_storage::Store::new(requests.clone());
+    let h = Harness::with_ci_key_store("registry-revoke", store.clone()).await;
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let (org, _, _) = bootstrap(&h).await;
+    let owner = format!("eng-{}", org.simple());
+    let cookie = h.login().await;
+    let registry = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &cookie,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await;
+    assert_eq!(registry.status(), StatusCode::CREATED);
+    let registry: RegistryRecord = registry.json().await.unwrap();
+    let session = h.json("/api/session", &cookie).await;
+    let issued: Value = h
+        .write(
+            reqwest::Method::POST,
+            "/api/personal-access-tokens",
+            &cookie,
+            json!({"name":"publish","scopes":["repo"],"expires_in_days":7,
+            "request_id":Uuid::now_v7(),"expected_sign_in_id":session["sign_in_id"]}),
+        )
+        .await
+        .json()
+        .await
+        .unwrap();
+    let pat = &issued["credential"];
+    let uri = format!("{}/pkg/{owner}/files/generic/tool/1/file.bin", h.origin);
+    for browser in [false, true] {
+        requests.take();
+        requests.hold(".crab/packages/");
+        let publish = if browser {
+            h.http.put(format!("{}/api/package-registries/{}/packages/upload?package=tool&version=1&filename=file.bin", h.origin,registry.id))
+                .header(header::ORIGIN,&h.origin)
+                .header(header::COOKIE,&cookie)
+                .header("x-csrf-token",session["csrf"].as_str().unwrap())
+        } else {
+            h.http.put(&uri).bearer_auth(pat["token"].as_str().unwrap())
+        }.body("payload").send();
+        let revoke = async {
+            let path = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                requests.arrival("PUT", ".crab/packages/"),
+            )
+            .await
+            .unwrap();
+            let revoked = if browser {
+                h.write(reqwest::Method::POST, "/auth/logout", &cookie, json!({}))
+                    .await
+            } else {
+                let id = pat["id"].as_str().unwrap();
+                h.write(
+                    reqwest::Method::DELETE,
+                    &format!("/api/personal-access-tokens/{id}"),
+                    &cookie,
+                    json!({}),
+                )
+                .await
+            };
+            requests.release();
+            assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+            path
+        };
+        let (response, path) = tokio::join!(publish, revoke);
+        assert_eq!(
+            response.unwrap().status(),
+            StatusCode::FORBIDDEN,
+            "browser={browser}"
+        );
+        assert!(matches!(
+            store.head(&object_store::path::Path::from(path)).await,
+            Err(crab_storage::StorageError::NotFound { .. })
+        ));
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn npm_deprecate_marks_and_clears_versions() {
     let server = fixture().await;
     let app = http::router(Arc::clone(&server));
@@ -1523,6 +1773,131 @@ async fn non_member_accounts_see_private_registries_as_missing() {
         probe("missing").await.unwrap().status(),
     ];
     assert_eq!(statuses, [StatusCode::NOT_FOUND; 2]);
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn personal_token_publication_tracks_current_team_membership_without_changing_reads() {
+    use crate::tests::http::{Harness, organizations::bootstrap};
+    use reqwest::Method;
+
+    let h = Harness::with_ci_key("package-teams").await;
+    let (org, _, member) = bootstrap(&h).await;
+    let owner = format!("eng-{}", org.simple());
+    let alice = h.login().await;
+    h.choose_username(&alice, "alice").await;
+    let alice = h.login().await;
+    *h.provider.mode.lock().await = "member".into();
+    let bob = h.login().await;
+    h.choose_username(&bob, "bob").await;
+    let bob = h.login().await;
+    let root = format!("/api/organizations/{org}");
+    let offer: Value = h
+        .write(
+            Method::PUT,
+            &format!("{root}/invitations/{member}"),
+            &alice,
+            json!({"version":0,"role":"member"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h.write(
+        Method::POST,
+        &format!("{root}/invitation"),
+        &bob,
+        json!({"version":offer["version"],"accept":true}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let team = Uuid::now_v7();
+    let commands = format!("{root}/teams/commands");
+    h.write(Method::POST, &commands, &alice,
+        json!({"request_id":team,"command":{"kind":"create","name":"Release","description":"","visibility":"secret"}}))
+        .await.error_for_status().unwrap();
+    let reg: RegistryRecord = h
+        .write(
+            Method::POST,
+            &format!("/api/owners/{owner}/package-registries"),
+            &alice,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let path = format!("/api/package-registries/{}", reg.id);
+    let teams = format!("{path}/publisher-teams");
+    let policy =
+        |id| json!({"expected_policy_revision":reg.policy_revision,"publisher_teams":[id]});
+    assert_eq!(
+        h.write(Method::PATCH, &path, &alice, policy(Uuid::now_v7()))
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    h.write(Method::PATCH, &path, &alice, policy(team))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(h.json(&teams, &alice).await, json!([team]));
+    let hidden = h
+        .http
+        .get(format!("{}{teams}", h.origin))
+        .header(header::COOKIE, &bob)
+        .send()
+        .await
+        .unwrap();
+    assert!(!hidden.status().is_success());
+    let session = h.json("/api/session", &bob).await;
+    let issued: Value = h
+        .write(
+            Method::POST,
+            "/api/personal-access-tokens",
+            &bob,
+            json!({"name":"publisher","scopes":["repo"],"expires_in_days":7,
+            "request_id":Uuid::now_v7(),"expected_sign_in_id":session["sign_in_id"]}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = issued["credential"]["token"].as_str().unwrap();
+    let file = |n| format!("{}/pkg/{owner}/files/generic/tool/{n}/file", h.origin);
+    let publish = |n| h.http.put(file(n)).bearer_auth(secret).body("team").send();
+    assert_eq!(publish(1).await.unwrap().status(), StatusCode::FORBIDDEN);
+    for (version, role, expected) in [
+        (0, Some("member"), StatusCode::CREATED),
+        (1, None, StatusCode::FORBIDDEN),
+    ] {
+        h.write(
+            Method::POST,
+            &commands,
+            &alice,
+            json!({"request_id": Uuid::now_v7(),
+            "command":{"kind":"member","team":team,"member":member,"version":version,"role":role}}),
+        )
+        .await
+        .error_for_status()
+        .unwrap();
+        assert_eq!(publish(version + 1).await.unwrap().status(), expected);
+    }
+    let data = h
+        .http
+        .get(file(1))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(data.text().await.unwrap(), "team");
     h.close().await;
 }
 
@@ -2697,6 +3072,60 @@ async fn registry_concurrent_publishes_and_reads_preserve_bytes_and_request_budg
         .filter(|(_, path)| path.contains(".crab/packages/"))
         .map(|(verb, _)| verb)
         .collect();
-    h.close().await;
     assert_eq!(payload, vec!["GET"; 384]);
+
+    // Interrupt a sustained stream of directory reads with less frequent
+    // requests to another organization. Never substitute the hot page.
+    let (other, _, _) = bootstrap(&h).await;
+    let other = format!("eng-{}", other.simple());
+    let quiet: RegistryRecord = h
+        .write(
+            reqwest::Method::POST,
+            &format!("/api/owners/{other}/package-registries"),
+            &alice,
+            json!({"slug":"files","ecosystem":"generic"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let paths = [
+        format!("{root}/packages?after=tool-099"),
+        format!("/api/package-registries/{}/packages?after=", quiet.id),
+    ];
+    requests.take();
+    let start = Instant::now();
+    let mut quiet_times = stream::iter(0..1024)
+        .map(|i| {
+            let quiet = i % 16 == 15;
+            let page = h.json(&paths[usize::from(quiet)], &alice);
+            async move {
+                let request = Instant::now();
+                let page = page.await;
+                assert_eq!(
+                    page["packages"].as_array().unwrap().len(),
+                    if quiet { 0 } else { 28 }
+                );
+                quiet.then(|| request.elapsed())
+            }
+        })
+        .buffer_unordered(16)
+        .filter_map(std::future::ready)
+        .collect::<Vec<_>>()
+        .await;
+    quiet_times.sort_unstable();
+    eprintln!(
+        "1024 two-tenant directory reads, concurrency 16, 15:1 mix: {:?}, quiet p95 {:?}",
+        start.elapsed(),
+        quiet_times[60]
+    );
+    assert!(
+        !requests
+            .take()
+            .iter()
+            .any(|(_, path)| path.contains(".crab/packages/"))
+    );
+    h.close().await;
 }

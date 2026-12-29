@@ -18,6 +18,8 @@ pub(crate) enum CatalogError {
     QuotaExceeded,
     #[error("The retained SQL input is no longer available")]
     InputExpired,
+    #[error("This result expired. Run the query or comparison again.")]
+    ResultExpired,
     #[error("{0}")]
     Worker(super::scan_plan::WorkerFailure),
     #[error("{0}")]
@@ -59,6 +61,7 @@ impl CatalogError {
 
     fn status(&self) -> (StatusCode, &'static str) {
         match self {
+            Self::ResultExpired => (StatusCode::GONE, "ResultExpiredException"),
             Self::InputExpired => (StatusCode::GONE, "InputExpiredException"),
             Self::QuotaExceeded => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequestsException"),
             Self::Worker(super::scan_plan::WorkerFailure::ExecutionFailed) => {
@@ -95,6 +98,9 @@ impl IntoResponse for CatalogError {
         let mut body = json!({
             "error": {"message": self.to_string(), "type": kind, "code": status.as_u16()}
         });
+        if matches!(self, Self::ResultExpired) {
+            body["error"]["reason"] = json!("RESULT_EXPIRED");
+        }
         if matches!(self, Self::InputExpired) {
             body["error"]["reason"] = json!("INPUT_EXPIRED");
         }

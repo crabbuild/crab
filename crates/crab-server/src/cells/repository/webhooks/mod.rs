@@ -551,6 +551,13 @@ fn next_due(context: &Transaction<'_>) -> crate::cells::Result<Option<(String, U
         .filter(|(key, _)| key < &boundary))
 }
 
+/// Whether the sender has anything to do now.
+pub(in crate::cells::repository) fn is_due(
+    context: &Transaction<'_>,
+) -> crate::cells::Result<bool> {
+    Ok(next_due(context)?.is_some() || sync::is_due(context)?)
+}
+
 #[derive(Default, Deserialize, Serialize)]
 pub(crate) struct QueueStatsOutput {
     pub depth: usize,

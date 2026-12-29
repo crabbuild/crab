@@ -3,6 +3,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::HttpBody as _;
 use futures_util::StreamExt as _;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
@@ -132,6 +133,38 @@ async fn unfinished_requests_do_not_keep_others_from_listing_refs() {
     }
     stop.cancel();
     http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+/// The length of a reply is known only if all of it is there when it starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_pack_is_a_stream_only_without_memory_for_it() {
+    let server = fixtures::fixture().await;
+    let tip = small_history(&server).await;
+    let room = server.replies.fill();
+    let streamed = fetch(&server, &tip).await;
+    drop(room);
+    let whole = fetch(&server, &tip).await;
+    let lengths = [&streamed, &whole].map(|body| body.size_hint().exact());
+    let whole = axum::body::to_bytes(whole, usize::MAX).await.unwrap();
+    assert_eq!(lengths, [None, Some(whole.len() as u64)]);
+    let streamed = axum::body::to_bytes(streamed, usize::MAX).await.unwrap();
+    assert_eq!(streamed, whole);
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_reply_takes_up_memory_until_its_client_has_it() {
+    let server = fixtures::fixture().await;
+    let tip = small_history(&server).await;
+    let left = || server.replies.fill().num_permits();
+    let capacity = left();
+    let unread = fetch(&server, &tip).await;
+    assert!(left() < capacity);
+    drop(unread);
+    assert_eq!(left(), capacity);
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
 }
@@ -351,17 +384,27 @@ async fn a_long_fetch_does_not_need_local_disk_for_every_pack() {
     server.shutdown_runtimes().await.unwrap();
 }
 
-/// More than the server buffers for a client that has stopped reading.
-pub(super) const LARGE: usize = 1 << 20;
+/// More than a reply holds in memory for a client that has stopped reading.
+pub(super) const LARGE: usize = super::replies::SMALL as usize + (1 << 20);
 /// Enough for a reply that waits for nothing to send what it has.
 const QUIET: Duration = Duration::from_millis(200);
 
 pub(super) async fn large_history(server: &Arc<crate::server::Server>) -> String {
+    pushed_history(server, true).await
+}
+
+async fn small_history(server: &Arc<crate::server::Server>) -> String {
+    pushed_history(server, false).await
+}
+
+async fn pushed_history(server: &Arc<crate::server::Server>, is_large: bool) -> String {
     let (url, stop, http) = serve(server).await;
     let source = tempfile::tempdir().unwrap();
     let path = source.path();
     linear_history(path).await;
-    commit_large_file(path).await;
+    if is_large {
+        commit_large_file(path).await;
+    }
     success(path, &["push", &url, "main"]).await;
     eventually(|| server.receives.is_empty()).await;
     stop.cancel();
@@ -379,10 +422,12 @@ async fn commit_large_file(path: &Path) {
     success(path, &["commit", "-m", "large"]).await;
 }
 
-/// Start a full clone of `tip` without reading its body.
+/// Ask for the history of `tip` without reading the reply. The client names a commit
+/// that the server does not know, so it gets a pack of its own.
 async fn fetch(server: &Arc<crate::server::Server>, tip: &str) -> axum::body::Body {
+    let own = "1".repeat(40);
     let request = upload_pack(axum::body::Body::from(format!(
-        "0012command=fetch\n00010032want {tip}\n0009done\n0000"
+        "0012command=fetch\n00010032want {tip}\n0032have {own}\n0009done\n0000"
     )));
     let response = router(Arc::clone(server)).oneshot(request).await.unwrap();
     assert_eq!(response.status(), axum::http::StatusCode::OK);

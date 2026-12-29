@@ -846,10 +846,10 @@ mod transport_tests {
     #[test]
     fn the_reported_runtime_version_is_the_workspace_pin() {
         let manifest = include_str!("../../../../Cargo.toml");
-        assert!(manifest.contains(&format!(
-            r#"cellar = {{ package = "cellar-main", version = "={}" }}"#,
-            crate::CELLAR_VERSION
-        )));
+        let (_, revision) = crate::CELLAR_VERSION.split_once('+').unwrap();
+        let pin = format!(r#"crabbuild/cellar", rev = "{revision}"#);
+        let pins = manifest.matches(&pin).count();
+        assert_eq!(pins, 2, "one for the SDK and one for its container adapter");
     }
 
     #[tokio::test]

@@ -45,7 +45,7 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
 - `git_visibility` answers from checkpoint pages on a Git view. `git_visibility_index` builds the complete index. Use it only for work that needs every closure.
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
-- `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs, and no request with a shallow boundary or a filter. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
+- `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs, and no request with a shallow boundary or a filter. A want needs an exact answer, whatever it costs. A have that the likely refs leave open counts as unknown, because clients name commits of deleted refs all the time. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
   Source: `crates/crab-read/src/fetch_negotiation.rs`.
 - Requests naming hidden refs remain rejected even when arbitrary wants are enabled. This does not imply that the same SHA is denied under every other name; inspect policy and advertisement together.
   Source: `crates/crab-read/src/fetch_admission.rs`.

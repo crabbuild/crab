@@ -39,7 +39,9 @@ pub(crate) mod iceberg_compute;
 pub(crate) mod iceberg_controls;
 pub(crate) mod iceberg_history;
 pub(crate) mod iceberg_maintenance;
+pub(crate) mod iceberg_outputs;
 pub(crate) mod iceberg_query;
+pub(crate) mod iceberg_queue;
 pub(crate) mod iceberg_results;
 pub(crate) mod iceberg_wakes;
 pub(crate) mod integrations;
@@ -141,7 +143,7 @@ pub(crate) mod search;
 mod settings;
 pub(crate) mod stars;
 mod statuses;
-pub(in crate::cells) use schema::initialize;
+pub(in crate::cells) use schema::{ensure_ready, identify};
 pub(crate) use search::index::SearchInput;
 pub(crate) use search::results::{DiscussionSummary, ListDiscussions};
 

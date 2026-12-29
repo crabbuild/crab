@@ -1,14 +1,18 @@
 # Native Cellar runtime
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-published [`cellar-main = 0.4.0`](https://crates.io/crates/cellar-main/0.4.0)
-SDK, imported as `cellar`.
+`cellar-main` SDK, imported as `cellar`, at revision
+[`2f1bf7fbc`](https://github.com/crabbuild/cellar/commit/2f1bf7fbc78696ab6a5e3f9f379ab9b4e1c0ab57)
+of Cellar's main branch. That is the
+[0.4.1 release](https://github.com/crabbuild/cellar/releases/tag/v0.4.1) plus work
+on Linux sandboxes that Crab does not use.
 
 The matching `cellar-container` adapter supports
 [native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
-management route report the SDK version selected in the workspace lockfile.
+management route report the SDK version and revision selected in the workspace
+lockfile, for example `0.4.1+2f1bf7fbc`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
 manages leases, activation, replication, recovery and eviction. It keeps each
@@ -41,17 +45,18 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   concurrent write/checkpoint connections. This removes the old SQLite
   dependency blocker. Provider, fault, resource and cross-platform
   qualification gates remain.
-- The upgrade uses published crates. It has no dependency patches or vendored
-  changes.
-- Cellar 0.4.0 serializes reload capture with checkpoint work. Reload therefore
+- `cellar-main` and `cellar-container` come from the same Git revision. There are
+  no dependency patches or vendored changes.
+- Cellar serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
 - A detached effect uses one cancellation-aware join. Node renewal
   timeouts distinguish preparation from a submitted conditional write.
   A submitted write may commit after timeout. Cellar must reconcile it
   before relying on the new lease.
 - Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Rollback against state written by 0.4.0 is not qualified.
-- Cellar 0.4.0 signs its internal `/do/`, `/cell/` and `/evict/` routes with the
+  qualified. Do not roll back to 0.4.0: it cannot read the journals in which
+  followers now keep the latest commits.
+- Cellar signs its internal `/do/`, `/cell/` and `/evict/` routes with the
   fleet key and hides handler errors from clients. Crab calls none of those
   routes and keeps `expose_errors` off.
 
@@ -939,6 +944,10 @@ ready matrix ranges and their digest changes with that representation.
   fails.
 - Receipts expire after the request expiry plus a 24-hour retention window.
   Later mutations prune them in bounded steps.
+- The push log's `Append` keeps no such receipt, because it would add several
+  database pages to every push. Its pushes leave receipts of their own, and it
+  recognizes a repetition by them. If the refs of a push have moved on since, a
+  repetition commits nothing.
 - The typed client retries one unavailable mutation response. The retry uses
   the identical serialized request and receipt identity, within the original
   30-second deadline. This recovers an ambiguous peer disconnect during handoff
@@ -950,7 +959,7 @@ ready matrix ranges and their digest changes with that representation.
   to HTTP 500 or 503 without `x-cellar-overload` or `Retry-After`. Admission
   must remain open. Both attempts share the original 30-second budget
   and the same minimum revision. A second refusal reaches the caller.
-- Cellar 0.4.0 marks a pre-dispatch Cell refusal with HTTP 503 and
+- Cellar marks a pre-dispatch Cell refusal with HTTP 503 and
   `x-cellar-overload: cell`. Except for the two Actions reads above, the
   client waits one second before one identical retry within the original
   deadline. This consumes the same retry allowance for mutations. Other
@@ -1023,10 +1032,10 @@ through followers, that takes the copy of one of them:
 - If no follower has its copy any more, acknowledged commits may be missing. Cellar
   then refuses to start the node. It logs `recovery remains blocked` and writes
   `log/NODE.eEPOCH.loss.json` below its root in the bucket.
-- Cellar 0.4.0 refuses too much in one case. If all followers of a log crash while
-  they write the same append, it rejects each copy, although the commit was never
-  acknowledged and nothing is missing. This takes a crash of the whole fleet under
-  load.
+- A follower writes each commit twice and confirms it after one disk flush. It
+  records where its journal ends with the next commit, or about 10 ms later. If a
+  crash comes first and the disk also damages both copies of that last commit,
+  recovery takes it for an interrupted write and cannot report the loss.
 - Where all disks can fail at once, use `"object"`.
 
 ### Object storage layout
@@ -1035,10 +1044,10 @@ through followers, that takes the copy of one of them:
 - Crab's Azure URL shape is `az://ACCOUNT/CONTAINER/PREFIX`. The adapter passes
   the account to Cellar separately.
 - S3 endpoint precedence follows `crab-storage`.
-- Cellar 0.4.0 requires path-style S3 for explicit endpoints and
+- Cellar requires path-style S3 for explicit endpoints and
   virtual-hosted S3 otherwise. Contradictory addressing settings fail
   configuration.
-- Azure authentication is limited to Cellar 0.4.0's supported credential
+- Azure authentication is limited to Cellar's supported credential
   families and public-cloud restrictions.
 
 Production startup opens separate native storage transports for ordinary work
@@ -3231,12 +3240,13 @@ Cellar owns routing, leases, activation, replication, recovery and eviction.
 
 ### Peer transport
 
-- Cellar's signed peer HTTP and upgrade streams cross Crab's private mTLS
-  listener through streaming loopback adapters.
-- The outgoing SOCKS connection handshake completes only after peer TLS
-  succeeds. This keeps Cellar's distinction between safe connect retries and
-  ambiguous execution failures.
-- Raw native peer listeners bind only to loopback.
+- Cellar's signed peer HTTP and upgrade streams go to Crab's private mTLS
+  listener. Cellar writes `http` addresses, and the clients in
+  [`peer`](src/peer/mod.rs) send such requests over TLS all the same.
+- A failed TLS handshake counts as a failure to connect. This keeps Cellar's
+  distinction between safe connect retries and ambiguous execution failures.
+- Raw native peer listeners bind only to loopback. The private listener relays
+  the requests for Cellar to them.
 - Every server and peer socket sends small writes at once
   (`peer::send_promptly`). Without it, Linux delays the end of a message by 40 ms.
 - A logical node's identity follows its advertised peer address. Hosts can
@@ -3354,7 +3364,7 @@ in [Preparation commands](#preparation-commands).
 ### Disk limits
 
 - `local_disk_limit_bytes` bounds the Crab staging envelope.
-- Cellar 0.4.0 has no injected shared disk budget. Put its cache on a filesystem
+- Cellar has no injected shared disk budget. Put its cache on a filesystem
   with an appropriate quota.
 - Physical free-space checks still guard staging admission.
 - Staging reserves 20% of available disk, at least 1 GiB, for filesystem and

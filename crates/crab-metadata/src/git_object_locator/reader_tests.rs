@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -297,7 +296,7 @@ async fn publish(
 async fn publish_many(
     store: Arc<dyn ObjectStore>,
     object_count: usize,
-) -> (Vec<[u8; 20]>, HashMap<MerkleHash, GitPackInventoryEntry>) {
+) -> (Vec<[u8; 20]>, SharedMap<MerkleHash, GitPackInventoryEntry>) {
     let mut pack = pack(1);
     pack.object_count = object_count as u64;
     let object_ids = (0..object_count)
@@ -331,7 +330,10 @@ async fn publish_many(
         object_count: pack.object_count,
         pack_size: pack.pack_size,
     };
-    (object_ids, HashMap::from([(pack.pack_id, inventory)]))
+    (
+        object_ids,
+        SharedMap::from_iter([(pack.pack_id, inventory)]),
+    )
 }
 
 #[tokio::test]
@@ -400,7 +402,7 @@ async fn exact_get_joins_pack_slot_and_requires_pinned_inventory() {
     let session = GitObjectLocatorSession::open(store, "org/repo")
         .await
         .expect("open reader");
-    let hit_inventory = HashMap::from([(fixture.pack.pack_id, fixture.inventory)]);
+    let hit_inventory = SharedMap::from_iter([(fixture.pack.pack_id, fixture.inventory)]);
     assert!(matches!(
         session
             .lookup_batch(&[fixture.oid], &hit_inventory)
@@ -411,7 +413,7 @@ async fn exact_get_joins_pack_slot_and_requires_pinned_inventory() {
     ));
     assert_eq!(
         session
-            .lookup_batch(&[fixture.oid], &HashMap::new())
+            .lookup_batch(&[fixture.oid], &SharedMap::default())
             .await
             .expect("miss"),
         vec![GitObjectLookup::Miss]
@@ -454,7 +456,7 @@ async fn object_kind_metadata_round_trips_through_the_catalog() {
     let lookup = session
         .lookup_batch(
             &[fixture.oid],
-            &HashMap::from([(fixture.pack.pack_id, fixture.inventory)]),
+            &SharedMap::from_iter([(fixture.pack.pack_id, fixture.inventory)]),
         )
         .await
         .expect("lookup object kind");
@@ -538,7 +540,7 @@ async fn newer_current_row_is_a_miss_for_an_old_snapshot() {
     let session = GitObjectLocatorSession::open(store, "org/repo")
         .await
         .expect("open reader");
-    let old_inventory = HashMap::from([(old.pack.pack_id, old.inventory)]);
+    let old_inventory = SharedMap::from_iter([(old.pack.pack_id, old.inventory)]);
     assert_eq!(
         session
             .lookup_batch(&[old.oid], &old_inventory)
@@ -553,7 +555,7 @@ async fn newer_current_row_is_a_miss_for_an_old_snapshot() {
 async fn batch_lookup_preserves_request_order_and_reports_missing_ids() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let fixture = publish(Arc::clone(&store), pack(1), [5; 20], None).await;
-    let inventory = HashMap::from([(fixture.pack.pack_id, fixture.inventory)]);
+    let inventory = SharedMap::from_iter([(fixture.pack.pack_id, fixture.inventory)]);
     let session = GitObjectLocatorSession::open(store, "org/repo")
         .await
         .expect("open reader");
@@ -577,7 +579,7 @@ async fn batch_lookup_preserves_request_order_and_reports_missing_ids() {
 async fn exact_batch_reuses_one_lookup_for_repeated_oids() {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let fixture = publish(Arc::clone(&store), pack(1), [6; 20], None).await;
-    let inventory = HashMap::from([(fixture.pack.pack_id, fixture.inventory)]);
+    let inventory = SharedMap::from_iter([(fixture.pack.pack_id, fixture.inventory)]);
     let session = GitObjectLocatorSession::open(store, "org/repo")
         .await
         .expect("open reader");
@@ -791,7 +793,7 @@ async fn missing_new_database_ignores_any_old_prefix_and_closes() {
     assert!(!session.is_available());
     assert_eq!(
         session
-            .lookup_batch(&[[1; 20]], &HashMap::new())
+            .lookup_batch(&[[1; 20]], &SharedMap::default())
             .await
             .expect("lookup unavailable"),
         vec![GitObjectLookup::Miss]
@@ -842,7 +844,7 @@ async fn refreshing_reader_can_mix_open_state_with_concurrent_publication() {
         }),
     )
     .await;
-    let inventory = HashMap::from([
+    let inventory = SharedMap::from_iter([
         (old.pack.pack_id, old.inventory),
         (new.pack.pack_id, new.inventory),
     ]);
@@ -932,7 +934,7 @@ async fn operation_reader_does_not_refresh_before_its_bound() {
         }),
     )
     .await;
-    let inventory = HashMap::from([
+    let inventory = SharedMap::from_iter([
         (old.pack.pack_id, old.inventory),
         (new.pack.pack_id, new.inventory),
     ]);

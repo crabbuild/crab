@@ -20,6 +20,8 @@ pub use crab_metadata::capsule_protocol::RootSnapshot;
 const REF_PREPARATION_CONCURRENCY: usize = 32;
 // Matches the provider upload part size; 10,000 parts cover 160 GiB.
 const STREAMED_RUN_PART_BYTES: usize = 16 * 1024 * 1024;
+/// Handing a smaller leaf to another thread takes longer than hashing it.
+pub const INLINE_BYTES: u64 = 64 * 1024;
 
 #[cfg(test)]
 mod publication_scaling_tests;
@@ -925,7 +927,9 @@ pub async fn publish_prepared_authorized(
     let Some(authority) = authority else {
         return publish_prepared(router, prepared).await;
     };
-    if !(authority.decide)(prepared.candidate()?).await? {
+    let candidate = prepared.candidate()?;
+    ensure_repairable(router, &prepared.transaction, &candidate.descriptor)?;
+    if !(authority.decide)(candidate).await? {
         return Err(WriteError::Cancelled);
     }
     // The intent and materialization can both be recovered after the decision.
@@ -1163,6 +1167,7 @@ pub async fn publish_streamed_authorized(
         runs: successor_runs(&refs),
         catalog: None,
     };
+    ensure_repairable(router, transaction, &descriptor)?;
     if !(authority.decide)(candidate).await? {
         return Err(WriteError::Cancelled);
     }
@@ -1336,6 +1341,21 @@ pub async fn coordinate_prepared_publication(
         descriptor,
         plan_intent,
     })
+}
+
+/// Refuse a transaction whose plan cannot be stored, before anything decides it.
+///
+/// Recovery stores the plan again. Without one, a decision would block its repository.
+fn ensure_repairable(
+    router: &StoreLayout<Store>,
+    transaction: &CapsuleTransaction,
+    descriptor: &crab_coordination::write_coordinator::CoordinatedCapsulePublication,
+) -> Result<()> {
+    if transaction.plan_id().is_some() {
+        let activation = &descriptor.activation_id;
+        crab_metadata::capsule_protocol::bind_capsule_plan(router, transaction, activation)?;
+    }
+    Ok(())
 }
 
 async fn coordinated_plan(

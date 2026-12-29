@@ -29,10 +29,10 @@ use crate::{CellsConfig, Error, Result};
 const ED25519_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Loaded private peer identity and its verified mTLS server configuration.
+/// Loaded private peer identity and its verified mTLS configuration.
 pub(crate) struct LoadedPeerTls {
     config: Arc<ServerConfig>,
-    client: PeerTlsClient,
+    client: ClientConfig,
     #[cfg(test)]
     signing_key: SigningKey,
 }
@@ -76,7 +76,7 @@ impl LoadedPeerTls {
             })?;
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-        let client = PeerTlsClient::new(certificates, private_key, roots, server_name)?;
+        let client = client_config(certificates, private_key, roots, server_name)?;
         Ok(Self {
             config: Arc::new(config),
             client,
@@ -97,75 +97,38 @@ impl LoadedPeerTls {
         &self.signing_key
     }
 
-    pub(crate) fn client_identity(&self) -> PeerTlsClient {
+    pub(crate) fn client_config(&self) -> ClientConfig {
         self.client.clone()
     }
 }
 
-/// Fleet-authenticated TLS connector with CA and server-name verification.
-#[derive(Clone)]
-pub(crate) struct PeerTlsClient {
-    config: Arc<ClientConfig>,
+/// Fleet-authenticated TLS client with CA and server-name verification.
+fn client_config(
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    roots: Arc<RootCertStore>,
     server_name: ServerName<'static>,
-}
-
-impl PeerTlsClient {
-    fn new(
-        certificates: Vec<CertificateDer<'static>>,
-        private_key: PrivateKeyDer<'static>,
-        roots: Arc<RootCertStore>,
-        server_name: ServerName<'static>,
-    ) -> Result<Self> {
-        let verifier = WebPkiServerVerifier::builder(roots)
-            .build()
-            .map_err(|source| Error::PeerTls {
-                context: "Cell peer CA cannot verify servers",
-                source: Box::new(source),
-            })?;
-        let verifier = Arc::new(FleetServerVerifier {
-            verifier,
-            server_name: server_name.clone(),
-        });
-        let mut config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_client_auth_cert(certificates, private_key)
-            .map_err(|source| Error::PeerTls {
-                context: "Cell peer client identity is invalid",
-                source: Box::new(source),
-            })?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(Self {
-            config: Arc::new(config),
-            server_name,
-        })
-    }
-
-    pub(crate) async fn connect(
-        &self,
-        host: &str,
-        port: u16,
-    ) -> io::Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-        let mut stream = tokio::net::TcpStream::connect((host, port)).await?;
-        super::send_promptly(&mut stream);
-        tokio_rustls::TlsConnector::from(Arc::clone(&self.config))
-            .connect(self.server_name.clone(), stream)
-            .await
-    }
-
-    #[cfg(test)]
-    pub(crate) fn client(&self) -> Result<reqwest::Client> {
-        reqwest::Client::builder()
-            .https_only(true)
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .use_preconfigured_tls((*self.config).clone())
-            .build()
-            .map_err(|source| Error::PeerTls {
-                context: "Cell peer HTTP client initialization failed",
-                source: Box::new(source),
-            })
-    }
+) -> Result<ClientConfig> {
+    let verifier = WebPkiServerVerifier::builder(roots)
+        .build()
+        .map_err(|source| Error::PeerTls {
+            context: "Cell peer CA cannot verify servers",
+            source: Box::new(source),
+        })?;
+    let verifier = Arc::new(FleetServerVerifier {
+        verifier,
+        server_name,
+    });
+    let mut config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(certificates, private_key)
+        .map_err(|source| Error::PeerTls {
+            context: "Cell peer client identity is invalid",
+            source: Box::new(source),
+        })?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
 }
 
 #[derive(Debug)]
@@ -314,6 +277,19 @@ impl AsyncWrite for PeerTlsStream {
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.stream).poll_write(context, buffer)
+    }
+
+    // Without this, large replies are copied into one buffer before they are encrypted.
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffers: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(context, buffers)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {

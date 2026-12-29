@@ -3,6 +3,7 @@ use super::history::load;
 use super::*;
 use crate::cells::repository::{
     iceberg_history::{BLOCK, IcebergRun},
+    iceberg_outputs::Stored,
     iceberg_results::Fetch,
 };
 use base64::{
@@ -10,7 +11,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 
-const PAGE_ROWS: usize = 1000;
+use crate::iceberg::scan_plan::{MAX_PAGES, PAGE_ROWS};
 
 // Encode every page at publication or just one page for a result without
 // an index. A new IPC writer carries schema, lineage and dictionary state.
@@ -85,12 +86,12 @@ pub(super) fn invalid_page() -> CatalogError {
     CatalogError::BadRequest("Invalid SQL result page".into())
 }
 
-fn signature(key: &[u8; 32], owner: &str, id: Uuid, page: u8) -> blake3::Hash {
+fn signature(key: &[u8; 32], owner: &str, id: Uuid, page: &[u8]) -> blake3::Hash {
     let mut mac = blake3::Hasher::new_keyed(key);
     mac.update(b"iceberg/result/v1");
     mac.update(owner.as_bytes());
     mac.update(id.as_bytes());
-    mac.update(&[page]);
+    mac.update(page);
     mac.finalize()
 }
 
@@ -99,55 +100,94 @@ pub(super) async fn load_page(
     repo: &Repository,
     owner: &str,
     run: &IcebergRun,
-    ipc: Option<String>,
+    ipc: Option<Stored>,
     token: &str,
 ) -> Result<(Vec<u8>, Option<String>), CatalogError> {
     // The winning run ID is immutable, even across coordinator replacement.
-    let sign = |page| signature(&server.cursor_key, owner, run.id, page);
+    let sign = |page: &[u8]| signature(&server.cursor_key, owner, run.id, page);
+    let streamed = matches!(&ipc,Some(Stored::Object(manifest)) if manifest.index.is_some());
     let page = if token == "first" {
-        0
+        0usize
     } else {
-        let mut raw = [0u8; 33];
-        if token.len() != 44
-            || URL_SAFE_NO_PAD.decode_slice(token, &mut raw) != Ok(33)
-            || !(1..10).contains(&raw[0])
-            || blake3::Hash::from_bytes(raw[1..].try_into().map_err(|_| invalid_page())?)
-                != sign(raw[0])
+        // Preserve outstanding one-byte cursors for the bounded representation.
+        let width = if streamed { 2 } else { 1 };
+        let raw = if token.len() <= 46 {
+            URL_SAFE_NO_PAD.decode(token).map_err(|_| invalid_page())?
+        } else {
+            return Err(invalid_page());
+        };
+        if raw.len() != width + 32 {
+            return Err(invalid_page());
+        }
+        let (position, mac) = raw.split_at(width);
+        let page = if streamed {
+            u16::from_le_bytes([position[0], position[1]]) as usize
+        } else {
+            position[0] as usize
+        };
+        if page == 0
+            || page >= if streamed { MAX_PAGES } else { 10 }
+            || blake3::Hash::from_bytes(mac.try_into().map_err(|_| invalid_page())?)
+                != sign(position)
         {
             return Err(invalid_page());
         }
-        raw[0]
+        page
     };
-    let mut data = Vec::new();
-    let mut offset = 0;
-    let more = loop {
-        let chunk =
-            super::read::<Fetch>(server, repo, (owner.to_owned(), run.id, page, offset)).await?;
-        let Some(chunk) = chunk else {
-            if offset != 0 {
-                return Err(busy());
+    let (data, more) = if let Some(Stored::Object(manifest)) = &ipc
+        && (streamed || manifest.streams.len() > 1)
+    {
+        if manifest.run != run.id {
+            return Err(busy());
+        }
+        if streamed {
+            streaming::page(server, repo, owner, manifest, page).await?
+        } else {
+            let ordinal = page + 1;
+            let data = output::fetch(server, repo, owner, manifest, ordinal).await?;
+            (data, ordinal + 1 < manifest.streams.len())
+        }
+    } else {
+        let mut data = Vec::new();
+        let mut offset = 0;
+        let more = loop {
+            let chunk =
+                super::read::<Fetch>(server, repo, (owner.to_owned(), run.id, page as u8, offset))
+                    .await?;
+            let Some(chunk) = chunk else {
+                history::check_result(run)?;
+                if offset != 0 {
+                    return Err(busy());
+                }
+                // Single-page results share the existing export. Older exports
+                // have no index, so split those from their sealed bytes on demand.
+                let export = load(server, repo, owner, run, ipc).await?;
+                let (mut split, more) = pages(export, Some(page)).await?;
+                data = split.pop().ok_or_else(invalid_page)?;
+                break more;
+            };
+            offset += chunk.blocks.len();
+            for block in chunk.blocks {
+                STANDARD.decode_vec(block, &mut data).map_err(|_| busy())?;
             }
-            // Single-page results share the existing export. Older exports
-            // have no index, so split those from their sealed bytes on demand.
-            let export = load(server, repo, owner, run, ipc).await?;
-            let (mut split, more) = pages(export, Some(usize::from(page))).await?;
-            data = split.pop().ok_or_else(invalid_page)?;
-            break more;
+            if offset == chunk.bytes.div_ceil(BLOCK) {
+                if data.len() != chunk.bytes
+                    || blake3::hash(&data).to_hex().as_str() != chunk.digest
+                {
+                    return Err(busy());
+                }
+                break chunk.more;
+            }
         };
-        offset += chunk.blocks.len();
-        for block in chunk.blocks {
-            STANDARD.decode_vec(block, &mut data).map_err(|_| busy())?;
-        }
-        if offset == chunk.bytes.div_ceil(BLOCK) {
-            if data.len() != chunk.bytes || blake3::hash(&data).to_hex().as_str() != chunk.digest {
-                return Err(busy());
-            }
-            break chunk.more;
-        }
+        (data, more)
     };
     let next = more.then(|| {
-        let mut token = vec![page + 1];
-        token.extend_from_slice(sign(page + 1).as_bytes());
+        let mut token = if streamed {
+            ((page + 1) as u16).to_le_bytes().to_vec()
+        } else {
+            vec![(page + 1) as u8]
+        };
+        token.extend_from_slice(sign(&token).as_bytes());
         URL_SAFE_NO_PAD.encode(token)
     });
     Ok((data, next))

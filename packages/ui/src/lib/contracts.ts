@@ -71,10 +71,10 @@ export type IcebergControls = { revision: string, policy: IcebergPolicy, next_ms
 export type IcebergOptimization = { buckets: [number, number, number, number, number], inputs: number, outputs: number, rewrite_bytes: number, };
 
 // prettier-ignore
-export type IcebergCompute = { revision: string, subjects: Array<string>, };
+export type IcebergCompute = { revision: string, subjects: Array<string>, weights: { [key in string]: number }, };
 
 // prettier-ignore
-export type IcebergRunState = "running" | "completed" | "failed" | "cancelled" | "interrupted" | "result_too_large";
+export type IcebergRunState = "queued" | "running" | "completed" | "failed" | "cancelled" | "interrupted" | "result_too_large" | "result_expired";
 
 // prettier-ignore
 export type IcebergRun = { comparison?: string, favorite: boolean, statement?: IcebergQuery, id: string, request_id: string, commit: string | null, started_ms: number, finished_ms: number | null, state: IcebergRunState, background: boolean, statement_hash: string, inputs: string | null, result_bytes: number, };

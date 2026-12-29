@@ -33,7 +33,7 @@ pub(super) async fn plan(
             let (mut logical, bindings) = Logical::bind(catalog, &reader, request).await?;
             // The protocol accepts DONE only. A worker asking for a data
             // frame fails closed before any data object can be opened.
-            let bytes = logical.worker.combine(Operation::Explain, None, &[], None).await?;
+            let bytes = logical.worker.combine(Operation::Explain, None, &[]).await?;
             let steps: Vec<(usize, String)> = serde_json::from_slice(&bytes).map_err(|_| busy())?;
             let mut inputs = Vec::new();
             for ((source, binding), scan) in request.inputs.iter().zip(&bindings).zip(&logical.plans) {

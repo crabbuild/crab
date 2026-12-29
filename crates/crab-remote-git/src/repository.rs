@@ -627,7 +627,10 @@ impl RemoteGitRepository {
         &self,
         packs: &[crab_metadata::manifests::PackManifestEntry],
     ) -> Result<bool> {
-        Ok(*self.state.inventory.entries() == parse_inventory(packs)?)
+        let packs = parse_inventory(packs)?;
+        let inventory = self.state.inventory.entries();
+        let is_known = |(pack_id, pack)| inventory.get(pack_id) == Some(pack);
+        Ok(inventory.len() == packs.len() && packs.iter().all(is_known))
     }
 
     /// Return the redaction-safe physical identity used by runtime caches.

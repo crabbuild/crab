@@ -2704,6 +2704,110 @@ async fn card_builder_options_type_conversions_and_unsupported_keys_are_named() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit() {
+    use crab_storage::test_support::CountingObjectStore;
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    let mut commits = Vec::new();
+    for head in [false, true] {
+        let content = (0..10002_u64)
+            .map(|i| {
+                let id = if head { 10002 - i } else { i };
+                format!(
+                    "{}\n",
+                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1}})
+                )
+            })
+            .collect::<String>();
+        let commit = publish_history(
+            &repo.layout,
+            if head {
+                "refs/heads/topic"
+            } else {
+                "refs/heads/main"
+            },
+            git::history_with_entries(&[("train.jsonl", 0o100644, content.as_bytes())]),
+            PointerCatalog::new(),
+        )
+        .await;
+        // Direct fixture publication bypasses the server's Git write invalidation.
+        repo.invalidate().await;
+        ready(
+            &h,
+            root,
+            &format!("rev={commit}&config=default&split=train"),
+            &cookie,
+        )
+        .await;
+        commits.push(commit);
+    }
+    let query = format!(
+        "{root}/review?rev={}&config=default&split=train",
+        commits[1]
+    );
+    counter.reset();
+    let compare = h
+        .json(
+            &format!("{query}&base={}&keys=%5B%22id%22%5D", commits[0]),
+            &cookie,
+        )
+        .await;
+    assert_eq!(
+        compare["result"]["counts"],
+        json!({"added":1,"removed":1,"modified":1,"unchanged":10000})
+    );
+    assert_eq!(
+        compare["result"]["examples"][1],
+        json!({"kind":"modified","base":2,"head":10002})
+    );
+    let downloads = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-index-v2/"))
+        .count();
+    assert!(downloads <= 2, "At most one index per revision");
+    eprintln!(
+        "Keyed comparison: {downloads} index reads, {:?}, {} response bytes",
+        counter.counts(),
+        counter.response_bytes()
+    );
+    let duplicates = h
+        .json(&format!("{query}&keys=%5B%22value%22%5D"), &cookie)
+        .await;
+    assert_eq!(duplicates["result"]["duplicates"], 10000);
+    assert_eq!(
+        duplicates["result"]["examples"].as_array().unwrap().len(),
+        20
+    );
+    for key in ["value", "missing"] {
+        let response = h
+            .http
+            .get(format!(
+                "{}{query}&base={}&keys=%5B%22{key}%22%5D",
+                h.origin, commits[0]
+            ))
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nested_fields_export_source_rows_and_revocation_blocks_downloads() {
     use crab_storage::test_support::CountingObjectStore;
     use reqwest::{Method, StatusCode};
@@ -2893,6 +2997,289 @@ async fn selected_shard_categories_skip_unrelated_shards_and_keep_display_names(
         )
         .await;
     assert_eq!(matched["rows"], json!([{"row_idx":2,"row":{"key":"3"}}]));
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_exports_keep_all_sorted_matches_and_exact_ids() {
+    use crab_storage::test_support::CountingObjectStore;
+    use reqwest::{Method, StatusCode};
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let start = 9_007_199_254_740_993_u64;
+    let body = (0..10_003)
+        .map(|i| format!("{}\n", json!({"id":start+i,"label":"=test"})))
+        .collect::<String>();
+    let commit = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&[("train.jsonl", 0o100644, body.as_bytes())]),
+        PointerCatalog::new(),
+    )
+    .await;
+    let root = "/api/repos/team/private/datasets";
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    ready(
+        &h,
+        root,
+        &format!("rev={commit}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let exports = format!("{root}/exports");
+    let request = |view: Value| json!({"request_id":uuid::Uuid::now_v7(),"rev":commit,"config":"default","split":"train","view":view});
+    let invalid = request(json!({"format":"csv","conditions":"[]","query":"test"}));
+    assert!(
+        h.write(Method::POST, &exports, &cookie, invalid)
+            .await
+            .status()
+            .is_client_error()
+    );
+    let conditions=json!([{"column":"id","op":"gt","value":start},{"column":"id","op":"lt","value":start+10002}]).to_string();
+    for format in ["jsonl", "csv", "parquet"] {
+        let plan =
+            request(json!({"format":format,"conditions":conditions,"sort":"id","descending":true}));
+        counter.reset();
+        let res = h.write(Method::POST, &exports, &cookie, plan.clone()).await;
+        assert_eq!(res.status(), StatusCode::ACCEPTED);
+        let url = format!("{exports}/{}", plan["request_id"].as_str().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            loop {
+                let history = h.json(&exports, &cookie).await;
+                let job = &history["items"][0];
+                match job["state"].as_str() {
+                    Some("ready") => {
+                        assert_eq!(job["matched"], 10001);
+                        assert_eq!(job["format"], format);
+                        assert!(job.get("conditions").is_none());
+                        break;
+                    }
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await
+                    }
+                    _ => panic!("unexpected job: {job}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let response = h.write(Method::POST, &url, &cookie, json!({})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.bytes().await.unwrap();
+        let ids: Vec<u64> = match format {
+            "jsonl" => std::str::from_utf8(&bytes)
+                .unwrap()
+                .lines()
+                .map(|s| {
+                    serde_json::from_str::<Value>(s).unwrap()["id"]
+                        .as_u64()
+                        .unwrap()
+                })
+                .collect(),
+            "csv" => csv::Reader::from_reader(bytes.as_ref())
+                .records()
+                .map(|r| {
+                    let r = r.unwrap();
+                    assert_eq!(&r[1], "'=test");
+                    r[0].parse().unwrap()
+                })
+                .collect(),
+            _ => {
+                use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+                ParquetRecordBatchReaderBuilder::try_new(bytes)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .flat_map(|batch| {
+                        let batch = batch.unwrap();
+                        let col = batch
+                            .column_by_name("id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<arrow_array::Int64Array>()
+                            .unwrap();
+                        col.values().iter().map(|&id| id as u64).collect::<Vec<_>>()
+                    })
+                    .collect()
+            }
+        };
+        assert_eq!(ids.len(), 10001);
+        assert!(ids.into_iter().eq((start + 1..=start + 10001).rev()));
+        assert_eq!(
+            counter
+                .requests()
+                .iter()
+                .filter(|r| r.location.contains("dataset-exports-v1/"))
+                .count(),
+            1
+        );
+        eprintln!(
+            "{format} export: {:?}, {} PUTs, {} response bytes",
+            counter.counts(),
+            counter.put_requests(),
+            counter.response_bytes()
+        );
+        assert_eq!(
+            h.write(Method::DELETE, &url, &cookie, json!({}))
+                .await
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            h.write(Method::POST, &url, &cookie, json!({}))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order() {
+    use crab_storage::test_support::CountingObjectStore;
+    use reqwest::{Method, StatusCode};
+    let counter = Arc::new(CountingObjectStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let shard = |start: i64| {
+        let schema = Arc::new(
+            parse_message_type("message rows { REQUIRED INT64 id; REQUIRED BINARY text (UTF8); }")
+                .unwrap(),
+        );
+        let mut writer = SerializedFileWriter::new(
+            Vec::new(),
+            schema,
+            Arc::new(WriterProperties::builder().build()),
+        )
+        .unwrap();
+        for chunk in (start..start + 50_001).collect::<Vec<_>>().chunks(1000) {
+            let mut group = writer.next_row_group().unwrap();
+            let mut ids = group.next_column().unwrap().unwrap();
+            ids.typed::<Int64Type>()
+                .write_batch(chunk, None, None)
+                .unwrap();
+            ids.close().unwrap();
+            let mut labels = group.next_column().unwrap().unwrap();
+            labels
+                .typed::<ByteArrayType>()
+                .write_batch(
+                    &vec![ByteArray::from(vec![b'a'; 700]); chunk.len()],
+                    None,
+                    None,
+                )
+                .unwrap();
+            labels.close().unwrap();
+            group.close().unwrap();
+        }
+        writer.into_inner().unwrap()
+    };
+    let (a, mut catalog) = native_parquet(&repo.layout, &shard(0)).await;
+    let (b, second) = native_parquet(&repo.layout, &shard(50_001)).await;
+    catalog.apply(&second).unwrap();
+    let rev = publish_sharded(&repo.layout, "refs/heads/main", &a, &b, catalog).await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    let params = format!("rev={rev}&config=default&split=train");
+    let index = ready(&h, root, &params, &cookie).await;
+    assert_eq!(index["rows"], 100002);
+    counter.reset();
+    let path = format!("{root}/exports");
+    let id = uuid::Uuid::now_v7();
+    let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","view":{"partitioned":true,"format":"jsonl","columns":"1,2","conditions":r#"[{"column":"key","op":"gt","value":0}]"#}});
+    let res = h.write(Method::POST, &path, &cookie, request).await;
+    assert_eq!(res.status(), StatusCode::ACCEPTED);
+    let url = format!("{path}/{id}");
+    tokio::time::timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let history = h.json(&path, &cookie).await;
+            let job = &history["items"][0];
+            match job["state"].as_str() {
+                Some("ready") => {
+                    assert_eq!(job["matched"], 100001);
+                    assert_eq!(job["parts"].as_array().unwrap().len(), 3);
+                    break;
+                }
+                Some("queued" | "running") => {
+                    assert_eq!(job["parts"], json!([]));
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                _ => panic!("unexpected job: {job}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        h.write(Method::POST, &url, &cookie, json!({}))
+            .await
+            .status()
+            .is_client_error()
+    );
+    let mut total = 0;
+    let mut next = 1;
+    for i in 1..=3 {
+        let response = h
+            .write(Method::POST, &format!("{url}?part={i}"), &cookie, json!({}))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.bytes().await.unwrap();
+        total += body.len();
+        for row in std::str::from_utf8(&body).unwrap().lines() {
+            let item = serde_json::from_str::<Value>(row).unwrap();
+            assert_eq!(item["key"], next.to_string());
+            assert_eq!(item["label"].as_str().unwrap().len(), 700);
+            assert!(item.get("description").is_none());
+            next += 1;
+        }
+    }
+    assert_eq!(next, 100002);
+    assert!(total > 64 << 20);
+    assert_eq!(
+        counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.contains("dataset-exports-v1/"))
+            .count(),
+        3
+    );
+    eprintln!(
+        "Partitioned export: {total} bytes, {:?}, {} PUTs, {} response bytes",
+        counter.counts(),
+        counter.put_requests(),
+        counter.response_bytes()
+    );
+    assert_eq!(
+        h.write(Method::DELETE, &url, &cookie, json!({}))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        h.write(Method::POST, &format!("{url}?part=1"), &cookie, json!({}))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
     h.close().await;
     worker.await.unwrap().unwrap();
 }

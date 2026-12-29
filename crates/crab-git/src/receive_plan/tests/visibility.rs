@@ -15,6 +15,10 @@ impl GraphSource for Visibility {
         self.source.trusted_kinds(oids)
     }
 
+    fn may_hold(&mut self, oids: &[ObjectId]) -> std::result::Result<Vec<bool>, SourceError> {
+        self.source.may_hold(oids)
+    }
+
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
         self.source.read(oid)
     }
@@ -41,6 +45,7 @@ impl VisibilitySource for Visibility {
         &mut self,
         oids: &[ObjectId],
     ) -> std::result::Result<Vec<bool>, SourceError> {
+        self.source.asked.push(oids.to_vec());
         Ok(oids.iter().map(|oid| self.members.contains(oid)).collect())
     }
 }
@@ -521,6 +526,42 @@ fn received_objects_that_the_old_branch_already_reaches_are_not_added() {
             added: sorted([blob, files_oid, first_oid, new])
         }
     );
+}
+
+#[test]
+fn a_plan_asks_prior_closures_only_about_objects_that_the_repository_knows() {
+    let (source, old, root) = base();
+    let mut source = Visibility {
+        source,
+        priors: vec![old],
+        members: HashSet::from([old, root]),
+    };
+    let blob = object_id(Kind::Blob, b"new");
+    let files = tree(&[("100644", b"file", blob)]);
+    let first = commit(object_id(Kind::Tree, &files), &[old], "add");
+    let revert = commit(root, &[object_id(Kind::Commit, &first)], "revert");
+    let new = object_id(Kind::Commit, &revert);
+    let incoming = incoming(&[
+        (Kind::Tree, Vec::new()),
+        (Kind::Blob, b"new".to_vec()),
+        (Kind::Tree, files),
+        (Kind::Commit, first),
+        (Kind::Commit, revert),
+    ]);
+    let mut graph = ReceivedGraph::new(&incoming);
+    super::super::validate(
+        &mut graph,
+        &BTreeMap::from([("refs/heads/main".to_owned(), old)]),
+        &[update("refs/heads/main", Some(old), Some(new))],
+        policy,
+        &mut source,
+        graph_limits(),
+        || false,
+    )
+    .unwrap();
+    source.source.asked.clear();
+    super::plan_visibility(&mut graph, new, &mut source, graph_limits(), || false).unwrap();
+    assert_eq!(source.source.asked.concat(), [old, root]);
 }
 
 #[test]

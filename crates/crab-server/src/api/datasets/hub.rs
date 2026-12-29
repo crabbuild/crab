@@ -335,8 +335,7 @@ impl Snapshot {
     ///
     /// Costs at most one Parquet footer read plus the Split's page index or
     /// block reads. Returns `Problem::ParquetPending` before preparation,
-    /// `Problem::Conversion` after a failed one, `Problem::Capability` for
-    /// sharded inventories, and `Problem::Budget` when the window does not fit
+    /// `Problem::Conversion` after a failed one, and `Problem::Budget` when the window does not fit
     /// the interactive read budget.
     pub(crate) async fn page(
         &self,
@@ -452,7 +451,13 @@ impl Snapshot {
         admission.acquire(server).await?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
-            check_schema(&receipt)?;
+            if matches!(receipt, Receipt::Sharded { .. }) {
+                if !matches!(selection, Selection::Rows) {
+                    return Err(Problem::Capability);
+                }
+            } else {
+                check_schema(&receipt)?;
+            }
             let cancel = server.cancellation.child_token();
             let _guard = cancel.clone().drop_guard();
             let data = super::open(
@@ -474,6 +479,9 @@ impl Snapshot {
                     &server.dataset_indexes.projections,
                     Some(&admission),
                 );
+                if let Receipt::Sharded { root, rows, .. } = &receipt {
+                    return sharded::viewer(&reader, &key, root, *rows, window).await;
+                }
                 let schema = self
                     .schema(&key, &receipt, (&data, &reader), view.files)
                     .await?;
@@ -486,13 +494,6 @@ impl Snapshot {
                     window.length,
                 )
                 .await?;
-                // A window the page byte limit cut short would skip results.
-                let expected = total
-                    .saturating_sub(window.offset)
-                    .min(window.length as u64);
-                if rows.len() as u64 != expected && (!preview || rows.is_empty()) {
-                    return Err(Problem::Budget);
-                }
                 Ok(Page {
                     rows,
                     total,
@@ -501,7 +502,16 @@ impl Snapshot {
             }
             .await;
             data.operation.finish(Ok(())).await?;
-            result
+            let page = result?;
+            // A window the read budget cut short would silently skip rows.
+            let expected = page
+                .total
+                .saturating_sub(window.offset)
+                .min(window.length as u64);
+            if page.rows.len() as u64 != expected && (!preview || page.rows.is_empty()) {
+                return Err(Problem::Budget);
+            }
+            Ok(page)
         })
         .await
     }
@@ -649,9 +659,10 @@ fn observed(status: Option<Status>) -> SplitState {
     match status {
         Some(Status::Complete(Receipt::Failed { message })) => SplitState::Failed(message),
         Some(Status::Complete(receipt)) => {
-            let page = check_schema(&receipt).is_ok();
+            let page = matches!(receipt, Receipt::Sharded { .. }) || check_schema(&receipt).is_ok();
             // Columnar counting scans reject larger splits before evaluating a predicate.
             let countable = page
+                && !matches!(receipt, Receipt::Sharded { .. })
                 && !matches!(&receipt, Receipt::Columnar { native, .. } if native.len() > index::SCAN_FILES);
             SplitState::Ready(Capabilities {
                 page,

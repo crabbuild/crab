@@ -119,6 +119,7 @@ async fn wide_raw_byte_tree_keeps_its_attribution_across_pages() {
             runtime: Arc::clone(&server.runtime),
             options: server.options,
             probes: repo.browse_probes.clone(),
+            push_log: None,
         }),
     )
     .await

@@ -1,5 +1,5 @@
 //! Immutable physical placement indexes; callers retain ref visibility and origin verification.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -11,6 +11,7 @@ use super::{GitObjectLocation, GitObjectLocator, GitPackInventoryEntry, format};
 use crate::error::Result;
 use crate::manifests::Manifest;
 use crate::pages::{Kind, PageCache, PageRef, PageWork, Rows, Writer};
+use crate::shared_collections::SharedMap;
 use crate::validation::{corrupt_object, validate_content_hash};
 
 mod codec;

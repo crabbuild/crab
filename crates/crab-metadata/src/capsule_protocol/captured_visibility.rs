@@ -9,6 +9,7 @@ use crate::git_visibility::{
     GitVisibilityEdit, GitVisibilityIndex, GitVisibilityOid, decode_oid, encode_oid,
 };
 use crate::pages::PageWork;
+use crate::shared_collections::{SharedList, SharedRows};
 use crab_storage::Store;
 use futures_util::StreamExt;
 use std::borrow::Cow;
@@ -184,24 +185,31 @@ struct Layer {
     tip: [u8; 20],
     parent: Option<usize>,
     evidence: Evidence,
+    /// How many layers this closure builds on.
+    depth: usize,
+    /// The sum of their sizes and its own.
+    total: u64,
+    /// One of these layers, or this one without any. Such jumps lead to each of them
+    /// in a few steps.
+    jump: usize,
+    /// The newest layer of this closure, itself included, whose changes are not in
+    /// [`CapturedVisibility::changes`].
+    unindexed: Option<usize>,
 }
 
 impl Layer {
-    /// The closure that this one differs from by [`Self::size`] objects.
+    /// The closure that this one differs from by as many objects as its evidence lists.
     fn base(&self) -> Option<usize> {
         self.parent.filter(|_| !self.evidence.replaces())
     }
 
-    fn size(&self) -> u64 {
-        match &self.evidence {
-            Evidence::Initial(_) => 0,
-            Evidence::Loaded { changes, .. } => {
-                (changes.added.len() + changes.removed.len()) as u64
-            }
-            Evidence::Paged { header, .. } => {
-                u64::from(header.added_count()) + u64::from(header.removed_count())
-            }
-            Evidence::Recalled { step, .. } => step.object_count(),
+    /// Where to look for an object that this layer, number `index`, does not name. If
+    /// its changes are indexed, one question covers all layers up to there.
+    fn next(&self, index: usize) -> Option<usize> {
+        if self.unindexed == Some(index) {
+            self.base()
+        } else {
+            self.unindexed
         }
     }
 }
@@ -235,6 +243,18 @@ impl Evidence {
             Self::Loaded { replaces, .. } => *replaces,
             Self::Paged { header, .. } => header.replaces(),
             Self::Initial(_) | Self::Recalled { .. } => false,
+        }
+    }
+
+    /// Count the changed objects.
+    fn size(&self) -> u64 {
+        match self {
+            Self::Initial(_) => 0,
+            Self::Loaded { changes, .. } => (changes.added.len() + changes.removed.len()) as u64,
+            Self::Paged { header, .. } => {
+                u64::from(header.added_count()) + u64::from(header.removed_count())
+            }
+            Self::Recalled { step, .. } => step.object_count(),
         }
     }
 
@@ -313,7 +333,7 @@ impl Initial {
     /// Rule out objects that no checkpoint closure can hold.
     async fn may_contain(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
         match self {
-            Self::Complete(_) => Ok(vec![true; oids.len()]),
+            Self::Complete(index) => Ok(oids.iter().map(|oid| index.retains(oid)).collect()),
             Self::Paged(reader) => reader.dictionary_contains(store, oids).await,
         }
     }
@@ -344,59 +364,6 @@ impl Initial {
     }
 }
 
-/// The planned layers that changed each object, newest first.
-///
-/// A push of a thousand tags plans a chain of as many closures. A walk asks about
-/// every object that it meets, so it cannot look into all of them one by one.
-#[derive(Clone, Default)]
-struct PlannedChanges {
-    /// Whether each layer is a planned one. Later layers are not.
-    layers: Vec<bool>,
-    newest: HashMap<GitVisibilityOid, usize>,
-    changes: Vec<PlannedChange>,
-}
-
-#[derive(Clone, Copy)]
-struct PlannedChange {
-    layer: usize,
-    present: bool,
-    /// Place of the next older change of the same object.
-    older: Option<usize>,
-}
-
-impl PlannedChanges {
-    fn add(&mut self, layer: usize, changes: &Changes) {
-        self.layers.resize(layer, false);
-        self.layers.push(true);
-        for (oids, present) in [(&changes.added, true), (&changes.removed, false)] {
-            for oid in oids {
-                let older = self.newest.insert(*oid, self.changes.len());
-                self.changes.push(PlannedChange {
-                    layer,
-                    present,
-                    older,
-                });
-            }
-        }
-    }
-
-    fn contains(&self, layer: usize) -> bool {
-        self.layers.get(layer) == Some(&true)
-    }
-
-    /// Tell whether the newest change among the `chosen` layers added `oid`.
-    fn find(&self, oid: &GitVisibilityOid, chosen: &[bool]) -> Option<bool> {
-        let mut next = self.newest.get(oid).copied();
-        while let Some(change) = next.and_then(|place| self.changes.get(place)) {
-            if chosen.get(change.layer) == Some(&true) {
-                return Some(change.present);
-            }
-            next = change.older;
-        }
-        None
-    }
-}
-
 /// Retain immutable prior ref closures while applying authenticated visibility edits.
 ///
 /// Copies share every applied layer, so a later capture can extend an earlier one.
@@ -406,14 +373,21 @@ pub struct CapturedVisibility {
     initial: Initial,
     /// The checkpoint's recorded steps, which `initial` drops when it is loaded.
     history: Option<Arc<LayeredVisibilityReader>>,
-    layers: Vec<Arc<Layer>>,
+    layers: SharedList<Arc<Layer>>,
     refs: BTreeMap<String, usize>,
+    /// The layers that added or removed each object, newest first: every loaded
+    /// change, and each layer's tip as added.
+    ///
+    /// A walk asks about every object that it meets, and thousands of pushes can lie
+    /// between a closure and its checkpoint. No question can look into each of them.
+    changes: SharedRows<GitVisibilityOid, (u32, bool)>,
     /// Changed objects that the layers hold in memory.
     loaded: u64,
+    /// How many layers can add objects that neither `changes` nor the checkpoint names.
+    paged: usize,
     /// The refs of which this copy recalled older tips. `None` means that no more are
     /// left.
     recalled: BTreeMap<String, Option<Recalled>>,
-    planned: PlannedChanges,
 }
 
 /// How far one ref's recorded steps lead back so far.
@@ -478,28 +452,81 @@ impl CapturedVisibility {
         tips: &BTreeMap<String, String>,
         present: Vec<bool>,
     ) -> Result<Self> {
-        let mut layers = Vec::new();
-        let mut refs = BTreeMap::new();
-        for ((name, tip), present) in tips.iter().zip(present) {
-            if present {
-                refs.insert(name.clone(), layers.len());
-                layers.push(Arc::new(Layer {
-                    tip: decode_oid(tip)?,
-                    parent: None,
-                    evidence: Evidence::Initial(name.clone()),
-                }));
-            }
-        }
-        Ok(Self {
+        let mut captured = Self {
             store,
             initial,
             history,
-            layers,
-            refs,
+            layers: SharedList::default(),
+            refs: BTreeMap::new(),
+            changes: SharedRows::default(),
             loaded: 0,
+            paged: 0,
             recalled: BTreeMap::new(),
-            planned: PlannedChanges::default(),
-        })
+        };
+        let mut rows = Vec::with_capacity(tips.len());
+        for ((name, tip), present) in tips.iter().zip(present) {
+            if present {
+                let tip = decode_oid(tip)?;
+                let evidence = Evidence::Initial(name.clone());
+                let layer = captured.add(tip, None, evidence, &mut rows)?;
+                captured.refs.insert(name.clone(), layer);
+            }
+        }
+        captured.changes.add(rows);
+        Ok(captured)
+    }
+
+    /// Know one more closure. Its parent must already be known, and `rows` must join
+    /// `changes` before the next question.
+    fn add(
+        &mut self,
+        tip: [u8; 20],
+        parent: Option<usize>,
+        evidence: Evidence,
+        rows: &mut Vec<(GitVisibilityOid, (u32, bool))>,
+    ) -> Result<usize> {
+        let index = self.layers.len();
+        let number = u32::try_from(index)
+            .map_err(|_| corrupt_path("captured visibility", "closure count overflows"))?;
+        rows.push((tip, (number, true)));
+        let mut layer = Layer {
+            tip,
+            parent,
+            depth: 0,
+            total: evidence.size(),
+            jump: index,
+            unindexed: None,
+            evidence,
+        };
+        if let Some(base) = layer.base() {
+            let below = self.layer(base)?;
+            let first = self.layer(below.jump)?;
+            let second = self.layer(first.jump)?;
+            // Two equal jumps in a row make a longer one.
+            let is_equal = below.depth - first.depth == first.depth - second.depth;
+            layer.jump = if is_equal { first.jump } else { base };
+            layer.depth = below.depth + 1;
+            layer.total += below.total;
+            layer.unindexed = below.unindexed;
+        }
+        if let Evidence::Loaded { changes, .. } = &layer.evidence {
+            let added = changes.added.iter().filter(|oid| **oid != tip);
+            rows.extend(added.map(|oid| (*oid, (number, true))));
+            rows.extend(changes.removed.iter().map(|oid| (*oid, (number, false))));
+        } else {
+            layer.unindexed = Some(index);
+        }
+        self.paged += usize::from(matches!(layer.evidence, Evidence::Paged { .. }));
+        self.layers.push(Arc::new(layer));
+        Ok(index)
+    }
+
+    /// [`Self::add`] a single closure.
+    fn push(&mut self, tip: [u8; 20], parent: Option<usize>, evidence: Evidence) -> Result<usize> {
+        let mut rows = Vec::new();
+        let layer = self.add(tip, parent, evidence, &mut rows)?;
+        self.changes.add(rows);
+        Ok(layer)
     }
 
     /// Know the closure of `tip`, which a push that is being planned brings.
@@ -513,19 +540,13 @@ impl CapturedVisibility {
         base: Option<Closure>,
         added: Vec<GitVisibilityOid>,
         removed: Vec<GitVisibilityOid>,
-    ) -> Closure {
-        let changes = Changes { added, removed };
-        let layer = self.layers.len();
-        self.planned.add(layer, &changes);
-        self.layers.push(Arc::new(Layer {
-            tip,
-            parent: base.map(|base| base.0),
-            evidence: Evidence::Loaded {
-                changes,
-                replaces: base.is_none(),
-            },
-        }));
-        Closure(layer)
+    ) -> Result<Closure> {
+        let evidence = Evidence::Loaded {
+            changes: Changes { added, removed },
+            replaces: base.is_none(),
+        };
+        self.push(tip, base.map(|base| base.0), evidence)
+            .map(Closure)
     }
 
     /// The current closure of `name`.
@@ -534,11 +555,21 @@ impl CapturedVisibility {
         self.refs.get(name).copied().map(Closure)
     }
 
-    /// List every tip whose exact closure this capture knows, also of refs that
-    /// moved on. A tip can occur again.
-    pub fn tips(&self) -> impl Iterator<Item = ([u8; 20], Closure)> + '_ {
-        let layers = self.layers.iter().enumerate();
-        layers.map(|(index, layer)| (layer.tip, Closure(index)))
+    /// The exact closure of `tip` if any ref points at it or did, as far as this
+    /// capture knows.
+    ///
+    /// A tip that merely lies in a closure does not count: the rest of that
+    /// closure is not reachable from it. Layers stay after their refs move on or
+    /// disappear, because a capture can order such a change before its borrower.
+    #[must_use]
+    pub fn closure_of(&self, tip: &GitVisibilityOid) -> Option<Closure> {
+        let mut layers = self.changes.of(tip).map(|(layer, _)| *layer as usize);
+        let is_tip = |layer: &usize| {
+            self.layers
+                .get(*layer)
+                .is_some_and(|layer| layer.tip == *tip)
+        };
+        layers.find(is_tip).map(Closure)
     }
 
     /// Count the current refs.
@@ -556,7 +587,15 @@ impl CapturedVisibility {
     #[must_use]
     pub fn recollect(&self, closure: Closure, oid: &[u8; 20]) -> Option<bool> {
         let mut next = Some(closure.0);
-        while let Some(layer) = next.and_then(|index| self.layers.get(index)) {
+        while let Some(index) = next {
+            let layer = self.layers.get(index)?;
+            next = layer.next(index);
+            if layer.unindexed != Some(index) {
+                match self.changed(index, layer.unindexed, oid) {
+                    None => continue,
+                    change => return change,
+                }
+            }
             // No newer change removed this tip, or it would have decided.
             if layer.tip == *oid {
                 return Some(true);
@@ -575,23 +614,21 @@ impl CapturedVisibility {
             if let Some(change) = changes.get(oid) {
                 return Some(change == VisibilityChange::Added);
             }
-            if layer.evidence.replaces() {
-                return Some(false);
-            }
-            next = layer.parent;
         }
-        None
+        // The changes alone make up the whole closure.
+        Some(false)
     }
 
     /// The ref whose checkpoint closure the recorded changes of `closure` start from.
     #[must_use]
     pub fn origin(&self, closure: Closure) -> Option<&str> {
-        let mut next = self.layers.get(closure.0);
-        while let Some(layer) = next {
+        let mut next = Some(closure.0);
+        while let Some(index) = next {
+            let layer = self.layers.get(index)?;
             if let Evidence::Initial(name) = &layer.evidence {
                 return Some(name);
             }
-            next = layer.base().and_then(|base| self.layers.get(base));
+            next = layer.next(index);
         }
         None
     }
@@ -603,7 +640,7 @@ impl CapturedVisibility {
     pub async fn load_checkpoint(&mut self) -> Result<()> {
         if let Initial::Paged(reader) = &self.initial {
             let complete = reader.index(&self.store).await?;
-            self.initial = Initial::Complete(Arc::new(complete));
+            self.initial = Initial::Complete(complete);
         }
         Ok(())
     }
@@ -619,7 +656,7 @@ impl CapturedVisibility {
     /// Steps end where the ref did not simply grow. Returns whether new tips are
     /// known now. Only a private copy should recall them.
     pub async fn recall(&mut self, name: &str) -> Result<bool> {
-        let Some(reader) = &self.history else {
+        let Some(reader) = self.history.clone() else {
             return Ok(false);
         };
         let recalled = match self.recalled.get(name) {
@@ -650,21 +687,29 @@ impl CapturedVisibility {
                 is_complete = true;
                 break;
             }
-            let layer = Layer {
-                tip: step.from,
-                parent: Some(next.oldest),
-                evidence: Evidence::Recalled {
-                    reader: Arc::clone(reader),
-                    step: Box::new(step),
-                    changes: OnceCell::new(),
-                },
+            let tip = step.from;
+            let evidence = Evidence::Recalled {
+                reader: Arc::clone(&reader),
+                step: Box::new(step),
+                changes: OnceCell::new(),
             };
-            next.oldest = self.layers.len();
-            self.layers.push(Arc::new(layer));
+            next.oldest = self.push(tip, Some(next.oldest), evidence)?;
         }
         let left = (!is_complete).then_some(next);
         self.recalled.insert(name.to_owned(), left);
         Ok(next.oldest != recalled.oldest)
+    }
+
+    /// Rule out objects that no known closure holds, in requested order.
+    ///
+    /// This asks none of the closures, so `true` proves nothing.
+    pub async fn may_hold(&self, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+        let search = self.start_search(oids, 0).await?;
+        let mut may_hold = vec![false; oids.len()];
+        for position in search.pending {
+            may_hold[position] = true;
+        }
+        Ok(may_hold)
     }
 
     /// Check batched object membership in one known closure, in requested order.
@@ -691,42 +736,20 @@ impl CapturedVisibility {
     /// `closure`, or `None` if they connect none of them.
     #[must_use]
     pub fn nearest(&self, closure: Closure, others: &[Closure]) -> Option<Closure> {
-        let distances = self.distances(closure);
-        let near = others
-            .iter()
-            .filter_map(|other| Some(((*distances.get(other.0)?)?, *other)));
+        let near = others.iter().filter_map(|other| {
+            let distance = self.distance(closure.0, other.0)?;
+            Some((distance, *other))
+        });
         near.min_by_key(|(distance, _)| *distance)
             .map(|(_, other)| other)
-    }
-
-    /// Count the changed objects between `from` and each layer that they connect with it.
-    fn distances(&self, from: Closure) -> Vec<Option<u64>> {
-        let mut distances = vec![None; self.layers.len()];
-        let mut next = Some((from.0, 0_u64));
-        while let Some((index, distance)) = next
-            && let Some(layer) = self.layers.get(index)
-        {
-            distances[index] = Some(distance);
-            next = layer.base().map(|base| (base, distance + layer.size()));
-        }
-        // Every closure comes after the one that it differs from.
-        for (index, layer) in self.layers.iter().enumerate() {
-            if distances[index].is_none()
-                && let Some(distance) = layer.base().and_then(|base| distances[base])
-            {
-                distances[index] = Some(distance + layer.size());
-            }
-        }
-        distances
     }
 
     /// Find the ref whose current closure the fewest recorded changes separate
     /// from `closure`. Of equally near ones, prefer `likely` refs.
     #[must_use]
     pub fn nearest_ref(&self, closure: Closure, likely: &[&str]) -> Option<(&str, Closure)> {
-        let distances = self.distances(closure);
         let refs = self.refs.iter().filter_map(|(name, layer)| {
-            let distance = distances[*layer]?;
+            let distance = self.distance(closure.0, *layer)?;
             Some((
                 distance,
                 !likely.contains(&name.as_str()),
@@ -736,6 +759,29 @@ impl CapturedVisibility {
         });
         let (_, _, name, layer) = refs.min()?;
         Some((name, Closure(layer)))
+    }
+
+    /// Count the changed objects between two layers, or return `None` if no recorded
+    /// changes connect them.
+    fn distance(&self, left: usize, right: usize) -> Option<u64> {
+        let layer = |index: usize| self.layers.get(index);
+        let total = layer(left)?.total + layer(right)?.total;
+        let (mut left, mut right) = (left, right);
+        while left != right {
+            let (above, below) = (layer(left)?, layer(right)?);
+            if above.depth < below.depth {
+                std::mem::swap(&mut left, &mut right);
+            } else if above.depth > below.depth {
+                let is_near = layer(above.jump)?.depth >= below.depth;
+                left = if is_near { above.jump } else { above.base()? };
+            } else if above.depth > 0 && above.jump != below.jump {
+                // Equal depths have equal jumps, so both stay above what they share.
+                (left, right) = (above.jump, below.jump);
+            } else {
+                (left, right) = (above.base()?, below.base()?);
+            }
+        }
+        Some(total - 2 * layer(left)?.total)
     }
 
     /// List what `want` holds and `have` lacks, as recorded changes tell it.
@@ -841,17 +887,16 @@ impl CapturedVisibility {
         while let Some(index) = next
             && !pending.is_empty()
         {
-            if self.planned.contains(index) {
-                let (chosen, rest) = self.planned_chain(index)?;
+            let layer = self.layer(index)?;
+            next = layer.next(index);
+            if layer.unindexed != Some(index) {
                 pending.retain(|position| {
-                    let change = self.planned.find(&oids[*position], &chosen);
+                    let change = self.changed(index, layer.unindexed, &oids[*position]);
                     result[*position] = change == Some(true);
                     change.is_none()
                 });
-                next = rest;
                 continue;
             }
-            let layer = self.layer(index)?;
             match &layer.evidence {
                 Evidence::Initial(name) => {
                     pending.retain(|position| initial.is_none_or(|initial| initial[*position]));
@@ -868,12 +913,11 @@ impl CapturedVisibility {
                 }
                 Evidence::Loaded { .. } | Evidence::Recalled { .. } => {
                     let changes = layer.evidence.changes(&self.store).await?;
-                    let replaces = layer.evidence.replaces();
                     pending.retain(|position| {
                         let changes = changes.as_ref();
                         let change = changes.and_then(|changes| changes.get(&oids[*position]));
                         result[*position] = change == Some(VisibilityChange::Added);
-                        change.is_none() && !replaces
+                        change.is_none()
                     });
                 }
                 Evidence::Paged { reader, header } => {
@@ -887,28 +931,42 @@ impl CapturedVisibility {
                     pending.retain(|position| {
                         let change = changes.next().flatten();
                         result[*position] = change == Some(VisibilityChange::Added);
-                        change.is_none() && !header.replaces()
+                        change.is_none()
                     });
                 }
             }
-            next = layer.parent;
         }
         Ok(result)
     }
 
-    /// Mark the planned layers that `index` builds on, itself included.
+    /// Tell whether the newest of the closure's changes to `oid` added it.
     ///
-    /// Also returns the first layer below them, unless they list a whole closure.
-    fn planned_chain(&self, index: usize) -> Result<(Vec<bool>, Option<usize>)> {
-        let mut chosen = vec![false; index + 1];
-        let mut next = Some(index);
-        while let Some(index) = next
-            && self.planned.contains(index)
-        {
-            chosen[index] = true;
-            next = self.layer(index)?.base();
+    /// Only changes after the layer `below` count. That one has to be asked first.
+    fn changed(&self, closure: usize, below: Option<usize>, oid: &[u8; 20]) -> Option<bool> {
+        let changes = self.changes.of(oid);
+        let changes = changes.map(|(layer, present)| (*layer as usize, *present));
+        let mut changes = changes.take_while(|(layer, _)| Some(*layer) > below);
+        let (_, present) = changes.find(|(layer, _)| self.builds_on(closure, *layer))?;
+        Some(present)
+    }
+
+    /// Whether the closure `index` is `older` or differs from it by recorded changes.
+    fn builds_on(&self, mut index: usize, older: usize) -> bool {
+        // Every closure comes after the ones that it builds on.
+        while index > older {
+            let Some(layer) = self.layers.get(index) else {
+                return false;
+            };
+            let Some(base) = layer.base() else {
+                return false;
+            };
+            index = if layer.jump >= older {
+                layer.jump
+            } else {
+                base
+            };
         }
-        Ok((chosen, next))
+        index == older
     }
 
     /// Tell which objects any current ref holds, asking the `likely` refs first and
@@ -943,12 +1001,17 @@ impl CapturedVisibility {
 
     async fn start_search(&self, oids: &[[u8; 20]], closures: usize) -> Result<Search> {
         admit_query(oids)?;
-        // Most asked objects are new. One dictionary read spares every ref that
-        // did not change since the checkpoint its own closure lookup.
+        // Most asked objects are new. One dictionary read shows that no checkpoint
+        // closure holds them, and the recorded changes show that no later one does.
         let retained = self.initial.may_contain(&self.store, oids).await?;
+        let may_hold = |position: &usize| {
+            retained[*position]
+                || self.paged > 0
+                || self.changes.of(&oids[*position]).next().is_some()
+        };
         Ok(Search {
             result: vec![Some(false); oids.len()],
-            pending: (0..oids.len()).collect(),
+            pending: (0..oids.len()).filter(may_hold).collect(),
             retained,
             closures,
         })
@@ -956,8 +1019,11 @@ impl CapturedVisibility {
 
     /// Ask one closure after another about the objects that none held so far.
     async fn search(&self, oids: &[[u8; 20]], layers: &[usize], search: &mut Search) -> Result<()> {
-        let mut known = search.known();
         for layer in layers {
+            if search.pending.is_empty() {
+                break;
+            }
+            let known = search.known();
             // A checkpoint closure holds nothing that its dictionary lacks.
             if known.contains(&true) {
                 let Some(closures) = search.closures.checked_sub(1) else {
@@ -980,10 +1046,6 @@ impl CapturedVisibility {
                 result[*position] = Some(found);
                 !found
             });
-            if search.pending.is_empty() {
-                break;
-            }
-            known = search.known();
         }
         Ok(())
     }
@@ -1025,15 +1087,6 @@ impl CapturedVisibility {
         Ok(objects)
     }
 
-    /// Find the exact closure of `tip`.
-    ///
-    /// A tip that merely lies in a closure does not count: the rest of that
-    /// closure is not reachable from it. Layers stay after their refs move on or
-    /// disappear, because a capture can order such a change before its borrower.
-    fn known(&self, tip: &GitVisibilityOid) -> Option<usize> {
-        self.layers.iter().rposition(|layer| layer.tip == *tip)
-    }
-
     /// Order the edits of one transaction, see [`evidence_order`].
     fn order(&self, headers: &[Option<VisibilityEditHeader>]) -> Result<Option<Vec<usize>>> {
         let links = headers.iter().map(|header| {
@@ -1041,7 +1094,7 @@ impl CapturedVisibility {
             let borrowed = header
                 .as_ref()
                 .and_then(VisibilityEditHeader::borrowed_base);
-            EvidenceLink::new(new, borrowed, |tip| self.known(tip).is_some())
+            EvidenceLink::new(new, borrowed, |tip| self.closure_of(tip).is_some())
         });
         Ok(evidence_order(&links.collect::<Result<Vec<_>>>()?))
     }
@@ -1158,7 +1211,7 @@ impl CapturedVisibility {
                 continue;
             };
             let parent = match header.borrowed_base() {
-                Some(tip) => self.known(&decode_oid(tip)?),
+                Some(tip) => self.closure_of(&decode_oid(tip)?).map(|closure| closure.0),
                 None => self.refs.get(edit.ref_name()).copied(),
             };
             if let Some(old) = header.old_oid()
@@ -1222,13 +1275,8 @@ impl CapturedVisibility {
                     header,
                 },
             };
-            self.refs
-                .insert(edit.ref_name().to_owned(), self.layers.len());
-            self.layers.push(Arc::new(Layer {
-                tip: new,
-                parent,
-                evidence,
-            }));
+            let layer = self.push(new, parent, evidence)?;
+            self.refs.insert(edit.ref_name().to_owned(), layer);
         }
         Ok(())
     }
@@ -1262,7 +1310,7 @@ impl Side {
             return Ok(Some(limit));
         };
         let layer = captured.layer(index)?;
-        let Some(left) = limit.checked_sub(layer.size()) else {
+        let Some(left) = limit.checked_sub(layer.evidence.size()) else {
             return Ok(None);
         };
         self.next = layer.base();

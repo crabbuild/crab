@@ -466,6 +466,18 @@ impl Read for ListOwnerRegistries {
     }
 }
 
+// Enroll existing and new OCI registries once. Waiting for another push
+// to schedule cleanup would strand the last abandoned upload indefinitely.
+const OCI_CLEANUP_SQL: &str = "
+INSERT OR IGNORE INTO package_registry_retention(registry_id, due_at_ms)
+SELECT registry_id, 0 FROM package_registry_routes WHERE ecosystem = 'oci' AND state = 'active';
+
+CREATE TRIGGER enroll_oci_cleanup AFTER UPDATE OF state ON package_registry_routes
+WHEN NEW.ecosystem = 'oci' AND NEW.state = 'active' BEGIN
+    INSERT OR IGNORE INTO package_registry_retention VALUES (NEW.registry_id, 0);
+END;
+";
+
 /// Registries with retention rules and when the sweep next applies them.
 /// Saving rules enrolls a registry before storing them, so every registry
 /// with rules is enrolled; enrollment ends only when the registry retires.
@@ -581,6 +593,7 @@ pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> R
             return Err(Error::NotInitialized);
         }
         context.install_schema(include_str!("package_registry_catalog/schema.sql"))?;
+        context.install_schema(OCI_CLEANUP_SQL)?;
         context.query(
             "INSERT INTO package_registry_catalog_identity(singleton, format, app_revision) VALUES (1, ?, 0)",
             &[SqlValue::Integer(SCHEMA_FORMAT)],
@@ -615,6 +628,16 @@ ON package_registry_routes(owner, state, ecosystem, slug);",
     )?;
     if retention_table.rows.is_empty() {
         context.install_schema(RETENTION_TABLE_SQL)?;
+    }
+    if context
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'enroll_oci_cleanup'",
+            &[],
+        )?
+        .rows
+        .is_empty()
+    {
+        context.install_schema(OCI_CLEANUP_SQL)?;
     }
     Ok(())
 }

@@ -134,7 +134,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         oids: &[[u8; 20]],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Vec<Option<GitObjectLocator>>> {
         self.lookup_with_work(store, oids, inventory, &mut self.work())
             .await
@@ -144,7 +144,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         oids: &[[u8; 20]],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
         work: &mut PageWork,
     ) -> Result<Vec<Option<GitObjectLocator>>> {
         let keys = oids.iter().map(|oid| oid.to_vec()).collect::<Vec<_>>();
@@ -229,7 +229,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         offsets: &[(MerkleHash, u64)],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Vec<Option<([u8; 20], GitObjectLocator)>>> {
         let mut work = self.work();
         let pack_ids = offsets.iter().map(|(pack, _)| *pack).collect::<Vec<_>>();
@@ -306,7 +306,7 @@ impl PagedGitObjectIndex {
         store: &Store,
         pack_id: MerkleHash,
         oid: &[u8; 20],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Option<GitObjectLocator>> {
         let mut work = self.work();
         let slots = self
@@ -459,7 +459,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         slots: &[u32],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
         work: &mut PageWork,
     ) -> Result<BTreeMap<u32, GitPackInventoryEntry>> {
         let slots = slots.iter().copied().collect::<BTreeSet<_>>();
@@ -488,7 +488,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         slots: &[u32],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
         work: &mut PageWork,
     ) -> Result<BTreeMap<u32, GitPackInventoryEntry>> {
         let packs = self.slot_packs(store, slots, inventory, work).await?;
@@ -518,7 +518,7 @@ impl PagedGitObjectIndex {
         &self,
         store: &Store,
         ids: &[MerkleHash],
-        inventory: &HashMap<MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<MerkleHash, GitPackInventoryEntry>,
         work: &mut PageWork,
     ) -> Result<Vec<u32>> {
         let keys = ids

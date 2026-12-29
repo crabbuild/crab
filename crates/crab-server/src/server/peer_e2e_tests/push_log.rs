@@ -8,7 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crab_git::receive_wire::MAX_COMMANDS;
 use crab_lfs::LfsLockManager;
+use crab_metadata::capsule_protocol::CapsuleRun;
 use crab_remote::checkpoint::publish_capsule_checkpoint;
 use crab_remote_git::OperationKind;
 use crab_storage::{Store, StoreLayout, VerifiedReadCache};
@@ -31,6 +33,7 @@ use crate::{
     },
     git::receive::fence,
     repository::{MaintenanceTrigger, Repository, maintenance},
+    server::http::owner::Limits,
     storage_root::StorageRoot,
     tests::{
         git::{git, success},
@@ -71,6 +74,13 @@ impl Fleet {
             options,
             ..Self::new()
         }
+    }
+
+    fn with_limits(limits: Limits) -> Self {
+        Self::with_options(HostOptions {
+            limits,
+            ..HostOptions::default()
+        })
     }
 
     fn with_durability(durability: CellDurabilityMode) -> Self {
@@ -220,6 +230,29 @@ async fn pause_maintenance(host: &Host, repo: &Repository) -> tokio::sync::Owned
     let admission = Arc::clone(&host.server.as_ref().unwrap().maintenance_admission);
     let permits = u32::try_from(admission.available_permits()).unwrap();
     admission.acquire_many_owned(permits).await.unwrap()
+}
+
+/// Whether a pass that no reader waits for leaves current indexes.
+async fn builds_indexes(host: &Host, repo: &Repository, layout: StoreLayout<Store>) -> bool {
+    let server = host.server.as_ref().unwrap();
+    let pass = maintenance::run(
+        layout,
+        Arc::new(tokio::sync::Semaphore::new(1)),
+        server.cancellation.clone(),
+        maintenance::Pass::BackgroundMaintenance,
+        None,
+        Some(maintenance::ProjectionContext {
+            repository_id: repo.id,
+            client: server.cells().map(|client| (*client).clone()),
+            metrics: server.metrics.clone(),
+            identity: repo.identity.clone(),
+            runtime: Arc::clone(&server.runtime),
+            options: server.options,
+            probes: repo.browse_probes.clone(),
+            push_log: Some(Arc::clone(&repo.push_log)),
+        }),
+    );
+    pass.await.unwrap().is_some()
 }
 
 /// Fold what the origin has into a checkpoint, however little that is.
@@ -471,7 +504,7 @@ async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
             let query = client.query::<git_log::Leaf>(repo.id, None, input);
             let chunks = query.await.unwrap().output;
             let leaf = git_log::decode_leaf(&entry.accepted.leaf, &chunks).unwrap();
-            entries.push((entry.accepted, leaf));
+            entries.push((entry.accepted, CapsuleRun::decode(leaf).unwrap()));
         }
     }
     assert!(entries.len() > git_log::PAGE);
@@ -986,6 +1019,29 @@ async fn a_name_that_storage_may_refuse_is_published_directly() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn one_push_can_create_move_and_delete_every_branch_that_it_can_name() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let names = (0..MAX_COMMANDS).map(|number| format!("refs/heads/team/{number}"));
+    let names = names.collect::<Vec<_>>();
+    let push_all = async |source: &str| {
+        let updates = names.iter().map(|name| format!("{source}:{name}"));
+        push(&path, &url(&host), updates).await;
+    };
+    push_all("HEAD").await;
+    let second = commit(&path, "second").await;
+    push_all("HEAD").await;
+    let moved = requests.refs(&repo).await;
+    assert!(names.iter().all(|name| moved.get(name) == Some(&second)));
+    push_all("").await;
+    let left = requests.refs(&repo).await.into_keys();
+    assert_eq!(left.collect::<Vec<_>>(), ["refs/heads/main"]);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn maintenance_that_waits_for_the_origin_leaves_room_for_other_repositories() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
@@ -1468,9 +1524,10 @@ async fn an_open_reader_keeps_its_leaves_when_the_view_moves_to_the_origin() {
 /// commits are durable. Each further request would wait for the pushes before it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
-    let fleet = Fleet::with_options(HostOptions {
-        recent: Some(Duration::from_secs(60)),
-        ..HostOptions::default()
+    let fleet = Fleet::with_limits(Limits {
+        recent: Duration::from_secs(60),
+        lease: Duration::from_secs(60),
+        ..Limits::default()
     });
     let requests = Arc::new(Requests::default());
     let owner = fleet.start("owner", &requests).await;
@@ -1488,10 +1545,10 @@ async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
         let sent = sent.iter().filter(|sent| target(&sent.target));
         sent.map(|sent| sent.operation).collect::<Vec<_>>()
     };
-    // The owner proves itself to a client that lists the refs. The push needs no
-    // other proof than its commit.
+    // The commit of one push also proves the owner to the client that lists the refs for
+    // the next. That push needs no other proof than its own commit.
     let is_repository = |target: &Address| matches!(target, Address::Repository(_));
-    assert_eq!(operations(0, is_repository), [REPOSITORY_OWNER, APPEND]);
+    assert_eq!(operations(0, is_repository), [APPEND]);
     assert_eq!(operations(1, is_repository), [0; 0]);
     // Each HTTP request checks that the name still belongs to the repository. It
     // reads the names themselves only after one of them changed.
@@ -1518,7 +1575,11 @@ async fn post(host: &Host, service: &str, body: String) -> reqwest::Response {
 async fn a_request_that_the_last_owner_refuses_reaches_the_current_one() {
     let fleet = Fleet::with_options(HostOptions {
         open_cells: Some(8),
-        recent: Some(Duration::from_secs(60)),
+        limits: Limits {
+            recent: Duration::from_secs(60),
+            lease: Duration::ZERO,
+            ..Limits::default()
+        },
         ..HostOptions::default()
     });
     let requests = Arc::new(Requests::default());
@@ -1546,11 +1607,109 @@ async fn a_request_that_the_last_owner_refuses_reaches_the_current_one() {
     owner.stop(ShutdownMode::Preserve).await;
 }
 
+/// Send a clone's requests one after another, and count the proofs that they need.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_needs_no_proof_of_its_own_during_a_lease() {
+    for (lease, proofs) in [(Duration::ZERO, 2), (Duration::from_secs(60), 0)] {
+        let fleet = Fleet::with_limits(Limits {
+            lease,
+            ..Limits::default()
+        });
+        let requests = Arc::new(Requests::default());
+        let host = fleet.start("owner", &requests).await;
+        let (_, path) = fleet.repository(&host).await;
+        let cells = host.server.as_ref().unwrap().cells().unwrap();
+        let before = cells.sent().len();
+        let clone = fleet.local.path().join("clone");
+        success(&path, &["clone", &url(&host), clone.to_str().unwrap()]).await;
+        let sent = cells.sent().split_off(before);
+        let asked = sent
+            .iter()
+            .filter(|sent| sent.operation == REPOSITORY_OWNER);
+        assert_eq!(asked.count(), proofs, "lease of {lease:?}: {sent:?}");
+        host.stop(ShutdownMode::Preserve).await;
+    }
+}
+
+/// The owner checks every clone, but sends the same reply to another node only once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_repeats_a_reply_that_the_owner_only_confirms() {
+    let fleet = Fleet::with_limits(Limits {
+        recent: Duration::from_secs(60),
+        ..Limits::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let owner = fleet.start("owner", &requests).await;
+    let (_, path) = fleet.repository(&owner).await;
+    let ingress = fleet.start("ingress", &requests.peer()).await;
+    let tip = remote_tip(&path, &ingress, "refs/heads/main").await;
+    let clone = async |host: &Host| {
+        let request = format!("0012command=fetch\n00010032want {tip}\n0009done\n0000");
+        let reply = post(host, "git-upload-pack", request).await;
+        reply.bytes().await.unwrap()
+    };
+    let reply = clone(&owner).await;
+    assert!(reply.ends_with(b"0000"));
+    assert_eq!(clone(&ingress).await, reply);
+    for (host, copy) in [(&owner, "of the owner"), (&ingress, "of the ingress")] {
+        let replies = &host.server.as_ref().unwrap().replies;
+        replies.replace_kept(copy.as_bytes());
+        assert_eq!(clone(host).await, copy);
+    }
+    ingress.stop(ShutdownMode::Preserve).await;
+    owner.stop(ShutdownMode::Preserve).await;
+}
+
+/// The last owner lists and fetches refs for a moment after its last proof. It would
+/// not show a push that the next one already accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_owner_accepts_no_push_while_the_last_one_may_read() {
+    let earlier_lease = Duration::from_secs(5);
+    let fleet = Fleet::with_limits(Limits {
+        earlier_lease,
+        ..Limits::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let last = fleet.start("last", &requests).await;
+    let (_, path) = fleet.repository(&last).await;
+    let next = fleet.start("next", &requests.peer()).await;
+    let tip = commit(&path, "second").await;
+    let handed_over = Instant::now();
+    last.stop(ShutdownMode::Handoff).await;
+    success(&path, &["push", &url(&next), "main"]).await;
+    let waited = handed_over.elapsed();
+    assert!(waited >= earlier_lease, "accepted after {waited:?}");
+    assert_eq!(remote_tip(&path, &next, "refs/heads/main").await, tip);
+    next.stop(ShutdownMode::Preserve).await;
+}
+
+/// Every owner takes the next epoch, so no other node had the repository in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_waits_for_no_lease_after_it_loads_a_repository_again() {
+    let fleet = Fleet::with_options(HostOptions {
+        open_cells: Some(8),
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let first = repo.push_log.leased_until();
+    assert!(first.is_some());
+    fleet.crowd_out(&host, repo.id).await;
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    assert_eq!(repo.push_log.leased_until(), first);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_server_that_lost_a_repository_refuses_no_push_to_it() {
     let fleet = Fleet::with_options(HostOptions {
         open_cells: Some(8),
-        recent: Some(Duration::from_secs(60)),
+        limits: Limits {
+            recent: Duration::from_secs(60),
+            ..Limits::default()
+        },
         ..HostOptions::default()
     });
     let requests = Arc::new(Requests::default());
@@ -1573,6 +1732,42 @@ async fn a_server_that_lost_a_repository_refuses_no_push_to_it() {
     let lost = delete().await;
     assert_eq!(lost.0, 503, "{lost:?}");
     assert_eq!(delete().await, refused);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_push_with_a_delivery_wakes_the_webhook_sender() {
+    let fleet = Fleet::with_options(HostOptions {
+        webhooks: true,
+        ..HostOptions::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let sender = host.server.as_ref().unwrap().webhook_sender.as_ref();
+    let sender = sender.unwrap();
+    let wakes = async |message: &str| {
+        sender.take_dirty();
+        commit(&path, message).await;
+        success(&path, &["push", &url(&host), "main"]).await;
+        sender.take_dirty().contains(&repo.id)
+    };
+    assert!(!wakes("second").await);
+
+    let hook = json!({
+        "kind": "create", "id": Uuid::now_v7(), "url": "http://127.0.0.1:9/hook",
+        "push": true, "pull_request": false,
+    });
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let request = http
+        .post(format!(
+            "{}/api/repos/team/repo/settings/webhooks",
+            host.origin
+        ))
+        .header("x-crab-repository-id", repo.id.to_string())
+        .json(&hook);
+    request.send().await.unwrap().error_for_status().unwrap();
+    assert!(wakes("third").await);
     host.stop(ShutdownMode::Preserve).await;
 }
 
@@ -1817,6 +2012,7 @@ async fn background_maintenance_reads_a_new_leaf_once() {
         success(&path, &["push", &url(&host), "main"]).await;
         wait_for_origin(&requests, &repo, "refs/heads/main", &tip).await;
     }
+    repo.push_log.flushed().await;
     requests.take();
     // Another process has no copy of the leaves that the owner uploaded.
     let store = Store::new(requests.clone()).with_target_identity([7; 32]);
@@ -1825,23 +2021,7 @@ async fn background_maintenance_reads_a_new_leaf_once() {
         repo.layout.repo_prefix().to_owned(),
         repo.layout.global_prefix().to_owned(),
     );
-    let pass = maintenance::run(
-        layout,
-        Arc::new(tokio::sync::Semaphore::new(1)),
-        server.cancellation.clone(),
-        maintenance::Pass::BackgroundMaintenance,
-        None,
-        Some(maintenance::ProjectionContext {
-            repository_id: repo.id,
-            client: server.cells().map(|client| (*client).clone()),
-            metrics: server.metrics.clone(),
-            identity: repo.identity.clone(),
-            runtime: Arc::clone(&server.runtime),
-            options: server.options,
-            probes: repo.browse_probes.clone(),
-        }),
-    );
-    assert!(pass.await.unwrap().is_some());
+    assert!(builds_indexes(&host, &repo, layout).await);
     let mut leaves = requests.take();
     leaves.retain(|(verb, path)| *verb != "PUT" && path.contains(LEAVES));
     leaves.sort_unstable();
@@ -1852,9 +2032,33 @@ async fn background_maintenance_reads_a_new_leaf_once() {
     host.stop(ShutdownMode::Preserve).await;
 }
 
+/// The next write of the log would make the indexes useless.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_maintenance_builds_indexes_once_the_origin_has_every_push() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    repo.push_log.flushed().await;
+    requests.hold(HEADS);
+    commit(&path, "second").await;
+    success(&path, &["push", &url(&host), "main"]).await;
+    let before = builds_indexes(&host, &repo, repo.layout.clone()).await;
+    requests.release();
+    repo.push_log.flushed().await;
+    let after = builds_indexes(&host, &repo, repo.layout.clone()).await;
+    assert_eq!([before, after], [false, true]);
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_find_the_owner_while_a_commit_waits_for_durability() {
-    let fleet = Fleet::new();
+    let fleet = Fleet::with_limits(Limits {
+        lease: Duration::ZERO,
+        ..Limits::default()
+    });
     let requests = Arc::new(Requests::default());
     let owner = fleet.start("owner", &requests).await;
     let (repo, path) = fleet.repository(&owner).await;

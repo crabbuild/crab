@@ -22,6 +22,10 @@ export interface RegistryRecord {
   visibility: RegistryVisibility;
   storage_generation: number;
   policy_revision: number;
+  writes_paused: boolean;
+  short_lived_writers: boolean;
+  quota_bytes: number;
+  stored_bytes: number;
   retired: boolean;
   created_at_ms: number;
   updated_at_ms: number;

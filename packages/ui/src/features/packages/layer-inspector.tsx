@@ -100,7 +100,7 @@ export function LayerInspector({
   image,
   reference,
   csrf,
-  owner,
+  canWrite,
   initialSubtab = "layers",
   onBack,
   onSelectReference,
@@ -111,7 +111,7 @@ export function LayerInspector({
   image: string;
   reference: string;
   csrf: string;
-  owner: boolean;
+  canWrite: boolean;
   initialSubtab?: string;
   onBack: () => void;
   onSelectReference: (nextRef: string, subtab?: string) => void;
@@ -220,7 +220,7 @@ export function LayerInspector({
 
   return (
     <div className="grid min-w-0 grid-cols-1 gap-5">
-      {owner && target && (
+      {canWrite && target && (
         <VersionActionDialog
           registry={registry}
           csrf={csrf}
@@ -343,7 +343,7 @@ export function LayerInspector({
                     This manifest version was soft-deleted and is hidden from
                     pulls until restored.
                   </span>
-                  {owner && (
+                  {canWrite && (
                     <Button
                       type="button"
                       size="xs"
@@ -1038,7 +1038,7 @@ export function LayerInspector({
                     </p>
                   )}
 
-                  {owner && (
+                  {canWrite && (
                     <Card size="sm">
                       <CardHeader>
                         <CardTitle className="text-sm">
@@ -1189,7 +1189,7 @@ export function LayerInspector({
                                       </TableCell>
                                       <TableCell className="text-right">
                                         <div className="inline-flex items-center gap-1">
-                                          {owner && !isDeleted && (
+                                          {canWrite && !isDeleted && (
                                             <>
                                               <Button
                                                 type="button"
@@ -1222,7 +1222,7 @@ export function LayerInspector({
                                               </Button>
                                             </>
                                           )}
-                                          {owner && isDeleted && (
+                                          {canWrite && isDeleted && (
                                             <Button
                                               type="button"
                                               size="xs"

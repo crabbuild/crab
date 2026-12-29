@@ -54,6 +54,10 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
   `publish_authorized_group` and `repair_authorized_group` in
   `crates/crab-write/src/capsule_protocol/group.rs`. Retain all plan, ref and
   GC leases until the shared visibility result is known.
+- Every coordinator decision must be able to finish, or its repository takes no
+  more pushes. Check what recovery has to store, such as the plan, before asking
+  for the decision. Source: `crates/crab-write/src/capsule_protocol/mod.rs`. Test:
+  `a_transaction_whose_plan_cannot_be_stored_is_never_decided`.
 - Format 2 binds a full predecessor page into the next leaf before its head
   CAS. Keep Git and catalog compaction in independent checkpoint maintenance.
   Test with `linked_refs_keep_qualified_pushes_flat_and_recover_without_writer_state`.

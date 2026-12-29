@@ -97,7 +97,12 @@ pub(in crate::iceberg) async fn execute(
         Options::default(),
     )
     .await
-    .map_err(|_| "SQL check failed. Review the column, query history and compute limits.")?;
+    .map_err(|error| match error {
+        super::CatalogError::Worker(super::WorkerFailure::UnsupportedSql) => {
+            "The check no longer matches a supported column. Refresh the branch in Settings and review the column name and type."
+        }
+        _ => "SQL check failed. Review the column, query history and compute limits.",
+    })?;
     let invalid = "The SQL check returned no valid counts.";
     let bytes = axum::body::to_bytes(response.into_body(), 65536)
         .await

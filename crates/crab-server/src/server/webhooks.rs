@@ -126,7 +126,8 @@ impl Sender {
         self.wake.notify_one();
     }
 
-    fn take_dirty(&self) -> HashSet<Uuid> {
+    /// Repositories that asked for the sender since the last call.
+    pub(super) fn take_dirty(&self) -> HashSet<Uuid> {
         self.dirty
             .lock()
             .map(|mut dirty| std::mem::take(&mut *dirty))

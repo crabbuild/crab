@@ -543,14 +543,20 @@ impl CapsuleArtifacts {
                 ),
             );
         }
-        // Capsule encoding hashes complete packs. It must not occupy the
-        // executor that renews the caller's ref and runtime leases.
         let encoding_transaction = transaction.clone();
         let packs = std::mem::take(&mut self.packs);
-        let capsule = tokio::task::spawn_blocking(move || {
+        let bytes = packs.iter().map(|pack| pack.pack_size()).sum::<u64>()
+            + sections.iter().map(|section| section.length()).sum::<u64>();
+        let build = move || {
             crab_metadata::capsule_protocol::Capsule::build(&encoding_transaction, packs, sections)
-        })
-        .await??;
+        };
+        // Capsule encoding hashes complete packs. Unless they are small, it must not
+        // occupy the executor that renews the caller's ref and runtime leases.
+        let capsule = if bytes < crab_write::capsule_protocol::INLINE_BYTES {
+            build()?
+        } else {
+            tokio::task::spawn_blocking(build).await??
+        };
         tracing::info!(
             phase = "capsule_encode",
             %transaction_id,

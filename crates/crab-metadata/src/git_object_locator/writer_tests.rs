@@ -14,6 +14,7 @@ use super::*;
 use crate::git_object_locator::{
     GitObjectKind, GitObjectLocation, GitObjectLookup, GitObjectMetadata, GitPackInventoryEntry,
 };
+use crate::shared_collections::SharedMap;
 use crab_xet::hash::MerkleHash;
 
 #[derive(Debug)]
@@ -1007,7 +1008,7 @@ async fn rebound_pack_preserves_proven_object_metadata() {
     )
     .await
     .expect("open rebound catalog");
-    let inventory = HashMap::from([(
+    let inventory = SharedMap::from_iter([(
         repacked.record.pack_id,
         GitPackInventoryEntry {
             pack_id: repacked.record.pack_id,
@@ -1378,7 +1379,7 @@ async fn checkpoint_publishes_dirty_object_rows() {
     let reader = super::super::GitObjectLocatorSession::open(store, "org/repo")
         .await
         .expect("open reader");
-    let inventory = std::collections::HashMap::from([(
+    let inventory = SharedMap::from_iter([(
         pack.pack_id,
         GitPackInventoryEntry {
             pack_id: pack.pack_id,

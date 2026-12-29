@@ -472,6 +472,11 @@ that is too large for memory, so that there is disk space for each.
 A fetch gives its slot back once its pack is complete on local disk, so a slow
 client holds disk space and not a slot.
 
+A pack of up to 4 MiB that is complete within two seconds goes out from
+[memory](src/git/replies.rs) in one piece. These replies together take at most
+1/64 of the node's memory. Without room for another one, a small pack streams
+from disk like a large one.
+
 A request of a Git client waits up to 30 seconds, because Git reports a refusal
 and does not try again. A push whose pack has arrived waits for its slot without
 a limit of its own, since the client would have to send the pack again.
@@ -495,8 +500,20 @@ the wants, depth and filter, not the refs, so a push to another branch doesn't
 end the sharing. Clients that have history, or that name refs to leave out,
 always get a pack of their own.
 
+A reply starts after two seconds even if its pack is not there yet. Stock Git
+then gets empty packets until it is. Clients without `sideband-all`, such as
+go-git, can read those only after the boundary of their pack. If they wait for
+the pack of another clone, they plan it themselves after two seconds to learn
+that boundary.
+
 A finished pack stays for five minutes. It gives way at once to a push or a
 fetch that needs its disk space.
+
+A node also keeps the small replies to clones that it relays. It names the tag
+of its copy when it relays the same request again. The owner still checks each
+request and selects its pack. It answers with the tag alone if its own reply has
+the same one, and the node sends its copy. The tag is a digest of the whole
+reply, so a copy never outlives a change of what the client may get.
 
 Native dataset projections share eight slots across the deployment, through
 leases beneath `.crab/http-server/v1/admission`. Each process limits its share
@@ -924,6 +941,8 @@ subscriptions in the Repository Cell before queuing public ref events.
 A fork's upstream reservations remain independent. Discovery checks for
 due deliveries before issuing a durable claim. The claim still rechecks
 delivery state and current subscriptions. An empty queue needs no write.
+A logged push starts this work only if its append found a delivery that waits.
+The sender also looks for missed ones in the background.
 
 ### Group independent Git pushes
 
@@ -1166,14 +1185,31 @@ A client lists refs and asks for their commits in two requests. While the view
 is closed, the second one uses the refs that a client listed within the last ten
 seconds, if they name every commit that it wants.
 
-Each request proves the current owner before it reads. Only that owner can
-accept a push, so the view was complete when the proof was made. A node that
-lost the repository closes its view and forwards requests to the new owner.
+Only the owner can accept a push, so its view was complete when it last proved
+that it is the owner. A node that lost the repository closes its view and
+forwards requests to the new owner.
+
+Git reads use such a proof for up to 100 ms from the moment before the owner
+asked for it. Every accepted push renews it. The next owner shows nothing newer
+for its first 110 ms, so a client never misses a push that another one already
+saw accepted:
+
+| Next owner | Waits before it |
+| --- | --- |
+| Finds accepted pushes that object storage lacks | Serves its first request |
+| Opens the log | Accepts the first push |
+| Publishes directly | Writes the first ref |
+
+Requests that come earlier take part of that time. A node that loads its own
+repository again waits for nobody, because every owner takes the next epoch.
+All other requests prove the owner themselves.
 
 An open session also keeps the last opened Git view: pack locators, proofs of
 what each ref reaches, and the layers of the last checkpoint. The next push or
 fetch adds only the leaves that were accepted since. Its cost therefore does
-not grow with the number of pushes since the last checkpoint.
+not grow with the number of pushes since the last checkpoint. Copies of a view
+[share](../crab-metadata/src/shared_collections.rs) everything that the new
+leaves did not change.
 
 The view names each push by its own leaf, which the origin may only have inside
 a run. A session therefore keeps those leaves in memory, and so does every view
@@ -1186,8 +1222,15 @@ The leaves of all repositories may take an eighth of the process's memory. A
 push that finds no room there goes direct. That also ends its session and frees
 the leaves that it kept.
 
-A checkpoint becomes urgent once a pushed branch has 128 pushes since the last
-one, or the repository 1,024.
+A checkpoint becomes urgent once a pushed branch has 1,024 pushes since the last
+one, or the repository has 4,096 or 64 MiB of them. It costs about the same for
+each push, however many it takes. The limits are for processes without an open
+session. These follow every branch back to the last checkpoint, and released
+clients preview Crab files only while less than 128 MiB came after it.
+
+After 8,192 pushes to one branch or 1 GiB in the repository without a checkpoint,
+the next push goes direct and has to make one first. The server cannot open a
+repository that has more than 2 GiB of them.
 
 GitHub names the repository of a GraphQL request in its body. The handler finds
 it there and forwards the request like any other. Forks take no logged pushes
@@ -1214,17 +1257,19 @@ organization rules live in other Cells, so the Cell cannot check them. A push
 must execute its append within 500 ms of starting to read them. Later than
 that, the owner reads them again.
 
-Every change that can refuse a push waits 550 ms after it is durable and before
-it reports success. This covers members, teams, repository grants, automation
-credentials, rulesets, properties, names, transfers and deletion. Nobody who
-saw such a change succeed can see a later push commit under the old rules. A
-push that executed before the change can still appear shortly after it.
+Every change that can refuse a push or a fetch waits 550 ms after it is durable
+and before it reports success. This covers members, teams, repository grants,
+visibility, automation credentials, rulesets, properties, names, transfers and
+deletion. Nobody who saw such a change succeed can see a later push commit, or a
+later fetch start, under the old rules. A push that executed before the change
+can still appear shortly after it.
 
-Pushes of the same moment share their access reads. A push may use another
-push's answer while more than half of the 500 ms is left, and then has only the
-rest of that time. A shared answer can allow a push but never refuse one. A push
-that would be refused reads again on its own. Forks and direct publications
-always do.
+Pushes and fetches of the same moment share their access reads. A request may
+use another's answer while more than half of the 500 ms is left. A push then has
+only the rest of that time. If requests keep coming, one of them starts the next
+read early, so that none has to wait for it. A shared answer can allow a request
+but never refuse one. A request that would be refused reads again on its own.
+Forks and direct publications always do.
 
 A Cell holds back every answer, also to a read, until all of its earlier commits
 are durable. A read of the Repository Cell would wait for other people's pushes,
@@ -1423,15 +1468,18 @@ attempts a readiness reopen after changing symbolic HEAD.
 After a logged push, or a direct move of one existing personal branch, the
 first request can start maintenance immediately. Subsequent ones share a
 rebuild scheduled up to 30 seconds later per repository. Further pushes do not
-extend that timer. A branch that reaches 128 pushes since its last checkpoint
-does not wait for it, and neither does a repository that reaches 1,024 on all
-of its branches.
+extend that timer. A branch that reaches 1,024 pushes since its last checkpoint
+does not wait for it, and neither does a repository that reaches 4,096 or
+64 MiB on all of its branches.
 Background polls respect the same deadline. They continue outbox recovery
 but skip source probes while a rebuild is queued or running. A waiting job
 holds no admission permit and opens its view when it runs.
 Shutdown, an explicit repair and a reader that needs the new index wake the
 timer. Every other direct publication keeps normal scheduling.
 Active builds still finish under the existing worker and sweep rules.
+While accepted pushes still wait for object storage, a pass that no reader asked
+for leaves the browse indexes to a later one. The next write would supersede
+them, and building them costs what the whole repository holds.
 A busy repository can therefore show pending browse indexes for longer.
 Foreground checkpoints and publication fencing are independent of this timer.
 

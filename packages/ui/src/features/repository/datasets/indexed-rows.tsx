@@ -441,6 +441,7 @@ function RowBrowser({
           />
           {page && (
             <Analysis
+              csrf={csrf}
               key={JSON.stringify([selection, sort, projection, offset])}
               view={studio}
               page={page}

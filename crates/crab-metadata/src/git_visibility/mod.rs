@@ -1294,6 +1294,12 @@ impl GitVisibilityIndex {
         })
     }
 
+    /// Whether the dictionary holds an object, which a current closure need not.
+    #[cfg(feature = "storage")]
+    pub(crate) fn retains(&self, oid: &GitVisibilityOid) -> bool {
+        self.positions.contains_key(oid)
+    }
+
     /// Return whether one ref closure contains a canonical hexadecimal object ID.
     #[must_use]
     pub fn contains_hex_in_ref(&self, name: &str, oid: &str) -> bool {
@@ -1818,13 +1824,60 @@ impl GitVisibilityIndex {
 
     /// Apply one authenticated edit over the ref's own closure while retaining
     /// incremental history.
+    ///
+    /// An error leaves this proof without the ref, so its caller has to drop it.
     pub fn apply_ref_edit(&mut self, name: String, edit: &GitVisibilityEdit) -> Result<()> {
-        let own = self.refs.get(&name).cloned();
+        // A copy would cost as much as the whole closure for each edit.
+        let own = self.refs.remove(&name);
         self.apply_edit(
             name,
             edit,
             own.unwrap_or(GitVisibilityClosure::Sparse(Vec::new())),
         )
+    }
+
+    /// Add the objects of these edits to the dictionary before the edits are applied.
+    ///
+    /// Each growth touches every closure and every recorded step. A reader that
+    /// applies many edits lets the dictionary grow only once.
+    pub fn admit_objects<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = &'a GitVisibilityEdit>,
+    ) -> Result<()> {
+        let mut objects = Vec::new();
+        for edit in edits {
+            for oid in &edit.added {
+                objects.push(decode_oid(oid)?);
+            }
+        }
+        self.admit(&objects)
+    }
+
+    fn admit(&mut self, objects: &[GitVisibilityOid]) -> Result<()> {
+        let previous_count = self.objects.len();
+        for oid in objects {
+            if self.positions.contains_key(oid) {
+                continue;
+            }
+            if self.objects.len() as u64 >= MAX_GIT_VISIBILITY_OBJECTS {
+                return Err(corrupt("visibility object dictionary is too large"));
+            }
+            let position = u32::try_from(self.objects.len())
+                .map_err(|_| corrupt("visibility object dictionary is too large"))?;
+            self.objects.push(*oid);
+            self.positions.insert(*oid, position);
+        }
+        if self.objects.len() != previous_count {
+            let bitmap_len = self.objects.len().div_ceil(8);
+            for closure in self.refs.values_mut() {
+                closure.resize_bitmap(bitmap_len);
+            }
+            let steps = self.transitions.values_mut();
+            for step in steps.chain(self.incremental_history.values_mut()).flatten() {
+                step.objects.resize_bitmap(bitmap_len);
+            }
+        }
+        Ok(())
     }
 
     /// Apply one authenticated edit over the kept closure of the tip it names.
@@ -1898,53 +1951,13 @@ impl GitVisibilityIndex {
                 "visibility edit new tip is absent from its dictionary and additions",
             ));
         }
-        let new_object_count = self
-            .objects
-            .len()
-            .checked_add(
-                decoded_added
-                    .iter()
-                    .filter(|oid| !self.positions.contains_key(*oid))
-                    .count(),
-            )
-            .ok_or_else(|| corrupt("visibility object dictionary size overflows"))?;
-        if new_object_count as u64 > MAX_GIT_VISIBILITY_OBJECTS {
-            return Err(corrupt("visibility object dictionary is too large"));
-        }
-        let mut added = Vec::with_capacity(decoded_added.len());
-        let previous_object_count = self.objects.len();
-        for oid in decoded_added {
-            let position = match self.positions.get(&oid).copied() {
-                Some(position) => position,
-                None => {
-                    let position = u32::try_from(self.objects.len())
-                        .map_err(|_| corrupt("visibility object dictionary is too large"))?;
-                    self.objects.push(oid);
-                    self.positions.insert(oid, position);
-                    position
-                }
-            };
-            added.push(position);
-        }
+        self.admit(&decoded_added)?;
+        let mut added = decoded_added
+            .iter()
+            .filter_map(|oid| self.positions.get(oid).copied())
+            .collect::<Vec<_>>();
         added.sort_unstable();
         added.dedup();
-
-        if self.objects.len() != previous_object_count {
-            let bitmap_len = self.objects.len().div_ceil(8);
-            for closure in self.refs.values_mut() {
-                closure.resize_bitmap(bitmap_len);
-            }
-            for transitions in self.incremental_history.values_mut() {
-                for transition in transitions {
-                    transition.objects.resize_bitmap(bitmap_len);
-                }
-            }
-            for transitions in self.transitions.values_mut() {
-                for transition in transitions {
-                    transition.objects.resize_bitmap(bitmap_len);
-                }
-            }
-        }
 
         if edit.replaces {
             closure = GitVisibilityClosure::Sparse(Vec::new());

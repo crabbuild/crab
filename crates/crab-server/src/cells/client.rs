@@ -1,8 +1,9 @@
 use std::{
+    collections::HashMap,
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -41,32 +42,35 @@ pub(crate) struct CellClient {
     sent: Arc<std::sync::Mutex<Vec<Sent>>>,
 }
 
-// Queue hot registry reads before the Cell's serial execution path.
-// Keep fixed space and release the guard before any retry or transfer.
+// Serialize reads for one Cell, without making unrelated registries wait
+// behind a long activity query. A waiter owns its queue even on cancellation.
+#[derive(Default)]
 struct RegistryReads {
     retries: AtomicU64,
-    catalog: Mutex<()>,
-    registries: [Mutex<()>; 256],
-}
-
-impl Default for RegistryReads {
-    fn default() -> Self {
-        Self {
-            retries: AtomicU64::default(),
-            catalog: Mutex::default(),
-            registries: std::array::from_fn(|_| Mutex::default()),
-        }
-    }
+    catalog: Arc<Mutex<()>>,
+    registries: std::sync::Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
 }
 
 impl RegistryReads {
-    fn queue(&self, target: Address) -> Option<&Mutex<()>> {
-        match target {
-            Address::PackageRegistryCatalog => Some(&self.catalog),
-            // The low byte is random even for time-ordered UUIDs.
-            Address::PackageRegistry(id) => Some(&self.registries[usize::from(id.as_bytes()[15])]),
-            _ => None,
+    fn queue(&self, target: Address) -> Option<Arc<Mutex<()>>> {
+        let id = match target {
+            Address::PackageRegistryCatalog => return Some(Arc::clone(&self.catalog)),
+            Address::PackageRegistry(id) => id,
+            _ => return None,
+        };
+        let mut queues = self
+            .registries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(queue) = queues.get(&id).and_then(Weak::upgrade) {
+            return Some(queue);
         }
+        // Keep only active queues, so visiting new IDs never accumulates
+        // a permanent entry per registry on the node.
+        queues.retain(|_, queue| queue.strong_count() > 0);
+        let queue = Arc::default();
+        queues.insert(id, Arc::downgrade(&queue));
+        Some(queue)
     }
 }
 
@@ -367,66 +371,62 @@ impl CellClient {
             Delivery::Mutation(identity) => Some(identity),
             _ => None,
         };
-        let request = application::Request {
+        let bytes = bytes::Bytes::from(serde_json::to_vec(&application::Request {
             target,
             operation,
             mutation,
-            input: serde_json::to_value(input)?,
+            input,
             minimum,
-        };
-        let bytes = bytes::Bytes::from(serde_json::to_vec(&request)?);
+        })?);
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
-        let is_mutation = request.mutation.is_some();
+        let is_mutation = mutation.is_some();
         // Every future that awaits a Cell would otherwise embed several copies.
-        let send = Box::pin(async {
-            #[cfg(test)]
-            self.sent.lock().unwrap().push(Sent {
-                target,
-                operation,
-                is_mutation,
-            });
-            let started = std::time::Instant::now();
-            let result = self
-                .send(
+        let deliver = |client: Self, bytes| {
+            Box::pin(async move {
+                #[cfg(test)]
+                client.sent.lock().unwrap().push(Sent {
                     target,
-                    bytes.clone(),
-                    is_mutation,
-                    snapshot,
                     operation,
-                    budget,
-                )
-                .await;
-            tracing::debug!(
-                class = ?target.class(),
-                operation,
-                is_mutation,
-                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-                failed = result.is_err(),
-                "Cell request completed"
-            );
-            result
-        });
+                    is_mutation,
+                });
+                let started = std::time::Instant::now();
+                let result = client
+                    .send(target, bytes, is_mutation, snapshot, operation, budget)
+                    .await;
+                tracing::debug!(
+                    class = ?target.class(),
+                    operation,
+                    is_mutation,
+                    elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                    failed = result.is_err(),
+                    "Cell request completed"
+                );
+                result
+            })
+        };
         if is_mutation || minimum.is_some() {
-            return send.await;
+            return deliver(self.clone(), bytes).await;
         }
         let reply = if Recent::applies() {
-            self.recent
-                .answer(bytes.clone(), async { Ok(send.await?.0) })
-                .await?
+            let ask = || {
+                let delivered = deliver(self.clone(), bytes.clone());
+                async { Ok(delivered.await?.0) }
+            };
+            self.recent.answer(bytes.clone(), ask).await?
         } else if let Address::Catalog(partition) = target
             && operation == ReadView::ID
         {
             // Queue time counts against the original request deadline.
-            let read = self
-                .recent
-                .catalog_view(partition, async { Ok(send.await?.0) });
+            let read = self.recent.catalog_view(partition, async {
+                Ok(deliver(self.clone(), bytes).await?.0)
+            });
             tokio::time::timeout(budget, read)
                 .await
                 .map_err(Error::sdk)??
         } else {
-            return send.await;
+            return deliver(self.clone(), bytes).await;
         };
         Ok((reply, CommandTiming::default()))
     }
@@ -441,6 +441,11 @@ impl CellClient {
         budget: Duration,
     ) -> Result<(application::Reply, CommandTiming)> {
         let result = tokio::time::timeout(budget, async {
+            let queue = if is_mutation {
+                None
+            } else {
+                self.registry_reads.queue(target)
+            };
             let mut first = true;
             loop {
                 let request = Request::post(format!("http://crab{}", target.path()))
@@ -449,9 +454,9 @@ impl CellClient {
                     .map_err(Error::sdk)?;
                 // Include queueing in the original deadline. A delayed retry must
                 // release its permit so the other readers can make progress.
-                let slot = match self.registry_reads.queue(target) {
-                    Some(queue) if !is_mutation => Some(queue.lock().await),
-                    _ => None,
+                let slot = match &queue {
+                    Some(queue) => Some(queue.lock().await),
+                    None => None,
                 };
                 let start = timing::mark();
                 let response = self.ingress.call(request).await;
@@ -519,7 +524,10 @@ impl CellClient {
                     // Only a mutation has a receipt for an ambiguous failure.
                     return result;
                 }
-                if self.registry_reads.queue(target).is_some() {
+                if matches!(
+                    target,
+                    Address::PackageRegistryCatalog | Address::PackageRegistry(_)
+                ) {
                     self.registry_reads.retries.fetch_add(1, Ordering::Relaxed);
                 }
                 first = false;

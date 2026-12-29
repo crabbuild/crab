@@ -337,8 +337,9 @@ impl RemoteGitReader {
                         );
                     }
                     let token = cancellation.clone();
+                    let size = window.range.end.saturating_sub(window.range.start);
                     let indexes = runtime
-                        .run_cpu(&cancellation, move || {
+                        .run_sized(size, &cancellation, move || {
                             window
                                 .members
                                 .iter()

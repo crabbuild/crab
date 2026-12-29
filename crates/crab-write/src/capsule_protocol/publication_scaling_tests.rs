@@ -302,6 +302,37 @@ async fn failed_activation_observation_leaves_all_refs_at_their_predecessors() {
 }
 
 #[tokio::test]
+async fn a_transaction_whose_plan_cannot_be_stored_is_never_decided() {
+    let store = Store::new(Arc::new(InMemory::new()));
+    let router = StoreLayout::new(store, "repositories/oversized-plan".to_owned());
+    let mut prepared = prepared_refs(&router, 1).await;
+    let edits = (0..9_000).map(|index| {
+        let name = format!("refs/heads/{index}-{}", "x".repeat(1_000));
+        CapsuleRefEdit::new(name, None, Some("2".repeat(40)), None)
+    });
+    let base = prepared.base.record().digest();
+    prepared.transaction =
+        CapsuleTransaction::for_plan(base, &"3".repeat(64), edits.collect()).unwrap();
+    let decisions = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::clone(&decisions);
+    let authority = PublicationAuthority {
+        decide: Box::new(move |_| {
+            asked.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::ready(Ok(true)))
+        }),
+        observe_activation: None,
+    };
+    let refused = publish_prepared_authorized(&router, prepared, Some(authority)).await;
+    assert!(matches!(
+        refused,
+        Err(WriteError::Metadata(
+            crab_metadata::error::MetadataError::CapsulePlanSize { .. }
+        ))
+    ));
+    assert_eq!(decisions.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn multi_ref_preparation_bounds_reads_and_preserves_exact_ref_order() {
     let observer = Arc::new(ConcurrentReads::default());
     let inner = ThrottledStore::new(

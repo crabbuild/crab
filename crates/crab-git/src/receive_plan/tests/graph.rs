@@ -105,6 +105,23 @@ fn one_changed_file_costs_the_same_in_a_large_directory() {
 }
 
 #[test]
+fn content_that_the_repository_knows_needs_no_proof_when_it_is_sent_again() {
+    let mut objects = Objects::default();
+    let content = |objects: &mut Objects| {
+        let blob = objects.blob("content");
+        [blob, objects.tree(&[(FILE, "a", blob)])]
+    };
+    let [_, root] = content(&mut objects);
+    let old = objects.commit(root, &[], "old");
+    let mut source = objects.committed();
+    let sent = content(&mut objects);
+    let new = objects.commit(sent[1], &[], "unrelated");
+    push(&objects.received(), Some(old), new, &mut source).unwrap();
+    let asked = source.asked.concat();
+    assert!(sent.iter().all(|oid| !asked.contains(oid)), "{asked:?}");
+}
+
+#[test]
 fn missing_objects_are_found_whatever_another_commit_compares_them_with() {
     let missing = ObjectId::from([7; 20]);
     let mut objects = Objects::default();

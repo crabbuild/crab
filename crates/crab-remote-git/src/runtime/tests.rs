@@ -748,3 +748,17 @@ async fn shutdown_cancels_and_joins_tracked_blocking_work() {
     assert!(finished.load(Ordering::SeqCst));
     worker.await.expect("blocking worker joins without panic");
 }
+
+#[tokio::test]
+async fn only_large_work_moves_to_another_thread() {
+    let runtime = RemoteGitRuntime::default();
+    let cancel = CancellationToken::new();
+    let caller = std::thread::current().id();
+    for (bytes, stays) in [(INLINE_BYTES - 1, true), (INLINE_BYTES, false)] {
+        let worker = runtime
+            .run_sized(bytes, &cancel, || Ok(std::thread::current().id()))
+            .await
+            .unwrap();
+        assert_eq!(worker == caller, stays, "{bytes} bytes");
+    }
+}

@@ -21,6 +21,7 @@ use super::{
     git_object_locator_path,
 };
 use crate::error::{MetadataError, Result};
+use crate::shared_collections::SharedMap;
 
 const DB_LABEL: &str = "git_object_catalog_db";
 const LOOKUP_CONCURRENCY: usize = 256;
@@ -316,7 +317,7 @@ impl GitObjectLocatorSession {
     pub async fn lookup_batch(
         &self,
         object_ids: &[[u8; 20]],
-        inventory: &HashMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Vec<GitObjectLookup>> {
         let Some(reader) = &self.reader else {
             return Ok(vec![GitObjectLookup::Miss; object_ids.len()]);
@@ -406,7 +407,7 @@ impl GitObjectLocatorSession {
         &self,
         reader: &Arc<slatedb::DbReader>,
         object_ids: &[[u8; 20]],
-        inventory: &HashMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
     ) -> Result<Vec<GitObjectLookup>> {
         let bindings = &self.bindings;
         let unique_object_ids = object_ids.iter().copied().collect::<HashSet<_>>();
@@ -436,7 +437,7 @@ impl GitObjectLocatorSession {
         &self,
         reader: &slatedb::DbReader,
         object_ids: &[[u8; 20]],
-        inventory: &HashMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
+        inventory: &SharedMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
         row_limit: usize,
         read_ahead_bytes: usize,
         fetch_tasks: usize,
@@ -1045,7 +1046,7 @@ fn locator_reader_options() -> DbReaderOptions {
 fn classify_location(
     bytes: &[u8],
     bindings: &HashMap<u64, GitPackLocatorRecord>,
-    inventory: &HashMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
+    inventory: &SharedMap<crab_xet::hash::MerkleHash, GitPackInventoryEntry>,
 ) -> GitObjectLookup {
     let Some(stored) = decode_object_location(bytes) else {
         return GitObjectLookup::Corrupt;

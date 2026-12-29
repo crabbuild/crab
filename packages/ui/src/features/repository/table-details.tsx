@@ -136,7 +136,6 @@ export function TableDetails(props: Props) {
               {...props}
               id={detail.uuid}
               initialAlerts={detail.alerts}
-              cols={schema.map((c) => c.name)}
             />
           )}
           {actions}
@@ -837,7 +836,7 @@ function SnapshotStats({
       </h3>
       <div
         data-tab-scroll="stats"
-        className="overflow-x-auto rounded-md border *:data-[slot=table-container]:contents"
+        className="relative overflow-x-auto rounded-md border *:data-[slot=table-container]:contents"
       >
         <Table
           aria-label="Snapshot statistics"

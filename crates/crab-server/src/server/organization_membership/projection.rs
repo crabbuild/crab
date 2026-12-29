@@ -5,6 +5,7 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
+/// Like the provisioning worker, returns once no request relies on the roster before.
 #[cfg(test)]
 pub(crate) async fn project<F, Fut>(
     server: &Arc<Server>,
@@ -17,10 +18,12 @@ where
     Fut: Future<Output = Result<()>> + Send,
 {
     let worker = Arc::clone(server);
-    with_policy(server, organization, move |cancel| async move {
+    let progress = with_policy(server, organization, move |cancel| async move {
         project_locked(&worker, organization, input, admit, &cancel).await
     })
-    .await
+    .await?;
+    Authority::settled().await;
+    Ok(progress)
 }
 
 // Both the worker and an Owner's exact retry enter the same policy owner once.

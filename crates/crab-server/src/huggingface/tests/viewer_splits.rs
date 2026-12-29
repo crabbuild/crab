@@ -59,13 +59,8 @@ impl Fixture {
     /// `native` and two never-queued splits in `waiting`. Prepares the
     /// queued splits.
     async fn new() -> Self {
-        let counter = Arc::new(CountingObjectStore::new(Arc::new(
-            object_store::memory::InMemory::new(),
-        )));
-        let store = Store::new(counter.clone()).with_target_identity([7; 32]);
-        let h = Harness::with_ci_key_store("huggingface-viewer-splits", store).await;
-        let token = alice(&h).await;
-        let listener = serve(&h).await;
+        let f = Self::empty().await;
+        let h = &f.h;
         let repo = h
             .server
             .repositories
@@ -102,12 +97,6 @@ impl Fixture {
             PointerCatalog::new(),
         )
         .await;
-        let f = Self {
-            h,
-            counter,
-            listener,
-            token,
-        };
         f.prepare(&[
             ("default", "train"),
             ("default", "broken"),
@@ -115,6 +104,22 @@ impl Fixture {
         ])
         .await;
         f
+    }
+
+    async fn empty() -> Self {
+        let counter = Arc::new(CountingObjectStore::new(Arc::new(
+            object_store::memory::InMemory::new(),
+        )));
+        let store = Store::new(counter.clone()).with_target_identity([7; 32]);
+        let h = Harness::with_ci_key_store("huggingface-viewer-splits", store).await;
+        let token = alice(&h).await;
+        let listener = serve(&h).await;
+        Self {
+            h,
+            counter,
+            listener,
+            token,
+        }
     }
 
     async fn prepare(&self, splits: &[(&str, &str)]) {
@@ -327,5 +332,53 @@ async fn pending_splits_answer_is_not_cached_after_preparation() {
             json!([])
         )
     );
+    f.h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inventory_preview_and_last_page_use_logical_fields_and_exact_ids() {
+    let f = Fixture::empty().await;
+    let repo =
+        f.h.server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+    let last = 9_007_199_254_740_993_i64;
+    let history = git::history_with_entries(&[
+        ("crab-datasets.json",0o100644,br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#),
+        ("schema.json",0o100644,br#"{"version":1,"fields":[{"id":1,"name":"key","type":"int64","nullable":true,"source":["id"]},{"id":2,"name":"optional","type":"utf8","nullable":true,"source":["missing"]}]}"#),
+        ("inventory.json",0o100644,br#"{"version":1,"pages":["page.json"]}"#),
+        ("page.json",0o100644,br#"{"version":1,"shards":[{"path":"first.parquet"},{"path":"last.parquet"}]}"#),
+        ("first.parquet",0o100644,&parquet(&[1,2])),
+        ("last.parquet",0o100644,&parquet(&[last])),
+    ]);
+    let rev = history.oids[0].clone();
+    publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    f.prepare(&[("default", "train")]).await;
+    let query = format!("dataset={DATASET}&config=default&split=train&revision={rev}");
+    let (_, _, valid) = f.get(&format!("/is-valid?{query}")).await;
+    assert_eq!(
+        valid,
+        json!({"viewer":true,"preview":true,"search":false,"filter":false,"statistics":true})
+    );
+    for path in [
+        format!("/first-rows?{query}"),
+        format!("/rows?{query}&offset=2&length=1"),
+    ] {
+        let (status, _, body) = f.get(&path).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = body["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), if path.starts_with("/rows") { 1 } else { 3 });
+        assert_eq!(body["features"][0]["name"], "key");
+        let item = rows.last().unwrap();
+        assert_eq!(item["row_idx"], 2);
+        assert_eq!(item["row"], json!({"key":last,"optional":null}));
+    }
     f.h.close().await;
 }

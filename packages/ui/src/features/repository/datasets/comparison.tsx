@@ -1,3 +1,6 @@
+import { qualityReport } from "./quality";
+import { GateResult } from "./quality-checks";
+import { KeyReview } from "./key-review";
 import { RowReview } from "./row-review";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
@@ -158,7 +161,9 @@ export function ProfileComparison({
   before,
   after,
   split,
+  review,
 }: {
+  review?: DatasetSplit;
   before?: Side;
   after?: Side;
   split: Split;
@@ -214,6 +219,27 @@ export function ProfileComparison({
           );
         })}
       </div>
+      {left && right && before && after && (
+        <GateResult
+          baseline={qualityReport(left, before.repo.id, 0)}
+          current={qualityReport(right, after.repo.id, 0)}
+        />
+      )}
+      {review && before && after && (
+        <>
+          {left && right && (
+            <KeyReview
+              before={before}
+              after={after}
+              left={left}
+              right={right}
+            />
+          )}
+          {!review.sharded && !left?.sharded && !right?.sharded && (
+            <RowReview before={before} after={after} split={review} />
+          )}
+        </>
+      )}
       {pending ? (
         <p>Checks require a prepared profile for each selected revision.</p>
       ) : (
@@ -419,18 +445,15 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
                 };
               })}
             />
-            {a.get(selection)?.viewer &&
-              b.get(selection)?.viewer &&
-              !a.get(selection)?.sharded &&
-              !b.get(selection)?.sharded && (
-                <RowReview
-                  key={selection}
-                  before={before}
-                  after={after}
-                  split={split}
-                />
-              )}
             <ProfileComparison
+              key={selection}
+              review={
+                a.get(selection)?.viewer && b.get(selection)?.viewer
+                  ? a.get(selection)?.sharded
+                    ? a.get(selection)
+                    : split
+                  : undefined
+              }
               before={a.has(selection) ? before : undefined}
               after={b.has(selection) ? after : undefined}
               split={split}

@@ -50,7 +50,7 @@ pub(crate) async fn configure_team(
             .query::<membership::OwnerRequestStatus>(target, None, request.clone())
             .await,
     )?;
-    if let Some(outcome) = historical(&saved)? {
+    if let Some(outcome) = historical(&saved).await? {
         return Ok(outcome);
     }
     if matches!(request.change, membership::OwnerChange::Link { .. }) && !enabled(server) {
@@ -106,7 +106,7 @@ pub(crate) async fn configure_team(
                         .query::<membership::OwnerRequestStatus>(target, None, request)
                         .await,
                 )?;
-                return historical(&saved)?.ok_or(app::Error::CellUnavailable);
+                return historical(&saved).await?.ok_or(app::Error::CellUnavailable);
             };
             membership::OwnerConsent {
                 request_id: request.request_id,
@@ -127,17 +127,21 @@ pub(crate) async fn configure_team(
             .query::<membership::OwnerRequestStatus>(target, None, request)
             .await,
     )?;
-    historical(&saved)?.ok_or(app::Error::CellUnavailable)
+    historical(&saved).await?.ok_or(app::Error::CellUnavailable)
 }
 
-fn historical(
+async fn historical(
     saved: &crate::cells::organization::membership::OwnerRequestState,
 ) -> app::Result<Option<ConfigureOutcome>> {
     use crate::cells::organization::membership::{OwnerOutcome, OwnerRequestState};
     match saved {
         OwnerRequestState::SubmissionConflict => Err(app::Error::Conflict),
         OwnerRequestState::Saved(value) => match value.as_ref() {
-            OwnerOutcome::Admitted { complete: true, .. } => Ok(Some(ConfigureOutcome::Applied)),
+            OwnerOutcome::Admitted { complete: true, .. } => {
+                // Recovery or another attempt may have applied it just now.
+                crate::repository::settings::Authority::settled().await;
+                Ok(Some(ConfigureOutcome::Applied))
+            }
             OwnerOutcome::NoEffect { .. } | OwnerOutcome::NoConsent { .. } => {
                 Ok(Some(ConfigureOutcome::NoEffect))
             }

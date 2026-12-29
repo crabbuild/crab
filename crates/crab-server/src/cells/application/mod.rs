@@ -6,7 +6,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -352,11 +355,11 @@ pub(crate) struct MutationIdentity {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Request {
+pub(crate) struct Request<I = Value> {
     pub target: Address,
     pub operation: u32,
     pub mutation: Option<MutationIdentity>,
-    pub input: Value,
+    pub input: I,
     pub minimum: Option<u64>,
 }
 
@@ -470,6 +473,9 @@ struct ApplicationCell {
     class: &'static str,
     owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
+    // A request found the tables of this Cell's repository. They stay, so later
+    // requests don't look for them in the whole schema again.
+    identified: AtomicBool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -537,10 +543,10 @@ async fn sql_alarm(context: &Context, host: Option<&RepositoryHost>) -> Result<(
     use repository::iceberg_wakes::{Wake, take_due};
     let storage = context.storage().map_err(Error::sdk)?;
     let now = super::unix_now_ms()?;
-    let requests = storage
+    let work = storage
         .transaction_sync(|s| Ok(take_due(&Transaction::alarm(s, now))?))
         .map_err(Error::sdk)?;
-    if requests.is_empty() {
+    if work.empty() {
         return Ok(());
     }
     let Some(host) = host else { return Ok(()) };
@@ -552,14 +558,7 @@ async fn sql_alarm(context: &Context, host: Option<&RepositoryHost>) -> Result<(
     // The dispatcher claims the lease from this same Cell. Never await
     // channel capacity or the claim inside its alarm callback.
     storage.sync().await.map_err(Error::sdk)?;
-    if host
-        .sql_work
-        .try_send(Wake {
-            repository,
-            requests,
-        })
-        .is_err()
-    {
+    if host.sql_work.try_send(Wake { repository, work }).is_err() {
         tracing::debug!(%repository, "SQL recovery wake deferred");
     }
     Ok(())
@@ -671,13 +670,18 @@ impl Cell for ApplicationCell {
                         key,
                         request.operation == actions::Start::ID && request.mutation.is_some(),
                     )?,
-                    Address::Repository(id) => repository::initialize(
-                        &transaction,
-                        id,
-                        create,
-                        request.operation,
-                        request.mutation.is_some(),
-                    )?,
+                    Address::Repository(id) => {
+                        if !self.identified.load(Ordering::Relaxed)
+                            && repository::identify(&transaction, id, create)?
+                        {
+                            self.identified.store(true, Ordering::Relaxed);
+                        }
+                        repository::ensure_ready(
+                            &transaction,
+                            request.operation,
+                            request.mutation.is_some(),
+                        )?
+                    }
                     Address::Organization(id) => {
                         organization::initialize(&transaction, id, create)?
                     }
@@ -704,11 +708,12 @@ impl Cell for ApplicationCell {
                         package_registry::initialize(&transaction, id, create)?
                     }
                 }
-                let reply = execute(&mut transaction, &request)?;
+                let writes = create || request.mutation.is_some();
+                let reply = execute(&mut transaction, request)?;
                 // Include the revision and transport receipt in the same quota
                 // decision so a rejected batch leaves its old position intact.
                 if let Some(budget) = self.database_budget
-                    && (create || request.mutation.is_some())
+                    && writes
                     && storage.sql_database_size()? > budget
                 {
                     return Err(Error::XetIndexFull.into());
@@ -776,7 +781,7 @@ fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
     Ok(())
 }
 
-fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
+fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
     if matches!(request.target, Address::Organization(_)) && request.operation != INITIALIZE {
         organization::authorize(
             context,
@@ -807,36 +812,29 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         }
         let output = match request.target {
             Address::Repository(_) => {
-                repository::dispatch_read(context, request.operation, request.input.clone())?
+                repository::dispatch_read(context, request.operation, request.input)?
             }
             Address::Organization(_) => {
-                organization::dispatch_read(context, request.operation, request.input.clone())?
+                organization::dispatch_read(context, request.operation, request.input)?
             }
-            Address::Tenant(_) => {
-                tenant::dispatch_read(context, request.operation, request.input.clone())?
-            }
+            Address::Tenant(_) => tenant::dispatch_read(context, request.operation, request.input)?,
             Address::Directory => {
-                directory::dispatch_read(context, request.operation, request.input.clone())?
+                directory::dispatch_read(context, request.operation, request.input)?
             }
-            Address::Catalog(partition) => catalog::dispatch_read(
-                context,
-                partition,
-                request.operation,
-                request.input.clone(),
-            )?,
+            Address::Catalog(partition) => {
+                catalog::dispatch_read(context, partition, request.operation, request.input)?
+            }
             Address::XetIndex(_) => {
-                xet_index::dispatch_read(context, request.operation, request.input.clone())?
+                xet_index::dispatch_read(context, request.operation, request.input)?
             }
-            Address::PackageRegistryCatalog => package_registry_catalog::dispatch_read(
-                context,
-                request.operation,
-                request.input.clone(),
-            )?,
+            Address::PackageRegistryCatalog => {
+                package_registry_catalog::dispatch_read(context, request.operation, request.input)?
+            }
             Address::ActionRun(key) => {
-                actions::read(context, key, request.operation, request.input.clone())?
+                actions::read(context, key, request.operation, request.input)?
             }
             Address::PackageRegistry(_) => {
-                package_registry::dispatch_read(context, request.operation, request.input.clone())?
+                package_registry::dispatch_read(context, request.operation, request.input)?
             }
         };
         return Ok(Reply {
@@ -852,85 +850,61 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         return Err(Error::Invalid("Cell command lifetime is invalid"));
     }
     let receipts = match request.target {
-        Address::Repository(_) => "repository_command_receipts",
-        Address::ActionRun(_) => "action_run_receipts",
-        Address::Directory => "directory_command_receipts",
-        Address::Organization(_) => "organization_command_receipts",
-        Address::Tenant(_) => "tenant_command_receipts",
-        Address::Catalog(_) => "catalog_command_receipts",
-        Address::XetIndex(_) => "xet_index_command_receipts",
-        Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
-        Address::PackageRegistry(_) => "registry_command_receipts",
+        // The log knows a repeated append by the receipts of its pushes. Another one
+        // here would add several pages to every push.
+        Address::Repository(_) if request.operation == repository::git_log::Append::ID => None,
+        _ => Some(command_receipts(request.target)),
     };
-    // Prune a bounded batch after the retry retention window so
-    // receipts cannot grow forever or turn one command into an unbounded GC.
-    context.storage.sql_cursor(
-        &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
-        &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
-    ).map_err(Error::sdk)?;
-    let payload = serde_json::to_vec(&(
-        request.operation,
-        identity.issued_at_ms,
-        identity.expires_at_ms,
-        &request.input,
-    ))?;
-    let digest = blake3::hash(&payload);
-    let mut existing = context
-        .storage
-        .sql_cursor(
-            &format!("SELECT digest, reply FROM {receipts} WHERE request_id = ?"),
-            &[SqlValue::Blob(identity.request_id.as_bytes().to_vec())],
-        )
-        .map_err(Error::sdk)?;
-    if let Some(row) = existing.next_raw().map_err(Error::sdk)? {
-        let [SqlValue::Blob(stored_digest), SqlValue::Blob(reply)] = row.as_slice() else {
-            return Err(Error::Invalid("Cell command receipt is invalid"));
-        };
-        if stored_digest.as_slice() != digest.as_bytes() {
-            return Err(Error::RequestConflict);
+    let receipt = match receipts {
+        Some(receipts) => {
+            let payload = serde_json::to_vec(&(
+                request.operation,
+                identity.issued_at_ms,
+                identity.expires_at_ms,
+                &request.input,
+            ))?;
+            let digest = blake3::hash(&payload);
+            if let Some(reply) = replay(context, receipts, identity, &digest)? {
+                return Ok(reply);
+            }
+            Some((receipts, digest))
         }
-        return Ok(serde_json::from_slice(reply)?);
-    }
-    drop(existing);
+        None => None,
+    };
     // Replay precedes expiry and archive checks; fresh expired IDs never execute.
     if identity.expires_at_ms <= context.now_ms {
         return Err(Error::Expired);
     }
     let result = context.apply(|application| match request.target {
         Address::Repository(_) => {
-            repository::dispatch_mutation(application, request.operation, request.input.clone())
+            repository::dispatch_mutation(application, request.operation, request.input)
         }
         Address::Organization(_) => {
-            organization::dispatch_mutation(application, request.operation, request.input.clone())
+            organization::dispatch_mutation(application, request.operation, request.input)
         }
         Address::Tenant(_) => {
-            tenant::dispatch_mutation(application, request.operation, request.input.clone())
+            tenant::dispatch_mutation(application, request.operation, request.input)
         }
         Address::Directory => {
-            directory::dispatch_mutation(application, request.operation, request.input.clone())
+            directory::dispatch_mutation(application, request.operation, request.input)
         }
-        Address::Catalog(partition) => catalog::dispatch_mutation(
-            application,
-            partition,
-            request.operation,
-            request.input.clone(),
-        ),
+        Address::Catalog(partition) => {
+            catalog::dispatch_mutation(application, partition, request.operation, request.input)
+        }
         Address::XetIndex(_) => {
-            xet_index::dispatch_mutation(application, request.operation, request.input.clone())
+            xet_index::dispatch_mutation(application, request.operation, request.input)
         }
         Address::PackageRegistryCatalog => package_registry_catalog::dispatch_mutation(
             application,
             request.operation,
-            request.input.clone(),
+            request.input,
         ),
         Address::ActionRun(key) => {
-            actions::write(application, key, request.operation, request.input.clone())
+            actions::write(application, key, request.operation, request.input)
         }
-        Address::PackageRegistry(_) => package_registry::dispatch_mutation(
-            application,
-            request.operation,
-            request.input.clone(),
-        ),
+        Address::PackageRegistry(_) => {
+            package_registry::dispatch_mutation(application, request.operation, request.input)
+        }
     })?;
     let (rejected, output) = match result {
         MutationResult::Success(value) => (false, value),
@@ -941,6 +915,9 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         rejected,
         output,
     };
+    let Some((receipts, digest)) = receipt else {
+        return Ok(reply);
+    };
     let bytes = serde_json::to_vec(&reply)?;
     if bytes.len() > MAX_RESULT_BYTES {
         return Err(Error::Invalid("Cell command output exceeds its byte limit"));
@@ -950,6 +927,53 @@ fn execute(context: &mut Transaction<'_>, request: &Request) -> Result<Reply> {
         &[SqlValue::Blob(identity.request_id.as_bytes().to_vec()), SqlValue::Blob(digest.as_bytes().to_vec()), SqlValue::Integer(identity.expires_at_ms), SqlValue::Blob(bytes)],
     ).map_err(Error::sdk)?;
     Ok(reply)
+}
+
+/// Table with the receipts of the commands that one kind of Cell ran.
+fn command_receipts(target: Address) -> &'static str {
+    match target {
+        Address::Repository(_) => "repository_command_receipts",
+        Address::ActionRun(_) => "action_run_receipts",
+        Address::Directory => "directory_command_receipts",
+        Address::Organization(_) => "organization_command_receipts",
+        Address::Tenant(_) => "tenant_command_receipts",
+        Address::Catalog(_) => "catalog_command_receipts",
+        Address::XetIndex(_) => "xet_index_command_receipts",
+        Address::PackageRegistryCatalog => "package_registry_catalog_command_receipts",
+        Address::PackageRegistry(_) => "registry_command_receipts",
+    }
+}
+
+/// The reply of a command that ran before, if this is its repetition.
+fn replay(
+    context: &Transaction<'_>,
+    receipts: &str,
+    identity: MutationIdentity,
+    digest: &blake3::Hash,
+) -> Result<Option<Reply>> {
+    // Prune a bounded batch after the retry retention window so
+    // receipts cannot grow forever or turn one command into an unbounded GC.
+    context.storage.sql_cursor(
+        &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
+        &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
+    ).map_err(Error::sdk)?;
+    let mut existing = context
+        .storage
+        .sql_cursor(
+            &format!("SELECT digest, reply FROM {receipts} WHERE request_id = ?"),
+            &[SqlValue::Blob(identity.request_id.as_bytes().to_vec())],
+        )
+        .map_err(Error::sdk)?;
+    let Some(row) = existing.next_raw().map_err(Error::sdk)? else {
+        return Ok(None);
+    };
+    let [SqlValue::Blob(stored_digest), SqlValue::Blob(reply)] = row.as_slice() else {
+        return Err(Error::Invalid("Cell command receipt is invalid"));
+    };
+    if stored_digest.as_slice() != digest.as_bytes() {
+        return Err(Error::RequestConflict);
+    }
+    Ok(Some(serde_json::from_slice(reply)?))
 }
 
 fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {

@@ -76,6 +76,13 @@ with ZipFile("${wheel}", "w") as z:
  z.writestr("crab_tool.py","answer = 42\\n")
  z.writestr(d+"RECORD","crab_tool.py,,\\n")`,
       ]);
+      const digest = createHash("sha256")
+        .update(await read(wheel))
+        .digest("hex");
+      await write(
+        "requirements.txt",
+        `crab-tool==1.0.0 --hash=sha256:${digest}\n`,
+      );
       await run(
         "twine",
         ["upload", "--non-interactive", "--repository-url", base, wheel],
@@ -92,7 +99,9 @@ with ZipFile("${wheel}", "w") as z:
           "--disable-pip-version-check",
           "--target",
           "output",
-          "crab-tool==1.0.0",
+          "--require-hashes",
+          "-r",
+          "requirements.txt",
         ],
         { PIP_INDEX_URL: creds + "simple/", PIP_CONFIG_FILE: "/dev/null" },
       );

@@ -27,7 +27,8 @@ use bytes::Bytes;
 use crab_coordination::PublicationPin;
 use crab_lfs::LockRecord;
 use crab_metadata::capsule_protocol::{
-    CapsulePointer, CapsuleRefHead, CapsuleTransaction, CommittedActivations, RootSnapshot,
+    CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, CommittedActivations,
+    RootSnapshot,
 };
 use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView};
 use crab_remote::publication::{GcWriters, LogPin};
@@ -64,7 +65,7 @@ use crate::{
         GIT_VIEW_LIMITS, Repository,
         settings::{RefPolicy, assemble_ref_policy},
     },
-    server::Server,
+    server::{Server, http::owner, webhooks},
     transfer_admission::TransferPermit,
 };
 use appends::{Appends, REF_BYTES};
@@ -168,18 +169,29 @@ struct Live {
     behind: Option<u64>,
     /// Pins of such sessions.
     unsettled: Vec<LogPin>,
+    /// Until then, an earlier owner can still show the refs that it left.
+    leased_until: Option<Instant>,
 }
 
 /// One accepted push that the origin may lack.
 struct Accepted {
     entry: Entry,
     /// Nothing if the push stored its leaf at the origin before it entered the log.
-    leaf: Option<Bytes>,
+    leaf: Option<KeptRun>,
+}
+
+/// A leaf that waits for the origin.
+struct KeptRun {
+    /// The worker joins this with others. Reading it from its bytes again would cost
+    /// the worker as much as joining it does.
+    run: CapsuleRun,
+    /// The bytes of `run` for readers, counted by [`LeafMemory::keep`].
+    bytes: Bytes,
 }
 
 impl Accepted {
     fn bytes(&self) -> usize {
-        self.leaf.as_ref().map_or(0, Bytes::len)
+        self.leaf.as_ref().map_or(0, |leaf| leaf.bytes.len())
     }
 
     /// Serve the leaf to every reader of `capture`.
@@ -191,7 +203,7 @@ impl Accepted {
         // Every capture of a session starts with a set of its own.
         let pending = layout.store().pending_objects().ok_or_else(unavailable)?;
         let path = layout.capsule_path(self.entry.accepted.leaf.hash());
-        Ok(pending.insert(&path, leaf.clone()).await?)
+        Ok(pending.insert(&path, leaf.bytes.clone()).await?)
     }
 }
 
@@ -260,6 +272,13 @@ struct Progress {
 impl Progress {
     fn has_room(&self) -> bool {
         self.entries.len() + self.appending < ROOM && self.bytes < ROOM_BYTES
+    }
+
+    /// Latest position of the log that this session knows to be taken.
+    fn newest(&self) -> u64 {
+        let pending = self.entries.last_key_value().map(|(sequence, _)| *sequence);
+        let installed = self.installed.last().copied();
+        pending.max(installed).unwrap_or(0).max(self.applied)
     }
 
     fn accept(&mut self, sequence: u64, accepted: Arc<Accepted>) {
@@ -382,6 +401,7 @@ impl Session {
     /// Returns nothing if the push has to be sent alone.
     async fn commit(
         &self,
+        server: &Server,
         client: &CellClient,
         repository: Uuid,
         push: Submission,
@@ -389,7 +409,10 @@ impl Session {
     ) -> cells::Result<Option<Outcome>> {
         let send = async |pushes| {
             let (policy, auto_merge) = self.policy();
-            let applied = self.progress.borrow().applied;
+            let (applied, seen) = {
+                let progress = self.progress.borrow();
+                (progress.applied, progress.newest())
+            };
             let group = Group {
                 session: self.id,
                 opened: self.opened,
@@ -397,13 +420,18 @@ impl Session {
                 policy,
                 auto_merge,
                 applied,
+                seen,
                 pushes,
             };
             let identity = crate::app::mutation_identity().map_err(cells::Error::sdk)?;
+            let asked = owner::Moment::now();
             let command = client.command::<Append>(repository, identity, group);
             let outcomes = command.await?.output;
             let is_accepted = |outcome| matches!(outcome, &Outcome::Accepted { .. });
             if outcomes.iter().any(is_accepted) {
+                if let Some(routing) = &server.owner_routing {
+                    routing.renew(repository, self.epoch, asked);
+                }
                 self.progress.send_if_modified(|progress| {
                     progress.recorded = progress.recorded.max(applied);
                     false
@@ -522,6 +550,18 @@ impl PushLog {
 
     pub(crate) fn is_open(&self) -> bool {
         self.live.borrow().session.is_some()
+    }
+
+    /// Whether the origin lacks pushes that the open session accepted.
+    pub(crate) fn is_ahead(&self) -> bool {
+        let live = self.live.borrow();
+        let is_ahead = |session: &Arc<Session>| !session.progress.borrow().entries.is_empty();
+        live.session.as_ref().is_some_and(is_ahead)
+    }
+
+    /// Whether this process already serves the repository as its owner in `epoch`.
+    pub(crate) fn serves(&self, epoch: u64) -> bool {
+        self.live.borrow().epoch == Some(epoch)
     }
 
     /// The same refs as [`Self::capture`] with their history.
@@ -676,10 +716,27 @@ impl PushLog {
         repo: &Repository,
         epoch: u64,
     ) -> Result<()> {
-        if self.live.borrow().epoch == Some(epoch) {
+        if self.serves(epoch) {
             return Ok(());
         }
         self.recover(server, repo, epoch).await.map(drop)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn leased_until(&self) -> Option<Instant> {
+        self.live.borrow().leased_until
+    }
+
+    /// Wait until no earlier owner can show refs. Do this before showing newer ones.
+    ///
+    /// An owner reads refs for a moment without asking whether it still is one, see
+    /// [`owner::Limits`]. Without this wait, it could miss a push that another client
+    /// already saw accepted here.
+    async fn outlast_leases(&self) {
+        let until = self.live.borrow().leased_until;
+        if let Some(until) = until {
+            tokio::time::sleep_until(until.into()).await;
+        }
     }
 
     /// Read the origin again, now that another node owns the repository in `epoch`.
@@ -725,6 +782,17 @@ impl PushLog {
             Some(known) if known > epoch => return Err(unavailable()),
             _ => {}
         }
+        // Every owner takes the next epoch, so no other node had one between two in a
+        // row. The caller's proof is newer than any that an earlier owner got.
+        if known.is_none_or(|known| known + 1 != epoch)
+            && let Some(routing) = &server.owner_routing
+        {
+            let until = Instant::now() + routing.limits.earlier_lease;
+            self.live.send_if_modified(|live| {
+                live.leased_until = Some(until);
+                false
+            });
+        }
         if let Some(session) = session {
             // This epoch's Cell rejects its appends. Entries it accepted remain.
             session.retire(true);
@@ -755,6 +823,8 @@ impl PushLog {
             let work = async move { (installer.recover().await, gate) };
             let (result, gate) = server.receives.spawn(work).await?;
             result?;
+            // The earlier owner may not know that these pushes committed.
+            self.outlast_leases().await;
             gate
         };
         let mut unsettled = Vec::new();
@@ -794,6 +864,7 @@ impl PushLog {
             wait(session.closed.cancelled(), None).await?;
         }
         self.observe(server, repo, epoch).await?;
+        self.outlast_leases().await;
         Ok(direct)
     }
 
@@ -1015,6 +1086,7 @@ impl PushLog {
             }),
             closed: CancellationToken::new(),
         });
+        self.outlast_leases().await;
         // The worker removes the session when it ends, which can be at once.
         self.live
             .send_modify(|live| live.session = Some(Arc::clone(&session)));
@@ -1327,15 +1399,16 @@ impl Turn {
             // This push's pin keeps the object until the entry names it.
             let path = self.log.origin.capsule_path(accepted.leaf.hash());
             let store = self.log.origin.store();
-            store.put_direct_capsule(&path, leaf).await?;
+            let body = leaf.bytes().clone();
+            store.put_direct_capsule(&path, body).await?;
             (None, Vec::new())
         } else {
             // The direct path also ends the session, which frees what its view keeps.
-            let Some(leaf) = server.leaf_memory.keep(leaf) else {
+            let Some(bytes) = server.leaf_memory.keep(leaf.bytes().clone()) else {
                 return Ok(Commit::Direct);
             };
-            let chunks = git_log::encode_leaf(&leaf);
-            (Some(leaf), chunks)
+            let chunks = git_log::encode_leaf(&bytes);
+            (Some(KeptRun { run: leaf, bytes }), chunks)
         };
         let entry = Entry {
             placement: self.session.placement,
@@ -1409,7 +1482,9 @@ impl Turn {
                 closure: closure.clone(),
                 webhooks: webhooks.clone(),
             };
-            let sent = self.session.commit(&client, repo.id, submission, alone);
+            let sent = self
+                .session
+                .commit(server, &client, repo.id, submission, alone);
             let outcome = match sent.await {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => {
@@ -1421,6 +1496,7 @@ impl Turn {
                     self.session.retire(true);
                     drop(slot);
                     if self.resolve(server, repo, &transaction).await? {
+                        webhooks::wake(server, repo);
                         return Ok(Commit::Accepted);
                     }
                     // Whatever kept the append from its answer may lie in this push.
@@ -1430,9 +1506,12 @@ impl Turn {
                 Err(error) => return Err(authority(error).into()),
             };
             match outcome {
-                Outcome::Accepted { sequence } => {
+                Outcome::Accepted { sequence, delivers } => {
                     let accepted = Accepted { entry, leaf };
                     slot.accept(&self.log, sequence, accepted, replaced).await;
+                    if delivers {
+                        webhooks::wake(server, repo);
+                    }
                     tracing::info!(
                         phase = "append",
                         sequence,

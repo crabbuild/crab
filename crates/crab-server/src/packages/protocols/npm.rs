@@ -230,6 +230,7 @@ async fn handle_dist_tag(
             let target_version: String = serde_json::from_slice(&raw).map_err(|_| {
                 ProtocolError::bad_request("dist-tag body must be a JSON version string")
             })?;
+            auth.grant.recheck(server, &auth.registry).await?;
             let outcome = cells(server)
                 .map_err(ProtocolError::from)?
                 .command::<SetPackageTag>(
@@ -460,6 +461,7 @@ async fn set_npm_deprecations(
         if reason == deprecation(ver) {
             continue;
         }
+        auth.grant.recheck(server, &auth.registry).await?;
         let outcome = cells(server)?
             .command::<SetPackageYank>(
                 Address::PackageRegistry(auth.registry.id),
@@ -560,7 +562,10 @@ async fn handle_npm_unpublish(
         }
         _ => return Err(ProtocolError::method_not_allowed()),
     };
+    // Each edit commits independently. The account may lose its owner role
+    // while we read the packument or remove an earlier version.
     for version in removed {
+        auth.grant.recheck(server, &auth.registry).await?;
         cells(server)?
             .command::<SoftDeletePackageVersion>(
                 Address::PackageRegistry(auth.registry.id),
@@ -574,6 +579,7 @@ async fn handle_npm_unpublish(
             .await?;
     }
     for (tag, target_version) in retag {
+        auth.grant.recheck(server, &auth.registry).await?;
         cells(server)?
             .command::<SetPackageTag>(
                 Address::PackageRegistry(auth.registry.id),

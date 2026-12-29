@@ -33,6 +33,11 @@ impl GraphSource for Source {
             .collect())
     }
 
+    fn may_hold(&mut self, oids: &[ObjectId]) -> std::result::Result<Vec<bool>, SourceError> {
+        let objects = &self.objects;
+        Ok(oids.iter().map(|oid| objects.contains_key(oid)).collect())
+    }
+
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError> {
         self.reads.push(*oid);
         Ok(self.objects.get(oid).map(|(kind, data)| BaseObject {

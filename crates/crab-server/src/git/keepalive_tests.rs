@@ -59,7 +59,21 @@ async fn empty_packets_precede_a_slow_pack() {
     let mut writer = Vec::new();
     let work = tokio::time::sleep(Duration::from_secs(11));
     let cancel = CancellationToken::new();
-    let done = during(&mut writer, Some(DATA), &cancel, work).await;
+    let done = during(&mut writer, b"head", Some(DATA), &cancel, work).await;
     done.unwrap();
-    assert_eq!(writer, DATA.repeat(2));
+    assert_eq!(writer, [&b"head"[..], DATA, DATA].concat());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_client_that_does_not_read_holds_up_no_work() {
+    let (mut writer, _reader) = tokio::io::duplex(1);
+    let built = std::cell::Cell::new(false);
+    let work = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        built.set(true);
+    };
+    let cancel = CancellationToken::new();
+    let reply = during(&mut writer, b"head", Some(DATA), &cancel, work);
+    let reply = tokio::time::timeout(Duration::from_secs(2), reply).await;
+    assert!(reply.is_err() && built.get());
 }
