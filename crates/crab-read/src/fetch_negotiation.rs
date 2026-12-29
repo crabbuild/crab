@@ -21,8 +21,7 @@ use gix_object::{CommitRef, Kind, TagRef, TreeRefIter, tree::EntryRef};
 use tokio_util::sync::CancellationToken;
 
 use crate::upload_pack::{
-    NATIVE_FETCH_COMMITS, PackPlan, UploadPackFilter, UploadPackRequest, keep_accepted,
-    native_filter, plan_fresh_clone,
+    PackPlan, UploadPackFilter, UploadPackRequest, keep_accepted, native_filter, plan_fresh_clone,
 };
 use crate::{ReadError, Result as ReadResult};
 
@@ -46,8 +45,12 @@ const SHORTENING_COMMITS: usize = 16;
 const WALK_COMMITS: usize = 32;
 /// How often the walk goes on although only commits of the client are left.
 const WALK_PAST: usize = 64;
-/// Links to parents, and trees to compare, that the walk keeps in memory. More of
-/// them count as long history, like too many commits.
+/// Commits that the walk looks up in the client's closures at once, and the most trees
+/// and blobs that it looks up without exception. Each of them can take two reads.
+const SOUGHT_OBJECTS: usize = 256;
+/// Commits, links to parents, and trees to compare that the walk keeps in memory. One
+/// that needs more gives up.
+const LONGEST_WALK: usize = 16 * 1024;
 const WALK_PARENTS: usize = 64 * 1024;
 const WALK_TREES: usize = 128 * 1024;
 /// Parents that the content of a commit is compared with. A merge of more brings
@@ -382,12 +385,14 @@ impl<'a> FetchNegotiation<'a> {
         }
         if !open.is_empty() {
             strategy = "commit_walk";
-            let (held, others) = self.held(&[]).await?;
+            let (held, tips, others) = self.held(&[]).await?;
             let walk = Walk {
                 negotiation: &*self,
                 operation,
-                held: Held::Closures(&held),
-                commits: NATIVE_FETCH_COMMITS,
+                held: &held,
+                newest: self.newest(operation, tips).await?,
+                changes: None,
+                commits: LONGEST_WALK,
             };
             let count = selected.objects.len();
             if !walk.run(&open, &others, &mut selected).await? {
@@ -521,7 +526,7 @@ impl<'a> FetchNegotiation<'a> {
                 }
             }
             selected.extend(if overlaps {
-                let (others, _) = self.held(&[have]).await?;
+                let (others, ..) = self.held(&[have]).await?;
                 self.without(&others, missing).await?
             } else {
                 missing
@@ -545,9 +550,9 @@ impl<'a> FetchNegotiation<'a> {
         let haves = common.filter(|have| selected.contains(have));
         let haves = haves.collect::<Vec<_>>();
         let commits = if has_versions {
-            NATIVE_FETCH_COMMITS
+            LONGEST_WALK
         } else {
-            NATIVE_FETCH_COMMITS.min(SHORTENING_COMMITS * haves.len())
+            LONGEST_WALK.min(SHORTENING_COMMITS * haves.len())
         };
         if commits == 0 {
             return Ok(false);
@@ -555,7 +560,9 @@ impl<'a> FetchNegotiation<'a> {
         let walk = Walk {
             negotiation: self,
             operation,
-            held: Held::AllBut(&*selected),
+            held: &[],
+            newest: i64::MIN,
+            changes: Some(&*selected),
             commits,
         };
         let mut lacked = Selected::default();
@@ -603,19 +610,42 @@ impl<'a> FetchNegotiation<'a> {
     }
 
     /// Find a few closures that together hold most of what the client has beyond
-    /// the closures `beyond`. Also returns the common haves that none of them holds.
-    async fn held(&self, beyond: &[Closure]) -> Result<(Vec<Closure>, Vec<Oid>)> {
-        let mut closures = Vec::new();
+    /// the closures `beyond`. Also returns their tips, and the common haves that none
+    /// of them holds.
+    async fn held(&self, beyond: &[Closure]) -> Result<(Vec<Closure>, Vec<Oid>, Vec<Oid>)> {
+        let (mut closures, mut tips) = (Vec::new(), Vec::new());
         let mut open = self.without(beyond, self.common().collect()).await?;
         while closures.len() < HELD_CLOSURES {
             // The client names its newest history first.
-            let Some(closure) = open.iter().find_map(|have| self.known.get(have)) else {
+            let known = open.iter().find_map(|have| self.known.get_key_value(have));
+            let Some((tip, closure)) = known else {
                 break;
             };
             closures.push(*closure);
+            tips.push(*tip);
             open = self.without(&[*closure], open).await?;
         }
-        Ok((closures, open))
+        Ok((closures, tips, open))
+    }
+
+    /// Find the time of the newest commit among some tips and what their tags name.
+    async fn newest(&self, operation: &OperationContext, tips: Vec<Oid>) -> Result<i64> {
+        let mut newest = i64::MIN;
+        let mut open = tips;
+        while !open.is_empty() {
+            let mut nested = Vec::new();
+            let read = self.read(operation, &open, |_, object| {
+                match object.kind {
+                    Kind::Commit => newest = newest.max(Commit::parse(object)?.time),
+                    Kind::Tag => nested.push(raw(&tag(object)?.target())?),
+                    Kind::Tree | Kind::Blob => {}
+                }
+                Ok(())
+            });
+            read.await?;
+            open = nested;
+        }
+        Ok(newest)
     }
 
     /// Select from the known closures of `wants` what none of the `held` ones holds.
@@ -806,17 +836,9 @@ impl Selected {
 /// What a walk finds below the commits that the client lacks.
 #[derive(Default)]
 struct Content {
-    /// Blobs that the client may lack.
-    blobs: BTreeSet<Oid>,
+    /// Trees and blobs that the client may lack.
+    objects: BTreeSet<Oid>,
     versions: Vec<VersionPair>,
-}
-
-/// What the client has with all that it reaches.
-enum Held<'a> {
-    /// The objects of these closures.
-    Closures(&'a [Closure]),
-    /// All that the walk can reach but these objects, which recorded changes name.
-    AllBut(&'a Selected),
 }
 
 /// A walk from wants back to what the client has.
@@ -825,7 +847,12 @@ enum Held<'a> {
 struct Walk<'a> {
     negotiation: &'a FetchNegotiation<'a>,
     operation: &'a OperationContext,
-    held: Held<'a>,
+    /// Closures that the client has.
+    held: &'a [Closure],
+    /// The time of their newest tip. Unless a clock was wrong, they hold no newer commit.
+    newest: i64,
+    /// All that this walk can meet and the client may lack, if recorded changes tell it.
+    changes: Option<&'a Selected>,
     /// Commits that this walk may read.
     commits: usize,
 }
@@ -837,8 +864,8 @@ impl Walk<'_> {
         let (mut starts, mut trees, mut content) = (Vec::new(), Vec::new(), Content::default());
         let mut open = wants.to_vec();
         while !open.is_empty() {
-            open.retain(|oid| !selected.contains(oid));
-            open = self.lacked(open).await?;
+            open.retain(|oid| !self.is_known(oid, selected));
+            open = self.negotiation.without(self.held, open).await?;
             let mut nested = Vec::new();
             let read = self.read(&open, |oid, object| {
                 match object.kind {
@@ -848,7 +875,7 @@ impl Walk<'_> {
                         parents: Vec::new(),
                     }),
                     Kind::Blob => {
-                        content.blobs.insert(oid);
+                        content.objects.insert(oid);
                     }
                     Kind::Tag => {
                         nested.push(raw(&tag(object)?.target())?);
@@ -867,24 +894,28 @@ impl Walk<'_> {
         if !self.new_content(trees, &mut content, selected).await? {
             return Ok(false);
         }
-        let blobs = content.blobs.into_iter();
-        let blobs = blobs.filter(|oid| !selected.contains(oid)).collect();
-        selected.extend(self.lacked(blobs).await?);
+        let mut objects = content.objects.into_iter().collect::<Vec<_>>();
+        objects.retain(|oid| !self.is_known(oid, selected));
+        if objects.len() > SOUGHT_OBJECTS {
+            // The client can have content without the commits that brought it, for example
+            // by a backport. Many objects are looked up only where they replace nothing.
+            // The others mostly go out as small differences.
+            let newer = content.versions.iter().map(|pair| pair.newer);
+            let newer = newer.collect::<HashSet<_>>();
+            let replaces = |oid: &Oid| newer.contains(&ObjectId::from(*oid));
+            let (replacing, others) = objects.into_iter().partition(replaces);
+            selected.extend(replacing);
+            objects = others;
+        }
+        selected.extend(self.negotiation.without(self.held, objects).await?);
         selected.versions.extend(content.versions);
         Ok(true)
     }
 
-    /// Drop the objects that are held.
-    async fn lacked(&self, oids: Vec<Oid>) -> Result<Vec<Oid>> {
-        let held = self.holds(&oids).await?;
-        Ok(without(oids, held))
-    }
-
-    async fn holds(&self, oids: &[Oid]) -> Result<Vec<bool>> {
-        match self.held {
-            Held::Closures(closures) => self.negotiation.holds(closures, oids).await,
-            Held::AllBut(objects) => Ok(oids.iter().map(|oid| !objects.contains(oid)).collect()),
-        }
+    /// Whether memory tells that the client has an object or gets it by an earlier plan.
+    fn is_known(&self, oid: &Oid, selected: &Selected) -> bool {
+        let is_unchanged = self.changes.is_some_and(|changes| !changes.contains(oid));
+        is_unchanged || selected.contains(oid)
     }
 
     async fn read(
@@ -898,7 +929,9 @@ impl Walk<'_> {
     /// Select the commits that the client lacks, and return their trees.
     ///
     /// Commits pass newest first, as in Git, so that the walk from `haves` mostly
-    /// marks an ancestor before the walk from `starts` meets it.
+    /// marks an ancestor before the walk from `starts` meets it. A look into the held
+    /// closures takes longer than a step. So the walk goes on meanwhile, up to about
+    /// twice as far as it has to, and looks up several commits at once.
     async fn new_commits(
         &self,
         starts: Vec<Oid>,
@@ -914,13 +947,12 @@ impl Walk<'_> {
         let mut met = HashSet::new();
         open.retain(|oid| met.insert(*oid));
         let mut queue = BinaryHeap::new();
+        let (mut unsought, mut sought) = (Vec::new(), 0);
         let mut past = 0;
         loop {
             // The walk ends at these commits, so it need not read them.
-            let found = self.holds(&open).await?;
-            let mut found = found.into_iter();
             open.retain(|oid| {
-                let is_held = found.next().unwrap_or_default() || selected.contains(oid);
+                let is_held = self.is_known(oid, selected);
                 if is_held {
                     held.insert(*oid);
                 }
@@ -935,6 +967,9 @@ impl Walk<'_> {
                     let commit = Commit::parse(object)?;
                     links += commit.parents.len();
                     queue.push((commit.time, oid));
+                    if commit.time <= self.newest && !held.contains(&oid) {
+                        unsought.push(oid);
+                    }
                     commits.insert(oid, commit);
                 }
                 Ok(())
@@ -944,7 +979,22 @@ impl Walk<'_> {
                 return Ok(None);
             }
             open.clear();
-            if queue.iter().all(|(_, oid)| held.contains(oid)) {
+            let is_past = |held: &HashSet<_>, queue: &BinaryHeap<(i64, Oid)>| {
+                queue.iter().all(|(_, oid)| held.contains(oid))
+            };
+            if unsought.len() > SOUGHT_OBJECTS.min(sought) || is_past(&held, &queue) {
+                sought += unsought.len();
+                let found = self.negotiation.holds(self.held, &unsought).await?;
+                let found = unsought.drain(..).zip(found);
+                let found = found.filter_map(|(oid, is_held)| is_held.then_some(oid));
+                // The closures tell all that these commits lead to. So the walk ends here,
+                // and need not mark that for other commits, as it does from `haves`.
+                let mut ends = HashSet::new();
+                hold(&mut ends, found.collect(), &commits);
+                queue.retain(|(_, oid)| !ends.contains(oid));
+                held.extend(ends);
+            }
+            if is_past(&held, &queue) {
                 // Some clocks are wrong. So a commit that the client has can still lead
                 // to one that counts as new, unless it is older.
                 let new = commits.iter().filter(|(oid, _)| !held.contains(*oid));
@@ -971,16 +1021,8 @@ impl Walk<'_> {
                     continue;
                 };
                 open.extend(commit.parents.iter().filter(|parent| met.insert(**parent)));
-                if !held.contains(&oid) {
-                    continue;
-                }
-                let mut ancestors = commit.parents.clone();
-                while let Some(oid) = ancestors.pop() {
-                    if held.insert(oid)
-                        && let Some(commit) = commits.get(&oid)
-                    {
-                        ancestors.extend(&commit.parents);
-                    }
+                if held.contains(&oid) {
+                    hold(&mut held, commit.parents.clone(), &commits);
                 }
             }
         }
@@ -1030,15 +1072,23 @@ impl Walk<'_> {
         level.retain(|candidate| {
             !candidate.parents.contains(&candidate.tree) && compared.insert(candidate.clone())
         });
-        let mut new = Vec::new();
         let mut size = READ_OBJECTS;
         while !level.is_empty() {
-            level.retain(|candidate| !selected.contains(&candidate.tree));
-            let trees = level.iter().map(|candidate| candidate.tree).collect();
-            let trees = self.lacked(trees).await?;
-            new.extend(&trees);
-            let trees = trees.into_iter().collect::<HashSet<_>>();
-            level.retain(|candidate| trees.contains(&candidate.tree));
+            level.retain(|candidate| !self.is_known(&candidate.tree, selected));
+            // A tree that replaces another one is mostly new, and comparing the two takes
+            // less time than a look into the closures. Only they tell that a directory
+            // just moved, or else all of its files would be read as new ones.
+            let placed = level
+                .iter()
+                .filter(|candidate| candidate.parents.is_empty());
+            let placed = placed.map(|candidate| candidate.tree).collect::<Vec<_>>();
+            let moved = self.negotiation.holds(self.held, &placed).await?;
+            let mut moved = moved.into_iter();
+            level.retain(|candidate| {
+                !candidate.parents.is_empty() || !moved.next().unwrap_or_default()
+            });
+            let trees = level.iter().map(|candidate| candidate.tree);
+            content.objects.extend(trees);
 
             let mut next = Vec::new();
             let mut open = level.as_slice();
@@ -1080,8 +1130,18 @@ impl Walk<'_> {
             }
             level = next;
         }
-        selected.extend(new);
         Ok(true)
+    }
+}
+
+/// Add commits to `held`, with all that they lead to among those in `commits`.
+fn hold(held: &mut HashSet<Oid>, mut open: Vec<Oid>, commits: &HashMap<Oid, Commit>) {
+    while let Some(oid) = open.pop() {
+        if held.insert(oid)
+            && let Some(commit) = commits.get(&oid)
+        {
+            open.extend(&commit.parents);
+        }
     }
 }
 
@@ -1168,7 +1228,7 @@ impl Candidate {
                 continue;
             }
             if !entry.mode.is_tree() {
-                content.blobs.insert(oid);
+                content.objects.insert(oid);
                 let older = found.iter().copied();
                 content.versions.extend(older.map(|older| pair(oid, older)));
                 continue;
@@ -1313,7 +1373,7 @@ mod tests {
         let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
         let mut content = Content::default();
         let nested = candidate.compare(&trees, &mut content).unwrap();
-        assert_eq!(content.blobs, BTreeSet::from([[2; 20], [3; 20]]));
+        assert_eq!(content.objects, BTreeSet::from([[2; 20], [3; 20]]));
         assert_eq!(nested, [Candidate::new([7; 20], [[5; 20]])]);
     }
 

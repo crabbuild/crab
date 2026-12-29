@@ -1727,6 +1727,74 @@ async fn a_fetch_brings_the_files_that_reverted_states_share() {
     }
 }
 
+/// Store a branch, and another one that ends at the commit of a client. No recorded
+/// change leads from one to the other, so a fetch has to compare them.
+async fn fall_behind(directory: &Path, client: ObjectId, tip: ObjectId) -> (Session, Arc<Reads>) {
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let updates = vec![created("refs/heads/client", client), created(MAIN, tip)];
+    session.push(directory, updates).await;
+    session.checkpoint().await;
+    (session, reads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_lacks_more_than_a_thousand_commits_needs_no_native_git() {
+    const COMMITS: usize = 1_200;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (_, commits) = history(directory, 200, 1, COMMITS);
+    let tip = commits[COMMITS - 1];
+    let (session, reads) = fall_behind(directory, commits[9], tip).await;
+    // What the first client has, a closure tells. The second one has a commit more.
+    for client in &commits[9..=10] {
+        let (objects, requests, bytes) = plan_fetch(&session, &reads, tip, &[*client]).await;
+        println!("{objects} objects: {requests} requests, {bytes} bytes");
+        assert_eq!(objects, missing(directory, [&tip], &[*client], None).len());
+    }
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_neither_reads_nor_sends_a_directory_that_only_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let mut stream = format!("commit {MAIN}\nmark :1\ncommitter {PERSON}\ndata 4\nbase\n");
+    // The names alone take 128 KB, however well they are compressed.
+    for file in 0..4_000_usize {
+        let name = blake3::hash(&file.to_le_bytes()).to_hex();
+        stream.push_str(&format!("M 100644 inline old/{name}\ndata 4\nsame\n"));
+    }
+    stream.push_str(&format!("commit {MAIN}\nmark :2\ncommitter {PERSON}\n"));
+    stream.push_str("data 4\nmove\nR old new/place\n");
+    let commits = import(directory, stream.as_bytes());
+    let (client, tip) = (commits[0], commits[1]);
+    let (session, reads) = fall_behind(directory, client, tip).await;
+    let (objects, _, bytes) = plan_fetch(&session, &reads, tip, &[client]).await;
+    // The commit, its root and the directory `new`.
+    assert!(objects == 3 && bytes < 64 * 1024, "{objects}, {bytes}");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_leaves_out_a_file_that_its_client_has_from_another_branch() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (base, _) = history(directory, 10, 1, 1);
+    let fix = "M 100644 inline fix\ndata 3\nfix\n";
+    let backport = format!("{fix}M 100644 inline version\ndata 3\n1.1\n");
+    let release = branch_off(directory, "release", base, &backport);
+    let main = branch_off(directory, "main", base, fix);
+    let (client, tip) = (release.new.unwrap(), main.new.unwrap());
+    let (session, reads) = fall_behind(directory, client, tip).await;
+    let (objects, ..) = plan_fetch(&session, &reads, tip, &[client, base]).await;
+    // Only the commit and its root are new.
+    assert_eq!(objects, 2);
+    session.runtime.shutdown().await;
+}
+
 fn writes(reads: &Reads) -> Vec<(StorageOperation, u64)> {
     let mut requests = std::mem::take(&mut *reads.0.lock().unwrap());
     requests.retain(|(operation, _)| *operation == StorageOperation::Put);

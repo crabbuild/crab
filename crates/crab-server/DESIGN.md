@@ -784,7 +784,7 @@ Which commits of the client does a visible ref reach?
   └─ The client has everything that these reach
 What does the wanted commit reach beyond that?
   ├─ Every step between them is recorded → list those steps
-  ├─ Up to 1,024 commits are not         → walk them and compare their trees
+  ├─ Up to 16,384 commits are not        → walk them and compare their trees
   └─ More are missing                    → compare the complete closures
 ```
 

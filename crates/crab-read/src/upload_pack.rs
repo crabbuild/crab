@@ -2137,7 +2137,7 @@ fn shallow_closure_tags_are_complete(
 /// budget sends a small response. A longer one sends history approaching the
 /// whole repository: a shallow client's walk has escaped its boundaries through
 /// a merge of older history, or a deep or filtered clone spans much of it.
-pub(crate) const NATIVE_FETCH_COMMITS: usize = 1_024;
+const NATIVE_FETCH_COMMITS: usize = 1_024;
 
 /// Select Git's native negotiation when the response's commit walk is long.
 ///
