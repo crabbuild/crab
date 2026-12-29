@@ -175,7 +175,18 @@ pub(crate) enum AgentEvent {
     Workspace {
         seq: usize,
         revision: u32,
+        file_count: usize,
+        edited: Vec<String>,
         imported: Vec<String>,
+    },
+    WorkspaceRead {
+        seq: usize,
+        revision: u32,
+        path: String,
+        version: String,
+        text: Option<String>,
+        offset: Option<usize>,
+        next: Option<usize>,
     },
     FileList {
         seq: usize,
@@ -281,6 +292,21 @@ impl AgentEvent {
                             .unwrap_or_default(),
                     });
                 }
+                // Only project the observation sent to Pi. A private snapshot
+                // can contain bytes outside every excerpt the agent read.
+                if matches!(record, Record::Observation { .. })
+                    && let Some(path) = page["workspace_path"].as_str()
+                {
+                    return Ok(Self::WorkspaceRead {
+                        seq,
+                        revision: serde_json::from_value(page["revision"].clone())?,
+                        path: path.into(),
+                        version: serde_json::from_value(page["version"].clone())?,
+                        text: serde_json::from_value(page["text"].clone())?,
+                        offset: serde_json::from_value(page["offset"].clone())?,
+                        next: serde_json::from_value(page["next"].clone())?,
+                    });
+                }
                 if let Some(directory) = page["directory"].as_str()
                     && page["files"].is_array()
                 {
@@ -293,17 +319,21 @@ impl AgentEvent {
                     });
                 }
                 if page["accepted"] == true
-                    && page["bases"].as_object().is_some_and(|b| !b.is_empty())
+                    && let Some(bases) = page["bases"].as_object()
+                    && !bases.is_empty()
                 {
+                    let paths = bases.keys().cloned().collect();
+                    let (edited, imported) = if page["imported"].is_array() {
+                        (Vec::new(), paths)
+                    } else {
+                        (paths, Vec::new())
+                    };
                     return Ok(Self::Workspace {
                         seq,
                         revision: serde_json::from_value(page["revision"].clone())?,
-                        imported: page
-                            .get("imported")
-                            .cloned()
-                            .map(serde_json::from_value)
-                            .transpose()?
-                            .unwrap_or_default(),
+                        file_count: serde_json::from_value(page["file_count"].clone())?,
+                        edited,
+                        imported,
                     });
                 }
                 let items = page["items"]

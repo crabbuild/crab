@@ -126,6 +126,12 @@ their next authorized read.
 
 ## Crab Agent publication
 
+Expand a file under **Tool activity** to check the exact text Pi read
+at that revision. **Show escaped text** makes line endings visible.
+An excerpt shows byte positions starting at one. Saved reads stay tied
+to their original revision when later edits change the same file.
+Use **Changes** for the complete current proposal.
+
 If **Changes** fails to load, choose **Retry**. Large edits can arrive
 in two responses. The browser discards incomplete or mismatched versions
 and keeps preview and approval unavailable until the full review loads.

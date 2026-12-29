@@ -82,6 +82,14 @@ const editRefusals = new Map([
   ],
   ["listing_limit", "The file list stopped at a path that was too long."],
   [
+    "range_outside_file",
+    "The requested line or byte offset does not start a valid excerpt.",
+  ],
+  [
+    "unsupported_file",
+    "Crab withheld this file. Workspace reads and edits require an eligible text file within the size limits.",
+  ],
+  [
     "review_limit",
     "Edit skipped. The changes exceed the workspace or review size limit.",
   ],
@@ -214,14 +222,78 @@ function Message({
           )}
         </details>
       );
+    case "workspace_read": {
+      const label = (
+        <>
+          <bdi>{event.path}</bdi> · Revision {event.revision}
+        </>
+      );
+      if (event.text === null)
+        return (
+          <p className="text-muted-foreground [overflow-wrap:anywhere]">
+            {label} · File absent
+          </p>
+        );
+      const size = new TextEncoder().encode(event.text).length;
+      return (
+        <details className="min-w-0 rounded-md bg-muted/50 text-xs">
+          <summary className="cursor-pointer px-3 py-2 [overflow-wrap:anywhere]">
+            {label} ·{" "}
+            {event.offset !== null
+              ? `Excerpt · Bytes ${event.offset + 1}–${event.offset + size}`
+              : size === 0
+                ? "Empty file"
+                : "Full file"}
+            {event.next !== null && " · More available"}
+          </summary>
+          <div className="space-y-2 px-3 pb-3">
+            <p className="text-muted-foreground [overflow-wrap:anywhere]">
+              Workspace version <code>{event.version}</code>
+            </p>
+            {size > 0 && (
+              <pre
+                dir="ltr"
+                className="max-h-64 overflow-auto rounded border bg-background p-2"
+              >
+                <code>{event.text}</code>
+              </pre>
+            )}
+            <details>
+              <summary className="cursor-pointer">Show escaped text</summary>
+              <pre dir="ltr" className="mt-1 overflow-x-auto">
+                {JSON.stringify(event.text)}
+              </pre>
+            </details>
+          </div>
+        </details>
+      );
+    }
     case "workspace":
       return (
-        <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-          Saved workspace revision {event.revision}
-          {event.imported.length > 0 && (
-            <> · Imported {event.imported.join(", ")}</>
+        <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+          <p>
+            Saved workspace revision {event.revision}
+            {event.imported.length > 0 && (
+              <> · Imported {event.imported.join(", ")}</>
+            )}
+          </p>
+          {event.edited.length > 0 && (
+            <ul className="my-1 font-mono text-foreground">
+              {event.edited.map((path) => (
+                <li key={path}>
+                  <bdi>{path}</bdi>
+                </li>
+              ))}
+            </ul>
           )}
-        </p>
+          <p>
+            {event.file_count === 0
+              ? "No changes left"
+              : event.file_count === 1
+                ? "1 file differs from the base"
+                : `${event.file_count} files differ from the base`}
+          </p>
+        </div>
       );
     case "command_call":
       return (
@@ -309,6 +381,7 @@ function activity(event: AgentEvent) {
     event.type === "command_call" ||
     event.type === "command_result" ||
     event.type === "tool_call" ||
+    event.type === "workspace_read" ||
     event.type === "workspace" ||
     event.type === "file_list" ||
     event.type === "tool_result"

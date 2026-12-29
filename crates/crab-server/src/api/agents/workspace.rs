@@ -502,6 +502,9 @@ impl Workspace {
             }
             let mut receipt: Value = serde_json::from_str(result)?;
             if name == "read_workspace" {
+                if receipt.get("text").is_some() && receipt["workspace_path"] != arguments["path"] {
+                    return Err(Error::Conflict);
+                }
                 if let Some(Value::String(mut text)) = receipt.get_mut("text").map(Value::take) {
                     let path = arguments["path"].as_str().ok_or(Error::Conflict)?;
                     if receipt.get("offset").is_some() {
@@ -859,7 +862,7 @@ impl Workspace {
                         return refused("range_outside_file");
                     };
                     let version = blake3::hash(original.as_bytes()).to_string();
-                    let mut page = json!({"revision":revision,"version":version,
+                    let mut page = json!({"workspace_path":path,"revision":revision,"version":version,
                         "offset":range.start,"text":&original[range.clone()],"truncated":true});
                     if range.end < original.len() {
                         page["next"] = json!(range.end);
@@ -887,7 +890,9 @@ impl Workspace {
                 if let Some(AgentText::Packed { original, zlib, .. }) = &file.text {
                     return Ok(excerpt(original, snapshot_needed.then_some(zlib.as_str())));
                 }
-                return Ok(json!({"revision":revision,"version":file.version(),"text":file.text}));
+                return Ok(
+                    json!({"workspace_path":path,"revision":revision,"version":file.version(),"text":file.text}),
+                );
             }
             Tool::EditFiles {
                 revision: expected,

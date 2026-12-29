@@ -144,6 +144,16 @@ try {
     await expect(followUp).toBeEditable();
     await expect(page.getByText(/already match the workspace/)).toBeVisible();
     await expect(page.getByText(/Proposal skipped/)).toBeVisible();
+    await expect(
+      page.getByText("No changes left", { exact: true }),
+    ).toBeVisible();
+    const current = page
+      .locator("summary")
+      .filter({ hasText: "asset · Revision 1 · Full file" });
+    await current.press("Enter");
+    expect(await current.locator("..").locator("pre code").textContent()).toBe(
+      "repaired\n",
+    );
   } else if (restart) {
     const writes = [];
     page.on("request", (request) => {
@@ -447,11 +457,22 @@ try {
     await expect(answer).toBeVisible();
     await expect(page.getByText(/file list no longer matches/)).toBeVisible();
     await expect(page.locator("body")).not.toContainText(".env.");
-    await page
-      .getByText("Repository root · Revision 1 · 3 paths", { exact: true })
-      .click();
-    await expect(page.getByText("file-064", { exact: true })).toBeVisible();
-    await expect(page.getByText("last", { exact: true })).toBeVisible();
+    const edits = page.getByText("Saved workspace revision 1", { exact: true });
+    await expect(edits.locator("..").getByRole("listitem")).toHaveText([
+      "added",
+      "between",
+      "file-001",
+      "last",
+    ]);
+    const listing = page.getByText("Repository root · Revision 1 · 3 paths", {
+      exact: true,
+    });
+    await listing.click();
+    await expect(listing.locator("..").getByRole("listitem")).toHaveText([
+      "file-063",
+      "file-064",
+      "last",
+    ]);
     await expect(page.getByText(/Tool attempts/)).toContainText("9 of 10 used");
   } else if (process.argv[3] === "settlement") {
     await page.getByLabel("Question", { exact: true }).fill("Find the needle");
@@ -565,9 +586,29 @@ try {
       page.getByText("Ready for review.", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
     const reviewPages = [];
+    const eventPages = [];
+    const history = page.getByRole("region", { name: "Conversation history" });
+    const excerpt = (revision) =>
+      history
+        .locator("summary")
+        .filter({ hasText: `asset · Revision ${revision} · Excerpt` });
+    if (packed) {
+      await expect(excerpt(0)).toContainText("More available");
+      await expect(excerpt(1)).toBeVisible();
+      await expect(
+        history.getByText("3 files differ from the base"),
+      ).toBeVisible();
+      await expect(history.getByText("discarded.md")).toHaveCount(0);
+    }
     const captureReview = (response) => {
       if (new URL(response.url()).pathname.endsWith("/changes"))
         reviewPages.push(response);
+      if (
+        packed &&
+        new URL(response.url()).pathname.endsWith("/events") &&
+        response.headers()["content-type"]?.startsWith("application/json")
+      )
+        eventPages.push(response);
     };
     if (fromIssue) {
       await expect(page.getByLabel(/I reviewed/)).toBeVisible();
@@ -596,6 +637,7 @@ try {
     });
     const reviewed = [];
     if (fromIssue) {
+      if (packed) await expect(excerpt(1)).toBeVisible();
       page.off("response", captureReview);
       expect(reviewPages).toHaveLength(large ? 3 : 2);
       const url = new URL(reviewPages[0].url());
@@ -675,6 +717,52 @@ try {
       expect(reviewed[0].before).toBe(
         "first\nneedle and thread\nlast\n" + tail,
       );
+      if (packed) {
+        const events = [];
+        for (const response of eventPages) {
+          const bytes = await response.body();
+          expect(bytes.length).toBeLessThanOrEqual(32768);
+          const body = bytes.toString();
+          expect(body).not.toMatch(/workspace_snapshot|zlib|row1500 =/);
+          events.push(...JSON.parse(body).events);
+        }
+        const reads = events.filter(
+          (e) => e.type === "workspace_read" && e.path === "asset",
+        );
+        expect(reads).toHaveLength(2);
+        const [first, last] = reads;
+        expect(first.offset).toBe(0);
+        expect(first.next).toBe(Buffer.byteLength(first.text));
+        expect(first.next).toBeLessThanOrEqual(4096);
+        expect(first.text).toBe(
+          Buffer.from(reviewed[0].before).subarray(0, first.next).toString(),
+        );
+        expect(last.next).toBeNull();
+        expect(last.text).toBe(
+          tail.slice(tail.lastIndexOf("const row1549 = ")),
+        );
+        expect(last.offset).toBe(
+          Buffer.byteLength(reviewed[0].after) - Buffer.byteLength(last.text),
+        );
+        expect(last.version).not.toBe(first.version);
+        for (const read of reads) {
+          const label = excerpt(read.revision);
+          await label.press("Enter");
+          const panel = label.locator("..");
+          expect(await panel.locator("pre code").textContent()).toBe(read.text);
+          await expect(panel).toContainText(read.version);
+          await label.press("Enter");
+        }
+        const saved = events.filter((e) => e.type === "workspace");
+        expect(saved).toMatchObject([
+          {
+            revision: 1,
+            edited: ["asset", "notes.md", "test.md"],
+            imported: [],
+            file_count: 3,
+          },
+        ]);
+      }
       if (large)
         expect(Buffer.byteLength(JSON.stringify(reviewed[0]))).toBeGreaterThan(
           32768,

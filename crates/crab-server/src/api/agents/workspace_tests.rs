@@ -470,7 +470,7 @@ fn replay_checks_each_excerpt_and_allows_only_seen_passages() {
         });
         log.records.push(Record::Observation {
             id,
-            result: json!({"revision":0,"text":&source[range.clone()],"offset":range.start,
+            result: json!({"workspace_path":"a","revision":0,"text":&source[range.clone()],"offset":range.start,
                 "version":version,"truncated":true})
             .to_string(),
             files: None,
@@ -507,6 +507,32 @@ fn replay_checks_each_excerpt_and_allows_only_seen_passages() {
 }
 
 #[test]
+fn workspace_history_distinguishes_empty_and_missing_without_private_bytes() {
+    for text in [None, Some(String::new()), Some("\"\\\r\n".repeat(2900))] {
+        let version = text.as_ref().map_or_else(
+            || "absent".into(),
+            |value| blake3::hash(value.as_bytes()).to_string(),
+        );
+        let path = "x".repeat(240);
+        let result = json!({"workspace_path":path,"revision":3,"version":version,"text":text});
+        let observation = Record::Observation {
+            id: "read".into(),
+            result: result.to_string(),
+            files: None,
+            listing_after: None,
+            workspace_snapshot: Some("not part of the read".into()),
+        };
+        let event = views::AgentEvent::project(42, &observation).unwrap();
+        assert_eq!(
+            json!(event),
+            json!({"type":"workspace_read","seq":42,"revision":3,
+            "path":path,"version":version,"text":text,"offset":null,"next":null})
+        );
+        assert!(serde_json::to_vec(&event).unwrap().len() < 32 * 1024 - 256);
+    }
+}
+
+#[test]
 fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
     let mut log = journal();
     let mut edit = replace("old", "old", "new");
@@ -520,7 +546,8 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
     });
     log.records.push(Record::Observation {
         id: "read".into(),
-        result: json!({"revision":0,"text":"old","version":edit.expected}).to_string(),
+        result: json!({"workspace_path":"a","revision":0,"text":"old","version":edit.expected})
+            .to_string(),
         files: None,
         listing_after: None,
         workspace_snapshot: None,
@@ -543,8 +570,16 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
     let changed = saved.apply(&[edit], &base()).unwrap();
     assert_eq!(changed.files["a"].text.as_deref(), Some("new"));
     assert!(changed.reads.is_empty());
-    if let Record::Observation { result, .. } = &mut log.records[1] {
-        *result = result.replace("old", "tampered");
+    let original = log.records[1].clone();
+    for field in ["workspace_path", "text"] {
+        let mut record = original.clone();
+        let Record::Observation { result, .. } = &mut record else {
+            panic!("expected the read receipt");
+        };
+        let mut page: Value = serde_json::from_str(result).unwrap();
+        page[field] = json!("tampered");
+        *result = page.to_string();
+        log.records[1] = record;
+        assert!(Workspace::load(&log).is_err(), "{field}");
     }
-    assert!(Workspace::load(&log).is_err());
 }

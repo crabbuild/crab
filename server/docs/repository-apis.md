@@ -765,6 +765,26 @@ returned paths and `truncated` flag. Expanding it in **Tool activity**
 reads the saved page without another request. A path listing cannot verify
 content or provide an edit version. Pi must use `read_workspace` for that.
 
+### Check what Pi read
+
+In **Tool activity**, expand the path and revision under **Reading workspace
+file**. A successful `read_workspace` result includes `workspace_path`.
+The author's `workspace_read` event contains that `path`, the workspace
+`revision`, the full-file `version` and the exact `text` returned to Pi.
+An empty string is an empty file. A missing file has null text and version
+`absent`. Refusals remain `tool_result` events with an omission reason.
+
+An excerpt has a zero-based byte `offset` and a nullable `next` offset.
+Full reads have neither offset set. The browser shows inclusive byte
+positions starting at one. **Show escaped text** reveals line endings.
+Reopening a saved excerpt reads no Git data and never retrieves the
+private full-file snapshot.
+
+After an accepted batch, the `workspace` event names the distinct paths
+in `edited` or `imported`. Its `file_count` counts all paths still different
+from the pinned commit. A restored path appears in the batch even when
+that count falls to zero.
+
 ### Load the complete review
 
 Each response includes `file_count` for the entire review and a sorted

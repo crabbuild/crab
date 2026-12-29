@@ -929,6 +929,8 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
                   type: "workspace",
                   seq: 9,
                   revision: 1,
+                  file_count: 1,
+                  edited: [],
                   imported: ["src/code.ts"],
                 },
                 {
@@ -1646,6 +1648,82 @@ test("workspace file pages keep long names readable and inert on phones", async 
   expect(external).toEqual([]);
 });
 
+test("saved workspace reads show the exact bytes, distinguish absent files and clear on revocation", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 760 });
+  const text =
+    "\uFEFF✓\r\n<img src='https://image.invalid/hidden'>" + "a".repeat(4000);
+  const size = Buffer.byteLength(text);
+  const read = {
+    type: "workspace_read" as const,
+    seq: 0,
+    revision: 1,
+    path: "src/" + "b".repeat(200),
+    version: "a".repeat(64),
+    text,
+    offset: 30,
+    next: 30 + size,
+  };
+  const fixture = await previewSession(page, false, [
+    read,
+    {
+      ...read,
+      path: "blank",
+      version: "b".repeat(64),
+      text: "",
+      offset: null,
+      next: null,
+    },
+    {
+      ...read,
+      path: "deleted",
+      text: null,
+      version: "absent",
+      offset: null,
+      next: null,
+    },
+  ]);
+  const history = page.getByRole("region", { name: "Conversation history" });
+  await expect(
+    history.getByText("blank · Revision 1 · Empty file"),
+  ).toBeVisible();
+  await expect(
+    history.getByText("deleted · Revision 1 · File absent"),
+  ).toBeVisible();
+  const excerpt = history.locator("summary").filter({ hasText: read.path });
+  await expect(excerpt).toContainText(
+    `Excerpt · Bytes 31–${30 + size} · More available`,
+  );
+  const reads = fixture.reads();
+  const requests: string[] = [];
+  page.on("request", (r) => {
+    if (r.url().includes("/agents/")) requests.push(r.url());
+  });
+  await excerpt.press("Enter");
+  await expect(
+    history.getByText("Workspace version " + read.version),
+  ).toBeVisible();
+  await history.getByText("Show escaped text").first().press("Enter");
+  const escaped = history.locator("pre").nth(1);
+  await expect(escaped).toBeVisible();
+  expect(await escaped.textContent()).toBe(JSON.stringify(text));
+  await expect(history.locator("img")).toHaveCount(0);
+  expect(await history.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  expect(fixture.external).toEqual([]);
+  expect(fixture.reads()).toBe(reads);
+  expect(requests).toEqual([]);
+  fixture.revoke();
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(page.getByText(read.path)).toHaveCount(0);
+  await expect(page.getByText(/image\.invalid\/hidden/)).toHaveCount(0);
+});
+
 test("only a complete review at one revision can enable publication", async ({
   page,
 }) => {
@@ -1840,7 +1918,14 @@ test("review shows an outdated pass only in history and a refused rerun at the a
       omitted: null,
       truncated: false,
     },
-    { type: "workspace", seq: 0, revision: 1, imported: [] },
+    {
+      type: "workspace",
+      seq: 0,
+      revision: 1,
+      file_count: 1,
+      edited: ["index.html"],
+      imported: [],
+    },
     { ...call },
     { ...refusal },
   ]);
