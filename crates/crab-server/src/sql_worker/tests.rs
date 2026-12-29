@@ -779,6 +779,65 @@ async fn arrow_encoding_preserves_the_byte_limit_reason_below_the_row_limit() {
 }
 
 #[tokio::test]
+async fn external_merge_matches_local_order_with_nulls_duplicates_and_empty_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let parts = [
+        vec![Some(2), None, Some(7)],
+        vec![],
+        vec![Some(3), None, Some(2)],
+    ];
+    for sql in [
+        "select renamed from t order by renamed desc nulls last",
+        "select renamed as x, reused from t order by reused desc, x nulls first",
+        "select renamed from t where renamed > 10 order by renamed",
+    ] {
+        for (slot, values) in parts.iter().enumerate() {
+            let bytes = fixture(input(sql, values, &[]), false).await.unwrap();
+            std::fs::write(dir.path().join(scan_plan::run_name(slot)), bytes).unwrap();
+        }
+        let query = prepared(input(sql, &[], &[])).await.unwrap();
+        let stream = ordered::merge(&query, parts.len(), dir.path()).unwrap();
+        let merged = encode(stream, lineage::metadata(&query.plan))
+            .await
+            .unwrap();
+        let local = fixture(input(sql, &parts.concat(), &[]), false)
+            .await
+            .unwrap();
+        let read = |bytes: &[u8]| {
+            let reader = StreamReader::try_new(bytes, None).unwrap();
+            let schema = reader.schema();
+            let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+            datafusion::arrow::compute::concat_batches(&schema, &batches).unwrap()
+        };
+        assert_eq!(read(&merged), read(&local), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn external_merge_requires_complete_runs_and_projected_sort_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let sql = "select renamed from t order by renamed";
+    let query = prepared(input(sql, &[], &[])).await.unwrap();
+    assert!(ordered::merge(&query, 2, dir.path()).is_err());
+    let wrong = fixture(input("select reused from t", &[Some(1)], &[]), false)
+        .await
+        .unwrap();
+    for slot in 0..2 {
+        std::fs::write(dir.path().join(scan_plan::run_name(slot)), &wrong).unwrap();
+    }
+    assert!(ordered::merge(&query, 2, dir.path()).is_err());
+    for sql in [
+        "select renamed from t order by reused",
+        "select renamed from t order by renamed limit 5",
+        "select renamed from t order by renamed offset 2",
+        "select renamed from t group by renamed order by renamed",
+    ] {
+        let query = prepared(input(sql, &[], &[])).await.unwrap();
+        assert!(!query.plans[0].ordered, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn ordered_candidates_match_one_scan_including_nulls_deletes_and_ties() {
     for sql in [
         "select renamed from t order by renamed desc nulls last limit 3",

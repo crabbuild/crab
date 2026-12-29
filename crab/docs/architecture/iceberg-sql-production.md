@@ -55,7 +55,7 @@ time with an explicit full export. Repository alarms reclaim interrupted
 uploads, expire results after 24 hours and expire ordinary receipts and
 statements after seven days. Favorites preserve metadata only. Encrypted SQL objects survive
 rollover by run ID. The Cell records upload intent, publication, byte charges
-and retryable deletion. Global ordered merge streaming, archived history pagination,
+and retryable deletion. Archived history pagination,
 comparison storage and backfill for inactive pre-upgrade accounts remain open.
 Opted-in background jobs persist their own reader revision and renew it
 on the job heartbeat and on takeover. A stalled or ambiguous renewal can
@@ -67,12 +67,16 @@ wait limit inside the five-minute capture lifetime. The Directory ranks concurre
 by organization and weighted account time with aging. It reconciles
 the estimate on release. Task resource accounting and per-tenant
 sharding remain open. SQL-D versions child startup. SQL-E
-reuses surviving peers across waves of pending slots and streams disjoint reducer checkpoints into private results. SQL-F adds integer
+refills available peers as tasks finish and streams disjoint reducer checkpoints into private results. SQL-F adds integer
 column averages with mergeable sum and count checkpoints for eligible
 single-table scalar queries. Grouped averages exchange the input rows.
 Single-table [ordered limits](iceberg-query.md#native-distributed-execution)
-merge bounded candidates from independent scans. External ordering, skew
-handling and sustained mixed-fleet qualification remain open.
+merge bounded candidates from independent scans. Eligible background
+[external sorts](iceberg-query.md#distributed-external-sorting) merge
+checkpointed Arrow runs from local disk. Placement splits a dominant
+file into row groups and considers remaining row capacity. Hot hash
+keys, more logical tasks than slots, multi-pass sorting beyond the run
+limits and sustained mixed-fleet qualification remain open.
 All release gates below remain open.
 
 ### Constraints at the baseline

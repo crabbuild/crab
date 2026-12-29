@@ -3315,7 +3315,7 @@ async fn distributed_background_groups_stream_multiple_reducer_chunks_without_a_
         publish_files(&h,&s3,&key,&format!("{path}/first"),files,150_000,1).await;
         let root="/api/repos/team/private/tables";
         let sql="SELECT id, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, count(*) AS n FROM t GROUP BY id";
-        let run=background_exchange(&h,&alice,sql,json!([{"alias":"t","namespace":["analytics"],"table":"first"}])).await;
+        let run=background_query(&h,&alice,sql,json!([{"alias":"t","namespace":["analytics"],"table":"first"}]),1).await;
         let id=run["id"].as_str().unwrap();
         let repo=h.server.repositories.get(&("team".into(),"private".into())).unwrap();
         let prefix=repo.layout.table_upload_prefix().join("shuffle-v1");
@@ -3350,7 +3350,87 @@ async fn distributed_background_groups_stream_multiple_reducer_chunks_without_a_
 }
 
 #[cfg(unix)]
-async fn background_exchange(h: &Harness, alice: &str, sql: &str, inputs: Value) -> Value {
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts native workers and spills sorted Arrow runs"]
+async fn distributed_external_sort_interleaves_runs_across_chunks_and_keeps_duplicates() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let store = crab_storage::Store::new(provider.clone());
+    crate::server::peer_e2e_tests::query_cluster_on(&[2 << 30], store, false, async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        let ids = (0..150_000i64).collect::<Vec<_>>();
+        let files = vec![parquet_rows(&ids), parquet_rows(&ids)];
+        publish_files(&h, &s3, &key, &format!("{path}/first"), files, 150_000, 1).await;
+        let sql = "SELECT id AS x, id AS b, id AS c, id AS d, id AS e, id AS f, id AS g, id AS h FROM t ORDER BY x DESC";
+        let inputs = json!([{"alias":"t","namespace":["analytics"],"table":"first"}]);
+        let run = background_query(&h, &alice, sql, inputs, 0).await;
+        let id = run["id"].as_str().unwrap();
+        // Two runs of two chunks each, one readback and one merge GET per chunk.
+        assert_eq!(provider.take_requests(), (8, 0));
+        assert_eq!(provider.take_output_requests().0, 2);
+        let bytes = h.http.get(format!("{}/api/repos/team/private/tables/queries?result={id}", h.origin))
+            .header("cookie", &alice).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        assert!(bytes.len() > 16 << 20);
+        assert_eq!(provider.take_output_requests(), (0, 2));
+        assert_eq!(provider.take_requests(), (0, 0));
+        let reader = StreamReader::try_new(bytes.as_ref(), None).unwrap();
+        assert!(reader.schema().metadata().contains_key("crab.lineage"));
+        let mut values = Vec::new();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let column = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            values.extend_from_slice(column.values());
+        }
+        assert!(values.into_iter().eq(ids.into_iter().rev().flat_map(|id| [id, id])));
+        h.close().await;
+    }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts three native SQL hosts"]
+async fn distributed_skew_splits_the_dominant_file_beside_an_intact_neighbor() {
+    use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
+    crate::server::peer_e2e_tests::query_cluster(&[2 << 30; 2], async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        let ids = (0..60i64).collect::<Vec<_>>();
+        let groups: Vec<_> = ids.chunks(1).map(|g| [g]).collect();
+        let refs: Vec<_> = groups.iter().map(|g| g.as_slice()).collect();
+        let large = parquet_groups("message t { REQUIRED INT64 id = 1; }", &refs);
+        let files = vec![parquet_rows(&[100; 60]), large];
+        publish_files(&h, &s3, &key, &format!("{path}/first"), files, 60, 1).await;
+        let response = h.write(Method::POST, "/api/repos/team/private/tables/query", &alice, json!({
+            "request_id":Uuid::now_v7(), "rev":"dev", "sql":"SELECT id FROM t ORDER BY id LIMIT 120",
+            "inputs":[{"alias":"t","namespace":["analytics"],"table":"first"}]
+        })).await.error_for_status().unwrap();
+        let inputs: Value = serde_json::from_slice(response.headers()["x-crab-table-inputs"].as_bytes()).unwrap();
+        let scan = &inputs[0]["scan"];
+        assert_eq!(scan["remote_tasks"], 2, "{scan}");
+        assert_eq!(scan["files"], 2);
+        assert_eq!(scan["groups"], 61);
+        assert_eq!(scan["selected_groups"], 61);
+        assert_eq!(scan["selected_rows"], 120);
+        assert_eq!(scan["manifests"], 2);
+        assert_eq!(scan["reads"], 4);
+        let bytes = response.bytes().await.unwrap();
+        let mut values = Vec::new();
+        for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+            let batch = batch.unwrap();
+            values.extend_from_slice(batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
+        }
+        assert!(values.into_iter().eq(ids.into_iter().chain([100; 60])));
+        h.close().await;
+    }).await;
+}
+
+#[cfg(unix)]
+async fn background_query(
+    h: &Harness,
+    alice: &str,
+    sql: &str,
+    inputs: Value,
+    reducers: usize,
+) -> Value {
     use std::time::Duration;
     let root = "/api/repos/team/private/tables";
     let ack = h
@@ -3383,7 +3463,7 @@ async fn background_exchange(h: &Harness, alice: &str, sql: &str, inputs: Value)
     assert_eq!(run["state"], "completed", "{run}");
     let inputs: Value = serde_json::from_str(run["inputs"].as_str().unwrap()).unwrap();
     assert_eq!(inputs[0]["scan"]["remote_tasks"], 1, "{inputs}");
-    assert_eq!(inputs[0]["scan"]["remote_reducers"], 1, "{inputs}");
+    assert_eq!(inputs[0]["scan"]["remote_reducers"], reducers, "{inputs}");
 
     run
 }
@@ -3417,7 +3497,7 @@ async fn distributed_background_join_and_partial_groups_preserve_duplicates_and_
                 vec![],
             ),
         ] {
-            let run = background_exchange(&h, &alice, sql, inputs).await;
+            let run = background_query(&h, &alice, sql, inputs, 1).await;
             let id = run["id"].as_str().unwrap();
             let bytes = h
                 .http
