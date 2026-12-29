@@ -93,9 +93,16 @@ impl ObjectStore for FixtureStore {
         if location.as_ref().contains("/lfs/objects/") {
             let active = self.active.fetch_add(1, Ordering::Relaxed) + 1;
             self.peak.fetch_max(active, Ordering::Relaxed);
-            let result = self.files.get_opts(location, options).await;
+            let result = self.files.get_opts(location, options.clone()).await;
             self.active.fetch_sub(1, Ordering::Relaxed);
-            result
+            // Seeded shards are linked from disk. Browser uploads and copies
+            // land in the writable store, with their own byte validators.
+            match result {
+                Err(object_store::Error::NotFound { .. }) => {
+                    self.inner.get_opts(location, options).await
+                }
+                other => other,
+            }
         } else {
             self.inner.get_opts(location, options).await
         }

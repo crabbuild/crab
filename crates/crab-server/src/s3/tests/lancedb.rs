@@ -23,7 +23,12 @@ async fn lancedb_transaction_publishes_one_commit() {
 }
 
 async fn qualify(script: &str) {
-    let h = Harness::with_ci_key("s3-lance").await;
+    // Verified LFS ranges require the same stable target identity during
+    // staging and publication, including with the in-memory test transport.
+    let store =
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()))
+            .with_target_identity(*blake3::hash(uuid::Uuid::now_v7().as_bytes()).as_bytes());
+    let h = Harness::with_ci_key_store("s3-lance", store).await;
     let organization = organization_repository(&h).await;
     let cookie = h.login().await;
     let writer = create_key(&h, &cookie, "write").await;

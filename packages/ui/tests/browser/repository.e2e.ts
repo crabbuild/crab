@@ -6923,12 +6923,15 @@ test("LanceDB edits live rows in one draft and publishes only the reviewed propo
   const parent = { rev: oid, config: "default", split: "train" };
   const lance = { format: "lance", path: "survey.lance", table_version: "3" };
   const target = { parent, branch: "refs/heads/main", table_version: "3" };
+  const bytes = Buffer.alloc(901 * 1024, 9);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
   const proposal = {
     ...target,
     scope: { repository, ownership_epoch: 1, placement_generation: 1 },
     request_id: "00000000-0000-4000-8000-000000000111",
     files: {
       "data/new.lance": "AQID",
+      "data/large.lance": bytes.toString("base64"),
       "_transactions/3-abc.txn": "BAUG",
       "_versions/4.manifest": "BwgJ",
     },
@@ -6940,6 +6943,17 @@ test("LanceDB edits live rows in one draft and publishes only the reviewed propo
   ];
   let previews = 0;
   let commits = 0;
+  let uploads = 0;
+  await page.route("**/api/repos/team/project/uploads/lfs**", (route) => {
+    const request = route.request();
+    const params = new URL(request.url()).searchParams;
+    expect(request.method()).toBe("PUT");
+    expect(request.headers()["x-crab-repository-id"]).toBe(repository);
+    expect(params.get("sha256")).toBe(sha256);
+    expect(params.get("size")).toBe(String(bytes.length));
+    expect(request.postDataBuffer()?.equals(bytes)).toBe(true);
+    return route.fulfill({ status: ++uploads === 1 ? 503 : 200 });
+  });
   await page.route("**/api/repos/team/project/datasets/**", (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -6963,7 +6977,13 @@ test("LanceDB edits live rows in one draft and publishes only the reviewed propo
       });
     }
     if (url.pathname.endsWith("/lance/commit")) {
-      expect(request.postDataJSON()).toEqual(proposal);
+      expect(request.postDataJSON()).toEqual({
+        ...proposal,
+        files: {
+          ...proposal.files,
+          "data/large.lance": { sha256, size: bytes.length },
+        },
+      });
       if (++commits === 1) return route.abort();
       return route.fulfill({
         status: 201,
@@ -7050,7 +7070,14 @@ test("LanceDB edits live rows in one draft and publishes only the reviewed propo
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
   );
+  await expect(dialog).toContainText("in Git LFS");
+  expect(uploads).toBe(0);
   await click("Publish one commit");
+  await expect(dialog.getByRole("alert")).toContainText(
+    "No commit was requested",
+  );
+  expect(commits).toBe(0);
+  await click("Retry same update");
   await expect(dialog.getByRole("alert")).toContainText("response was lost");
   await click("Retry same update");
   await expect(dialog.getByRole("status")).toContainText("Lance v4 published");

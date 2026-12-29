@@ -1,9 +1,10 @@
-"""Serve bounded, verified ranges to the isolated qualification reader on macOS."""
+"""Serve bounded, verified ranges to the isolated qualification reader."""
 
 import json
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 from threading import Timer
@@ -11,35 +12,41 @@ from threading import Timer
 import pyarrow as pa
 
 
-def scan(files, fetch, version, page=False):
+def scan(files, fetch, version, page=False, *, changes=None, validate=False):
     binary = Path(shutil.which("crab-lance-reader")).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         parent = Path(tmp).resolve()
         scratch = parent / "work"
         scratch.mkdir(mode=0o700)
-        policy = f"""
-        (version 1)
-        (deny default)
-        (import "dyld-support.sb")
-        (allow process-exec (literal {json.dumps(str(binary))}))
-        (allow sysctl-read)
-        (allow file-read* (literal "/dev/urandom")
-                          (literal {json.dumps(str(binary))}))
-        (allow file-read* file-write* (subpath {json.dumps(str(scratch))}))
-        """
-        args = [
-            "/bin/sh",
-            "-ec",
-            'ulimit -t 15 && ulimit -f 16384 && ulimit -n 128 && exec "$@"',
-            "limits",
-            "/usr/bin/sandbox-exec",
-            "-p",
-            policy,
-            str(binary),
-            str(version),
-            "0",
-            "25",
-        ]
+        if sys.platform == "linux":
+            args = [str(binary), "--sandbox"]
+        else:
+            policy = f"""
+            (version 1)
+            (deny default)
+            (import "dyld-support.sb")
+            (allow process-exec (literal {json.dumps(str(binary))}))
+            (allow sysctl-read)
+            (allow file-read* (literal "/dev/urandom")
+                              (literal {json.dumps(str(binary))}))
+            (allow file-read* file-write* (subpath {json.dumps(str(scratch))}))
+            """
+            args = [
+                "/bin/sh",
+                "-ec",
+                'ulimit -t 15 && ulimit -f 16384 && ulimit -n 128 && exec "$@"',
+                "limits",
+                "/usr/bin/sandbox-exec",
+                "-p",
+                policy,
+                str(binary),
+            ]
+        result = "draft" if changes is not None else "files" if validate else "ipc"
+        args.extend([str(version), "0", "25" if result == "ipc" else "0"])
+        if changes is not None:
+            args.append("--edit")
+        elif validate:
+            args.append("--validate")
         if page:
             args.extend(["1", "2", "3"])
         with subprocess.Popen(
@@ -47,19 +54,28 @@ def scan(files, fetch, version, page=False):
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             cwd=scratch,
-            env={"TMPDIR": str(scratch), "RAYON_NUM_THREADS": "2"},
+            env={
+                "TMPDIR": str(scratch),
+                "RAYON_NUM_THREADS": "2",
+                "LANCE_CPU_THREADS": "2",
+                "LANCE_IO_THREADS": "2",
+            },
         ) as child:
             deadline = Timer(30, child.kill)
             deadline.start()
             try:
-                return serve(child, files, fetch)
+                if changes is not None:
+                    payload = json.dumps(changes).encode()
+                    child.stdin.write(struct.pack("<I", len(payload)) + payload)
+                    child.stdin.flush()
+                return serve(child, files, fetch, result)
             finally:
                 deadline.cancel()
                 if child.poll() is None:
                     child.kill()
 
 
-def serve(child, files, fetch):
+def serve(child, files, fetch, result="ipc"):
     trace = []
     total = 0
     # The worker can only name entries in the parent's pinned inventory. Never
@@ -71,12 +87,15 @@ def serve(child, files, fetch):
                 f"Reader failed before sending an Arrow batch ({child.poll()})"
             )
         action, key, *bounds = json.loads(line)
-        if action == "ipc":
-            if not 0 < key <= 1 << 20 or len(bounds) != 1:
+        if action == result:
+            limit = 16 << 20 if result == "draft" else 1 << 20
+            if not 0 < key <= limit or len(bounds) != 1:
                 raise ValueError("Invalid Arrow frame")
             data = child.stdout.read(key)
             if len(data) != key or child.stdout.read(1) or child.wait():
                 raise RuntimeError("Incomplete reader result")
+            if result != "ipc":
+                return json.loads(data), trace
             return pa.ipc.open_stream(data).read_all(), trace
         if action == "size" and not bounds:
             reply = struct.pack("<Q", files.get(key, 0))

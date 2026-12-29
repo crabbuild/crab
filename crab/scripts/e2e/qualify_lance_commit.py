@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import random
 import subprocess
 import sys
 import uuid
@@ -14,6 +15,7 @@ import lance_namespace as namespace
 import lancedb
 import pyarrow as pa
 import requests
+from lancedb.index import BTree, IvfFlat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lance_commit import publish, stage
@@ -72,6 +74,28 @@ def run(config):
         {"name": name, "format": "lance", "path": "survey.lance", "table_version": "1"}
         for name in ["train", "frozen"]
     ]
+    vectors = db.create_table(
+        "vectors",
+        data=pa.table(
+            {
+                "id": list(range(512)),
+                "vector": pa.array(
+                    [[float(i), 1] for i in range(512)], type=pa.list_(pa.float32(), 2)
+                ),
+                "description": ["original"] * 512,
+            }
+        ),
+    )
+    vectors.create_index("id", config=BTree())
+    vectors.create_index("vector", config=IvfFlat(num_partitions=2))
+    splits.append(
+        {
+            "name": "indexed",
+            "format": "lance",
+            "path": "vectors.lance",
+            "table_version": str(vectors.version),
+        }
+    )
     declaration = {
         "version": 3,
         "configurations": [{"name": "default", "splits": splits}],
@@ -88,7 +112,7 @@ def run(config):
         history.raise_for_status()
         assert [item["oid"] for item in history.json()["items"]] == expected
 
-    def check_table(commit, split, version, ids):
+    def open_table(commit, split):
         key = config["read"]
         url = f"{api}/datasets/lance/{config['repository']}/{commit}"
         catalog = namespace.connect("rest", {"uri": url, "header.Authorization": basic})
@@ -104,6 +128,10 @@ def run(config):
                 "aws_virtual_hosted_style_request": "false",
             },
         )
+        return table
+
+    def check_table(commit, split, version, ids):
+        table = open_table(commit, split)
         assert table.version == version
         assert sorted(table.to_table()["id"].to_pylist()) == ids
 
@@ -287,6 +315,112 @@ def run(config):
     check_publication(receipt.json()["commit"], native, [9, 12, 9007199254740993])
     check_table(parent["rev"], "train", len(expected) - 1, [3, appended, 9])
 
+    def indexed_commit(proposal):
+        request = Path(proposal["request_id"] + ".json")
+        request.write_text(json.dumps(proposal))
+        commit = publish(api, token, request)
+        assert publish(api, token, request) == commit
+        git("fetch", "-q", remote, "survey")
+        assert git("rev-list", "--parents", "-n1", "FETCH_HEAD").split() == [
+            commit,
+            expected[0],
+        ]
+        assert not git(
+            "diff", "--name-only", expected[0], commit, "--", "vectors.lance/_indices"
+        )
+        expected.insert(0, commit)
+        check_history()
+        table = open_table(commit, "indexed")
+        assert table.version == int(proposal["table_version"]) + 1
+        assert {i["name"] for i in table.list_indices()} == {"id_idx", "vector_idx"}
+        assert table.to_table(filter="id=0 OR id=1").num_rows == 0
+        assert table.to_table(filter="id=1000").num_rows == 1
+        nearest = table.to_table(
+            nearest={"column": "vector", "q": [-9.0, 1.0], "k": 1, "nprobes": 2}
+        )
+        assert nearest["id"][0].as_py() == 1000
+        return table
+
+    selected = {"rev": expected[0], "config": "default", "split": "indexed"}
+    response = browser.post(
+        api + "/datasets/lance/preview",
+        headers=headers,
+        json={
+            "parent": selected,
+            "branch": "refs/heads/survey",
+            "table_version": str(vectors.version),
+            "changes": [
+                {"op": "update", "row_idx": 0, "values": '{"id":1000,"vector":[-9,1]}'},
+                {"op": "delete", "row_idx": 1},
+                {
+                    "op": "append",
+                    "values": '{"id":2000,"vector":[-20,1],"description":"new"}',
+                },
+            ],
+        },
+        timeout=35,
+    )
+    response.raise_for_status()
+    check_history()
+    proposal = response.json()["proposal"]
+    # A staged index segment must never replace metadata from the pinned parent.
+    extra = {
+        **proposal,
+        "files": {**proposal["files"], "_indices/unknown/index.idx": "AAAA"},
+    }
+    assert browser.post(
+        api + "/datasets/lance/commit", headers=headers, json=extra
+    ).status_code in (400, 422)
+    indexed = indexed_commit(proposal)
+    assert indexed.count_rows() == 512
+    assert open_table(selected["rev"], "indexed").to_table(filter="id=0").num_rows == 1
+
+    def append_indexed(value, description):
+        request = Path(str(uuid.uuid4()) + ".json")
+        stage(
+            api,
+            token,
+            "survey",
+            expected[0],
+            "default",
+            "indexed",
+            lambda t: t.add(
+                [{"id": value, "vector": [-50.0, 1.0], "description": description}]
+            ),
+            request,
+            checkout=checkout,
+        )
+        check_history()
+        return json.loads(request.read_bytes())
+
+    # Incompressible input forces a fragment larger than the entire inline budget.
+    content = base64.b64encode(random.Random(17).randbytes(6 << 20)).decode()
+    large = append_indexed(3000, content)
+    path, ref = next((k, v) for k, v in large["files"].items() if isinstance(v, dict))
+    assert ref["size"] > 4 << 20
+    for bad in [
+        {"sha256": "0" * 64, "size": ref["size"]},
+        {**ref, "size": ref["size"] + 1},
+        {**ref, "size": (1 << 30) + 1},
+    ]:
+        invalid = {**large, "files": {**large["files"], path: bad}}
+        response = browser.post(
+            api + "/datasets/lance/commit", headers=headers, json=invalid
+        )
+        assert response.status_code in (400, 422, 503), response.status_code
+    check_history()
+    published = indexed_commit(large)
+    pointer = git("show", expected[0] + ":vectors.lance/" + path)
+    assert "oid sha256:" + ref["sha256"] in pointer
+    assert path.split("/")[-1] in git(
+        "show", expected[0] + ":vectors.lance/data/.gitattributes"
+    )
+    assert published.to_table(filter="id=3000")["description"][0].as_py() == content
+    # Reopening a fetched parent must hydrate the LFS content before another edit.
+    assert indexed_commit(append_indexed(4000, "later")).count_rows() == 514
+    print(
+        "Verified indexed edits, staged LFS, replay and parent hydration", ref["size"]
+    )
     blocked = prepare(lambda table: table.add([{"id": 6}]))
     browser.put(
         api + "/settings/branch-protections",

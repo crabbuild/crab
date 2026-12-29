@@ -1,7 +1,10 @@
 """Protocol checks for the parent side of the Lance qualification worker."""
 
+import base64
 import io
 import json
+import random
+import shutil
 import struct
 import tempfile
 import unittest
@@ -10,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from lance_ranges import pinned_reader, serve
+from lance_ranges import pinned_reader, scan, serve
 
 DATA = "table/data/part.lance"
 
@@ -108,3 +111,70 @@ class ReaderProtocol(unittest.TestCase):
                 serve(messages(["ipc", size, 1]), {}, Mock())
         with self.assertRaisesRegex(RuntimeError, "Incomplete"):
             serve(messages(["ipc", 8, 1]), {}, Mock())
+
+
+@unittest.skipUnless(
+    shutil.which("crab-lance-reader"), "build the isolated reader first"
+)
+class SandboxedReader(unittest.TestCase):
+    def test_indexed_edit_validates_large_data_using_bounded_ranges(self):
+        import lancedb
+        from lancedb.index import BTree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = lancedb.connect(tmp)
+            table = db.create_table(
+                "test", data=[{"id": 1, "label": "one"}, {"id": 2, "label": "two"}]
+            )
+            table.create_index("id", config=BTree())
+            version = table.version
+            root = Path(tmp) / "test.lance"
+
+            def run(rev, **kwargs):
+                files = {
+                    "table/" + str(p.relative_to(root)): p
+                    for p in root.rglob("*")
+                    if p.is_file() and "_indices" not in p.parts
+                }
+
+                def fetch(key, start, end):
+                    with files[key].open("rb") as source:
+                        source.seek(start)
+                        return source.read(end - start)
+
+                return scan(
+                    {k: p.stat().st_size for k, p in files.items()},
+                    fetch,
+                    rev,
+                    **kwargs,
+                )
+
+            self.assertEqual(run(version)[0]["id"].to_pylist(), [1, 2])
+            label = base64.b64encode(random.Random(17).randbytes(1 << 20)).decode()
+            draft, _ = run(
+                version,
+                changes=[
+                    {"op": "update", "row_idx": 0, "values": '{"id":3}'},
+                    {"op": "delete", "row_idx": 1},
+                    {"op": "append", "values": json.dumps({"id": 4, "label": label})},
+                ],
+            )
+            additions = draft["files"]
+            for path, encoded in additions.items():
+                self.assertRegex(
+                    path, r"^(data|_versions|_transactions|_deletions)/[\w.-]+$"
+                )
+                self.assertNotIn("..", path)
+                target = root / path
+                target.parent.mkdir(exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(base64.b64decode(encoded))
+            self.assertGreater(
+                max((root / p).stat().st_size for p in additions), 900 * 1024
+            )
+            required, trace = run(version + 1, validate=True)
+            self.assertEqual(set(required), set(additions))
+            self.assertLessEqual(len(trace), 24)
+            self.assertLess(sum(end - start for _, start, end in trace), 128 << 10)
+            table.checkout_latest()
+            self.assertEqual(sorted(table.to_arrow()["id"].to_pylist()), [3, 4])

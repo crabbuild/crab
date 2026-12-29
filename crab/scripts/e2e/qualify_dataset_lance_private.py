@@ -5,6 +5,7 @@ import contextlib
 import hashlib
 import json
 import os
+import random
 import resource
 import runpy
 import subprocess
@@ -196,6 +197,8 @@ def seed(paths):
 
 def native_manifest():
     import lance
+    import lancedb
+    from lancedb.index import BTree
 
     data = pq.read_table(FIXTURE / "v1.parquet")
     # Keep two fragments so a single live page spans a deletion and a file boundary.
@@ -205,6 +208,10 @@ def native_manifest():
     table.add_columns({"twice": "id * 2"})
     assert table.to_table().equals(pq.read_table(FIXTURE / "v3.parquet"))
     lance.write_dataset(data, "stable.lance", enable_stable_row_ids=True)
+    labels = lancedb.connect(Path.cwd()).create_table(
+        "labels", data=[{"id": 1, "description": "original"}]
+    )
+    labels.create_index("id", config=BTree())
     splits = [
         {
             "name": name,
@@ -217,6 +224,7 @@ def native_manifest():
             ("original", REFERENCE, 1),
             ("git", "git.lance", table.version),
             ("unsupported", "stable.lance", 1),
+            ("labels", "labels.lance", labels.version),
         ]
     ]
     splits.append(
@@ -224,7 +232,7 @@ def native_manifest():
     )
     body = {"version": 3, "configurations": [{"name": "default", "splits": splits}]}
     Path("crab-datasets.json").write_text(json.dumps(body))
-    git("add", "crab-datasets.json", "git.lance", "stable.lance")
+    git("add", "crab-datasets.json", "git.lance", "stable.lance", "labels.lance")
 
 
 def verify_search(browser, endpoint, selector, headers, writer, repo_id):
@@ -365,6 +373,80 @@ def verify_search(browser, endpoint, selector, headers, writer, repo_id):
     }
 
 
+def publish_large_row(page, browser, api, origin, writer, parent):
+    raw = base64.b64encode(random.Random(138).randbytes(1_100_000)).decode()
+    label = " ".join(raw[i : i + 60] for i in range(0, len(raw), 60))
+    page.goto(origin + "/team/private/datasets/survey?config=default&split=labels")
+    page.get_by_role("button", name="Edit rows", exact=True).click()
+    dialog = page.get_by_role("dialog")
+
+    def click(title):
+        dialog.get_by_role("button", name=title, exact=True).click()
+
+    click("Append row")
+    dialog.get_by_label("id", exact=True).fill("2")
+    dialog.get_by_label("description", exact=True).fill(label)
+    click("Add to draft")
+    measure()
+    with page.expect_response(
+        lambda r: r.url.rstrip("?") == api + "/datasets/lance/preview"
+    ) as preview:
+        click("Preview changes")
+    usage = {"preview": measure()}
+    assert preview.value.status == 200, preview.value.status
+    assert json.loads(preview.value.json()["diff"][0]["after"])["description"] == label
+    dialog.get_by_text("in Git LFS", exact=False).first.wait_for()
+    assert (
+        browser.get(api + "/commits", params={"rev": "survey", "limit": 1}).json()[
+            "items"
+        ][0]["oid"]
+        == parent
+    )
+    measure()
+    with (
+        page.expect_response(
+            lambda r: r.url.rstrip("?") == api + "/datasets/lance/commit"
+        ) as submitted,
+        page.expect_response(
+            lambda r: r.url.startswith(api + "/uploads/lfs?")
+        ) as uploaded,
+    ):
+        click("Publish one commit")
+    assert uploaded.value.ok, uploaded.value.status
+    assert submitted.value.status == 201, submitted.value.status
+    usage["publish"] = measure()
+    files = submitted.value.request.post_data_json["files"]
+    (ref,) = [v for v in files.values() if isinstance(v, dict)]
+    assert ref["size"] > 900 * 1024
+    usage["staged_bytes"] = ref["size"]
+    # Allow one full integrity read plus bounded ranges. Metadata activity
+    # from background workers is counted separately from the LFS payload.
+    assert usage["preview"]["put"] == 0
+    publish = usage["publish"]
+    assert publish["payload_get"] <= 1
+    assert 0 < publish["payload_range"] <= 8
+    assert publish["payload_head"] <= 4
+    assert publish["payload_bytes"] <= ref["size"] + (128 << 10)
+    commit = submitted.value.json()["commit"]
+    link = page.get_by_role("link", name="Open published rows")
+    assert commit in link.get_attribute("href")
+    git("fetch", "-q", origin + "/git/team/private.git", "survey", token=writer)
+    assert git("rev-list", "--parents", "-n1", "FETCH_HEAD").split() == [commit, parent]
+    rows = browser.get(
+        api + "/datasets/rows",
+        params={
+            "rev": commit,
+            "config": "default",
+            "split": "labels",
+            "offset": 1,
+            "length": 1,
+        },
+    )
+    assert rows.status_code == 200, rows.status_code
+    assert rows.json()["rows"][0]["row"]["description"] == label
+    return usage
+
+
 def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
     origin = headers["Origin"]
     endpoint = api + "/datasets/"
@@ -495,6 +577,9 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
         page.goto(url + "&panel=sql")
         page.get_by_label("Server SQL", exact=True).first.wait_for()
         assert not page.get_by_text("Browser SQL", exact=True).count()
+        costs["large_edit"] = publish_large_row(
+            page, browser, api, origin, writer, broken
+        )
         client.close()
     read("rows")
     browser.post(origin + "/auth/logout", headers=headers, json={}).raise_for_status()
