@@ -31,6 +31,7 @@ class Task:
         self.before = app.BEFORE if validation else {note: BEFORE}
         self.after = app.AFTER if validation else {note: AFTER}
         self.primary = next(iter(self.before))
+        self.reads = {}
         self.marker = b'pub fn validate' if validation else b"Blue before maintenance"
         self.question = app.QUESTION if validation else "Keep the revised note?"
         self.title = app.TITLE if validation else "Revise the release note"
@@ -77,6 +78,8 @@ def decision(turn, body, task):
         for path, (find, text) in replacements.items():
             read = json.loads(messages[3]["content"]) if path == task.primary else result
             assert read["text"] == task.before[path] and read["revision"] == 0
+            assert path not in task.reads
+            task.reads[path] = read
             edits.append(dict(path=path, expected=read["version"], find=find, text=text, delete=False))
         if task.validation:
             edits.append(dict(path="validation_tests.rs", expected="absent", text=app.TEST, delete=False))
@@ -175,7 +178,24 @@ def checkpoint(browser, path, calls, task, *, previous=False):
     # A prior peer in an upgrade may serve the inline tail separately.
     # The new peer must serve this fixture in exactly two bounded pages.
     assert pages == [1, detail["revision"]] or (previous and pages == [1, 4, detail["revision"]])
-    assert events[3]["type"] == "tool_result"
+    # The rollback trial may deliberately start and finish on a peer from
+    # before workspace_read. Only that peer emits a generic receipt.
+    reads = [e for e in events if e["type"] == "workspace_read"]
+    assert list(task.reads) == list(task.before)
+    if previous and all("workspace_path" not in read for read in task.reads.values()):
+        assert not reads and events[3]["type"] == "tool_result"
+    else:
+        assert events[3]["type"] == "workspace_read"
+        assert len(reads) == len(task.before)
+        for event, (name, read) in zip(reads, task.reads.items()):
+            assert read["workspace_path"] == name
+            assert events[event["seq"] - 2]["tool"] == "read_workspace"
+            assert event == dict(type="workspace_read", seq=event["seq"], revision=0,
+                                 path=name, version=read["version"], text=task.before[name],
+                                 offset=None, next=None)
+        edit, = [e for e in events if e["type"] == "workspace"]
+        assert edit["edited"] == sorted(task.after) and not edit["imported"]
+        assert edit["revision"] == 1 and edit["file_count"] == len(task.after)
     assert events[0]["text"] == task.prompt
     assert events[-1]["type"] == {2: "interrupted", task.waiting: "waiting", task.complete: "completed"}[calls]
     if calls == 2:

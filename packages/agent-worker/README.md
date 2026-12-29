@@ -99,6 +99,36 @@ path of a private file containing just the key. Confirm the test reports
 1,024 output tokens, one tool call and $0.01. A fresh invocation can incur
 another charge.
 
+### Verify a synthetic Develop change
+
+Use the same UI, Pi and Chromium installation, with Git, Python 3.11
+and a Rust 2024 compiler available through `rustup which rustc`.
+Set `PLAYWRIGHT_BROWSERS_PATH` to the Chromium installation directory
+used by Playwright. From the repository root, run the loopback trial first.
+
+```sh
+env -u CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE RUST_MIN_STACK=8388608 \
+  cargo test -p crab-server --locked --lib -- --ignored --exact \
+  api::agents::tests::qualification::qualify_synthetic_develop_in_chromium --nocapture
+```
+
+Expect a failing Rust regression and a missing alert at `base`. Chromium
+opens issue 1, requests a fix and reloads the exact three-file review.
+Both `review` and `published` must pass the regression, show the alert and
+allow a valid save. The [verifier](../../crates/crab-server/tests/agent_validation.py)
+accepts only the fixed fixture bytes before running local code. The trial
+compares the reviewed bytes with a Git fetch and checks that `main` stayed
+unchanged. For recovery and merge policy, run the
+[cold restore trial](../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix).
+
+**A paid Develop trial needs separate approval.** It sends a synthetic
+issue, Rust and React files, test specification, tool results and Git IDs
+to DeepSeek. Verify the model and rates above, then replace `-u` and the
+variable name with `CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE=/absolute/private/key-file`
+for that invocation only. Expect `Qualifying paid DeepSeek Develop`. One
+turn allows five tool calls, 80,000 input tokens, 3,000 output tokens
+and $0.03. There is no automatic retry. A rerun can incur a new charge.
+
 ## Run the deterministic check
 
 1. From the repository root, [build the embedded UI](../../crates/crab-server/README.md)

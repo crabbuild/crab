@@ -1537,8 +1537,10 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    prompt and workspace read on separate sealed pages. Pi asks the
    author to choose. The trial drains admission and restores a stopped
    root. Expect the original history, usage, deadline, source pin and
-   edit to survive. The read, edit and
-   clarification cost three tool attempts. Another writer must receive
+   edit to survive. Compare the author's saved read with the tool result,
+   including its path, text, workspace revision and file version. Verify
+   the saved edit paths and count. The read, edit and clarification cost
+   three tool attempts. Another writer must receive
    404 for the transcript and changes.
 2. [Chromium](tests/agent_develop.mjs) answers the question and approves
    publication. The browser loses the successful reply. All peers restart
@@ -1552,6 +1554,11 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    on one new branch and the original draft PR.
 
 ### Verify a Rust and React fix
+
+For a single session without a restore, start with the
+[synthetic Develop trial](../../packages/agent-worker/README.md#verify-a-synthetic-develop-change).
+It checks the metered decisions, browser approval and Git tree. The
+restore procedure below always uses a loopback model.
 
 Use the [Develop setup](#restore-a-waiting-develop-conversation) and
 a Rust 2024 compiler available through `rustup which rustc`. Run from the

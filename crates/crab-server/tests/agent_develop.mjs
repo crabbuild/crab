@@ -269,6 +269,23 @@ try {
     await page.reload();
     await expect(pull).toHaveAttribute("href", "/alice/restore/pull/1");
     await expect(commit).toBeVisible();
+    if (task.check_reads) {
+      const history = page.getByRole("region", {
+        name: "Conversation history",
+      });
+      for (const [path, before] of Object.entries(task.before)) {
+        const summary = history.getByText(`${path} · Revision 0 · Full file`, {
+          exact: true,
+        });
+        await summary.press("Enter");
+        const panel = summary.locator("..");
+        expect(await panel.locator("pre code").textContent()).toBe(before);
+        await panel.getByText("Show escaped text").press("Enter");
+        expect(await panel.locator("details pre").textContent()).toBe(
+          JSON.stringify(before),
+        );
+      }
+    }
     await expect(page.getByText(/Tool attempts/)).toContainText(
       `${task.attempts} of 16 used`,
     );

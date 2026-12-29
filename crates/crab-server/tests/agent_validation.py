@@ -133,3 +133,31 @@ def ready_for_review(owner, writer, repo, base, head, fetched):
     assert checked["head_oid"] == head and checked["merge_requirements"]["checks_satisfied"]
     assert checked["can_merge"]
     print(json.dumps(dict(phase="ready", head=head, blocked=409, can_merge=True)), flush=True)
+
+
+def qualification():
+    # Keep the same specification and exact byte gate for the scripted and
+    # paid trials. A different implementation must never run on this host.
+    prompt = (PROMPT + "Use exactly five tool calls, one per response. Read issue 1 with read_issue, "
+              "then read_workspace for validation.rs and then form.jsx. In one edit_files call use find "
+              "to change only the Rust error string to the exact message in the issue, and replace "
+              "the JSX failure branch null with <p role=\"alert\">{result.message}</p>. "
+              "Keep every other byte unchanged. In that same call add validation_tests.rs with the "
+              "exact text below, including the final newline. Then propose_changes with title "
+              f"and commit message '{TITLE}' and body 'Show the name error.'. Finish with a short "
+              f"summary. Do not run tests. Test text between delimiters:\n---\n{TEST}---")
+    return dict(prompt=prompt, issue=ISSUE, before=BEFORE, after=AFTER, replacements=REPLACEMENTS,
+                title=TITLE)
+
+
+if __name__ == "__main__":
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("stage", choices=["fixture", "base", "review", "published"])
+    stage = parser.parse_args().stage
+    if stage == "fixture":
+        print(json.dumps(qualification()))
+    else:
+        verify({name: text.encode() for name, text in json.load(sys.stdin).items()}, stage)

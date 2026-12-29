@@ -1,0 +1,220 @@
+// A single synthetic issue on the Rust test server. Never execute an arbitrary
+// model response. The Python verifier also checks the complete fixed file set.
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const { chromium, expect } = createRequire(
+  new URL("../../../packages/ui/package.json", import.meta.url),
+)("@playwright/test");
+const [, , origin, base] = process.argv;
+expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+expect(base).toMatch(/^[a-f0-9]{40}$/);
+const driver = fileURLToPath(new URL("./agent_validation.py", import.meta.url));
+const fixture = JSON.parse(execFileSync("python3", ["-B", driver, "fixture"]));
+function verify(stage, files) {
+  const report = execFileSync("python3", ["-B", driver, stage], {
+    input: JSON.stringify(files),
+    timeout: 90000,
+  });
+  console.log(report.toString().trim());
+}
+verify("base", fixture.before);
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ baseURL: origin });
+  page.setDefaultTimeout(30000);
+  const api = "/api/repos/team/private";
+  async function read(path) {
+    const response = await page.request.get(api + path);
+    expect(response.ok()).toBeTruthy();
+    return response.json();
+  }
+
+  await page.goto("/auth/login?return_to=%2Fteam%2Fprivate%2Fissues%2F1");
+  await page.getByRole("link", { name: "Implement with Agent" }).click();
+  const preview = page.getByRole("region", { name: "Selected issue" });
+  await expect(preview).toContainText(fixture.issue.body);
+  await page
+    .getByLabel("Development request", { exact: true })
+    .fill(fixture.prompt);
+  const [created] = await Promise.all([
+    page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname === api + "/agents/sessions",
+    ),
+    page.getByRole("button", { name: "Send request" }).click(),
+  ]);
+  expect(created.status()).toBe(202);
+  expect(created.request().postDataJSON()).toMatchObject({
+    mode: "develop",
+    issue: 1,
+    issue_version: 1,
+    expected_head: base,
+  });
+  const { session_id } = await created.json();
+  const session = "/agents/sessions/" + session_id;
+  const approval = page.getByLabel(/I reviewed/);
+  await approval
+    .or(page.getByRole("alert"))
+    .first()
+    .waitFor({ timeout: 180000 });
+  const snapshot = await read(session);
+  const { usage, revision } = snapshot;
+  console.log(
+    "Synthetic Develop",
+    snapshot.status,
+    snapshot.tool_calls,
+    "tools",
+    usage,
+  );
+  expect(snapshot.status).toBe("completed");
+  expect(snapshot.source).toMatchObject({
+    develop: true,
+    commit: base,
+    issue: 1,
+    issue_version: 1,
+  });
+  expect(snapshot.tool_calls).toBe(5);
+  const events = [];
+  while (events.length < revision) {
+    const batch = await read(session + "/events?after=" + events.length);
+    expect(batch.last_seq).toBe(revision);
+    expect(batch.events.length).toBeGreaterThan(0);
+    for (const event of batch.events) {
+      expect(event.seq).toBe(events.length + 1);
+      events.push(event);
+    }
+    expect(batch.next).toBe(events.length);
+  }
+  const decisions = events.filter((event) => event.usage);
+  expect(decisions.map((e) => e.tool ?? e.type)).toEqual([
+    "read_issue",
+    "read_workspace",
+    "read_workspace",
+    "edit_files",
+    "propose_changes",
+    "assistant",
+  ]);
+  for (const [field, limit] of Object.entries({
+    input: 80000,
+    output: 3000,
+    microusd: 30000,
+  })) {
+    expect(usage[field]).toBeGreaterThan(0);
+    expect(usage[field]).toBeLessThanOrEqual(limit);
+    expect(usage[field]).toBe(
+      decisions.reduce((sum, event) => sum + event.usage[field], 0),
+    );
+  }
+  expect(events.filter((e) => e.type === "workspace_read")).toMatchObject(
+    Object.entries(fixture.before).map(([path, text]) => ({
+      path,
+      text,
+      revision: 0,
+    })),
+  );
+  expect(events.some((e) => e.omitted || e.type === "command_call")).toBe(
+    false,
+  );
+  const review = await read(session + "/changes?revision=" + revision);
+  const body = "Refs #1\n\nShow the name error.";
+  expect(review).toMatchObject({
+    revision,
+    workspace_revision: 1,
+    current_head: base,
+    branch_exists: false,
+    file_count: 3,
+    commit: null,
+    pull: null,
+    proposal: { title: fixture.title, message: fixture.title, body },
+  });
+  expect(review.files.map((file) => file.path)).toEqual(
+    Object.keys(fixture.after).sort(),
+  );
+  await page.reload();
+  await expect(approval).toBeVisible();
+  const reviewed = {};
+  for (const file of review.files) {
+    const { path, before, after, mode } = file;
+    expect(mode).toBe(0o100644);
+    expect(before).toBe(fixture.before[path] ?? null);
+    expect(after === fixture.after[path]).toBe(true);
+    const heading = page.getByRole("heading", {
+      name: `${before === null ? "Add" : "Edit"} ${path} · 100644`,
+      exact: true,
+    });
+    const panel = heading.locator("..");
+    await panel.getByText("Exact contents").click();
+    expect(await panel.locator("details pre").allTextContents()).toEqual([
+      before === null ? "File absent" : JSON.stringify(before),
+      JSON.stringify(after),
+    ]);
+    reviewed[path] = after;
+  }
+  verify("review", reviewed);
+  const publish = page.getByRole("button", {
+    name: "Publish branch and open draft PR",
+  });
+  await expect(publish).toBeDisabled();
+  await expect(approval).toBeEnabled();
+  await approval.check();
+  await expect(publish).toBeEnabled();
+  const [publication] = await Promise.all([
+    page.waitForResponse(
+      (r) =>
+        r.request().method() === "POST" &&
+        new URL(r.url()).pathname === api + session + "/publish",
+    ),
+    publish.click(),
+  ]);
+  expect(publication.ok()).toBeTruthy();
+  const approved = publication.request().postDataJSON();
+  expect(approved).toEqual({
+    request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
+    revision,
+    digest: review.digest,
+  });
+  const link = page.getByRole("link", { name: "Open pull request #1" });
+  await expect(link).toBeVisible();
+  await page.reload();
+  await expect(link).toBeVisible();
+  // The UI reloads on success without consuming the POST body. Verify
+  // the saved receipt bound to the browser's original approval instead.
+  const saved = await read(session + "/changes?revision=" + revision);
+  expect(saved).toMatchObject({ ...approved, pull: 1, files: review.files });
+  const { commit } = saved;
+  expect(commit).toMatch(/^[0-9a-f]{40}$/);
+  expect(await read("/pulls/1")).toMatchObject({
+    draft: true,
+    title: fixture.title,
+    body,
+    head_ref: "refs/heads/" + saved.branch,
+    base_ref: "refs/heads/main",
+    head_oid: commit,
+    base_oid: base,
+  });
+  const files = {};
+  for (const path of Object.keys(reviewed)) {
+    const blob = await page.request.get(api + "/blob", {
+      params: { rev: commit, path_hex: Buffer.from(path).toString("hex") },
+    });
+    expect(blob.ok()).toBeTruthy();
+    files[path] = await blob.text();
+  }
+  verify("published", files);
+  expect((await read(session)).usage).toEqual(usage);
+  await page.getByRole("button", { name: "Delete", exact: true }).click();
+  await page.getByRole("button", { name: "Delete conversation" }).click();
+  await page.waitForURL("/team/private/agents");
+  expect((await page.request.get(api + session)).status()).toBe(404);
+  expect((await read("/pulls")).items).toHaveLength(1);
+  expect(await read("/pulls/1")).toMatchObject({
+    draft: true,
+    head_oid: commit,
+  });
+  console.log("Synthetic Git", { base, commit });
+} finally {
+  await browser.close();
+}

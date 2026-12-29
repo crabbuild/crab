@@ -302,7 +302,6 @@ repository_spend_microusd = 2000
         view = dict(issue=app.ISSUE if validation else None, prompt=task.prompt,
                     question=task.question, title=task.title, before=task.before,
                     after=task.after, attempts=len(task.tools))
-        browser_task = json.dumps(view).encode()
     if crash:
         # Same pinned repository, profile, topology and observation period,
         # with no active turn. Exclude startup from the idle allowance.
@@ -385,6 +384,7 @@ repository_spend_microusd = 2000
     if model:
         assert model.calls == task.waiting
         original = checkpoint(browser, session, 2 if crash else task.waiting, task, previous=initial != peer)
+        browser_task = json.dumps(dict(view, check_reads=original[0][3]["type"] == "workspace_read")).encode()
         assert not git("ls-remote", "origin", "refs/heads/agents/*")
         if validation:
             app.verify({f["path"]: f["after"].encode() for f in original[1]["files"]}, "review")
@@ -588,7 +588,8 @@ repository_spend_microusd = 2000
     if model:
         before = traffic.counts.copy()
         calls = task.complete if interrupt else task.waiting
-        assert checkpoint(browser, session, 2 if crash else calls, task) == original and model.calls == calls
+        assert checkpoint(browser, session, 2 if crash else calls, task,
+                          previous=expect_profile_change) == original and model.calls == calls
         requests = costs("restored_checkpoint", before)
         assert 0 < requests["GET"] + requests["RANGE"] + requests["HEAD"] <= 128
         assert requests["LIST"] <= 24 and requests["PUT"] <= 40 and requests["out_bytes"] <= 4 << 20
@@ -662,7 +663,7 @@ repository_spend_microusd = 2000
         restart(peer, offline=forget_cache)
         before = traffic.counts.copy()
         chromium("recover", data=browser_task)
-        events, published = checkpoint(browser, session, task.complete, task)
+        events, published = checkpoint(browser, session, task.complete, task, previous=expect_profile_change)
         assert model.calls == task.complete and events[:len(original[0])] == original[0]
         assert published["files"] == original[1]["files"]
         assert published["pull"] == 1 and published["request_id"] == approval["request_id"]

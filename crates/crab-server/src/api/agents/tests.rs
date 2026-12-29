@@ -17,6 +17,9 @@ mod actions_gate;
 #[path = "publication_tests.rs"]
 mod publication;
 
+#[path = "qualification_tests.rs"]
+mod qualification;
+
 // Drop one reply after the real owner commits. Each HTTP fixture owns
 // a separate repository, including when a browser supplies the request ID.
 static LOSE: Mutex<BTreeMap<Uuid, Effect>> = Mutex::new(BTreeMap::new());
@@ -1722,14 +1725,8 @@ async fn qualify_synthetic_ask_in_chromium() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut exec = execution(listener.local_addr().unwrap().port());
     let (tx, rx) = tokio::sync::mpsc::channel(4);
-    // Never send a real credential to the loopback provider. Broad suites
-    // must stay offline even if a qualification path was left in the shell.
-    let key = std::env::var_os("CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE");
-    let server = if let Some(path) = key {
-        assert!(std::env::args_os().any(|arg| arg == "--exact"));
-        p.credential_file = path.into();
-        assert!(p.credential_file.is_absolute());
-        exec.fixture_port = None;
+    p.max_spend_microusd = 10_000;
+    let server = if qualification::configure(&mut p, &mut exec) {
         eprintln!("Qualifying paid DeepSeek Ask with synthetic context");
         None
     } else {
@@ -1740,12 +1737,6 @@ async fn qualify_synthetic_ask_in_chromium() {
     };
     p.max_tool_calls = 1;
     p.max_output_tokens = 1024;
-    p.max_spend_microusd = 10_000;
-    exec.actor_spend_microusd = p.max_spend_microusd;
-    exec.repository_spend_microusd = p.max_spend_microusd;
-    exec.rate_version = "flash-1214-peak-uncached".into();
-    exec.input_microusd_per_million = 300_000;
-    exec.output_microusd_per_million = 1_200_000;
     p.execution = Some(exec);
     let h = harness(p).await;
     request(&h).await;
