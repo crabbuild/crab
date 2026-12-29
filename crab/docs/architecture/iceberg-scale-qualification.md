@@ -419,6 +419,30 @@ Do not treat a passing checksum as a lease or availability pass. Repeat
 with the coordination store on independent storage, record each lease
 readback and run the full mixed workload before promotion.
 
+#### Durable admission with ordered limits
+
+Two three-minute debug runs used the same three-host fixture with Cellar
+0.4.0 on a shared Mac. Each tenant queried 49,152 in-memory rows in three
+small Parquet files. RustFS backed Cellar only. The initial fixture
+left alarm delivery disconnected. Under contention an accepted job expired
+after two minutes on each backend. Connecting the owner's alarm receiver
+to the normal SQL dispatcher let both runs finish with the same deadline.
+
+| Cellar store | Tenant | Queries | Ordered | Durable | p50 ms | p95 ms | p99 ms | History p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Development | 0 | 753 | 251 | 76 | 184 | 664 | 693 | 116 |
+| Development | 1 | 677 | 225 | 68 | 179 | 660 | 701 | 60 |
+| RustFS | 0 | 144 | 48 | 15 | 1,082 | 2,290 | 3,321 | 895 |
+| RustFS | 1 | 133 | 44 | 14 | 1,064 | 2,775 | 4,231 | 1,563 |
+
+Every ordered query used both peers. The mixed workloads averaged three
+logical scan reads and 837 bytes per query with zero task replays.
+All returned rows and pinned commits matched. History polls overlapped
+full bulk admission 346 and 369 times respectively. RustFS coordination
+showed long tail latency. Recheck on the deployed Cellar revision and
+independent storage before setting a service objective. These small inputs
+exercise scheduling and result integrity only.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)
