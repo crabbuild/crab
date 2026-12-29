@@ -17,7 +17,8 @@ pub struct Workplace<'a> {
     /// Gets a new folder for the files of the work.
     pub directory: &'a Path,
     /// Hears how many bytes these files have, without links to the source packs, every
-    /// 50 ms and at the end of each command. Git is stopped when it answers `false`.
+    /// 50 ms and at the end of each command, and how many they will have before source
+    /// packs are copied. The work stops when it answers `false`.
     pub admit: &'a dyn Fn(u64) -> bool,
 }
 
@@ -82,8 +83,13 @@ impl<'a> Watch<'a> {
     }
 
     fn check(&self, operation: &'static str) -> Result<(), RepackError> {
+        self.ask_for(0, operation)
+    }
+
+    /// Get room for `more` bytes, which no command writes.
+    pub(super) fn ask_for(&self, more: u64, operation: &'static str) -> Result<(), RepackError> {
         let written = size_of(self.folder)?.saturating_sub(self.sources);
-        if (self.admit)(written) {
+        if (self.admit)(written.saturating_add(more)) {
             return Ok(());
         }
         let stopped = io::Error::from(io::ErrorKind::Interrupted);

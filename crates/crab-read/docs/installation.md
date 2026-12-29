@@ -150,13 +150,19 @@ accept an operation token.
 ### Repair thin packs
 
 Native installation and maintenance have different pack contracts. Maintenance
-preserves authenticated thin source bytes and their identities. Complete native
-installation orders source members by their declared base dependencies, rejects
-missing or cyclic dependencies, and repairs only thin packs with Git.
+preserves authenticated thin source bytes and their identities.
 
-Repair must produce exactly the source OIDs plus declared bases before its files are
-installed under their repaired content hash. Self-contained sources keep their
-original bytes.
+Native Git needs the base of a delta in the same pack. So complete native installation
+joins all thin source packs and lets one `git index-pack --fix-thin` add the bases:
+
+1. Check every pack against its descriptor.
+2. Choose one entry for each object that no self-contained pack holds. Reject the
+   installation if a base is missing or if some objects are only deltas of each other.
+3. Install the self-contained packs with their original bytes.
+4. Complete the joined pack. It must hold exactly the chosen objects and their bases
+   before it is installed under its own content hash.
+
+No pack appears in the repository before the second step has succeeded.
 
 Repeated installation verifies existing bodies and sidecars;
 corrupt local artifacts are errors, not cache hits. Thin-source installation

@@ -48,6 +48,10 @@ reads.
 Only neighbouring sources merge. A delta's base is in its own source or an
 earlier one, and replacing neighbours in place keeps that order for readers.
 
+A view lists the pushes since the last checkpoint by ref and not by time. So a
+checkpoint first puts each push behind those that hold its delta bases. Otherwise two
+merges could keep only deltas that build on each other, and lose both objects.
+
 Each merge must fit the caller's memory and scratch disk.
 
 | Limit | Largest merge input |
@@ -134,6 +138,9 @@ source contains identical pack bytes.
 Bases already present in the selected pack inventory remain compressed in
 those bodies. Only outside bases and the additional REF bases required by an
 overlapping or cyclic alias rewrite are reconstructed from the pinned view.
+
+A merge that keeps its entries compressed checks its outside bases in groups and
+drops each group again. Only a rewrite by Git keeps all of them in memory.
 
 ## Verify replacement metadata
 

@@ -80,12 +80,20 @@ Canonical preparation uses fast zlib compression for trees, whose object IDs
 compress poorly, while other kinds retain default compression. Full entries and
 OFS/REF deltas retain the same Git format, identity checks, and output byte limits.
 
-### Keep the client's pack for a large push
+### Keep the pack that the client sent
 
-Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
-read away. The bases that the repository supplied are not among them. A larger push
-keeps the client's pack byte for byte, because its deltas hold a long history in a
-tenth of the room. Bases that a thin pack left out are appended in full.
+A push keeps the client's entries byte for byte. Its deltas hold a long history in a
+tenth of the room, and a small edit in a hundredth.
+
+A thin pack has deltas whose bases only the repository holds. The stored pack refers
+to such a base and declares it as an outside base. It brings a full copy of the base
+instead in three cases:
+
+- A read would apply more than seven deltas in all. Each of them can cost a read of
+  another pack.
+- The base builds on an object that the push itself brings. An object that comes back
+  must never depend on itself.
+- The reader does not tell what the base builds on.
 
 Other packs and readers have to work with a kept pack. If one breaks a rule,
 quarantine stores all of its objects and preparation writes a new pack from them:
@@ -140,6 +148,17 @@ repeat installation.
 Source hashes must not name repaired bytes. Neither this
 repair nor temporary base availability changes the remote selected pack set.
 
+Git looks for the base of a delta only in the pack of that delta. Small pushes and
+their merges need other packs, so two functions join such packs without decoding
+their objects:
+
+| Function | Joins | Result |
+| --- | --- | --- |
+| `join_thin_packs` | Files, for native Git | One thin pack, which one `git index-pack --fix-thin` completes |
+| `join_packs` | Packs in memory, for a checkpoint | One pack with its sidecars, whose outside bases stay outside |
+
+Both keep one entry of each object, and prefer entries that lead to a full object.
+
 Bounded consolidation structurally concatenates disjoint pack inventories. If
 selected packs overlap, callers provide the REF_DELTA bases discovered by the
 header scan; consolidation installs those verified objects temporarily, repairs
@@ -158,14 +177,18 @@ entry CRC, including discarded entries. Intact source bodies retain their OFS
 links byte-for-byte; bodies that lose entries rewrite them as OID-based REF
 links without recompression.
 
-Mixing independently thin source representations could introduce a delta cycle, so
-the header scan first proves that the chosen entries form none. Disjoint sources
-retain the whole-body copy path, including proven cross-pack REF dependencies.
+Disjoint sources retain the whole-body copy path, including proven cross-pack REF
+dependencies.
 
-The first source of an object supplies its entry unless that makes a chain of more
-than eight deltas. The union then takes the shortest chain that its sources offer.
-Otherwise every push of a large file would add a step to the chain that a reader
-of its newest version follows.
+The first source of an object supplies its entry, with two exceptions:
+
+- The entry makes a chain of more than eight deltas. Otherwise every push of a large
+  file would add a step to the chain that a reader of its newest version follows.
+- The entry is part of a delta cycle, or builds on one. Two pushes can each store an
+  object as a delta of the other's.
+
+The union then takes the shortest chain that its sources offer. If they offer none for
+an object, consolidation needs the bases of the deltas and native Git.
 
 ### Receive validation and publication ownership
 

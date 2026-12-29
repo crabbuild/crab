@@ -24,7 +24,7 @@ use crab_storage::{
     repo_pack_reverse_index_path,
 };
 use crab_xet::hash::MerkleHash;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gix_pack::data::entry::Header;
 use object_store::path::Path as ObjectPath;
 use sha1::{Digest, Sha1};
@@ -316,15 +316,31 @@ struct LazyPackSidecars {
 
 #[derive(Debug, Clone)]
 struct LazyPackIndex {
-    kinds: Option<RemoteGitSidecarRange>,
+    kinds: Option<LazyPackKinds>,
     source_size: u64,
     index: RemoteGitSidecarRange,
     reverse_index: RemoteGitSidecarRange,
 }
 
+/// The sidecar with the kinds of a pack's objects, and the bases that it lists.
+#[derive(Debug, Clone)]
+struct LazyPackKinds {
+    range: RemoteGitSidecarRange,
+    outside_bases: Vec<gix_hash::ObjectId>,
+}
+
 impl RemoteGitPackSource {
-    /// Bind an optional kind sidecar without expanding index reads or fetching pack bodies.
-    pub fn with_lazy_kinds(mut self, range: RemoteGitSidecarRange) -> Result<Self> {
+    /// Bind the sidecar that tells the kinds of the pack's objects, and the bases that
+    /// deltas of the pack need from other packs.
+    ///
+    /// The sidecar lists these bases too, but nothing reads it before something asks for
+    /// a kind. A pack that needs others must never be a complete response, so whoever
+    /// binds the sidecar has to name them.
+    pub fn with_lazy_kinds(
+        mut self,
+        range: RemoteGitSidecarRange,
+        outside_bases: Vec<gix_hash::ObjectId>,
+    ) -> Result<Self> {
         let invalid = || Error::RepositoryState {
             reason: RepositoryStateError::InconsistentGeneration,
         };
@@ -338,12 +354,21 @@ impl RemoteGitPackSource {
         {
             return Err(invalid());
         }
-        lazy.kinds = Some(range);
+        lazy.kinds = Some(LazyPackKinds {
+            range,
+            outside_bases,
+        });
         Ok(self)
     }
 
     pub(crate) fn pack_size(&self) -> u64 {
         self.pack_size
+    }
+
+    /// Whether a sidecar tells the kinds of the pack's objects.
+    pub(crate) fn tells_kinds(&self) -> bool {
+        let lazy = self.lazy_index.as_ref();
+        self.kind_metadata.is_some() || lazy.is_some_and(|lazy| lazy.kinds.is_some())
     }
 
     fn authenticated_object_size(&self) -> Option<u64> {
@@ -603,85 +628,132 @@ impl RemoteGitReader {
         self.inventory.source(pack_id)
     }
 
-    pub(crate) async fn object_kind(
+    /// Tell the kinds of located objects, in their order.
+    ///
+    /// What a locator does not tell comes from the sidecar of its pack, so this reads one
+    /// range per touched pack and no object. `None` stands for a pack without a sidecar.
+    pub(crate) async fn object_kinds(
         &self,
-        locator: &GitObjectLocator,
-        oid: gix_hash::ObjectId,
+        locators: Vec<GitObjectLocator>,
+        oids: &[gix_hash::ObjectId],
+        concurrency: usize,
         budget: &OperationBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Option<gix_object::Kind>> {
+    ) -> Result<Vec<Option<gix_object::Kind>>> {
         use crab_metadata::git_object_locator::GitObjectKind;
         use gix_object::Kind;
-        if let Some(kind) = locator.metadata.kind {
-            return Ok(Some(match kind {
-                GitObjectKind::Commit => Kind::Commit,
-                GitObjectKind::Tree => Kind::Tree,
-                GitObjectKind::Blob => Kind::Blob,
-                GitObjectKind::Tag => Kind::Tag,
-            }));
+        let open = locators
+            .iter()
+            .filter(|locator| locator.metadata.kind.is_none());
+        let packs = open.map(|locator| locator.pack_id).collect::<HashSet<_>>();
+        let mut loads = Vec::with_capacity(packs.len());
+        for pack_id in packs {
+            loads.push(async move {
+                let index = self.index_with_kinds(pack_id, budget, cancellation).await?;
+                Ok::<_, Error>((pack_id, index))
+            });
         }
-        let Some(source) = self.pack_source(&locator.pack_id) else {
-            return Ok(None);
+        let indexes = futures_util::stream::iter(loads)
+            .buffer_unordered(concurrency)
+            .try_collect::<HashMap<_, _>>()
+            .await?;
+        let work = size_of_val(locators.as_slice()) as u64;
+        let oids = oids.to_vec();
+        let find = move || {
+            let kinds = locators.iter().zip(&oids).map(|(locator, oid)| {
+                if let Some(kind) = locator.metadata.kind {
+                    return Ok(Some(match kind {
+                        GitObjectKind::Commit => Kind::Commit,
+                        GitObjectKind::Tree => Kind::Tree,
+                        GitObjectKind::Blob => Kind::Blob,
+                        GitObjectKind::Tag => Kind::Tag,
+                    }));
+                }
+                let index = indexes.get(&locator.pack_id).and_then(Option::as_ref);
+                index
+                    .map(|index| index.kind_at(locator.location.pack_offset, oid))
+                    .transpose()
+            });
+            kinds.collect()
         };
-        let Some(lazy) = &source.lazy_index else {
-            return Ok(None);
-        };
-        let Some(range) = &lazy.kinds else {
+        self.runtime.run_sized(work, cancellation, find).await
+    }
+
+    /// Load the index of a pack with the kinds of its objects. Returns `None` if no
+    /// sidecar tells them.
+    async fn index_with_kinds(
+        &self,
+        pack_id: MerkleHash,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Arc<PackIndex>>> {
+        let source = self
+            .pack_source(&pack_id)
+            .filter(|source| source.tells_kinds());
+        let Some(source) = source else {
             return Ok(None);
         };
         let corrupt = || Error::Corrupt {
             stage: CorruptionStage::PackIndex,
         };
-        let index = self
-            .load_pack_index(locator.pack_id, budget, cancellation)
-            .await?;
-        let position = index
-            .offset_position(locator.location.pack_offset)
-            .ok_or_else(corrupt)?;
-        if index.object_ids.get(index.offset_order[position] as usize) != Some(&oid) {
-            return Err(corrupt());
-        }
-        // One authenticated range per touched pack. The retained Bytes keep
-        // their admission charge until the cache drops this index, and a failed
-        // or cancelled load is retryable.
-        let verified = index
-            .kinds
-            .get_or_try_init(|| async {
-                let range = range.clone();
-                let count = index.object_ids.len() as u64;
-                let checksum = gix_hash::ObjectId::from(index.pack_checksum);
-                if range.length
-                    > crab_git::max_pack_kind_metadata_size(count).ok_or_else(corrupt)?
-                {
-                    return Err(corrupt());
-                }
-                let scratch = crab_git::max_pack_kind_metadata_external_bases(range.length, count)
-                    .checked_mul(size_of::<(u64, gix_hash::ObjectId)>() as u64)
-                    .ok_or_else(corrupt)?;
-                let reservation = self
-                    .runtime
-                    .reserve_bytes(usize_limit(scratch, "resident read bytes")?)
-                    .await?;
-                read_index_window_from_store(
-                    &self.store,
-                    &self.runtime,
-                    source.path.as_ref().ok_or_else(corrupt)?,
-                    Some(lazy.source_size),
-                    range.offset..range.offset + range.length,
-                    budget.read_admission(cancellation.clone()),
-                    cancellation,
-                    move |bytes, cancel| {
-                        let _scratch = &reservation;
-                        let bytes = verified_lazy_sidecar(&bytes, range.offset, &range, cancel)?;
-                        crab_git::pack_locator::PackKinds::decode(bytes, checksum, count)
-                            .map_err(|_| corrupt())
-                    },
-                )
-                .await
-            })
-            .await?;
+        let index = self.load_pack_index(pack_id, budget, cancellation).await?;
+        // The retained Bytes keep their admission charge until the cache drops this
+        // index, and a failed or cancelled load is retryable.
+        let load = || async {
+            let count = index.object_ids.len() as u64;
+            let checksum = gix_hash::ObjectId::from(index.pack_checksum);
+            let lazy = source.lazy_index.as_ref();
+            let lazy = lazy.and_then(|lazy| Some((lazy.source_size, &lazy.kinds.as_ref()?.range)));
+            let resident = source.kind_metadata.as_ref();
+            let length = lazy
+                .map(|(_, range)| range.length)
+                .or(resident.map(|bytes| bytes.len() as u64))
+                .ok_or_else(corrupt)?;
+            if length > crab_git::max_pack_kind_metadata_size(count).ok_or_else(corrupt)? {
+                return Err(corrupt());
+            }
+            let scratch = crab_git::max_pack_kind_metadata_external_bases(length, count)
+                .checked_mul(size_of::<(u64, gix_hash::ObjectId)>() as u64)
+                .ok_or_else(corrupt)?;
+            let reservation = self
+                .runtime
+                .reserve_bytes(usize_limit(scratch, "resident read bytes")?)
+                .await?;
+            let decode = move |bytes: Bytes| {
+                let _scratch = &reservation;
+                crab_git::pack_locator::PackKinds::decode(bytes, checksum, count)
+                    .map_err(|_| corrupt())
+            };
+            let Some((source_size, range)) = lazy else {
+                // Copy them. The source's bytes are a part of its whole run, which a cached
+                // index would keep in memory.
+                let buffer = usize_limit(length, "resident read bytes")?;
+                let buffer = self.runtime.reserve_bytes(buffer).await?;
+                let bytes = Bytes::copy_from_slice(resident.ok_or_else(corrupt)?);
+                let bytes = buffer.bind(bytes)?;
+                let decode = move || decode(bytes);
+                return self.runtime.run_sized(length, cancellation, decode).await;
+            };
+            let range = range.clone();
+            // One authenticated range per pack.
+            read_index_window_from_store(
+                &self.store,
+                &self.runtime,
+                source.path.as_ref().ok_or_else(corrupt)?,
+                Some(source_size),
+                range.offset..range.offset + range.length,
+                budget.read_admission(cancellation.clone()),
+                cancellation,
+                move |bytes, cancel| {
+                    let bytes = verified_lazy_sidecar(&bytes, range.offset, &range, cancel)?;
+                    decode(bytes)
+                },
+            )
+            .await
+        };
+        index.kinds.get_or_try_init(load).await?;
         check_cancelled(cancellation)?;
-        verified.at(position).map(Some).ok_or_else(corrupt)
+        Ok(Some(index))
     }
 
     fn pack_path_range(
@@ -3384,9 +3456,20 @@ impl RemoteGitReader {
         if !matches {
             return Ok(None);
         }
-        let bases = index.external_delta_bases.iter().map(|(_, base)| *base);
-        let outside = bases.filter(|base| index.object_ids.binary_search(base).is_err());
-        Ok(Some((index.pack_checksum, outside.collect())))
+        let source = self.pack_source(&pack_id);
+        let mut bases = match source.and_then(|source| source.lazy_index.as_ref()) {
+            Some(lazy) => match &lazy.kinds {
+                Some(kinds) => kinds.outside_bases.clone(),
+                // An index that was read alone does not tell what its pack lacks.
+                None => return Ok(None),
+            },
+            None => {
+                let bases = index.external_delta_bases.iter();
+                bases.map(|(_, base)| *base).collect::<Vec<_>>()
+            }
+        };
+        bases.retain(|base| index.object_ids.binary_search(base).is_err());
+        Ok(Some((index.pack_checksum, bases)))
     }
 
     pub(crate) async fn download_pack_to_path(
@@ -4845,6 +4928,20 @@ impl PackIndex {
             pack_offset,
             entry_len,
             crc32,
+        })
+    }
+
+    /// Tell the kind of the entry at `pack_offset`, which must hold `oid`. The kinds are
+    /// loaded.
+    fn kind_at(&self, pack_offset: u64, oid: &gix_hash::ObjectId) -> Result<gix_object::Kind> {
+        let kind = || {
+            let position = self.offset_position(pack_offset)?;
+            let entry = *self.offset_order.get(position)? as usize;
+            let is_same = self.object_ids.get(entry) == Some(oid);
+            self.kinds.get().filter(|_| is_same)?.at(position)
+        };
+        kind().ok_or(Error::Corrupt {
+            stage: CorruptionStage::PackIndex,
         })
     }
 

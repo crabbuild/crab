@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use proptest::prelude::*;
@@ -43,7 +44,7 @@ proptest! {
                 let depth = base.map_or(0, |(_, depth)| depth + 1);
                 let base = base.map(|(base, _)| base);
                 for union in &mut unions {
-                    union.add(oid, Encoding { source, base });
+                    union.add(oid, source, base);
                 }
                 stored.insert((source, oid), base);
                 let shortest = alone.entry(oid).or_insert(depth);
@@ -52,14 +53,13 @@ proptest! {
             }
         }
         let [union, same] = unions;
-        let later = union.later_sources().expect("closed sources have no cycles");
-        prop_assert_eq!(&later, &same.later_sources().unwrap());
+        let suppliers = union.suppliers().expect("closed sources have no cycles");
+        prop_assert_eq!(&suppliers, &same.suppliers().unwrap());
         for (oid, depth) in alone {
             let mut chain = 0;
             let mut current = oid;
             loop {
-                let source = later.get(&current).unwrap_or(&union.first[&current].source);
-                let Some(base) = stored[&(*source, current)] else {
+                let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)] else {
                     break;
                 };
                 chain += 1;
@@ -68,6 +68,62 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn a_union_leaves_every_circle_that_has_a_way_out(sources in thin_sources()) {
+        let mut union = Union::default();
+        let mut stored = HashMap::new();
+        for (source, objects) in sources.iter().enumerate() {
+            for (object, base) in objects {
+                let oid = ObjectId::from([*object; 20]);
+                // A pack has one entry for each object.
+                if !stored.contains_key(&(source, oid)) {
+                    let base = base.map(|base| ObjectId::from([base; 20]));
+                    stored.insert((source, oid), base);
+                    union.add(oid, source, base);
+                }
+            }
+        }
+        let held = stored.keys().map(|(_, oid)| *oid).collect::<HashSet<_>>();
+        let mut readable = HashSet::new();
+        loop {
+            let found = stored.iter().filter(|(_, base)| {
+                base.is_none_or(|base| !held.contains(&base) || readable.contains(&base))
+            });
+            let found = found.map(|((_, oid), _)| *oid).collect::<HashSet<_>>();
+            if found == readable {
+                break;
+            }
+            readable = found;
+        }
+        let suppliers = union.suppliers();
+        prop_assert_eq!(suppliers.is_some(), readable == held);
+        if let Some(suppliers) = suppliers {
+            for oid in &held {
+                let mut current = *oid;
+                let mut links = 0;
+                while let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)]
+                    && held.contains(&base)
+                {
+                    links += 1;
+                    prop_assert!(links < held.len(), "the deltas of {oid} form a circle");
+                    current = base;
+                }
+            }
+        }
+    }
+}
+
+/// Lists of objects, some of them as deltas of objects that any source or none holds.
+fn thin_sources() -> impl Strategy<Value = Vec<Vec<(u8, Option<u8>)>>> {
+    let base = prop::option::weighted(0.8, 0..12_u8);
+    prop::collection::vec(prop::collection::vec((0..10_u8, base), 1..6), 1..8)
+}
+
+/// The source from which a union takes an object.
+fn chosen(union: &Union, suppliers: &Suppliers, oid: &ObjectId) -> usize {
+    let first = union.first[oid].source;
+    suppliers.get(oid).map_or(first, |source| source.unwrap())
 }
 
 #[test]
@@ -114,7 +170,8 @@ fn overlapping_union_checks_crc_even_for_discarded_entries() {
     let checksum = Sha1::digest(&index[..checksum_start]);
     index[checksum_start..].copy_from_slice(&checksum);
     std::fs::write(&sources[1].index_path, index).unwrap();
-    let joined = crate::repack::concatenate_sources(&sources, &LaterSources::new());
+    let output = root.path().join("joined.pack");
+    let joined = crate::repack::concatenate_sources(&sources, &Suppliers::new(), &output);
     assert!(matches!(
         joined.err(),
         Some(RepackError::SourceIntegrity { pack_id, reason })

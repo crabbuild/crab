@@ -633,6 +633,17 @@ impl RemoteGitRepository {
         Ok(inventory.len() == packs.len() && packs.iter().all(is_known))
     }
 
+    /// Whether [`crate::OperationContext::pinned_object_kinds`] can tell the type of every
+    /// object of this repository.
+    #[must_use]
+    pub fn tells_object_kinds(&self) -> bool {
+        let inventory = &self.state.inventory;
+        inventory.packs().all(|pack| {
+            let source = inventory.source(&pack.pack_id);
+            source.is_some_and(|source| source.tells_kinds())
+        })
+    }
+
     /// Return the redaction-safe physical identity used by runtime caches.
     #[must_use]
     pub fn identity(&self) -> &RepositoryIdentity {

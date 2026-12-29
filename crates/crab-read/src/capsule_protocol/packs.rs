@@ -11,6 +11,7 @@ use crab_metadata::git_object_locator::GitPackInventoryEntry;
 use crab_remote_git::{PackInventory, RemoteGitPackSource, RemoteGitSidecarRange};
 use crab_storage::{Store, StoreLayout};
 use crab_xet::hash::MerkleHash;
+use gix_hash::ObjectId;
 use object_store::path::Path as ObjectPath;
 
 use super::{
@@ -103,7 +104,7 @@ impl PlacedPack<'_> {
             layered_range_bytes(bytes, 0, self.member.pack())?,
             layered_range_bytes(bytes, 0, self.index)?,
             layered_range_bytes(bytes, 0, self.member.reverse_index())?,
-            None,
+            Some(layered_range_bytes(bytes, 0, self.member.locator())?),
         )?)
     }
 
@@ -114,6 +115,11 @@ impl PlacedPack<'_> {
             length: range.length(),
             blake3: range.blake3().to_owned(),
         };
+        let bases = self.member.external_delta_bases().iter();
+        let bases = bases
+            .map(|base| ObjectId::from_hex(base.as_bytes()))
+            .collect::<std::result::Result<_, _>>()
+            .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
         Ok(RemoteGitPackSource::embedded_lazy_index(
             self.path(layout),
             self.member.pack().offset(),
@@ -122,7 +128,7 @@ impl PlacedPack<'_> {
             sidecar(self.index),
             sidecar(self.member.reverse_index()),
         )?
-        .with_lazy_kinds(sidecar(self.member.locator()))?)
+        .with_lazy_kinds(sidecar(self.member.locator()), bases)?)
     }
 
     fn path(&self, layout: &StoreLayout<Store>) -> ObjectPath {

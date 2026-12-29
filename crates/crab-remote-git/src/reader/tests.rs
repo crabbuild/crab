@@ -2013,6 +2013,21 @@ async fn batches_over_the_retention_bound_keep_no_entries() {
     assert!(cached.is_none());
 }
 
+/// The index of a pack that holds only the object that repeats this byte.
+fn one_object_index(value: u8) -> Vec<u8> {
+    let mut index = b"\xfftOc".to_vec();
+    index.extend_from_slice(&2_u32.to_be_bytes());
+    for bucket in 0..256 {
+        index.extend_from_slice(&u32::from(bucket >= usize::from(value)).to_be_bytes());
+    }
+    index.extend_from_slice(&[value; 20]);
+    index.extend_from_slice(&0_u32.to_be_bytes());
+    index.extend_from_slice(&12_u32.to_be_bytes());
+    index.extend_from_slice(&[value; 20]);
+    index.extend_from_slice(&Sha1::digest(&index));
+    index
+}
+
 async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let store = Store::new(Arc::new(InMemory::new()));
@@ -2037,16 +2052,7 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
             body.resize(body.len() + gap, 0);
         }
         let pack_id = MerkleHash::from([value; 32]);
-        let mut index = b"\xfftOc".to_vec();
-        index.extend_from_slice(&2_u32.to_be_bytes());
-        for bucket in 0..256 {
-            index.extend_from_slice(&u32::from(bucket >= usize::from(value)).to_be_bytes());
-        }
-        index.extend_from_slice(&[value; 20]);
-        index.extend_from_slice(&0_u32.to_be_bytes());
-        index.extend_from_slice(&12_u32.to_be_bytes());
-        index.extend_from_slice(&[value; 20]);
-        index.extend_from_slice(&Sha1::digest(&index));
+        let index = one_object_index(value);
         let range = RemoteGitSidecarRange {
             offset: body.len() as u64,
             length: index.len() as u64,
@@ -2064,7 +2070,7 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
                 range,
             )
             .unwrap()
-            .with_lazy_kinds(kind_range.clone())
+            .with_lazy_kinds(kind_range.clone(), Vec::new())
             .unwrap(),
         );
         inventory.push(GitPackInventoryEntry {
@@ -2197,12 +2203,11 @@ async fn visible_object_kinds_share_one_read_and_reject_mismatched_pack_checksum
     let [GitObjectLookup::Hit(first), GitObjectLookup::Hit(second)] = lookups.as_slice() else {
         panic!("expected two indexed objects");
     };
-    let read = || reader.object_kind(first, [1; 20].into(), &budget, &cancel);
+    let oids = [gix_hash::ObjectId::from([1; 20]); 2];
+    let read = || reader.object_kinds(vec![*first; 2], &oids, 4, &budget, &cancel);
     let (left, right) = tokio::try_join!(read(), read()).unwrap();
-    assert_eq!(
-        (left, right),
-        (Some(gix_object::Kind::Blob), Some(gix_object::Kind::Blob))
-    );
+    let blob = Some(gix_object::Kind::Blob);
+    assert_eq!((left, right), (vec![blob; 2], vec![blob; 2]));
     // A single coalesced index request and one kind range. Neither body exists.
     assert_eq!(
         budget
@@ -2211,15 +2216,56 @@ async fn visible_object_kinds_share_one_read_and_reject_mismatched_pack_checksum
             .amount(BudgetDimension::StorageRequests),
         2
     );
+    let oids = [gix_hash::ObjectId::from([2; 20])];
     assert!(matches!(
         reader
-            .object_kind(second, [2; 20].into(), &budget, &cancel)
+            .object_kinds(vec![*second], &oids, 4, &budget, &cancel)
             .await,
         Err(Error::Corrupt {
             stage: CorruptionStage::PackIndex
         })
     ));
     reader.runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn resident_packs_tell_kinds_only_with_a_sidecar() {
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let kinds = crab_git::encode_pack_kind_metadata(
+        gix_hash::ObjectId::from([1; 20]),
+        &[gix_object::Kind::Tag],
+    );
+    let mut packs = PackInventory::default();
+    for (value, kinds) in [(1, Some(Bytes::from(kinds.unwrap()))), (2, None)] {
+        let index = Bytes::from(one_object_index(value));
+        let (pack, reverse) = (Bytes::from(vec![0; 100]), Bytes::from_static(b"unread"));
+        let source = RemoteGitPackSource::inline(pack, index, reverse, kinds).unwrap();
+        let entry = GitPackInventoryEntry {
+            pack_id: MerkleHash::from([value; 32]),
+            object_count: 1,
+            pack_size: 100,
+        };
+        packs.add(entry, Some(source)).unwrap();
+    }
+    let reader = RemoteGitReader::new(
+        Store::new(Arc::new(InMemory::new())),
+        "repository",
+        Arc::new(packs),
+        SnapshotLookupSources::default(),
+        ReaderLimits::default(),
+        runtime.clone(),
+        RepositoryIdentity::new("provider", "repository", 1).unwrap(),
+        1,
+    )
+    .unwrap();
+    let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+    let cancel = CancellationToken::new();
+    let oids = [1, 2].map(|value| gix_hash::ObjectId::from([value; 20]));
+    let locators = [1, 2].map(|value| source_locator(MerkleHash::from([value; 32]), 0, 12, 68));
+    let kinds = reader.object_kinds(locators.to_vec(), &oids, 4, &budget, &cancel);
+    let kinds = kinds.await.unwrap();
+    runtime.shutdown().await;
+    assert_eq!(kinds, [Some(gix_object::Kind::Tag), None]);
 }
 
 #[tokio::test]
@@ -2648,6 +2694,35 @@ async fn an_exact_pack_names_the_bases_that_it_lacks() {
         assert_eq!(pack.await.expect("pack index"), expected, "{objects:?}");
     }
     runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_exact_pack_whose_index_is_read_alone_names_its_bases_or_nothing() {
+    let (mut reader, _) = lazy_index_fixture(0).await;
+    let pack_id = MerkleHash::from([1; 32]);
+    let [object, base] = [1, 2].map(|byte| gix_hash::ObjectId::from([byte; 20]));
+    let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
+    let cancellation = CancellationToken::new();
+    let mut found = Vec::new();
+    for outside_bases in [Some(vec![object, base]), None] {
+        let mut source = RemoteGitPackSource::clone(reader.pack_source(&pack_id).unwrap());
+        let lazy = source.lazy_index.as_mut().unwrap();
+        lazy.kinds = lazy
+            .kinds
+            .take()
+            .zip(outside_bases)
+            .map(|(kinds, bases)| LazyPackKinds {
+                outside_bases: bases,
+                ..kinds
+            });
+        let inventory = Arc::make_mut(&mut reader.inventory);
+        inventory.bind(&pack_id, source).unwrap();
+        let objects = [object];
+        let pack = reader.pack_of_exact_objects(pack_id, &objects, &budget, &cancellation);
+        found.push(pack.await.unwrap().map(|(_, bases)| bases));
+    }
+    reader.runtime.shutdown().await;
+    assert_eq!(found, [Some(vec![base]), None]);
 }
 
 #[tokio::test]

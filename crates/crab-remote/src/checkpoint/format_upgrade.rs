@@ -45,7 +45,7 @@ pub async fn upgrade_repository_format(
             },
         )
         .await?;
-        let sources = checkpoint_sources(&view);
+        let sources = checkpoint_sources(&view)?;
         if sources.is_empty() {
             if !view.refs().is_empty() {
                 return Err(CheckpointError::Write(

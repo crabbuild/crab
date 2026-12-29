@@ -1419,6 +1419,8 @@ impl OperationContext {
 
     /// Resolve the types of visible objects, in request order, from their pinned
     /// locators or authenticated pack sidecars.
+    ///
+    /// Reads no object. `None` stands for an object whose pack has no such sidecar.
     pub async fn pinned_object_kinds(
         &self,
         oids: &[gix_hash::ObjectId],
@@ -1428,12 +1430,21 @@ impl OperationContext {
         }
         let locators = self.lookup_packed_entry_locators(oids).await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        let mut kinds = Vec::with_capacity(oids.len());
-        for (locator, oid) in locators.iter().zip(oids) {
-            let kind = reader.object_kind(locator, *oid, &self.budget, &self.cancellation);
-            kinds.push(kind.await?);
-        }
-        Ok(kinds)
+        let concurrency = batch_concurrency(
+            self.state.runtime.options(),
+            self.state.options.object_limits(),
+            self.limits,
+        );
+        reader
+            .object_kinds(
+                locators,
+                oids,
+                concurrency,
+                &self.budget,
+                &self.cancellation,
+            )
+            .instrument(self.span.clone())
+            .await
     }
 
     /// Return metadata authenticated by this snapshot's exact object locators.

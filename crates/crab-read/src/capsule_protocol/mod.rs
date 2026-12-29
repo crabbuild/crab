@@ -2506,7 +2506,9 @@ pub async fn install_git_packs_with_candidates(
     let candidates = candidates.to_vec();
     let mut payloads = Vec::new();
     for capsule in capsules.into_iter().chain(candidates) {
-        payloads.extend(payloads_from_capsule(capsule)?);
+        for payload in payloads_from_capsule(capsule)? {
+            add_git_pack_payload(&mut payloads, payload)?;
+        }
     }
     install_git_pack_payloads(git_dir, payloads, max_input_bytes, true).await
 }
@@ -2559,11 +2561,6 @@ async fn install_git_pack_payloads(
     tokio::task::spawn_blocking(move || {
         let pack_dir = git_dir.join("objects").join("pack");
         std::fs::create_dir_all(&pack_dir)?;
-        let payloads = if native_repository {
-            order_native_pack_payloads(payloads)?
-        } else {
-            payloads
-        };
         // Admit the complete batch before publishing any pack or kind sidecar;
         // a later over-budget member must not leave an installed prefix.
         let total = payloads
@@ -2590,182 +2587,45 @@ async fn install_git_pack_payloads(
         let staging = tempfile::Builder::new()
             .prefix(".crab-capsule-pack-")
             .tempdir_in(&pack_dir)?;
-        let mut installed = Vec::new();
-        for (slot, GitPackPayload {
-            pack,
-            index,
-            reverse_index,
-            locator,
-            verified_identity,
-            content_hash,
-            git_checksum,
-            object_count,
-            external_delta_bases,
-        }) in payloads.into_iter().enumerate()
-        {
-            let final_pack = pack_dir.join(format!("pack-{content_hash}.pack"));
-            let final_index = pack_dir.join(format!("pack-{content_hash}.idx"));
-            let final_reverse = pack_dir.join(format!("pack-{content_hash}.rev"));
-            let pack_size = match pack.as_ref() {
-                Some(pack) => pack.len(),
-                None => std::fs::metadata(&final_pack)?.len(),
-            };
-            // Complete capsule views may carry bodies already installed by a
-            // previous read. Reuse only after the existing hash/sidecar checks;
-            // receipt of the same payload is not a destination conflict.
-            let pack = if final_pack.exists() && final_index.exists() && final_reverse.exists() {
-                None
-            } else {
-                pack
-            };
-            let needs_install = pack.is_some();
-            let (pack_path, index_path, reverse_path) = if let Some(pack) = &pack {
-                let staged = staging.path().join(slot.to_string());
-                let pack_path = pack.materialize(staged.with_extension("pack"))?;
-                if native_repository && !external_delta_bases.is_empty()
-                    && crab_git::pack::verify_pack_file_sha1(&pack_path)? != git_checksum
-                {
-                    return Err(corrupt_path("capsule Git pack", "thin pack checksum does not match its descriptor"));
-                }
-                let index_path = staged.with_extension("idx");
-                let reverse_path = staged.with_extension("rev");
-                std::fs::write(&index_path, &index)?;
-                std::fs::write(&reverse_path, &reverse_index)?;
-                (
-                    Some(pack_path),
-                    Some(index_path),
-                    Some(reverse_path),
-                )
-            } else {
-                    if !final_pack.exists() || !final_index.exists() || !final_reverse.exists() {
-                        return Err(corrupt_path(
-                            "capsule Git pack",
-                            "checkpoint pack disappeared before its range was installed",
-                        ));
-                    }
-                    let mut file = std::fs::File::open(&final_pack)?;
-                    let mut hasher = blake3::Hasher::new();
-                    let mut buffer = [0_u8; 64 * 1024];
-                    loop {
-                        let read = std::io::Read::read(&mut file, &mut buffer)?;
-                        if read == 0 {
-                            break;
-                        }
-                        hasher.update(&buffer[..read]);
-                    }
-                    if hasher.finalize().to_hex().as_str() != content_hash {
-                        return Err(corrupt_path(
-                            "capsule Git pack",
-                            "local checkpoint pack content hash does not match its authenticated section",
-                        ));
-                    }
-                    if std::fs::read(&final_index)? != index.as_ref()
-                        || std::fs::read(&final_reverse)? != reverse_index.as_ref()
-                    {
-                        return Err(corrupt_path(
-                            "capsule Git pack",
-                            "local checkpoint sidecar does not match its authenticated section",
-                        ));
-                    }
-                    (None, None, None)
-                };
-            let index_for_validation = index_path.as_deref().unwrap_or(&final_index);
-            let reverse_for_validation = reverse_path.as_deref().unwrap_or(&final_reverse);
-            let locations = crab_git::pack_locator::PackLocationIter::open(
-                index_for_validation,
-                reverse_for_validation,
-                pack_size,
-            )
-            .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
-            if locations.object_count() != object_count
-                || locations.pack_checksum().to_string() != git_checksum
-            {
+        let mut packs = Vec::with_capacity(payloads.len());
+        let mut thin = Vec::new();
+        for (slot, payload) in payloads.iter().enumerate() {
+            let staged = staging.path().join(slot.to_string());
+            let pack = CheckedPack::open(payload, &pack_dir, &staged)?;
+            if !native_repository || payload.external_delta_bases.is_empty() {
+                packs.push(pack);
+            } else if pack.is_installed {
                 return Err(corrupt_path(
-                    "capsule Git locator",
-                    "pack descriptor does not match its index",
+                    "capsule Git pack",
+                    "a thin source pack cannot be reused as a native Git pack",
                 ));
+            } else {
+                thin.push(pack.source);
             }
-            let metadata = crab_git::pack_locator::decode_pack_kind_metadata_records(
-                &locator,
-                locations.pack_checksum(),
-                locations.object_count(),
-            )
-            .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
-            let declared_bases = external_delta_bases.iter().cloned().collect::<BTreeSet<_>>();
-            let actual_bases = metadata.into_iter().filter_map(|(_, base)| base.map(|oid| oid.to_string())).collect::<BTreeSet<_>>();
-            if actual_bases != declared_bases {
-                return Err(corrupt_path("capsule Git locator", "external bases disagree with the authenticated descriptor"));
-            }
+        }
+        // Git looks for the base of a delta only in the pack of that delta. Prove that
+        // every base is there before the first pack is installed.
+        let joined = staging.path().join("joined.pack");
+        let indexes = packs.iter().map(|pack| &pack.locations);
+        let completed =
+            crab_git::repack::join_thin_packs(&indexes.collect::<Vec<_>>(), &thin, &joined)
+                .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
+        let mut installed = Vec::with_capacity(packs.len() + 1);
+        for pack in &packs {
             if !native_repository {
                 // Maintenance preserves authenticated kinds alongside its raw
                 // packs; querying Git would reinflate historical delta chains.
-                std::fs::write(final_pack.with_extension("kinds"), &locator)?;
+                let name = format!("pack-{}.kinds", pack.payload.content_hash);
+                std::fs::write(pack_dir.join(name), &pack.payload.locator)?;
             }
-            if native_repository && !external_delta_bases.is_empty() {
-                let source_path = pack_path.as_deref().ok_or_else(|| corrupt_path(
-                    "capsule Git pack", "a thin source pack cannot be reused as a native Git pack",
-                ))?;
-                let mut expected = locations.map(|location| location.map(|entry| entry.oid))
-                    .collect::<std::result::Result<BTreeSet<_>, _>>()
-                    .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
-                for base in external_delta_bases {
-                    expected.insert(ObjectId::from_hex(base.as_bytes()).map_err(|error| corrupt_path("capsule Git delta base", error.to_string()))?);
-                }
-                let repaired = crab_git::pack::install_thin_pack_with_content_identity(
-                    &pack_dir, source_path, max_input_bytes, &expected,
-                ).map_err(ReadError::GitPack)?;
-                installed.push(repaired.pack_path);
-                continue;
-            }
-            if !needs_install {
-                // The pack body and all Git sidecars were authenticated above.
-                // Avoid calling the installer again: its existing-pack path
-                // would perform a second full SHA-1 scan of this immutable
-                // content-addressed file on every incremental fetch.
-                installed.push(final_pack);
-                continue;
-            }
-            let pack_path = pack_path
-                .as_deref()
-                .ok_or_else(|| ReadError::internal("downloaded layered pack path disappeared"))?;
-            let index_path = index_path.as_deref().ok_or_else(|| {
-                ReadError::internal("downloaded layered index path disappeared")
-            })?;
-            let reverse_path = reverse_path.as_deref().ok_or_else(|| {
-                ReadError::internal("downloaded layered reverse-index path disappeared")
-            })?;
-            let result = {
-                if final_pack.exists() || final_index.exists() || final_reverse.exists() {
-                    return Err(corrupt_path(
-                        "capsule Git pack",
-                        "pack installation destination already exists with different contents",
-                    ));
-                }
-                // The same private sidecars passed PackLocationIter::open above.
-                // Resident capsule bodies still need the full installer check.
-                if let Some(identity) = verified_identity {
-                    if identity.git_sha1.as_slice() != locations.pack_checksum().as_bytes() {
-                        return Err(corrupt_path("capsule Git locator", "verified body differs from the pack index"));
-                    }
-                    crab_git::pack::install_pack_files_from_paths_with_verified_sidecars(
-                        &pack_dir, pack_path, index_path, reverse_path,
-                        &content_hash, max_input_bytes, object_count, identity,
-                    )
-                } else {
-                    crab_git::pack::install_pack_files_from_paths(
-                        &pack_dir, pack_path, index_path, reverse_path,
-                        &content_hash, max_input_bytes, object_count,
-                    )
-                }
-            }
-            .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
-            if result.git_sha1 != git_checksum {
-                return Err(corrupt_path(
-                    "capsule Git pack",
-                    "installed pack checksum does not match its descriptor",
-                ));
-            }
-            installed.push(result.pack_path);
+            installed.push(pack.install(&pack_dir, max_input_bytes)?);
+        }
+        if let Some(objects) = completed {
+            // The batch was admitted above, and longer names of bases can add a few bytes.
+            let completed = crab_git::pack::install_thin_pack_with_content_identity(
+                &pack_dir, &joined, 0, &objects,
+            )?;
+            installed.push(completed.pack_path);
         }
         Ok(installed)
     })
@@ -2773,95 +2633,216 @@ async fn install_git_pack_payloads(
     .map_err(|error| ReadError::Internal(format!("capsule pack install worker failed: {error}")))?
 }
 
+/// A pack whose files agree with its descriptor.
+struct CheckedPack<'a> {
+    payload: &'a GitPackPayload,
+    source: crab_git::repack::RepackSource,
+    locations: crab_git::pack_locator::PackLocationIter,
+    is_installed: bool,
+}
+
+impl<'a> CheckedPack<'a> {
+    /// Check the files of a pack, which are put at `staged` unless they are installed.
+    fn open(payload: &'a GitPackPayload, pack_dir: &Path, staged: &Path) -> Result<Self> {
+        let installed = installed_files(pack_dir, &payload.content_hash);
+        // Complete capsule views may carry bodies already installed by a
+        // previous read. Reuse only after the existing hash/sidecar checks;
+        // receipt of the same payload is not a destination conflict.
+        let is_installed = installed.iter().all(|path| path.exists());
+        let [path, index_path, reverse_index_path] = if is_installed {
+            check_installed_files(payload, &installed)?;
+            installed
+        } else {
+            let body = payload.pack.as_ref().ok_or_else(|| {
+                corrupt_path(
+                    "capsule Git pack",
+                    "checkpoint pack disappeared before its range was installed",
+                )
+            })?;
+            let index_path = staged.with_extension("idx");
+            let reverse_index_path = staged.with_extension("rev");
+            std::fs::write(&index_path, &payload.index)?;
+            std::fs::write(&reverse_index_path, &payload.reverse_index)?;
+            let path = body.materialize(staged.with_extension("pack"))?;
+            [path, index_path, reverse_index_path]
+        };
+        let size = std::fs::metadata(&path)?.len();
+        let invalid = |reason: String| corrupt_path("capsule Git locator", reason);
+        let locations =
+            crab_git::pack_locator::PackLocationIter::open(&index_path, &reverse_index_path, size)
+                .map_err(|error| invalid(error.to_string()))?;
+        let checksum = locations.pack_checksum();
+        if locations.object_count() != payload.object_count
+            || checksum.to_string() != payload.git_checksum
+        {
+            return Err(invalid(
+                "pack descriptor does not match its index".to_owned(),
+            ));
+        }
+        if let Some(identity) = &payload.verified_identity
+            && identity.git_sha1.as_slice() != checksum.as_bytes()
+        {
+            return Err(invalid(
+                "verified body differs from the pack index".to_owned(),
+            ));
+        }
+        let kinds = crab_git::pack_locator::decode_pack_kind_metadata_records(
+            &payload.locator,
+            checksum,
+            payload.object_count,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        let bases = kinds
+            .into_iter()
+            .filter_map(|(_, base)| base.map(|oid| oid.to_string()))
+            .collect::<BTreeSet<_>>();
+        if !bases
+            .iter()
+            .eq(payload.external_delta_bases.iter().collect::<BTreeSet<_>>())
+        {
+            return Err(invalid(
+                "external bases disagree with the authenticated descriptor".to_owned(),
+            ));
+        }
+        Ok(Self {
+            payload,
+            source: crab_git::repack::RepackSource {
+                canonical_id: payload.content_hash.clone(),
+                path,
+                index_path,
+                reverse_index_path,
+                size,
+                object_count: payload.object_count,
+                verified_identity: payload.verified_identity,
+            },
+            locations,
+            is_installed,
+        })
+    }
+
+    /// Install the pack as it is and return its path.
+    fn install(&self, pack_dir: &Path, max_input_bytes: u64) -> Result<PathBuf> {
+        let source = &self.source;
+        if self.is_installed {
+            // The pack body and all Git sidecars were authenticated above.
+            // Avoid calling the installer again: its existing-pack path
+            // would perform a second full SHA-1 scan of this immutable
+            // content-addressed file on every incremental fetch.
+            return Ok(source.path.clone());
+        }
+        let invalid = |reason: String| corrupt_path("capsule Git pack", reason);
+        if installed_files(pack_dir, &source.canonical_id)
+            .iter()
+            .any(|path| path.exists())
+        {
+            return Err(invalid(
+                "pack installation destination already exists with different contents".to_owned(),
+            ));
+        }
+        // The same private sidecars were checked before. Resident capsule bodies
+        // still need the full installer check.
+        let installed = if let Some(identity) = source.verified_identity {
+            crab_git::pack::install_pack_files_from_paths_with_verified_sidecars(
+                pack_dir,
+                &source.path,
+                &source.index_path,
+                &source.reverse_index_path,
+                &source.canonical_id,
+                max_input_bytes,
+                source.object_count,
+                identity,
+            )
+        } else {
+            crab_git::pack::install_pack_files_from_paths(
+                pack_dir,
+                &source.path,
+                &source.index_path,
+                &source.reverse_index_path,
+                &source.canonical_id,
+                max_input_bytes,
+                source.object_count,
+            )
+        }
+        .map_err(|error| invalid(error.to_string()))?;
+        if installed.git_sha1 != self.payload.git_checksum {
+            return Err(invalid(
+                "installed pack checksum does not match its descriptor".to_owned(),
+            ));
+        }
+        Ok(installed.pack_path)
+    }
+}
+
+/// Where a pack, its index and its reverse index are once they are installed.
+fn installed_files(pack_dir: &Path, content_hash: &str) -> [PathBuf; 3] {
+    ["pack", "idx", "rev"].map(|kind| pack_dir.join(format!("pack-{content_hash}.{kind}")))
+}
+
+/// Check that installed files hold what `payload` describes.
+fn check_installed_files(payload: &GitPackPayload, installed: &[PathBuf; 3]) -> Result<()> {
+    let [pack, index, reverse_index] = installed;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(std::fs::File::open(pack)?)?;
+    if hasher.finalize().to_hex().as_str() != payload.content_hash {
+        return Err(corrupt_path(
+            "capsule Git pack",
+            "local checkpoint pack content hash does not match its authenticated section",
+        ));
+    }
+    if std::fs::read(index)? != payload.index.as_ref()
+        || std::fs::read(reverse_index)? != payload.reverse_index.as_ref()
+    {
+        return Err(corrupt_path(
+            "capsule Git pack",
+            "local checkpoint sidecar does not match its authenticated section",
+        ));
+    }
+    Ok(())
+}
+
 /// Join the packs that are in memory, so that maintenance installs one for all of them.
 ///
 /// It would otherwise create, link and remove several files for each push.
-fn join_resident_payloads(payloads: Vec<GitPackPayload>) -> Result<Vec<GitPackPayload>> {
-    let mut join = crab_git::repack::PackJoin::default();
-    let mut separate = Vec::new();
-    for payload in payloads {
-        let joined = match &payload.pack {
-            Some(GitPackBody::Resident(pack)) if payload.external_delta_bases.is_empty() => join
-                .add(&crab_git::repack::JoinSource {
-                    id: &payload.content_hash,
-                    git_checksum: &payload.git_checksum,
-                    object_count: payload.object_count,
-                    pack,
-                    index: &payload.index,
-                    reverse_index: &payload.reverse_index,
-                    kinds: &payload.locator,
-                })
-                .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?,
-            _ => false,
+fn join_resident_payloads(mut payloads: Vec<GitPackPayload>) -> Result<Vec<GitPackPayload>> {
+    let resident = payloads.iter().filter_map(|payload| {
+        let Some(GitPackBody::Resident(pack)) = &payload.pack else {
+            return None;
         };
-        if !joined {
-            separate.push(payload);
-        }
-    }
-    let joined = join
-        .finish()
-        .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
-    separate.extend(joined.map(|joined| {
-        GitPackPayload {
-            pack: Some(GitPackBody::Resident(joined.pack)),
-            index: joined.index,
-            reverse_index: joined.reverse_index,
-            locator: joined.kinds,
-            verified_identity: Some(joined.identity),
-            content_hash: blake3::Hash::from_bytes(joined.identity.content_hash)
-                .to_hex()
-                .to_string(),
-            git_checksum: ObjectId::from(joined.identity.git_sha1).to_string(),
-            object_count: joined.object_count,
-            external_delta_bases: Vec::new(),
-        }
-    }));
-    Ok(separate)
-}
-
-fn order_native_pack_payloads(payloads: Vec<GitPackPayload>) -> Result<Vec<GitPackPayload>> {
-    if payloads
-        .iter()
-        .all(|pack| pack.external_delta_bases.is_empty())
-    {
-        return Ok(payloads);
-    }
-    // Source order is publication order, not a base dependency order. Prove the
-    // complete installation can resolve every base before exposing any pack.
-    let mut pending = payloads
-        .into_iter()
-        .map(|payload| {
-            let (oids, _) =
-                crab_git::pack_locator::sorted_object_ids_from_index_bytes(&payload.index)
-                    .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
-            let bases = payload
-                .external_delta_bases
-                .iter()
-                .map(|oid| {
-                    ObjectId::from_hex(oid.as_bytes())
-                        .map_err(|error| corrupt_path("capsule Git delta base", error.to_string()))
-                })
-                .collect::<Result<BTreeSet<_>>>()?;
-            Ok((payload, oids, bases))
+        Some(crab_git::repack::JoinSource {
+            id: &payload.content_hash,
+            git_checksum: &payload.git_checksum,
+            object_count: payload.object_count,
+            pack,
+            index: &payload.index,
+            reverse_index: &payload.reverse_index,
+            kinds: &payload.locator,
         })
-        .collect::<Result<Vec<_>>>()?;
-    let mut available = BTreeSet::new();
-    let mut ordered = Vec::with_capacity(pending.len());
-    while !pending.is_empty() {
-        let position = pending
+    });
+    let joined = crab_git::repack::join_packs(&resident.collect::<Vec<_>>())
+        .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
+    // Deltas that build on each other can still get their bases from another pack.
+    let Some(joined) = joined else {
+        return Ok(payloads);
+    };
+    payloads.retain(|payload| !matches!(payload.pack, Some(GitPackBody::Resident(_))));
+    payloads.push(GitPackPayload {
+        pack: Some(GitPackBody::Resident(joined.pack)),
+        index: joined.index,
+        reverse_index: joined.reverse_index,
+        locator: joined.kinds,
+        verified_identity: Some(joined.identity),
+        content_hash: blake3::Hash::from_bytes(joined.identity.content_hash)
+            .to_hex()
+            .to_string(),
+        git_checksum: ObjectId::from(joined.identity.git_sha1).to_string(),
+        object_count: joined.object_count,
+        external_delta_bases: joined
+            .external_delta_bases
             .iter()
-            .position(|(_, _, bases)| bases.is_subset(&available))
-            .ok_or_else(|| {
-                corrupt_path(
-                    "capsule Git pack",
-                    "external delta bases are missing or cyclic",
-                )
-            })?;
-        let (payload, oids, _) = pending.remove(position);
-        available.extend(oids);
-        ordered.push(payload);
-    }
-    Ok(ordered)
+            .map(ToString::to_string)
+            .collect(),
+    });
+    Ok(payloads)
 }
 
 /// Install packs from a view, range-reading only bodies that are absent from
@@ -2894,7 +2875,8 @@ pub async fn install_git_packs_from_store(
 /// Install a captured origin-backed view and verified candidate capsules together.
 ///
 /// Candidates must be bound to the captured root by the caller. Base and candidate
-/// packs share intake limits and external-delta ordering; no catalog bodies are read.
+/// packs share intake limits and can hold each other's delta bases; no catalog bodies are
+/// read.
 #[cfg(feature = "hydration")]
 pub async fn install_git_packs_with_candidates_from_store(
     view: &CapsuleRepositoryView,
@@ -2909,7 +2891,7 @@ pub async fn install_git_packs_with_candidates_from_store(
         return Err(ReadError::Cancelled);
     }
     // The cold-clone proof covers only the captured view. Candidate packs must
-    // join the same intake and delta-base ordering before anything is installed.
+    // join the same intake and proof of delta bases before anything is installed.
     if candidates.is_empty()
         && let Some(installed) = install_layered_cold_clone_packs_from_store(
             view,
@@ -3349,9 +3331,9 @@ pub async fn install_layered_git_packs_from_store_selected(
 /// The source descriptors are already authenticated by the repository view;
 /// callers use this form when a control-only view deliberately omits capsule
 /// bodies but still needs to materialize a bounded consolidation suffix. Sources
-/// outside these slices are never searched for duplicate pack bodies. Packs of
-/// complete objects that are already in memory arrive joined into one. Each
-/// installed pack includes its authenticated kind sidecar at `.kinds`.
+/// outside these slices are never searched for duplicate pack bodies. Packs that
+/// are already in memory arrive joined into one, unless deltas in them build on each
+/// other. Each installed pack includes its authenticated kind sidecar at `.kinds`.
 pub async fn install_layered_git_packs_from_store_sources_selected(
     sources: &[PackSourceDescriptor],
     additional_sources: &[PackSourceDescriptor],
@@ -4082,19 +4064,7 @@ async fn build_layered_payload_install(
             if selected.is_some_and(|selected| !selected.contains(&payload.content_hash)) {
                 continue;
             }
-            if let Some(existing) = payloads
-                .iter()
-                .find(|existing| existing.content_hash == payload.content_hash)
-            {
-                if !same_git_pack_payload(existing, &payload) {
-                    return Err(corrupt_path(
-                        "capsule Git pack",
-                        "layered sources disagree about one pack identity",
-                    ));
-                }
-                continue;
-            }
-            payloads.push(payload);
+            add_git_pack_payload(&mut payloads, payload)?;
         }
     }
     let native_repository = !matches!(selection, LayeredInstallSelection::Maintenance(_));
@@ -4134,6 +4104,24 @@ fn capsule_payload_matches_member(payload: &GitPackPayload, member: &PackMemberD
         && payload.git_checksum == member.git_checksum()
         && payload.object_count == member.object_count()
         && payload.external_delta_bases == member.external_delta_bases()
+}
+
+/// Add a pack that is not among `payloads` yet.
+fn add_git_pack_payload(payloads: &mut Vec<GitPackPayload>, payload: GitPackPayload) -> Result<()> {
+    let existing = payloads
+        .iter()
+        .find(|existing| existing.content_hash == payload.content_hash);
+    let Some(existing) = existing else {
+        payloads.push(payload);
+        return Ok(());
+    };
+    if !same_git_pack_payload(existing, &payload) {
+        return Err(corrupt_path(
+            "capsule Git pack",
+            "layered sources disagree about one pack identity",
+        ));
+    }
+    Ok(())
 }
 
 fn same_git_pack_payload(left: &GitPackPayload, right: &GitPackPayload) -> bool {

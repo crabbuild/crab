@@ -263,6 +263,11 @@ the CPU and I/O cost of rebuilding a source index. The installation skips an OID
 enumeration that Git's own walk does not need; exact response-set validation
 remains in place.
 
+Git reads no delta whose base is in another pack. Small pushes store such deltas, so
+their packs are joined, without what the complete packs hold. One `git index-pack
+--fix-thin` then adds copies of the bases that the joined pack lacks. The cost
+follows the size of these pushes, not the size of the repository.
+
 ### Trees and history
 
 Directory listing reads only the selected tree. `list_tree_blobs` binary-seeks

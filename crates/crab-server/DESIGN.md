@@ -447,7 +447,7 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. Take one of the process's push slots. |
 | Protect | Join the repository's push log, or take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
-| Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
+| Prepare | Complete the received pack and build its index sidecars. Prove dependencies and upload immutable artifacts. |
 | Commit | Recheck authorization, archive state and snapshot. [Append to the push log](#log-branch-and-tag-pushes-in-the-cell), or obtain the Repository Cell decision and materialize the refs. |
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
@@ -673,21 +673,19 @@ The injected `GraphSource` can stop traversal only when the generation-bound cat
 
 The publisher must recheck the same base while holding writer authority. A graph result from an earlier snapshot is not publication proof.
 
-## Prepare a self-contained pack
+## Prepare the received pack
 
-`IncomingPack::prepare` stores one of two forms:
+`IncomingPack::prepare` stores the client's pack byte for byte, because its deltas
+keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. A
+small edit in a large directory takes about 1 KB instead of 180 KB.
 
-| Decoded objects | Stored pack | Reason |
-| --- | --- | --- |
-| Up to 1 MiB together | Every object that the client sent, in full and sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
-| More | The client's pack, byte for byte | Its deltas keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. |
+The client leaves out delta bases that the repository already has. The stored pack
+names them as outside bases. It holds full copies only of those that would make reads
+too long or depend on the push itself.
 
-A kept pack must still be independent. If the client left out delta bases that the
-repository already has, preparation appends them in full and writes a new header
-and trailer. It rewrites a pack that other packs or readers could not build on,
-such as one with very long delta chains. The
-[rules](../crab-git/docs/receive.md#keep-the-clients-pack-for-a-large-push) name
-each case.
+Preparation writes a new pack if other packs or readers could not build on the
+received one, such as a pack with very long delta chains. The
+[rules](../crab-git/docs/receive.md#keep-the-pack-that-the-client-sent) name each case.
 
 Preparation then creates:
 
@@ -749,6 +747,13 @@ The difference is exact in both directions. An object too many would let a fetch
 Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
 
 The first push of a repository leaves one recorded tip for each ref. A branch that starts at an older commit would have to list everything beneath it. The planner therefore also lists what lies between some older commits of the default branch. They are 32 commits apart near the tip and further apart behind it. This node keeps them in memory ([`repository/history.rs`](src/repository/history.rs)) until a checkpoint records them. Without them such a push takes longer, and its evidence is still exact.
+
+| Who plans the push | What it knows about older commits |
+| --- | --- |
+| The node that took the long push | Every commit, in memory ([`repository/history.rs`](src/repository/history.rs)) |
+| A later owner, or the same node after a restart | Older tips that a checkpoint recorded, 32 commits apart near the tip and further apart behind it |
+
+Without either such a push takes longer, and its evidence is still exact.
 
 Only a [logged push](#build-on-another-branch) uses the closure of a ref that it does not move. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
 
