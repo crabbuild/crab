@@ -902,11 +902,16 @@ an apostrophe. Parquet uses JSON for nested and mixed fields. Use JSONL to
 preserve the distinction between absent fields and nulls.
 
 For a larger source-ordered view, clear sorting and choose **Partition by
-source row**. This divides up to 800,000 source rows into at most 16 parts
-of 50,000 rows, including rows excluded by the filter. Up to three workers
+source row**. This divides up to 2,000,000 source rows into ranges of
+50,000 rows, including rows excluded by the filter. A range exceeding
+64 MiB of JSON Lines is halved and retried until it fits or the job
+reaches 64 parts. Up to three workers
 can claim independent ranges. Each part has its own byte, cell, page and
 time budgets. No files appear until every part completes.
 
+**Download manifest** saves the pinned source, filters, projection and
+nonempty parts with zero-based offsets, source counts and digests.
+Treat it as sensitive if you filtered on private values.
 Download nonempty parts in numerical order. Each has its own row count,
 BLAKE3 and authorization check. CSV headers and inferred Parquet types may
 vary by part. Choose JSONL when fields are sparse. Revoke the job to stop
@@ -915,6 +920,9 @@ access to all its parts.
 Administrators can queue **Export source rows** for a contiguous range of
 up to 10,000 rows and 16 MiB of JSON Lines. This uses original row order
 and all fields regardless of projection, filtering or sort.
+
+The repository keeps up to four active or retained exports. Its history
+holds up to 12 entries, evicting removed jobs first.
 
 The requesting admin can download, inspect download authorization counts and revoke the
 export. Access ends after 24 hours. Revocation cannot recall downloaded copies.

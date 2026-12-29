@@ -95,6 +95,8 @@ struct Cursor {
     shards: std::iter::Enumerate<std::vec::IntoIter<Shard>>,
     shard: usize,
     partition: Option<(usize, Position)>,
+    stripe_small_splits: bool,
+    striped: bool,
     current: Option<page::Opened>,
     group: usize,
     sent_header: bool,
@@ -107,6 +109,8 @@ impl Cursor {
             shards: Vec::new().into_iter().enumerate(),
             shard: 0,
             partition: task.map(|t| (t.lane, t.start)),
+            stripe_small_splits: task.is_some_and(|t| t.stripe_small_splits),
+            striped: false,
             current: None,
             group: 0,
             sent_header: false,
@@ -134,6 +138,13 @@ impl Cursor {
                 while let Some(group) = file.verified.groups.get(self.group) {
                     let index = self.group;
                     self.group += 1;
+                    if self.striped
+                        && self.partition.is_some_and(|(lane, _)| {
+                            group_lane(self.page - 1, self.shard, index) != lane
+                        })
+                    {
+                        continue;
+                    }
                     let start = if index == 0 {
                         0
                     } else {
@@ -163,9 +174,17 @@ impl Cursor {
                 }
                 self.current = None;
             }
+            // Rotate the first lane across pages so a long inventory of
+            // single-shard pages does not serialize on lane zero.
+            let rotation = if self.stripe_small_splits {
+                self.page.saturating_sub(1)
+            } else {
+                0
+            };
             if let Some((ordinal, shard)) = self.shards.find(|(i, s)| {
                 self.partition.is_none_or(|(lane, start)| {
-                    *i % LANES == lane && (self.page - 1, *i) >= (start.page, start.shard)
+                    (self.striped || (rotation + *i) % LANES == lane)
+                        && (self.page - 1, *i) >= (start.page, start.shard)
                 }) && projection.accepts(s.bounds)
             }) {
                 self.shard = ordinal;
@@ -187,6 +206,11 @@ impl Cursor {
                     .await?
                     .into_iter()
                     .enumerate();
+                // With fewer shards than lanes, share the groups instead.
+                // Limit duplicate footer reads to at most two short pages.
+                self.striped = self.stripe_small_splits
+                    && root.pages.len() < LANES
+                    && self.shards.len() < LANES;
             }
         }
     }
@@ -366,4 +390,25 @@ async fn scan(
     let output = worker.output().await.map_err(worker_error)?;
     let rows: Vec<Value> = serde_json::from_slice(&output).map_err(Error::from)?;
     Ok((rows, next))
+}
+
+fn group_lane(page: usize, shard: usize, group: usize) -> usize {
+    (page + shard + group) % LANES
+}
+
+#[test]
+fn striped_groups_resume_at_absolute_ordinals_without_overlap() {
+    let mut visits = [0; 400];
+    for lane in 0..LANES {
+        for page in 0..2 {
+            for shard in 0..2 {
+                for group in 0..100 {
+                    if group_lane(page, shard, group) == lane {
+                        visits[page * 200 + shard * 100 + group] += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(visits, [1; 400]);
 }

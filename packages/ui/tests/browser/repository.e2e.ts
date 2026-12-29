@@ -12572,6 +12572,12 @@ test("Data Studio queues partitioned views and downloads only complete parts", a
                     matched: status === "ready" ? 109988 : null,
                     selection: true,
                     format: "jsonl",
+                    count: 110000,
+                    view: {
+                      partitioned: true,
+                      format: "jsonl",
+                      conditions: '[{"column":"id","op":"ge","value":12}]',
+                    },
                     part_count: 3,
                     completed: status === "ready" ? 3 : 1,
                     created: 0,
@@ -12581,6 +12587,8 @@ test("Data Studio queues partitioned views and downloads only complete parts", a
                     attempts: 3,
                     parts: [1, 2, 3].map((number) => ({
                       number,
+                      offset: (number - 1) * 50000,
+                      count: number === 3 ? 10000 : 50000,
                       matched:
                         number === 3 ? 10000 : number === 1 ? 49988 : 50000,
                       bytes: 44000,
@@ -12612,11 +12620,26 @@ test("Data Studio queues partitioned views and downloads only complete parts", a
   await dialog.getByText("Queue all matches").click();
   await expect(dialog.getByText("1 of 3 parts complete")).toBeVisible();
   await expect(dialog.getByText(/Download part/)).toHaveCount(0);
+  await expect(dialog.getByText("Download manifest")).toHaveCount(0);
   status = "ready";
   await dialog.getByText("Refresh history").click();
   const pending = page.waitForEvent("download");
+  await dialog.getByText("Download manifest").click();
+  const manifest = JSON.parse(
+    await readFile(await (await pending).path(), "utf8"),
+  );
+  expect(manifest.source).toEqual(source);
+  expect(manifest.view.conditions).toBe(
+    '[{"column":"id","op":"ge","value":12}]',
+  );
+  expect(manifest.parts[2]).toMatchObject({
+    offset: 100000,
+    count: 10000,
+    blake3: "a".repeat(64),
+  });
+  const downloadPart = page.waitForEvent("download");
   await dialog.getByText("Download part 3 · JSONL").click();
-  const file = await pending;
+  const file = await downloadPart;
   expect(file.suggestedFilename()).toBe("dataset-one-part-3.jsonl");
   expect(await readFile(await file.path(), "utf8")).toBe('{"id":109999}\n');
 });
@@ -12789,6 +12812,8 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
           commit: oid,
           state: "complete",
           checkpoints: 3,
+          completed_lanes: 3,
+          total_lanes: 3,
           source_rows: 2,
           rows: [{ background_count: "2" }],
         },
@@ -12797,6 +12822,9 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await studio.getByRole("button", { name: "Run in background" }).click();
   await expect(studio.getByText("background_count")).toBeVisible();
   await expect(studio.getByText("Background · Full split")).toBeVisible();
+  await expect(
+    studio.getByText("3 of 3 partitions complete · 3 checkpoints"),
+  ).toBeVisible();
   await studio
     .getByRole("textbox", { name: "Server SQL" })
     .fill("SELECT MAX(key) FROM data");

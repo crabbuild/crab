@@ -2014,6 +2014,10 @@ Data Studio remembers the job ID for the split in tab session storage.
 
 The existing dataset dispatcher checks for work on its regular pass.
 Up to three replicas process separate shard positions within each page.
+The starting lane rotates by page. In inventories with at most two pages,
+workers divide row groups on pages with one or two shards. This can open
+each footer on three workers. Status includes `completed_lanes` and
+`total_lanes` to track partition completion independently of checkpoints.
 One replica can drain all three lanes. Each worker rechecks account access,
 opens the pinned commit and validates the merge plan. It checkpoints after
 64 projected groups or 60 seconds at a group boundary.
