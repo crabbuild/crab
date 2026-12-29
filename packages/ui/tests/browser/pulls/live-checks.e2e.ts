@@ -394,6 +394,8 @@ test("retrieval judgments link the first relevant hit to each tested snapshot", 
     split: "train",
     base,
     candidate: head,
+    policy_sha256: "d".repeat(64),
+
     k: 10,
     queries: [
       {
@@ -437,6 +439,20 @@ test("retrieval judgments link the first relevant hit to each tested snapshot", 
                 conclusion: "failure",
                 log: JSON.stringify(report),
               },
+              {
+                name: "Retrieval release",
+                status: "completed",
+                conclusion: "failure",
+                log: JSON.stringify({
+                  ...report,
+                  policy_sha256: "a".repeat(64),
+                  release: {
+                    action: "rollback",
+                    source: "c".repeat(40),
+                    tree: "e".repeat(40),
+                  },
+                }),
+              },
             ],
           },
         },
@@ -448,6 +464,7 @@ test("retrieval judgments link the first relevant hit to each tested snapshot", 
   if ((await toggle.getAttribute("aria-expanded")) !== "true")
     await toggle.click();
   const table = page.getByRole("table", { name: /First relevant result/ });
+  await expect(page.getByText("dddddddddddd")).toBeVisible();
   await expect(table.getByText("Regressed")).toHaveCount(2);
   await expect(table.getByText("No relevant hit")).toBeVisible();
   for (const [side, rev, row] of [
@@ -461,4 +478,11 @@ test("retrieval judgments link the first relevant hit to each tested snapshot", 
     await hit.focus();
     await expect(hit).toBeFocused();
   }
+  await toggle.click();
+  const release = page.getByRole("button", { name: /Retrieval release/ });
+  if ((await release.getAttribute("aria-expanded")) !== "true")
+    await release.click();
+  await expect(page.getByText(/Restore ccc/)).toBeVisible();
+  await expect(page.getByText("aaaaaaaaaaaa")).toBeVisible();
+  await expect(table.getByText("Regressed")).toHaveCount(2);
 });

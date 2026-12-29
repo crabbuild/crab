@@ -583,7 +583,11 @@ pub(super) fn required_result(
     };
     // A comparison is a property of both revisions. A head-only check index
     // must not reuse a green verdict after the target or queue prefix moved.
-    if connection.policies.iter().any(|id| id == "retrieval") {
+    if connection
+        .policies
+        .iter()
+        .any(|id| policies::requires_comparison(id))
+    {
         let Some(comparison) = &input.comparison else {
             return Ok(None);
         };

@@ -13,6 +13,7 @@ use serde_json::json;
 use std::{
     collections::HashMap,
     io::{self, Write},
+    sync::Arc,
 };
 
 #[derive(Deserialize)]
@@ -97,6 +98,49 @@ pub(super) async fn process(dataset: &Dataset, rows: usize, input: &[u8]) -> Res
     if metric.to_string() == "cosine" && vector.iter().all(|v| *v == 0.0) {
         return reject("vector");
     }
+    let partitions = native.total_partitions();
+    if partitions == 0 {
+        return reject("index");
+    }
+    let vector = Float32Array::from(vector);
+    // Ask Lance for the same nearest centroids the scanner will visit. Stop
+    // at a clear L2 cluster boundary or reserve space for keys and the tail.
+    let (ids, distances) = native.find_partitions(&lance_index::vector::Query {
+        column: field.clone(),
+        key: Arc::new(vector.clone()),
+        k,
+        lower_bound: None,
+        upper_bound: None,
+        minimum_nprobes: 1,
+        maximum_nprobes: Some(partitions.min(32)),
+        ef: None,
+        refine_factor: None,
+        metric_type: Some(metric),
+        use_index: true,
+        query_parallelism: 0,
+        dist_q_c: 0.0,
+        approx_mode: Default::default(),
+    })?;
+    let mut remaining = (k * 3 / 2).clamp(3, 15) << 20;
+    let mut probes = 0;
+    let mut candidates = 0;
+    let l2 = metric.to_string() == "l2";
+    for (&id, &distance) in ids.values().iter().zip(distances.values()) {
+        let size = native.partition_size(id as usize);
+        let bytes = size.saturating_mul(vector.len() * 4 + 8);
+        if probes > 0
+            && (bytes > remaining
+                || (l2 && probes >= 2 && candidates >= k && distance > 4.0 * distances.value(0)))
+        {
+            break;
+        }
+        remaining = remaining.saturating_sub(bytes);
+        candidates += size;
+        probes += 1;
+    }
+    if probes == 0 {
+        return reject("index");
+    }
     let mut positions = HashMap::new();
     if review {
         if rows > 16384 {
@@ -128,10 +172,9 @@ pub(super) async fn process(dataset: &Dataset, rows: usize, input: &[u8]) -> Res
     // fragments so Lance merges new rows and masks deletions on both paths.
     let mut scan = dataset.scan();
     scan.project(&[key.as_str()])?
-        .nearest(&field, &Float32Array::from(vector), k)?
+        .nearest(&field, &vector, k)?
         .distance_metric(metric)
-        // Bound IVF fan-out before the broker hits its shared range limit.
-        .nprobes(4)
+        .nprobes(probes)
         .use_index(true)
         .with_fragments(fragments.to_vec())
         .with_index_segments(vec![index.uuid])?;
@@ -157,7 +200,7 @@ pub(super) async fn process(dataset: &Dataset, rows: usize, input: &[u8]) -> Res
     }
     let result = serde_json::to_vec(
         &json!({"metric":metric.to_string(),"key_type":ty.to_string(),
-        "indexed_fragments":indexed,"fragments":fragments.len(),"hits":hits}),
+        "probes":probes,"partitions":partitions,"indexed_fragments":indexed,"fragments":fragments.len(),"hits":hits}),
     )?;
     let mut out = io::stdout().lock();
     writeln!(out, "{}", json!(["nearest", result.len(), rows]))?;

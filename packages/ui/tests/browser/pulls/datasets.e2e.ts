@@ -476,6 +476,8 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
     table_version: commit === head_oid ? "4" : "3",
     ranking: {
       metric: "l2",
+      probes: 7,
+      partitions: 12,
       indexed_fragments: 1,
       fragments: commit === head_oid ? 2 : 1,
       hits: keys.map((key, i) => ({ key, row_idx: i + 1, distance: i / 2 })),
@@ -560,6 +562,7 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   await expect(
     page.getByText("Required result dropped out · A17"),
   ).toBeVisible();
+  await expect(page.getByText(/7\/12 partitions probed/)).toHaveCount(2);
   await expect(results).toContainText("Up 1");
   await expect(results).toContainText("Left top 2");
   await expect(results).toContainText("New to top 2");

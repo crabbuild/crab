@@ -47,6 +47,7 @@ pub(crate) const CATALOG: &[Policy] = &[
     policy("sonarqube", "SonarQube", "Code quality").published_by("sonarqubecloud"),
     policy("deepsource", "DeepSource", "Code quality").published_by("deepsource-io"),
     policy("retrieval", "Retrieval quality", "Dataset quality"),
+    policy("retrieval_release", "Retrieval release", "Dataset quality"),
     policy("codefactor", "CodeFactor", "Code quality").published_by("codefactor-io"),
     policy("codecov_checks", "Codecov Checks", "Patch coverage").published_by("codecov"),
     policy("chromatic", "Chromatic", "Visual testing").published_by("chromatic-com"),
@@ -118,6 +119,16 @@ pub(crate) struct Retrieval {
     k: u16,
     passed: bool,
     queries: Vec<Judgment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<Release>,
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    action: String,
+    source: String,
+    tree: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -130,10 +141,14 @@ struct Judgment {
     hits: [Option<(u16, u16)>; 2],
 }
 
+pub(super) fn requires_comparison(provider: &str) -> bool {
+    matches!(provider, "retrieval" | "retrieval_release")
+}
+
 impl Decision {
     pub(super) fn applies_to(&self, head: &str, base: Option<&str>) -> bool {
         let Some(report) = &self.retrieval else {
-            return self.provider != "retrieval";
+            return !requires_comparison(&self.provider);
         };
         let hex = |s: &str, n| {
             s.len() == n
@@ -143,7 +158,18 @@ impl Decision {
         let label = |s: &str| {
             !s.is_empty() && s.trim() == s && s.len() <= 128 && !s.chars().any(char::is_control)
         };
-        self.provider == "retrieval"
+        let matches_policy = match &report.release {
+            None => self.provider == "retrieval",
+            Some(release) => {
+                self.provider == "retrieval_release"
+                    && matches!(release.action.as_str(), "promote" | "rollback")
+                    && hex(&release.source, 40)
+                    && hex(&release.tree, 40)
+                    && release.source != report.base
+                    && report.base != head
+            }
+        };
+        matches_policy
             && !report.repository.is_nil()
             && matches!(
                 (self.state, report.passed),
@@ -208,6 +234,15 @@ mod tests {
         .unwrap();
         assert!(decision.applies_to(&head, Some(&base)));
         assert!(!decision.applies_to(&base, Some(&base)));
+        assert!(!decision.applies_to(&head, Some(&head)));
+        decision.provider = "retrieval_release".into();
+        assert!(!decision.applies_to(&head, Some(&base)));
+        decision.retrieval.as_mut().unwrap().release = Some(Release {
+            action: "promote".into(),
+            source: "d".repeat(40),
+            tree: "e".repeat(40),
+        });
+        assert!(decision.applies_to(&head, Some(&base)));
         assert!(!decision.applies_to(&head, Some(&head)));
         decision.state = State::Failure;
         assert!(!decision.applies_to(&head, Some(&base)));
