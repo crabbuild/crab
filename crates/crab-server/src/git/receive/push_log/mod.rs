@@ -430,7 +430,13 @@ impl Session {
         push: Submission,
         alone: bool,
     ) -> cells::Result<Option<Outcome>> {
-        let send = async |pushes| {
+        let send = async |pushes: Vec<Submission>| {
+            // Queueing can outlast every grant. A mixed group still goes to
+            // the Cell, which checks each grant again before accepting it.
+            if !pushes.iter().any(|push| push.authority.can_append()) {
+                tracing::debug!(count = pushes.len(), "Git push grants expired in queue");
+                return Ok(vec![Outcome::Expired; pushes.len()]);
+            }
             let (policy, auto_merge) = self.policy();
             // The log cannot end meanwhile, because each of these pushes holds a slot.
             let (session, opened, applied) = {
@@ -450,8 +456,13 @@ impl Session {
             let asked = owner::Moment::now();
             let command = client.command::<Append>(repository, identity, group);
             let outcomes = command.await?.output;
-            let is_accepted = |outcome| matches!(outcome, &Outcome::Accepted { .. });
-            if outcomes.iter().any(is_accepted) {
+            // A committed group can still contain expired or busy submissions.
+            let count = outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, Outcome::Accepted { .. }))
+                .count();
+            if count > 0 {
+                tracing::debug!(count, "Git push log append committed");
                 if let Some(routing) = &server.owner_routing {
                     routing.renew(repository, self.epoch, asked);
                 }
@@ -1496,8 +1507,8 @@ impl Turn {
             }
             // Hold this until later pushes can see the new names.
             let _names = self.reserve_names(&transaction)?;
-            // Waiting for a place in the log can outlast the first check.
-            let current = match granted.filter(|granted| granted.is_current()) {
+            // Refresh before queueing if the Cell would already refuse the grant.
+            let current = match granted.filter(|granted| granted.can_append()) {
                 Some(granted) => granted,
                 None => {
                     let rules = self.rules();

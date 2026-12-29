@@ -1822,6 +1822,24 @@ async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
     let is_name = |target: &Address| matches!(target, Address::Catalog(Partition::Names(_)));
     assert_eq!(operations(0, is_name), [NAMES; 2]);
     assert_eq!(operations(1, is_name), [NAMES; 2]);
+
+    // Hold the next push until its grant expires. The owner should refresh
+    // it locally and send just the append that can commit.
+    let tip = commit(&path, "fourth").await;
+    let remote = url(&ingress);
+    let queued = async {
+        tokio::join!(
+            biased;
+            repo.push_log.gather(1, git_log::Authority::settled()),
+            async { success(&path, &["push", &remote, "main"]).await }
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(20), queued)
+        .await
+        .expect("queued push failed to refresh its grant");
+    let appends = operations(0, is_repository);
+    assert_eq!(appends.iter().filter(|&&op| op == APPEND).count(), 2);
+    assert_eq!(remote_tip(&path, &ingress, "refs/heads/main").await, tip);
     drop(maintenance);
     ingress.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;

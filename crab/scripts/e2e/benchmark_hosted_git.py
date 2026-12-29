@@ -59,7 +59,7 @@ class Traffic:
                 path = urlsplit(event["request"]["uri"]).path
                 if path.endswith(("/info/refs", "/git-receive-pack", "/git-upload-pack")):
                     operation = path.rsplit("/", 1)[1]
-                    self.git_ms.append((operation, timings["proxy"]))
+                    self.git_ms.append((operation, timings["proxy"], event["ts"], event["status"]))
                     if event["status"] >= 500:
                         self.git_server_errors[f'{operation} {event["status"]}'] += 1
                 for value in event.get("resp_headers", {}).get("Server-Timing", []):

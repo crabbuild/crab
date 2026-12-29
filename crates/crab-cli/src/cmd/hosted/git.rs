@@ -82,11 +82,17 @@ pub(crate) fn quoted_executable() -> Result<String> {
     Ok(format!("'{}'", path.replace('\'', "'\"'\"'")))
 }
 
-fn helper(host: &str) -> Result<String> {
+fn credential_command(host: &str) -> Result<String> {
     let executable = quoted_executable()?;
     Ok(format!(
-        "!{executable} auth git-credential --hostname '{host}'"
+        "{executable} auth git-credential --hostname '{host}'"
     ))
+}
+
+fn helper(command: &str) -> String {
+    // Git appends the operation to the shell snippet. Only get needs the CLI.
+    // Store and erase must never change the login or start another process.
+    format!(r#"!crab_credential() {{ test "$1" != get || exec {command} get; }}; crab_credential"#)
 }
 
 fn git() -> Command {
@@ -108,14 +114,19 @@ async fn config(args: &[&str]) -> Result<Output> {
 
 pub(super) async fn configure(host: &str, install: bool) -> Result<()> {
     let key = format!("credential.https://{host}.helper");
-    let value = helper(host)?;
+    let command = credential_command(host)?;
+    let value = helper(&command);
     let previous = config(&["--null", "--get-all", &key]).await?;
     if !matches!(previous.status.code(), Some(0 | 1)) {
         return Err(Error::Git("Cannot read global Git configuration"));
     }
     let ours = previous.stdout == format!("\0{value}\0").as_bytes();
+    // v2.0.0-alpha.2 through alpha.4 installed the command for every operation.
+    // Only upgrade the exact pair we own when setup-git runs again.
+    let old = format!("!{command}");
+    let upgrade = previous.stdout == format!("\0{old}\0").as_bytes();
     if !install {
-        if ours && !config(&["--unset-all", &key]).await?.status.success() {
+        if (ours || upgrade) && !config(&["--unset-all", &key]).await?.status.success() {
             return Err(Error::Git(
                 "Signed out, but could not remove the Git helper",
             ));
@@ -123,6 +134,16 @@ pub(super) async fn configure(host: &str, install: bool) -> Result<()> {
         return Ok(());
     }
     if ours {
+        return Ok(());
+    }
+    if upgrade {
+        if !config(&["--fixed-value", "--replace-all", &key, &value, &old])
+            .await?
+            .status
+            .success()
+        {
+            return Err(Error::Git("Cannot update global Git configuration"));
+        }
         return Ok(());
     }
     if !previous.stdout.is_empty() {
@@ -279,10 +300,8 @@ pub(super) async fn transport(
     if snapshot()?.get(host).map(|l| l.generation) != Some(generation) {
         return Err(Error::Access("Login changed before Git operation"));
     }
-    let credential = format!(
-        "credential.helper={} --generation {generation}",
-        helper(host)?
-    );
+    let command = format!("{} --generation {generation}", credential_command(host)?);
+    let credential = format!("credential.helper={}", helper(&command));
     let mut cmd = git();
     cmd.current_dir(root).args([
         "-c",
@@ -358,4 +377,19 @@ pub(super) async fn checkout(
         ));
     }
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn only_get_invokes_the_read_only_credential_helper() {
+    let helper = helper("printf '%s'");
+    let command = helper.strip_prefix('!').unwrap();
+    for (operation, expected) in [("get", "get"), ("store", ""), ("erase", "")] {
+        let reply = std::process::Command::new("sh")
+            .args(["-c", &format!("{command} {operation}")])
+            .output()
+            .unwrap();
+        assert!(reply.status.success(), "{operation}");
+        assert_eq!(reply.stdout, expected.as_bytes(), "{operation}");
+    }
 }
