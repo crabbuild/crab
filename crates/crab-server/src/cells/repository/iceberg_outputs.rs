@@ -181,23 +181,64 @@ pub(super) fn reserve(
 }
 
 pub(super) fn seal(cx: &Transaction<'_>, manifest: &Manifest) -> Result<()> {
-    let lease = manifest.lease;
+    let parts = manifest.index.as_ref().map_or(1, |i| i.chunks.len());
+    seal_parts(
+        cx,
+        manifest.run,
+        manifest.lease,
+        manifest.size(),
+        parts,
+        None,
+    )
+}
+
+// Dataset objects have a bounded lifetime independent of job history.
+// Register expiry atomically with publication so abandoned repositories and
+// ownership changes cannot strand a charge.
+pub(super) fn seal_parts(
+    cx: &Transaction<'_>,
+    run: Uuid,
+    lease: Uuid,
+    bytes: usize,
+    parts: usize,
+    expires: Option<i64>,
+) -> Result<()> {
     let mut charge = cx
         .document::<Charge>(&key(lease))?
         .ok_or(Error::Unavailable)?;
-    if charge.run != manifest.run
+    if charge.run != run
         || charge.deleting
         || charge.at <= cx.now_ms()
-        || charge.bytes != manifest.size()
-        || charge.last + 1 != manifest.index.as_ref().map_or(1, |i| i.chunks.len())
+        || charge.bytes != bytes
+        || charge.last + 1 != parts
     {
         return Err(Error::Unavailable);
     }
     cx.delete_document(&index(charge.at, lease))?;
+    if let Some(at) = expires {
+        charge.at = at;
+        return arm(cx, lease, &charge);
+    }
     // Only the receipt's expiry or explicit deletion can now arm cleanup.
     charge.at = 0;
     cx.put_document(&key(lease), &charge)?;
     schedule(cx)
+}
+
+pub(super) fn retire(cx: &Transaction<'_>, run: Uuid, lease: Uuid) -> Result<()> {
+    let Some(mut charge) = cx.document::<Charge>(&key(lease))? else {
+        return Ok(());
+    };
+    if charge.run != run || charge.at == 0 {
+        return Err(Error::Unavailable);
+    }
+    if charge.deleting {
+        return Ok(());
+    }
+    cx.delete_document(&index(charge.at, lease))?;
+    charge.at = cx.now_ms();
+    charge.deleting = true;
+    arm(cx, lease, &charge)
 }
 
 pub(super) fn discard(cx: &Transaction<'_>, manifest: Manifest) -> Result<()> {
