@@ -2,17 +2,16 @@
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
 `cellar-main` SDK, imported as `cellar`, at revision
-[`2f1bf7fbc`](https://github.com/crabbuild/cellar/commit/2f1bf7fbc78696ab6a5e3f9f379ab9b4e1c0ab57)
-of Cellar's main branch. That is the
-[0.4.1 release](https://github.com/crabbuild/cellar/releases/tag/v0.4.1) plus work
-on Linux sandboxes that Crab does not use.
+[`1069b24db`](https://github.com/crabbuild/cellar/commit/1069b24dbb37c678b216732ae932f8edf98a3d79)
+of Cellar's main branch. This revision includes the replication and SQLite
+checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
 
 The matching `cellar-container` adapter supports
 [native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
-lockfile, for example `0.4.1+2f1bf7fbc`.
+lockfile, for example `0.4.1+1069b24db`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
 manages leases, activation, replication, recovery and eviction. It keeps each
