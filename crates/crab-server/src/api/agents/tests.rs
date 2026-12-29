@@ -2110,7 +2110,7 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                 let read = call(
                     "tail",
                     "read_workspace",
-                    json!({"path":"asset","start":1553}),
+                    json!({"path":"asset","start":3 + 1549 * 3 + 1}),
                 );
                 return Json(
                     json!({"choices":[{"message":read,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
@@ -2316,10 +2316,12 @@ async fn browser_publication(mode: &str) {
         // pair alone exceeds one HTTP response after JSON escaping.
         let line = "> \"✓\"\r\n";
         let (tail, notes) = if mode == "packed" {
+            // Three lines per record force the complete-text review while
+            // keeping the first and last workspace reads disjoint.
             let tail = (0..1550u32)
                 .map(|i| {
                     format!(
-                        "const row{i} = \"{:08x}\"; // ✓\r\n",
+                        "const row{i} = \"{:08x}\"; // ✓\r\n\n\n",
                         i.wrapping_mul(2654435761)
                     )
                 })

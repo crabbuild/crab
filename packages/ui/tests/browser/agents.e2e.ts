@@ -1,7 +1,10 @@
 import { expect, test, type Page } from "@playwright/test";
 import { deflateSync } from "node:zlib";
 import { mockPullRequest } from "./pulls/fixture";
-import { expectNoAccessibilityViolations } from "./accessibility";
+import {
+  expectNoAccessibilityViolations,
+  selectDarkTheme,
+} from "./accessibility";
 import type { AgentEvent, AgentSessionView } from "@/lib/contracts";
 
 async function setup(page: Page) {
@@ -1800,6 +1803,148 @@ test("only a complete review at one revision can enable publication", async ({
   await expect(
     page.getByRole("region", { name: "Conversation history" }),
   ).toHaveCount(0);
+});
+
+test("a phone can jump through a dense review without losing text or sending approval", async ({
+  page,
+}) => {
+  const { head, external, revoke } = await previewSession(page);
+  await expect(page.getByLabel(/I reviewed/)).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 740 });
+  const before = "\n".repeat(65536);
+  const after =
+    '<img src="https://image.invalid/photo">\r\n' + "updated\n".repeat(2000);
+  const packed = (text: string) => ({
+    zlib: deflateSync(Buffer.from(text)).toString("base64"),
+    bytes: Buffer.byteLength(text),
+  });
+  const edge = "same\n".repeat(1500);
+  const files = [
+    { path: "dense.txt", before: packed(before), after: packed(after) },
+    { path: "empty.txt", before: "", after: null },
+    {
+      path: "src/" + "long/".repeat(32) + "end.js",
+      before: packed(edge + "old\n" + edge),
+      after: packed(edge + "changed\n" + edge),
+    },
+  ];
+  let reads = 0;
+  await page.route(
+    (url) => url.pathname.endsWith("/changes"),
+    (route) => {
+      reads++;
+      return route.fulfill({
+        json: {
+          revision: 5,
+          workspace_revision: 1,
+          digest: "same",
+          branch: "agents/fixture",
+          current_head: head,
+          branch_exists: false,
+          request_id: null,
+          commit: null,
+          pull: null,
+          proposal: {
+            revision: 1,
+            message: "Update",
+            title: "Update",
+            body: "Three files",
+          },
+          file_count: files.length,
+          files: files.map((file) => ({
+            ...file,
+            mode: 33188,
+            expected_blob: "a".repeat(40),
+          })),
+        },
+      });
+    },
+  );
+  let writes = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/publish")) writes++;
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Review changes (3)" }).click();
+  const pane = page.getByRole("region", { name: "Review changes" });
+  const jump = pane.getByRole("button", { name: /Jump to/ });
+  const dense = pane
+    .getByRole("heading", { name: /Edit dense.txt/ })
+    .locator("..");
+  await expect(dense.getByText(/Showing full text/)).toBeVisible();
+  expect(await dense.locator("pre code").allTextContents()).toEqual([
+    before,
+    after,
+  ]);
+  await expect(dense.locator("diffs-container")).toHaveCount(0);
+  await dense.getByText("Exact contents").click();
+  expect(await dense.locator("details pre").allTextContents()).toEqual([
+    JSON.stringify(before),
+    JSON.stringify(after),
+  ]);
+  await expect(pane.getByText("Empty file", { exact: true })).toBeVisible();
+  const top = await page.evaluate(() => scrollY);
+  await jump.press("Enter");
+  await expect(
+    page.getByRole("menuitem", { name: /Delete empty.txt/ }),
+  ).toBeVisible();
+  await page.keyboard.press("End");
+  await expect(
+    page.getByRole("menuitem", { name: "Draft pull request" }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(page.getByRole("menuitem", { name: /end.js/ })).toBeFocused();
+  await page.keyboard.press("Enter");
+  const file = pane.getByRole("heading", { name: /end.js/ });
+  await expect(file).toBeFocused();
+  await expect(file).toBeInViewport();
+  expect(await page.evaluate(() => scrollY)).toBe(top);
+  expect((await file.boundingBox())!.y).toBeGreaterThan(
+    (await jump.boundingBox())!.y,
+  );
+  const code = file
+    .locator("..")
+    .locator("diffs-container [data-code]")
+    .first();
+  await expect(code).toContainText("changed");
+  await expect(code).toHaveAttribute("tabindex", "0");
+  const hidden = code.locator('[data-line="1496"]');
+  await expect(hidden).toHaveCount(0);
+  await pane
+    .getByRole("button", { name: "Show last hidden lines" })
+    .press("Enter");
+  await expect(hidden).toBeVisible();
+  await jump.click();
+  await page.getByRole("menuitem", { name: "Draft pull request" }).click();
+  await expect(
+    pane.getByRole("heading", { name: "Draft pull request" }),
+  ).toBeFocused();
+  await expect(pane.getByLabel(/I reviewed/)).not.toBeChecked();
+  await expectNoAccessibilityViolations(page);
+  await selectDarkTheme(page);
+  await expect(code).toContainText("changed");
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  expect({ reads, writes, external }).toEqual({
+    reads: 1,
+    writes: 0,
+    external: [],
+  });
+  await jump.click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  revoke();
+  await page.evaluate(() =>
+    document.dispatchEvent(new Event("visibilitychange")),
+  );
+  await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(page.getByRole("menuitem", { name: /dense.txt/ })).toHaveCount(
+    0,
+  );
+  await expect(pane).toHaveCount(0);
 });
 
 test("a split edit needs both versions of the same file before review", async ({

@@ -35,6 +35,7 @@ import type {
   AgentSessionView,
 } from "@/lib/contracts";
 import { useRequestLifetime } from "@/lib/request-lifetime";
+import type { CodeThemes } from "@/lib/code-theme";
 import { repoHref } from "@/lib/repository-route";
 import { retrySeconds, useConversation } from "./conversation";
 import { loadChanges, Review, type ReviewChanges } from "./review";
@@ -46,6 +47,8 @@ import { useMediaQuery } from "@/lib/media-query";
 import { cn } from "@/lib/utils";
 
 interface Props {
+  theme: "light" | "dark";
+  codeThemes: CodeThemes;
   repo: Repository;
   account: string;
   csrf: string;
@@ -128,6 +131,8 @@ function AnswerForm({
 }
 
 export default function Agents({
+  theme,
+  codeThemes,
   repo,
   account,
   csrf,
@@ -710,6 +715,8 @@ export default function Agents({
   const reviewPane = detail && saved && (
     <Review
       key={saved.digest}
+      theme={theme}
+      codeThemes={codeThemes}
       account={account}
       repo={repo}
       csrf={csrf}

@@ -135,6 +135,7 @@ try {
   );
   await page.reload();
   await expect(approval).toBeVisible();
+  const jump = page.getByRole("button", { name: /Jump to/ });
   const reviewed = {};
   for (const file of review.files) {
     const { path, before, after, mode } = file;
@@ -145,6 +146,10 @@ try {
       name: `${before === null ? "Add" : "Edit"} ${path} · 100644`,
       exact: true,
     });
+    await jump.click();
+    await page.getByRole("menuitem").filter({ hasText: path }).click();
+    await expect(heading).toBeFocused();
+    await expect(heading).toBeInViewport();
     const panel = heading.locator("..");
     await panel.getByText("Exact contents").click();
     expect(await panel.locator("details pre").allTextContents()).toEqual([
@@ -154,6 +159,11 @@ try {
     reviewed[path] = after;
   }
   verify("review", reviewed);
+  await jump.click();
+  await page.getByRole("menuitem", { name: "Draft pull request" }).click();
+  await expect(
+    page.getByRole("heading", { name: "Draft pull request" }),
+  ).toBeFocused();
   const publish = page.getByRole("button", {
     name: "Publish branch and open draft PR",
   });

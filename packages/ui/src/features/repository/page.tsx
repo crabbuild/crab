@@ -786,6 +786,8 @@ function RepositoryPane({
             <Suspense fallback={<p role="status">Loading Crab Agent…</p>}>
               <Agents
                 key={JSON.stringify([shared.scope, route?.agent, url.search])}
+                theme={theme}
+                codeThemes={codeThemes}
                 repo={repo}
                 csrf={csrf}
                 account={account}

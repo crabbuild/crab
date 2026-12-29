@@ -137,6 +137,17 @@ in two responses. The browser discards incomplete or mismatched versions
 and keeps preview and approval unavailable until the full review loads.
 Use **Exact contents** to check both versions, including line endings.
 
+For a multi-file review, open **Jump to…** and choose a file or the draft
+pull request. Use the arrow keys and Enter to move keyboard focus there.
+The menu uses the loaded review. It neither approves the changes nor
+fetches the files again.
+
+For a large change, the review may show the full text in separate
+**Before** and **After** boxes. Focus a box to scroll with the keyboard.
+Check the byte counts and **Exact contents** for blank lines or whitespace.
+An empty file has zero bytes. **File absent** means that version has no
+file at that path.
+
 For a larger source file, tell Develop which line to read and which unique
 passage to replace. It can change only passages it read at the current
 revision. The browser checks the complete compressed contents before

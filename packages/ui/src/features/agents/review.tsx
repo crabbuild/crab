@@ -1,9 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+import { ListTree } from "lucide-react";
 import { parseDiffFromFile } from "@pierre/diffs";
 import { FileDiff } from "@pierre/diffs/react";
 import { Link } from "@/components/navigation/link";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { endpoint, request, type Repository } from "@/lib/api";
+import {
+  diffColors,
+  diffContrast,
+  enableDiffKeyboard,
+  type CodeThemes,
+} from "@/lib/code-theme";
 import type {
   AgentChanges,
   AgentEvent,
@@ -19,6 +32,7 @@ import { Preview } from "./preview";
 type ReviewedFile = Omit<AgentFile, "before" | "after"> & {
   before: string | null;
   after: string | null;
+  plain: boolean;
 };
 export type ReviewChanges = Omit<AgentChanges, "files"> & {
   files: ReviewedFile[];
@@ -58,6 +72,25 @@ async function reviewedText(value: AgentText | null) {
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
     buffer,
   );
+}
+
+// A small compressed review can expand to tens of thousands of rows.
+// Bound the synchronous diff before parsing. Discount identical edges so
+// a short edit to a longer source file still gets a contextual diff.
+function changeSpan(before: string | null, after: string | null) {
+  const original = before?.split("\n", 4097) ?? [];
+  const replacement = after?.split("\n", 4097) ?? [];
+  if (original.length > 4096 || replacement.length > 4096) return Infinity;
+  const shared = Math.min(original.length, replacement.length);
+  let start = 0;
+  let end = 0;
+  while (start < shared && original[start] === replacement[start]) start++;
+  while (
+    start + end < shared &&
+    original.at(-1 - end) === replacement.at(-1 - end)
+  )
+    end++;
+  return original.length + replacement.length - 2 * (start + end);
 }
 
 // A partial diff must never reach approval or the app preview. Keep all
@@ -135,43 +168,91 @@ export async function loadChanges(
   )
     throw new Error("Incomplete change list.");
   const reviewed: ReviewedFile[] = [];
+  let remaining = 4096;
   for (const file of files) {
-    reviewed.push({
-      ...file,
-      before: await reviewedText(file.before),
-      after: await reviewedText(file.after),
-    });
+    const before = await reviewedText(file.before);
+    const after = await reviewedText(file.after);
+    const span = changeSpan(before, after);
+    const plain = span > Math.min(1024, remaining);
+    if (!plain) remaining -= span;
+    reviewed.push({ ...file, before, after, plain });
   }
   return { ...result, data: { ...first, files: reviewed, partial_file: null } };
 }
 
-function Change({ file }: { file: ReviewedFile }) {
-  const diff = useMemo(
-    () =>
-      parseDiffFromFile(
-        { name: file.path, contents: file.before ?? "" },
-        { name: file.path, contents: file.after ?? "" },
-      ),
-    [file],
-  );
+function operation(file: ReviewedFile) {
+  return file.before === null ? "Add" : file.after === null ? "Delete" : "Edit";
+}
+
+type Appearance = { theme: "light" | "dark"; codeThemes: CodeThemes };
+
+const Change = memo(function Change({
+  file,
+  theme,
+  codeThemes,
+}: Appearance & { file: ReviewedFile }) {
   return (
     <div className="min-w-0 overflow-hidden rounded-lg border">
-      <h3 className="border-b bg-muted px-3 py-2 font-mono text-xs [overflow-wrap:anywhere]">
-        {file.before === null ? "Add" : file.after === null ? "Delete" : "Edit"}{" "}
-        {file.path} · {file.mode.toString(8)}
+      <h3
+        data-review-heading
+        tabIndex={-1}
+        className="m-0 border-b bg-muted px-3 py-2 font-mono text-xs [overflow-wrap:anywhere] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+      >
+        {operation(file)} <bdi>{file.path}</bdi> · {file.mode.toString(8)}
       </h3>
-      {file.before !== file.after && (
+      {file.plain ? (
+        <div className="space-y-2 p-3 text-xs">
+          <p>Large change · Showing full text</p>
+          {[file.before, file.after].map(
+            (text, i) =>
+              text !== null && (
+                <div key={i}>
+                  <strong>{i ? "After" : "Before"}</strong> ·{" "}
+                  {new TextEncoder().encode(text).length.toLocaleString()} bytes
+                  <pre
+                    dir="ltr"
+                    tabIndex={0}
+                    className="mt-1 max-h-60 overflow-auto rounded-md bg-muted p-2"
+                  >
+                    <code>{text}</code>
+                  </pre>
+                </div>
+              ),
+          )}
+        </div>
+      ) : file.before || file.after ? (
         <FileDiff
-          fileDiff={diff}
-          options={{ diffStyle: "unified", disableFileHeader: true }}
+          key={`${theme}:${codeThemes.light}:${codeThemes.dark}`}
+          fileDiff={parseDiffFromFile(
+            file.before === null
+              ? null
+              : { name: file.path, contents: file.before },
+            file.after === null
+              ? null
+              : { name: file.path, contents: file.after },
+          )}
+          options={{
+            diffStyle: "unified",
+            disableFileHeader: true,
+            theme: codeThemes,
+            themeType: theme,
+            preferredHighlighter: "highlights",
+            unsafeCSS: diffContrast(theme),
+            onPostRender: (node, _instance, phase) => {
+              if (phase !== "unmount") enableDiffKeyboard(node);
+            },
+          }}
+          style={diffColors}
         />
+      ) : (
+        <p className="px-3 pt-2 text-xs">Empty file</p>
       )}
       <details className="px-3 py-2 text-xs">
         <summary>Exact contents</summary>
         {[file.before, file.after].map((text, i) => (
           <div key={i}>
             <strong>{i ? "After" : "Before"}</strong>
-            <pre className="overflow-x-auto">
+            <pre tabIndex={0} className="overflow-x-auto">
               {text === null ? "File absent" : JSON.stringify(text)}
             </pre>
           </div>
@@ -179,9 +260,11 @@ function Change({ file }: { file: ReviewedFile }) {
       </details>
     </div>
   );
-}
+});
 
 export function Review({
+  theme,
+  codeThemes,
   account,
   repo,
   csrf,
@@ -193,7 +276,7 @@ export function Review({
   issueBlocked,
   reload,
   reconnect,
-}: {
+}: Appearance & {
   account: string;
   repo: Repository;
   csrf: string;
@@ -207,6 +290,8 @@ export function Review({
   reconnect: () => void;
 }) {
   const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const panel = useRef<HTMLElement>(null);
+  const jump = useRef<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [approved, setApproved] = useState(false);
@@ -328,6 +413,7 @@ export function Review({
     (pages.length > 0 || (changes.browser_preview && changes.files.length > 0));
   return (
     <section
+      ref={panel}
       className="grid min-w-0 gap-3 text-sm [overflow-wrap:anywhere]"
       aria-label="Review changes"
     >
@@ -335,6 +421,63 @@ export function Review({
         <h2 className="font-semibold">
           Changes · revision {changes.workspace_revision}
         </h2>
+        {!preview && changes.files.length > 1 && (
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button size="sm" variant="outline">
+                <ListTree /> Jump to…
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent
+              align="end"
+              collisionPadding={8}
+              className="w-80 max-w-[calc(100vw-2rem)]"
+              onCloseAutoFocus={(event) => {
+                if (jump.current === null) return;
+                const viewport = panel.current?.parentElement;
+                const toolbar = panel.current?.firstElementChild;
+                const target = panel.current?.querySelectorAll<HTMLElement>(
+                  "[data-review-heading]",
+                )[jump.current];
+                jump.current = null;
+                if (!target || !viewport || !toolbar) return;
+                event.preventDefault();
+                target.focus({ preventScroll: true });
+                // Both layouts scroll the review independently. Keep the
+                // page still and the heading clear of the sticky toolbar.
+                viewport.scrollTop +=
+                  target.getBoundingClientRect().top -
+                  toolbar.getBoundingClientRect().bottom -
+                  8;
+              }}
+            >
+              {changes.files.map((file, index) => (
+                <DropdownMenuItem
+                  key={file.path}
+                  onSelect={() => {
+                    jump.current = index;
+                  }}
+                >
+                  <span className="text-muted-foreground">
+                    {operation(file)}
+                  </span>
+                  <bdi className="min-w-0 font-mono text-xs [overflow-wrap:anywhere]">
+                    {file.path}
+                  </bdi>
+                </DropdownMenuItem>
+              ))}
+              {proposal && (
+                <DropdownMenuItem
+                  onSelect={() => {
+                    jump.current = changes.files.length;
+                  }}
+                >
+                  Draft pull request
+                </DropdownMenuItem>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
         {canPreview && (
           <Button
             size="sm"
@@ -369,7 +512,12 @@ export function Review({
           </p>
           <p>Current tip {changes.current_head ?? "unavailable"}</p>
           {changes.files.map((file) => (
-            <Change file={file} key={file.path} />
+            <Change
+              file={file}
+              key={file.path}
+              theme={theme}
+              codeThemes={codeThemes}
+            />
           ))}
           <CommandReview
             events={events}
@@ -379,7 +527,9 @@ export function Review({
           />
           {proposal && (
             <div className="grid gap-2 rounded-lg border p-4">
-              <h3 className="font-semibold">Draft pull request</h3>
+              <h3 data-review-heading tabIndex={-1} className="font-semibold">
+                Draft pull request
+              </h3>
               <p>
                 New branch <code>{changes.branch}</code>
               </p>

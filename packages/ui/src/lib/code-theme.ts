@@ -75,6 +75,47 @@ export function enableCodeKeyboardScroll(container: HTMLElement) {
     });
 }
 
+// The syntax palettes assume plain backgrounds. Highlighted edits need
+// darker tokens in light mode and lighter tokens on dark word highlights.
+const lightChangeContrast = `
+[data-line-type^="change-"] span[style*="--diffs-token-light"] {
+  color: color-mix(in srgb, var(--diffs-token-light) 80%, black);
+}`;
+
+const darkChangeContrast = `
+[data-diff-span] span[style*="--diffs-token-dark"] {
+  color: color-mix(in srgb, var(--diffs-token-dark) 70%, white);
+}`;
+
+export function diffContrast(theme: "light" | "dark") {
+  return (
+    "[data-no-newline] > span { opacity: 0.8; }" +
+    (theme === "light" ? lightChangeContrast : darkChangeContrast)
+  );
+}
+
+export function enableDiffKeyboard(container: HTMLElement) {
+  enableCodeKeyboardScroll(container);
+  // Pierre renders clickable divs inside the shadow root for hidden lines.
+  container.shadowRoot
+    ?.querySelectorAll<HTMLElement>("[data-expand-button]")
+    .forEach((button) => {
+      if (!button.textContent?.trim()) {
+        button.ariaLabel = button.hasAttribute("data-expand-up")
+          ? "Show first hidden lines"
+          : button.hasAttribute("data-expand-down")
+            ? "Show last hidden lines"
+            : "Expand unchanged lines";
+      }
+      button.tabIndex = 0;
+      button.onkeydown = (event) => {
+        if (event.key !== "Enter" && event.key !== " ") return;
+        event.preventDefault();
+        button.click();
+      };
+    });
+}
+
 export const diffColors = {
   "--diffs-addition-color-override": "var(--success)",
   "--diffs-deletion-color-override": "var(--destructive)",

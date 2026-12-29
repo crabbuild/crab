@@ -700,7 +700,7 @@ try {
             const value = (Math.imul(i, 2654435761) >>> 0)
               .toString(16)
               .padStart(8, "0");
-            return `const row${i} = "${value}"; // ✓\r\n`;
+            return `const row${i} = "${value}"; // ✓\r\n\n\n`;
           }).join("")
         : line.repeat(large ? 1500 : 640);
       if (packed) {
@@ -774,6 +774,13 @@ try {
         const file = page
           .getByRole("heading", { name: "Edit " + path })
           .locator("..");
+        if (packed && path === "asset") {
+          await expect(file.getByText(/Showing full text/)).toBeVisible();
+          expect(await file.locator("pre code").allTextContents()).toEqual([
+            reviewed[0].before,
+            expected,
+          ]);
+        }
         await file.getByText("Exact contents").click();
         await expect(file.locator("details pre").first()).toHaveText(
           JSON.stringify(reviewed.find((item) => item.path === path).before),
