@@ -13031,6 +13031,9 @@ test("Data Studio queues partitioned views and downloads only complete parts", a
   await dialog
     .getByRole("checkbox", { name: /Partition by source row/ })
     .check();
+  await expect(
+    dialog.getByText(/CSV headers and Parquet types stay consistent/),
+  ).toBeVisible();
   await dialog.getByText("Queue all matches").click();
   await expect(dialog.getByText("1 of 3 parts complete")).toBeVisible();
   await expect(dialog.getByText(/Download part/)).toHaveCount(0);

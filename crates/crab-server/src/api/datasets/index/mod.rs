@@ -49,7 +49,7 @@ mod stats;
 mod worker;
 pub(super) use stats::Stats;
 const MAX_COLUMN_COUNT: usize = 128;
-pub(super) use profile::{monitor_classes, read as read_profile, statistics};
+pub(super) use profile::{export_schema, monitor_classes, read as read_profile, statistics};
 pub(super) use worker::PreparationLease;
 #[cfg(test)]
 pub(crate) use worker::prepare_due;
