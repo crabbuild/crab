@@ -104,6 +104,7 @@ pub(in crate::cells) fn ensure_ready(
             | (lance_releases::Serving::ID, false)
             | (dataset_exports::Inspect::ID, false)
             | (lance::History::ID, false)
+            | (lance::Unsettled::ID, false)
             | (lance::Inspect::ID, false)
             | (lance::Ancestors::ID, false)
             | (lance::Pending::ID, false)

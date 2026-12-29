@@ -3,6 +3,7 @@
 import hashlib
 import shutil
 import tempfile
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -60,7 +61,7 @@ def delta(dest, previous):
     return files, parts
 
 
-def verify(browser, endpoint, headers, rev):
+def verify(browser, endpoint, headers, rev, measure):
     base = endpoint + "lance/managed"
     parent = {"rev": rev, "config": "default", "split": "managed"}
     response = browser.get(endpoint + "lance/commit", params=parent, timeout=35)
@@ -166,7 +167,16 @@ def verify(browser, endpoint, headers, rev):
     for index, part in enumerate(new_parts):
         put(child, index, part).raise_for_status()
     post(child, {"action": "seal"})
-    _, _, second = publish(child)
+    measure("interrupt-receipt")
+    status, _, _ = publish(child)
+    assert status >= 500, status
+    for _ in range(80):
+        second = browser.get(child, timeout=35).json()["entry"]
+        if second["state"] == "published":
+            break
+        time.sleep(0.5)
+    assert second["state"] == "published"
+    measure("stop-recovery")
     assert (
         second["state"] == "published" and post(child, {"action": "recover"}) == second
     )

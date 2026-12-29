@@ -5,6 +5,7 @@ use crate::cells::Error;
 const LEGACY: &str = "lance/managed/v1";
 const ROOT: &str = "lance/managed/v2";
 const USED: &str = "lance/managed/v2/bytes";
+const QUEUE: &str = "lance/managed/v2/queue/";
 const HISTORY: &str = "lance/managed/v2/history/";
 const PAGE: usize = 32;
 
@@ -59,6 +60,14 @@ pub(super) fn save(cx: &Transaction<'_>, entry: &Entry) -> Result<()> {
     let plan = &entry.plan;
     if matches!(entry.state, State::Publishing | State::Published) {
         cx.put_document(&claim(plan), &plan.request_id)?;
+        // A lost HTTP response cannot orphan an uncertain ref update. Only
+        // the transition to a verified receipt removes this recovery item.
+        let key = format!("{QUEUE}{}", plan.request_id);
+        if entry.state == State::Publishing {
+            cx.put_document(&key, &plan.request_id)?;
+        } else {
+            cx.delete_document(&key)?;
+        }
     }
     if entry.state == State::Published {
         let oid = entry
@@ -159,5 +168,24 @@ impl Read for History {
         let next = (requests.len() > PAGE).then(|| after.saturating_add(PAGE as u64));
         requests.truncate(PAGE);
         Ok(Page { requests, next })
+    }
+}
+
+pub(crate) struct Unsettled;
+
+impl Read for Unsettled {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 545;
+    type Input = (Scope, Option<Uuid>);
+    type Output = Vec<Uuid>;
+
+    fn execute(cx: &mut Transaction<'_>, (scope, cursor): Self::Input) -> Result<Self::Output> {
+        scope.validate(cx)?;
+        let after = cursor.map(|id| format!("{QUEUE}{id}"));
+        Ok(cx
+            .documents_after::<Uuid>(QUEUE, after.as_deref(), PAGE)?
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect())
     }
 }

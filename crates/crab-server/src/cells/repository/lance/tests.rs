@@ -198,6 +198,11 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
         placement_generation: 2,
         ..moved
     };
+    let queued = || {
+        node.client
+            .query::<Unsettled>(repository, None, (scope, None))
+    };
+    assert_eq!(queued().await.unwrap().output, vec![id]);
     let pending = node
         .client
         .query::<Pending>(repository, None, (destination, None, 0))
@@ -222,6 +227,7 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
             .output
             .is_none()
     );
+    assert!(queued().await.unwrap().output.is_empty());
     let (recovered, ready) = node
         .client
         .query::<Inspect>(repository, None, (moved, id))

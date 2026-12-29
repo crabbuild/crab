@@ -433,7 +433,19 @@ async fn control(
             )
             .await;
             match result {
-                Ok(commit) => Action::Receipt(commit),
+                Ok(commit) => {
+                    // Qualification interrupts only the hand-off after real Git receive.
+                    #[cfg(test)]
+                    if access
+                        .server
+                        .dataset_indexes
+                        .interrupt_lance_receipt
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(Problem::Timeout);
+                    }
+                    Action::Receipt(commit)
+                }
                 Err(error) => return Ok(no_store(error.into_response())),
             }
         }

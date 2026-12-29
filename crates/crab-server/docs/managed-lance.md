@@ -146,11 +146,12 @@ limit. It never lists the bucket. Parent reads and ordinary Git
 publication add their existing costs. Reclaim uses at most one DELETE
 per planned part per attempt.
 
-Reconciliation adds one bounded ledger query per installed scope per server
-startup or scope change. At a new placement, each Git proof needs two
+Startup and scope changes page through 32 intents per Cell query. A failed
+pass retries after 15 seconds. Each server polls one queue page per settled
+repository every 15 seconds (5,760 Cell queries per day when idle). No
+object GET or LIST is needed for an empty queue on an active Cell. At a new placement, each Git proof needs two
 GETs for a terminal receipt and commit marker. A missing terminal receipt
 adds one GET for the intent. A missing marker adds one GET for the
 coordinator. Verification adds one GET per retained part, up to 256 MiB
-per repository. A 64 MiB file with two small dependencies adds 18 GETs. A failed
-pass is eligible again after five minutes. Verified entries skip further
-part GETs. An idle reconciled scope issues no further recovery requests.
+per repository. A 64 MiB file with two small dependencies adds 18 GETs. Verified entries skip further part GETs. An uncertain publication stays in
+the queue until its proof arrives, even on the original placement.

@@ -857,6 +857,7 @@ def run():
             api + "/datasets/",
             {**headers, "x-crab-repository-id": config["id"]},
             rev,
+            measure,
         )
         evidence["managed"]["origin"] = measure()
         operations = evidence["managed"]["origin"]["operations"]

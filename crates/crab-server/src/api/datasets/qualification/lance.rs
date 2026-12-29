@@ -50,6 +50,7 @@ async fn private_lance_qualification() {
         .write_all(format!("{session}\n").as_bytes())
         .await
         .unwrap();
+    let mut recovery = None;
     while let Some(command) = commands.next_line().await.unwrap() {
         match command.as_str() {
             // The router fixture has no background credential audit reconciler.
@@ -85,6 +86,22 @@ async fn private_lance_qualification() {
                     .sharded
                     .evict_for_qualification()
                     .await
+            }
+            "interrupt-receipt" => {
+                h.server
+                    .dataset_indexes
+                    .interrupt_lance_receipt
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                recovery = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                    super::super::lance::recover_lance_publications(h.server.clone()),
+                )));
+                input.write_all(b"{}\n").await.unwrap();
+                continue;
+            }
+            "stop-recovery" => {
+                drop(recovery.take());
+                input.write_all(b"{}\n").await.unwrap();
+                continue;
             }
             command if command.starts_with("relocate ") => {
                 use super::super::{index, lance};
