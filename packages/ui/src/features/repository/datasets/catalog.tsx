@@ -27,12 +27,14 @@ import { Link } from "@/components/navigation/link";
 import { Result } from "@/components/request/result";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { navigate, useRequest } from "@/lib/api";
+import { navigate, request, useRequest } from "@/lib/api";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
 import { DatasetTags, tagLabel } from "./overview";
 
 type DatasetPage = {
+  matches: number;
+  partial: boolean;
   facets?: string[];
   counts?: Record<string, number>;
   items: {
@@ -62,11 +64,33 @@ function address(search: Search, after?: string, api = false) {
   return params.size ? path + "?" + params : path;
 }
 
+async function catalogPage(...args: Parameters<typeof request>) {
+  // A successful cold read populates the revision-aware index. Rechecking
+  // the same URL keeps counts, grants and facets on one catalog snapshot.
+  const seen = new Set<string>();
+  for (;;) {
+    const result = await request<DatasetPage>(...args);
+    const { items, partial, unavailable, next } = result.data;
+    if (
+      items.length ||
+      !partial ||
+      unavailable ||
+      !next ||
+      seen.has(next) ||
+      seen.size === 2
+    )
+      return result;
+    seen.add(next);
+  }
+}
+
 function Facets({
   search,
   choices,
   counts,
+  partial,
 }: {
+  partial?: boolean;
   search: Search;
   choices: Set<string>;
   counts?: Record<string, number>;
@@ -99,7 +123,8 @@ function Facets({
           <DialogTitle>Filter datasets</DialogTitle>
           <DialogDescription>
             Match any choice within each group and all selected groups. Counts
-            reflect applied filters on this page.
+            reflect applied filters{" "}
+            {partial ? "in the checked results only" : "across the catalog"}.
           </DialogDescription>
         </DialogHeader>
         <div className="grid gap-4 overflow-y-auto px-1">
@@ -114,7 +139,8 @@ function Facets({
                   >
                     <Checkbox
                       aria-description={
-                        counts && `${counts[tag] ?? 0} on this page`
+                        counts &&
+                        `${counts[tag] ?? 0} ${partial ? "in checked results" : "across the catalog"}`
                       }
                       checked={draft.includes(tag)}
                       disabled={draft.length >= 16 && !draft.includes(tag)}
@@ -262,7 +288,11 @@ export default function DatasetCatalog({
   const list = url.searchParams.get("view") === "list";
   const after = url.searchParams.get("after") ?? undefined;
   const search = { query, tags, sort, list };
-  const state = useRequest<DatasetPage>(address(search, after, true));
+  const state = useRequest<DatasetPage>(
+    address(search, after, true),
+    undefined,
+    catalogPage,
+  );
   const choices = new Set([...(state.data?.facets ?? []), ...tags]);
   const addTag = (tag: string) =>
     address({
@@ -306,6 +336,7 @@ export default function DatasetCatalog({
             search={search}
             choices={choices}
             counts={state.data?.counts}
+            partial={state.data?.partial}
           />
         )}
         {choices.size > 0 && tags.length < 2 && (
@@ -391,7 +422,9 @@ export default function DatasetCatalog({
         <SavedSearches key={account} account={account} search={search} />
         {state.data && (
           <span role="status" className="ml-auto text-xs text-muted-foreground">
-            {state.data.items.length} on this page
+            {state.data.matches}{" "}
+            {state.data.matches === 1 ? "match" : "matches"}{" "}
+            {state.data.partial ? "in checked results" : "across the catalog"}
           </span>
         )}
       </div>
@@ -465,7 +498,9 @@ export default function DatasetCatalog({
             ) : (
               <p className="notice" role="status">
                 {next || after || unavailable
-                  ? "No datasets on this page."
+                  ? next
+                    ? "No datasets on this page. Continue to check more repositories."
+                    : "No datasets on this page."
                   : tags.length
                     ? "No datasets match this filter."
                     : query

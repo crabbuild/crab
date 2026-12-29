@@ -366,6 +366,11 @@ updates without another query. Save the schedule and check that **Checks**
 shows the next run or an alert. Follow a linked commit to inspect the
 checked revision. Confirm the new settings in **Audit**.
 
+Open **Quality** in the Tables header. Filter by owner and check that
+the active schedule links to its branch. Enable **Watch alerts** and
+close the dialog. Dismiss a failing result and verify that only a new
+failure raises another notification. Turn off watching to stop polling.
+
 Edit the owner, switch tabs and reopen the dialog. Confirm the draft
 survives. Save a different owner in another session and verify the stale
 draft cannot overwrite it. With a second SQL user, verify that private results
@@ -378,8 +383,11 @@ snapshot should show the distribution without recommending a rewrite.
 
 Open **Column lineage** on a result. Select a source to see affected
 outputs, then a result to see its inputs. **Reset trace** restores all
-connections. Use **Profile**
-to check a field's completeness and most common values. **Team library**
+connections. Select a filter column and choose **Check impact**. Verify
+that shared SQL hints and matching dashboard panels link to the executed
+commit without running another query.
+
+Use **Profile** to check a field's completeness and most common values. **Team library**
 opens shared queries and dashboards without starting compute. Review SQL
 before running any shared definition. Profile scans and dashboard refreshes
 use the same compute limits and history slots as interactive queries.

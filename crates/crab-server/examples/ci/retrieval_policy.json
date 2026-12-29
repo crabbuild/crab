@@ -1,0 +1,10 @@
+{
+  "config": "default", "split": "train", "key": "id", "k": 1,
+  "min_score": 0.9, "max_drop": 0.02,
+  "base": {"model": "survey", "revision": "r1"},
+  "candidate": {"model": "survey", "revision": "r1"},
+  "queries": [
+    {"id": "near-five", "slice": "survey", "relevant": [4],
+     "base": [5, 1], "candidate": [5, 1]}
+  ]
+}

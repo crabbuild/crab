@@ -26,10 +26,9 @@ import { Label } from "@/components/ui/label";
 import { CopyButton } from "@/features/packages/copy-button";
 import { useMediaQuery } from "@/lib/media-query";
 import { Link } from "@/components/navigation/link";
-import { endpoint, useRequest } from "@/lib/api";
 import { repoHref } from "@/lib/repository-route";
 import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
-import type { IcebergBrowserView } from "@/lib/contracts";
+import { useTableCatalog } from "./table-read";
 
 import { SqlEditor, type SqlEditorHandle } from "./files/previews/data/editor";
 import {
@@ -166,15 +165,15 @@ export default function ServerSQL(props: Props) {
   const [other, setOther] = useState(props.other ?? "");
   const parts = other.split(".");
   const secondName = parts.pop();
-  const second = useRequest<IcebergBrowserView>(
+  const second = useTableCatalog(
+    repo,
     other
-      ? endpoint(repo, "tables", {
+      ? {
           rev: commit,
           namespace: parts.join("."),
           table: secondName,
-        })
+        }
       : null,
-    repo.id,
   );
   const joined =
     second.data?.commit === commit &&
@@ -763,6 +762,8 @@ export default function ServerSQL(props: Props) {
       {tab.result && <Profile sql={tab.result.sql} bound={tab.result.bound} />}
       {tab.result?.lineage && (
         <ColumnLineage
+          repo={repo}
+          commit={commit}
           key={tab.result.elapsed}
           columns={tab.result.data.columns}
           lineage={tab.result.lineage}

@@ -128,7 +128,12 @@ pub(super) fn build(
                 }
                 let name = name.as_str();
                 let key = scalar(value);
-                profiles.observe(name, value, key.as_ref().map(|(_, value)| value.as_slice()));
+                profiles.observe(
+                    name,
+                    value,
+                    depth == 0,
+                    key.as_ref().map(|(_, value)| value.as_slice()),
+                );
                 if let Some((kind, key)) = key {
                     values.execute(params![name, kind, key, ordinal])?;
                 }

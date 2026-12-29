@@ -36,6 +36,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
+        || id == lance::Change::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
         || id == actions::Prepare::ID
@@ -362,6 +363,7 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
+        lance::Change::ID => invoke_mutation::<lance::Change>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_controls::Change::ID => invoke_mutation::<iceberg_controls::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
@@ -820,9 +822,12 @@ pub(in crate::cells) fn dispatch_read(
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
+        lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
+        dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),
         iceberg_controls::Overview::ID => invoke_read::<iceberg_controls::Overview>(context, input),
         iceberg_controls::Inspect::ID => invoke_read::<iceberg_controls::Inspect>(context, input),
+        iceberg_controls::Monitors::ID => invoke_read::<iceberg_controls::Monitors>(context, input),
         iceberg_compute::Get::ID => invoke_read::<iceberg_compute::Get>(context, input),
         iceberg_history::Status::ID => invoke_read::<iceberg_history::Status>(context, input),
         iceberg_history::History::ID => invoke_read::<iceberg_history::History>(context, input),
@@ -836,6 +841,7 @@ pub(in crate::cells) fn dispatch_read(
         iceberg_maintenance::Status::ID => {
             invoke_read::<iceberg_maintenance::Status>(context, input)
         }
+        dataset_jobs::GetSearch::ID => invoke_read::<dataset_jobs::GetSearch>(context, input),
         dataset_jobs::Get::ID => invoke_read::<dataset_jobs::Get>(context, input),
         dataset_jobs::Summaries::ID => invoke_read::<dataset_jobs::Summaries>(context, input),
         dataset_jobs::Assistance::ID => invoke_read::<dataset_jobs::Assistance>(context, input),

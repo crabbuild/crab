@@ -29,11 +29,11 @@ import { Label } from "@/components/ui/label";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { endpoint, useRequest, type Refs } from "@/lib/api";
 import type {
-  IcebergBrowserView,
   IcebergControls,
   IcebergPolicy,
   IcebergRule,
 } from "@/lib/contracts";
+import { useTableCatalog } from "./table-read";
 import { RuleTest } from "./table-rule-test";
 import { topLevelColumns, type TableSource } from "./table-rows";
 
@@ -466,11 +466,11 @@ function Settings(
     nulls,
     unique,
   } = form;
-  const resolved = useRequest<IcebergBrowserView>(
+  const resolved = useTableCatalog(
+    repo,
     enabled && branches.includes(branch)
-      ? endpoint(repo, "tables", { rev: branch, namespace, table })
+      ? { rev: branch, namespace, table }
       : null,
-    repo.id,
   );
   const target = resolved.data;
   const detail = target?.table;

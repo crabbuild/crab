@@ -16,10 +16,11 @@ type Answer<T> = {
 export const serverRows = 250_000;
 export function useServerReview<T>(
   repo: Repo,
-  data: Ready,
+  data: Pick<Ready, "config" | "split" | "commit" | "rows">,
   keys: string[],
   enabled: boolean,
   base?: string,
+  detailed = false,
 ) {
   const { config, split, commit: rev } = data;
   const fields = JSON.stringify(keys);
@@ -31,6 +32,7 @@ export function useServerReview<T>(
           config,
           split,
           keys: fields,
+          detailed: detailed ? "true" : undefined,
         })
       : null,
     repo.id,

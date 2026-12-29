@@ -392,6 +392,9 @@ jobs:
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
             iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \
             iceberg::query::quota::tests::fleet_weight_follows_the_account_across_coordinators_and_refunds_a_fence \
+            iceberg::tests::preview::query::distributed_skew_splits_the_dominant_file_beside_an_intact_neighbor \
+            iceberg::tests::preview::query::distributed_external_sort_interleaves_runs_across_chunks_and_keeps_duplicates \
+            iceberg::tests::preview::query::distributed_ordered_limits_merge_once_and_offset_stays_local \
             iceberg::tests::preview::query::distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
             iceberg::tests::preview::query::distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \
             iceberg::tests::preview::query::comparison_pages_changes_beyond_preview_limit_and_releases_results \

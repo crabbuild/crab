@@ -64,7 +64,7 @@ async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwes
                     .iter()
                     .find(|r| r["id"] == id)
                     .unwrap();
-                if row["state"] != "running" {
+                if !matches!(row["state"].as_str(), Some("queued" | "running")) {
                     assert_eq!(row["state"], "completed", "{row}");
                     break;
                 }
@@ -362,7 +362,11 @@ async fn two_repository_load() {
         None => Store::new(Arc::new(object_store::memory::InMemory::new())),
     };
     let rustfs = std::env::var_os("CRAB_HTTP_CELL_TEST_BUCKET").is_some();
-    query_cluster_on(&[4 << 30; 2], store, rustfs, async |h, hosts| {
+    query_cluster_on(&[4 << 30; 2], store, rustfs, async |mut h, hosts| {
+        let dispatch = tokio::spawn(crate::iceberg::query::dispatch(
+            h.server.clone(),
+            h.sql_work.take().unwrap(),
+        ));
         // Seed a second private namespace before either client publishes.
         let catalog = h.server.catalog.as_ref().unwrap();
         let prefix = catalog.root().repository_prefix("other").unwrap();
@@ -499,6 +503,8 @@ async fn two_repository_load() {
             let mut peers = 0u64;
             let mut reducers = 0u64;
             let mut saved = 0;
+            let mut ordered = 0;
+            let mut ordered_peers = 0;
             let mut fetched = 0u64;
             let mut requests = 0u64;
             let (rows, sum, count, group, scalar) = if corpus.is_some() {
@@ -517,8 +523,11 @@ async fn two_repository_load() {
                     eprintln!("tenant={index} elapsed={:?} completed={n} replays={replays}", start.elapsed());
                 }
                 let background = n.is_multiple_of(10);
-                let grouped = (n + index) % 2 == 1;
-                let sql = if grouped { group.as_str() } else { scalar };
+                let top = n % 3 == 2;
+                let grouped = !top && (n + index) % 2 == 1;
+                let sql = if top {
+                    "SELECT id FROM t ORDER BY id DESC LIMIT 1"
+                } else if grouped { group.as_str() } else { scalar };
                 let began = Instant::now();
                 let request = json!({
                     "request_id": Uuid::now_v7(),
@@ -526,7 +535,7 @@ async fn two_repository_load() {
                     "inputs": [{"alias":"t","namespace":["analytics"],"table":"events"}],
                     "sql": sql
                 });
-                let url = format!("{}{root}/query?background={background}", h.origin);
+                let url = format!("{}{root}/query?background={background}&recover={background}", h.origin);
                 let mut response = h
                     .http
                     .post(url)
@@ -591,7 +600,12 @@ async fn two_repository_load() {
                         .unwrap()
                         .value(0)
                 };
-                if grouped {
+                if top {
+                    let max = if corpus.is_some() { value + rows - 1 } else { *value };
+                    assert_eq!(long(0), max);
+                    ordered += 1;
+                    ordered_peers += scan["remote_tasks"].as_u64().unwrap();
+                } else if grouped {
                     assert_eq!((long(0), long(1)), (*value, count));
                 } else {
                     assert_eq!(long(0), rows);
@@ -607,15 +621,15 @@ async fn two_repository_load() {
                 samples.push(began.elapsed().as_millis());
             }
             samples.sort_unstable();
-            assert!(samples.len() >= 2 && saved > 0 && peers > 0 && reducers > 0);
+            assert!(samples.len() >= 3 && saved > 0 && peers > 0 && reducers > 0 && ordered_peers > 0);
             let percentile = |p: usize| samples[(samples.len() * p).div_ceil(100) - 1];
             eprintln!(
-                "tenant={index} seconds={} queries={} background={saved} peers={peers} reducers={reducers} replays={replays} p50_ms={} p95_ms={} p99_ms={}",
-                start.elapsed().as_secs(),
-                samples.len(),
-                percentile(50),
-                percentile(95),
-                percentile(99)
+                "iceberg_load {}", json!({
+                    "tenant":index, "elapsed_ms": start.elapsed().as_millis(), "queries":samples.len(),
+                    "background":saved, "peers":peers, "reducers":reducers, "replays":replays,
+                    "ordered":ordered, "ordered_peers":ordered_peers, "reads":requests, "read_bytes":fetched,
+                    "p50_ms":percentile(50), "p95_ms":percentile(95), "p99_ms":percentile(99)
+                })
             );
             (fetched, requests)
         };
@@ -630,6 +644,7 @@ async fn two_repository_load() {
             assert!(counts.body_requests() as u64 >= first.1 + second.1);
         }
         h.close().await;
+        dispatch.await.unwrap().unwrap();
     })
     .await;
 }

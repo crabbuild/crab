@@ -62,6 +62,35 @@ pub(super) struct Footer {
 }
 
 impl Footer {
+    pub(super) fn native(&self, schema: &Schema, source: &source::Source) -> Option<Native> {
+        // A matching set of names is insufficient: a mapping could swap
+        // two like-typed fields, or metadata could reinterpret class IDs.
+        if self
+            .physical
+            .iter()
+            .enumerate()
+            .any(|(i, slot)| *slot != Some(i))
+        {
+            return None;
+        }
+        let expected = page::logical_schema(schema);
+        let arrow =
+            ArrowReaderMetadata::try_new(self.metadata.clone(), ArrowReaderOptions::new()).ok()?;
+        if arrow.schema().fields() != expected.fields()
+            || hub::features(arrow.schema()).ok()? != hub::features(&expected).ok()?
+        {
+            return None;
+        }
+        let uncompressed = self.groups().iter().try_fold(0u64, |total, group| {
+            total.checked_add(u64::try_from(group.total_byte_size()).ok()?)
+        })?;
+        Some(Native {
+            sha256: source.download_hash()?,
+            bytes: source.size,
+            uncompressed,
+        })
+    }
+
     pub(super) async fn fetch(
         reader: &source::Reader<'_>,
         source: &mut source::Source,
@@ -420,6 +449,7 @@ impl LoadedGroup {
         cancel: &CancellationToken,
     ) -> Result<GroupPage, Error> {
         let mut page = GroupPage {
+            hits: 0,
             rows: Vec::new(),
             next: None,
             bytes: 0,
@@ -462,7 +492,11 @@ impl LoadedGroup {
                 if !matches {
                     continue;
                 }
-                if page.rows.len() == query.length {
+                let counting = query
+                    .viewer
+                    .as_ref()
+                    .is_some_and(|(s, _)| !matches!(s.as_ref(), rows::Selection::Rows));
+                if !counting && page.rows.len() == query.length {
                     page.next = Some(ordinal);
                     return Ok(page);
                 }
@@ -470,13 +504,32 @@ impl LoadedGroup {
                 for (&field, column) in fields.iter().zip(batch.columns()) {
                     if query.project.contains(&field) {
                         let declared = &schema.fields[field];
-                        object.insert(declared.name.clone(), cell(column.as_ref(), i, declared)?);
+                        // Browser clients need decimal strings for 64-bit IDs.
+                        // Viewer filtering and serialization both need exact integers.
+                        let value = if query.viewer.is_some()
+                            && !column.is_null(i)
+                            && matches!(declared.kind, Logical::Int64)
+                        {
+                            signed(column.as_ref(), i)?.map_or(Value::Null, Value::from)
+                        } else {
+                            cell(column.as_ref(), i, declared)?
+                        };
+                        object.insert(declared.name.clone(), value);
                     }
                 }
                 let record = rows::Row {
                     row_idx: ordinal,
                     row: Value::Object(object),
                 };
+                if let Some((selection, skip)) = &query.viewer {
+                    if !rows::matches_row(&record.row, selection) {
+                        continue;
+                    }
+                    page.hits += 1;
+                    if counting && (page.hits <= *skip || page.rows.len() == query.length) {
+                        continue;
+                    }
+                }
                 let size = serde_json::to_vec(&record)?.len() + 1;
                 if page.bytes + size > query.bytes {
                     if page.rows.is_empty() && query.full_response {
@@ -506,6 +559,7 @@ pub(super) struct FieldFilter {
 }
 
 pub(super) struct GroupQuery {
+    pub(super) viewer: Option<(Arc<rows::Selection>, u64)>,
     pub(super) offset: u64,
     pub(super) base: u64,
     pub(super) predicate: Vec<FieldFilter>,
@@ -516,6 +570,7 @@ pub(super) struct GroupQuery {
 }
 
 pub(super) struct GroupPage {
+    pub(super) hits: u64,
     pub(super) rows: Vec<rows::Row>,
     pub(super) next: Option<u64>,
     pub(super) bytes: usize,

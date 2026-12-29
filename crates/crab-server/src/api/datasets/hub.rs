@@ -195,18 +195,34 @@ impl Snapshot {
     }
 
     /// Whether any Split has a Parquet conversion, observing Splits in
-    /// `layout` order and stopping at the first. Reads what `state` reads.
+    /// `layout` order and stopping at the first. Inventory checks also read
+    /// at most the root and one index page per split.
     pub(crate) async fn has_conversion(&self, server: &Server) -> Result<bool, Problem> {
         within_deadline(async {
             for view in self.manifest.splits() {
                 let Ok(key) = self.key(&view) else {
                     continue;
                 };
-                // Sharded inventories have statistics but no conversion files.
-                if let Some(Status::Complete(Receipt::Ready { .. } | Receipt::Columnar { .. })) =
-                    index::observe(server, &self.repo, &key).await?
-                {
-                    return Ok(true);
+                match index::observe(server, &self.repo, &key).await? {
+                    Some(Status::Complete(Receipt::Ready { .. } | Receipt::Columnar { .. })) => {
+                        return Ok(true);
+                    }
+                    Some(Status::Complete(Receipt::Sharded { root, rows, .. })) => {
+                        match sharded::conversion(
+                            &server.dataset_indexes.sharded,
+                            &self.repo,
+                            &key,
+                            &root,
+                            rows,
+                        )
+                        .await
+                        {
+                            Ok(_) => return Ok(true),
+                            Err(Problem::Capability) => continue,
+                            Err(problem) => return Err(problem),
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(false)
@@ -223,8 +239,22 @@ impl Snapshot {
     ) -> Result<Vec<ConversionFile>, Problem> {
         let view = self.split(config, split)?;
         let key = self.key(&view)?;
-        let receipt = within_deadline(self.prepared(server, &key)).await?;
-        self.listed(&key, &receipt, view.files)
+        within_deadline(async {
+            let receipt = self.prepared(server, &key).await?;
+            if let Receipt::Sharded { root, rows, .. } = receipt {
+                return Ok(sharded::conversion(
+                    &server.dataset_indexes.sharded,
+                    &self.repo,
+                    &key,
+                    &root,
+                    rows,
+                )
+                .await?
+                .files);
+            }
+            self.listed(&key, &receipt, view.files)
+        })
+        .await
     }
 
     fn listed(
@@ -248,7 +278,9 @@ impl Snapshot {
                 }]);
             }
             Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
-            Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
+            Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
+                return Err(Problem::Capability);
+            }
         };
         if native.len() != paths.len() || index::format(paths)?.0 != index::Format::Parquet {
             return Err(index::Error::Invalid.into());
@@ -268,6 +300,27 @@ impl Snapshot {
             .collect()
     }
 
+    /// Reads the logical schema for validating a Viewer filter before scanning rows.
+    pub(crate) async fn filter_schema(
+        &self,
+        server: &Server,
+        config: &str,
+        split: &str,
+    ) -> Result<SchemaRef, Problem> {
+        let view = self.split(config, split)?;
+        if view.inventory.is_none() {
+            return Ok(self.conversion(server, config, split).await?.schema);
+        }
+        let key = self.key(&view)?;
+        within_deadline(async {
+            let Receipt::Sharded { root, .. } = self.prepared(server, &key).await? else {
+                return Err(index::Error::Invalid.into());
+            };
+            sharded::viewer_schema(&server.dataset_indexes.sharded, &self.repo, &root).await
+        })
+        .await
+    }
+
     /// Measures a prepared split from its receipts and Parquet footers.
     pub(crate) async fn conversion(
         &self,
@@ -279,6 +332,16 @@ impl Snapshot {
         let key = self.key(&view)?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
+            if let Receipt::Sharded { root, rows, .. } = receipt {
+                return sharded::conversion(
+                    &server.dataset_indexes.sharded,
+                    &self.repo,
+                    &key,
+                    &root,
+                    rows,
+                )
+                .await;
+            }
             check_schema(&receipt)?;
             let files = self.listed(&key, &receipt, view.files)?;
             let (rows, footer) = match receipt {
@@ -290,7 +353,7 @@ impl Snapshot {
                 Receipt::Ready { rows, .. } | Receipt::Columnar { rows, .. } => {
                     (rows, self.native(server, view.files).await?)
                 }
-                Receipt::Sharded { .. } | Receipt::Failed { .. } => {
+                Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
                     return Err(Problem::Capability);
                 }
             };
@@ -403,6 +466,7 @@ impl Snapshot {
                 Receipt::Ready { rows, .. }
                 | Receipt::Columnar { rows, .. }
                 | Receipt::Sharded { rows, .. } => rows,
+                Receipt::Search { .. } => return Err(Problem::Capability),
                 Receipt::Failed { message } => return Err(Problem::Conversion(message)),
             };
             Ok(Statistics {
@@ -451,11 +515,7 @@ impl Snapshot {
         admission.acquire(server).await?;
         within_deadline(async {
             let receipt = self.prepared(server, &key).await?;
-            if matches!(receipt, Receipt::Sharded { .. }) {
-                if !matches!(selection, Selection::Rows) {
-                    return Err(Problem::Capability);
-                }
-            } else {
+            if !matches!(receipt, Receipt::Sharded { .. }) {
                 check_schema(&receipt)?;
             }
             let cancel = server.cancellation.child_token();
@@ -480,7 +540,7 @@ impl Snapshot {
                     Some(&admission),
                 );
                 if let Receipt::Sharded { root, rows, .. } = &receipt {
-                    return sharded::viewer(&reader, &key, root, *rows, window).await;
+                    return sharded::viewer(&reader, root, *rows, selection, window).await;
                 }
                 let schema = self
                     .schema(&key, &receipt, (&data, &reader), view.files)
@@ -572,7 +632,7 @@ impl Snapshot {
     /// The preparation key of a Split the worker can prepare, or why it cannot.
     fn key(&self, view: &SplitView<'_>) -> Result<index::Key, Problem> {
         view.options()?;
-        if !view.viewer {
+        if !view.viewer || view.lance.is_some() {
             return Err(Problem::Unsupported);
         }
         Ok(index::Key::new(&self.repo, self.commit, view))
@@ -643,7 +703,9 @@ fn check_schema(receipt: &Receipt) -> Result<(), Problem> {
             parquet: Some(_), ..
         } => return Ok(()),
         Receipt::Ready { native, .. } | Receipt::Columnar { native, .. } => native,
-        Receipt::Sharded { .. } | Receipt::Failed { .. } => return Err(Problem::Capability),
+        Receipt::Sharded { .. } | Receipt::Search { .. } | Receipt::Failed { .. } => {
+            return Err(Problem::Capability);
+        }
     };
     let first = native.first().ok_or(index::Error::Invalid)?;
     let schema = first.viewer_schema.ok_or(Problem::Unsupported)?;
@@ -660,9 +722,9 @@ fn observed(status: Option<Status>) -> SplitState {
         Some(Status::Complete(Receipt::Failed { message })) => SplitState::Failed(message),
         Some(Status::Complete(receipt)) => {
             let page = matches!(receipt, Receipt::Sharded { .. }) || check_schema(&receipt).is_ok();
-            // Columnar counting scans reject larger splits before evaluating a predicate.
+            // Larger splits reject counting scans before evaluating a predicate.
             let countable = page
-                && !matches!(receipt, Receipt::Sharded { .. })
+                && !matches!(&receipt, Receipt::Sharded { rows, .. } if *rows > sharded::VIEWER_SCAN_ROWS)
                 && !matches!(&receipt, Receipt::Columnar { native, .. } if native.len() > index::SCAN_FILES);
             SplitState::Ready(Capabilities {
                 page,

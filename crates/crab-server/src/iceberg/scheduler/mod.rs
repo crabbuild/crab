@@ -32,7 +32,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cellar::fleet::management::{FleetClient, NodeView, PageRequest};
-use futures_util::future::join_all;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{Arc, Weak},
@@ -244,13 +244,14 @@ async fn scan(
         return Err(busy());
     }
     placement::Workload::new(&prepared).assign(&mut prepared, task.slot, job.partitions);
-    execute_scan(catalog, prepared, job).await
+    execute_scan(catalog, prepared, job, task.lease.request).await
 }
 
 async fn execute_scan(
     catalog: &Catalog,
     mut prepared: Prepared,
     job: &Job,
+    request: Uuid,
 ) -> Result<Output, CatalogError> {
     if job.background && job.exchange.is_none() {
         for input in &prepared.inputs {
@@ -260,33 +261,46 @@ async fn execute_scan(
     // Hold the reservation through worker exit. Only the server chooses
     // the scratch root, and the worker opens anonymous files beneath it.
     let scratch;
-    let operation = if job.exchange.is_some() {
-        scratch = catalog
-            .server
-            .local_staging
-            .create(MAP_BYTES as u64, &catalog.server.cancellation)
-            .await
-            .map_err(|_| busy())?;
-        Operation::Map {
-            directory: scratch.path().to_owned(),
-            partitions: job.partitions,
+    let worker = &mut prepared.plan.worker;
+    let bytes = if job.ordered() {
+        if !matches!(prepared.plan.plans.as_slice(), [p] if p.ordered) {
+            return Err(busy());
         }
-    } else if matches!(prepared.plan.plans.as_slice(), [scan] if !scan.averages.is_empty()) {
-        Operation::Partial
+        worker
+            .send(&super::tree::canonical(&Operation::Stream)?)
+            .await?;
+        worker
+            .checkpoint_pages(catalog, request, job.part_limit(), &mut prepared.inputs)
+            .await?
     } else {
-        Operation::Execute
+        let operation = if job.exchange.is_some() {
+            scratch = catalog
+                .server
+                .local_staging
+                .create(MAP_BYTES as u64, &catalog.server.cancellation)
+                .await
+                .map_err(|_| busy())?;
+            Operation::Map {
+                directory: scratch.path().to_owned(),
+                partitions: job.partitions,
+            }
+        } else if matches!(prepared.plan.plans.as_slice(), [scan] if !scan.averages.is_empty()) {
+            Operation::Partial
+        } else {
+            Operation::Execute
+        };
+        Partition::Inline(
+            worker
+                .execute(catalog, &mut prepared.inputs, operation)
+                .await?,
+        )
     };
-    let bytes = prepared
-        .plan
-        .worker
-        .execute(catalog, &mut prepared.inputs, operation)
-        .await?;
     let metrics = prepared
         .inputs
         .into_iter()
         .map(|i| i.scan.metrics())
         .collect::<Vec<_>>();
-    Ok((metrics, Partition::Inline(bytes)))
+    Ok((metrics, bytes))
 }
 
 async fn run_scan(
@@ -359,7 +373,7 @@ async fn run_remote(
                 return Err(busy().into());
             };
             if task.slot >= job.partitions
-                || (hint.exchange.is_none() && !hint.scalar())
+                || (hint.exchange.is_none() && !hint.independent())
                 || hint.exchange.is_some() != job.exchange.is_some()
             {
                 return Err(busy().into());
@@ -377,7 +391,13 @@ async fn run_remote(
                     .scan(bound, hint, Some((page, job.partitions)))
                     .await?,
             ];
-            return Ok(execute_scan(&catalog, Prepared { plan, inputs }, &job).await?);
+            return Ok(execute_scan(
+                &catalog,
+                Prepared { plan, inputs },
+                &job,
+                task.lease.request,
+            )
+            .await?);
         }
         if task.slot < job.partitions {
             let prepared = Prepared::open(&catalog, &reader, &request).await?;
@@ -415,17 +435,24 @@ async fn assign_pending<F: Future<Output = bool>>(
     workers: usize,
     send: impl Fn(usize, usize) -> F,
 ) -> Vec<bool> {
-    let mut available: Vec<_> = (0..workers).collect();
+    let dispatch = |index: usize, peer| {
+        let reply = send(pending[index], peer);
+        async move { (index, peer, reply.await) }
+    };
+    let mut running = FuturesUnordered::new();
     let mut replies = Vec::with_capacity(pending.len());
-    while !available.is_empty() && replies.len() < pending.len() {
-        let wave = pending[replies.len()..].iter().zip(&available);
-        let results = join_all(wave.map(|(&slot, &peer)| send(slot, peer))).await;
-        available = available
-            .into_iter()
-            .zip(&results)
-            .filter_map(|(peer, &ok)| ok.then_some(peer))
-            .collect();
-        replies.extend(results);
+    for peer in 0..workers.min(pending.len()) {
+        running.push(dispatch(peer, peer));
+        replies.push(false);
+    }
+    // Refill each successful peer immediately. A slow or skewed slot cannot
+    // hold up the rest of a takeover, and replies stay in assignment order.
+    while let Some((index, peer, ok)) = running.next().await {
+        replies[index] = ok;
+        if ok && replies.len() < pending.len() {
+            running.push(dispatch(replies.len(), peer));
+            replies.push(false);
+        }
     }
     replies
 }
@@ -561,14 +588,16 @@ pub(super) async fn execute(
         return Err(busy().into());
     }
     let exchange = prepared.plan.plans.iter().all(|p| p.exchange.is_some());
+    let ordered = matches!(prepared.plan.plans.as_slice(), [p] if p.ordered);
     let work = placement::Workload::new(&prepared);
     let admitted = has_capacity(server) && (!exchange || server.iceberg_task_bytes() >= MAP_BYTES);
     if !recovering
         && (server.iceberg.pressure.local_only()
+            || (ordered && !request.background)
             || work.files() < 2
             || (exchange && work.prefer_local_join())
             || !admitted
-            || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.scalar())))
+            || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.independent())))
     {
         return local(catalog, reader, prepared, stream).await;
     }
@@ -619,8 +648,8 @@ pub(super) async fn execute(
         } else {
             pages = Vec::new();
         }
-        let paged =
-            request.background && exchange && !prepared.plan.plans.iter().all(|p| p.scalar());
+        let paged = request.background
+            && (ordered || exchange && !prepared.plan.plans.iter().all(|p| p.scalar()));
         let job = Job {
             paged,
             background: request.background,
@@ -849,6 +878,17 @@ impl Assignment<'_, '_> {
         }
         if !has_capacity(&self.catalog.server) {
             return Err(busy().into());
+        }
+        if self.job.ordered() {
+            let output = query::streaming::merge_sorted(
+                self.catalog,
+                self.lease,
+                results,
+                &statement,
+                &schemas,
+            )
+            .await?;
+            return Ok((metrics, output));
         }
         if self.job.paged {
             let output = query::streaming::merge(self.catalog, self.lease, results).await?;

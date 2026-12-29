@@ -24,9 +24,12 @@ mod external;
 pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
+mod lance;
+pub(crate) use lance::catalog_read;
 mod queries;
 mod review;
 mod rows;
+mod search;
 mod sharded;
 pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
 // Hub router tests prepare Splits the way the worker does.
@@ -82,11 +85,15 @@ pub(crate) struct Split {
 enum Source {
     Inline(Inline),
     Inventory(sharded::Declaration),
+    Lance(lance::Declaration),
 }
 
 #[derive(Deserialize)]
 struct Inline {
     files: Vec<String>,
+    // Version 1 ignores extra keys. Version 3 must reject ambiguous sources.
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +112,8 @@ pub(crate) enum Problem {
     Timeout,
     #[error("Dataset page capacity is busy")]
     Busy,
+    #[error("Dataset capacity is busy ({0})")]
+    Capacity(&'static str),
     #[error("Stored dataset content could not be read")]
     Content(StatusCode),
     #[error("The selected split uses a format that requires Data Studio")]
@@ -113,6 +122,10 @@ pub(crate) enum Problem {
     Capability,
     #[error(transparent)]
     Builder(#[from] index::OptionError),
+    #[error("Prepare a matching search index for this split and commit")]
+    SearchPending,
+    #[error("The Lance table version changed. Reopen the current snapshot before updating.")]
+    LanceConflict,
     #[error("Prepare this split in Data Studio before loading its Parquet conversion")]
     ParquetPending,
     #[error("{0}")]
@@ -147,6 +160,9 @@ impl IntoResponse for Problem {
             Self::Api(error) => return (*error).into_response(),
             Self::Access(error) => return error.into_response(),
             Self::Busy => return read_admission::busy().into_response(),
+            Self::Capacity(stage) => {
+                return ([("crab-dataset-busy", stage)], read_admission::busy()).into_response();
+            }
             Self::Manifest(_) | Self::Layout(_) | Self::Card(_) => {
                 (StatusCode::UNPROCESSABLE_ENTITY, "invalid_dataset_manifest")
             }
@@ -158,6 +174,8 @@ impl IntoResponse for Problem {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "dataset_capability_unavailable",
             ),
+            Self::LanceConflict => (StatusCode::CONFLICT, "lance_version_conflict"),
+            Self::SearchPending => (StatusCode::CONFLICT, "dataset_search_pending"),
             Self::ParquetPending => (StatusCode::CONFLICT, "dataset_parquet_pending"),
             Self::Budget => (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -222,7 +240,7 @@ impl Manifest {
 
     fn validate(self) -> Result<Self, Problem> {
         let manifest = self;
-        if !matches!(manifest.version, 1 | 2)
+        if !matches!(manifest.version, 1..=3)
             || !names(
                 manifest
                     .configurations
@@ -241,7 +259,10 @@ impl Manifest {
             }
             for split in &config.splits {
                 match &split.source {
-                    Source::Inline(inline) if manifest.version == 1 => {
+                    Source::Inline(inline)
+                        if manifest.version == 1
+                            || (manifest.version == 3 && inline.extra.is_empty()) =>
+                    {
                         let files = &inline.files;
                         if files.is_empty()
                             || files.len() > 128
@@ -256,7 +277,8 @@ impl Manifest {
                             dataset_path(file)?;
                         }
                     }
-                    Source::Inventory(declaration) if manifest.version == 2 => {
+                    Source::Lance(table) if manifest.version == 3 => table.validate()?,
+                    Source::Inventory(declaration) if manifest.version >= 2 => {
                         declaration.validate()?
                     }
                     _ => return Err(Problem::Manifest(None)),
@@ -272,6 +294,7 @@ impl Manifest {
             .flat_map(|config| &config.splits)
             .filter_map(|split| match &split.source {
                 Source::Inventory(_) => Some("parquet"),
+                Source::Lance(_) => Some("lance"),
                 Source::Inline(inline) => {
                     index::format(&inline.files)
                         .ok()
@@ -297,9 +320,10 @@ impl Manifest {
             // the worker never admits them and selection reports the key.
             let options = index::Options::parse(&config.options);
             config.splits.iter().map(move |split| {
-                let (files, inventory) = match &split.source {
-                    Source::Inline(inline) => (inline.files.as_slice(), None),
-                    Source::Inventory(declaration) => (&[][..], Some(declaration)),
+                let (files, inventory, lance) = match &split.source {
+                    Source::Inline(inline) => (inline.files.as_slice(), None, None),
+                    Source::Inventory(declaration) => (&[][..], Some(declaration), None),
+                    Source::Lance(table) => (&[][..], None, Some(table)),
                 };
                 let format = if inventory.is_some() {
                     Some(index::Format::Parquet)
@@ -309,7 +333,8 @@ impl Manifest {
                 SplitView {
                     config: &config.name,
                     split: &split.name,
-                    viewer: format.is_some()
+                    lance,
+                    viewer: (lance.is_some() || format.is_some())
                         && options
                             .as_ref()
                             .is_ok_and(|o| o.validate_source(format).is_ok()),
@@ -336,6 +361,8 @@ struct SplitView<'a> {
     sharded: Option<bool>,
     #[serde(skip_serializing)]
     inventory: Option<&'a sharded::Declaration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lance: Option<&'a lance::Declaration>,
     #[serde(skip_serializing)]
     options: &'a serde_yaml::Mapping,
 }
@@ -353,6 +380,15 @@ struct Dataset {
     snapshot: crab_remote_git::RemoteGitSnapshot,
     operation: OperationContext,
     state_digest: String,
+}
+
+impl Dataset {
+    fn lance(&self, key: &index::Key) -> Option<&lance::Declaration> {
+        self.manifest
+            .splits()
+            .find(|s| s.config == key.config && s.split == key.split)?
+            .lance
+    }
 }
 
 use crate::cells::repository::dataset_jobs::{self, Artifact};
@@ -432,6 +468,8 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .route_layer(axum::middleware::from_fn(
             crate::metrics::DatasetMetrics::measure_query,
         ))
+        .merge(search::routes())
+        .merge(lance::routes())
         .merge(jobs::routes())
         .merge(queries::routes())
         .merge(exports::routes())
@@ -479,6 +517,7 @@ async fn splits(
                 .skip(offset)
                 .take(dataset_jobs::SUMMARY_LIMIT)
                 .map(|split| dataset_jobs::Split {
+                    search: None,
                     commit: commit.to_string(),
                     config: split.config.to_owned(),
                     split: split.split.to_owned(),
@@ -658,6 +697,150 @@ pub(crate) fn missing_manifest(problem: &Problem) -> bool {
     )
 }
 
+/// Whether the default branch has no usable manifest, which only a new source can change.
+fn without_manifest(problem: &Problem) -> bool {
+    use crab_remote_git::{Error, RevisionError};
+    match problem {
+        Problem::Manifest(_) | Problem::Card(_) | Problem::Layout(_) => true,
+        Problem::Api(api) => match api.as_ref() {
+            ApiError::Remote(error) | ApiError::Service(crate::Error::Remote(error)) => matches!(
+                revalidation::shared_cause(error),
+                Error::EmptyRepository
+                    | Error::PathNotFound
+                    | Error::EntryNotBlob { .. }
+                    | Error::Revision {
+                        reason: RevisionError::NotFound
+                    }
+            ),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A projection belongs to one verified Git source, never to a reader.
+/// The preparation follower and cold catalog reads populate the same slot.
+pub(crate) struct DiscoveryEntry {
+    source: String,
+    item: Option<Arc<Metadata>>,
+}
+
+pub(crate) struct Metadata {
+    pub(crate) tags: Vec<String>,
+    pub(crate) commit: String,
+    configurations: usize,
+    splits: usize,
+}
+
+impl Metadata {
+    fn from_dataset(data: &Dataset) -> Self {
+        Self {
+            tags: data.manifest.tags(),
+            commit: data.snapshot.commit_oid().to_string(),
+            configurations: data.manifest.configurations.len(),
+            splits: data.manifest.splits().count(),
+        }
+    }
+}
+
+async fn remember(
+    repo: &Repository,
+    source: String,
+    metadata: Option<Metadata>,
+) -> Option<Arc<Metadata>> {
+    let item = metadata.map(Arc::new);
+    *repo.dataset_discovery.lock().await = Some(DiscoveryEntry {
+        source,
+        item: item.clone(),
+    });
+    item
+}
+
+async fn resolve_candidate(
+    server: &Server,
+    repo: &Repository,
+    cancel: &CancellationToken,
+) -> Result<Option<Arc<Metadata>>, Problem> {
+    let opened = repo.open(server, cancel).await?;
+    let source = opened.source.source_token.clone();
+    let data = match open_snapshot(opened, None, cancel).await {
+        Ok(data) => {
+            let item = Metadata::from_dataset(&data);
+            Some(data.operation.finish(Ok(item)).await?)
+        }
+        Err(problem) if without_manifest(&problem) => None,
+        Err(problem) => return Err(problem),
+    };
+    Ok(remember(repo, source, data).await)
+}
+
+#[derive(Default)]
+pub(crate) struct Matches {
+    pub(crate) items: std::collections::HashMap<uuid::Uuid, Arc<Metadata>>,
+    pub(crate) checked: usize,
+    pub(crate) unavailable: usize,
+}
+
+/// Input order is the requested total order after the incoming cursor.
+/// Only cold entries consume the per-request Git budget. Never skip a cold
+/// entry at the boundary or a later page could lose a matching dataset.
+pub(crate) async fn lookup(
+    server: &Server,
+    principal: &Principal,
+    candidates: Vec<Arc<Repository>>,
+) -> Result<Matches, Problem> {
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
+    tokio::time::timeout(DEADLINE, async {
+        let mut result = Matches::default();
+        let mut cold = Vec::new();
+        for repo in candidates {
+            let source = repo.observed_source().await;
+            let cached = repo.dataset_discovery.lock().await;
+            if let Some(entry) = cached
+                .as_ref()
+                .filter(|entry| Some(&entry.source) == source.as_ref())
+            {
+                if let Some(item) = &entry.item {
+                    result.items.insert(repo.id, item.clone());
+                }
+            } else if cold.len() == DISCOVERY_WINDOW {
+                break;
+            } else {
+                cold.push(repo.clone());
+            }
+            result.checked += 1;
+        }
+        let reads = stream::iter(cold)
+            .map(|repo| {
+                let cancel = &cancel;
+                async move { (repo.id, resolve_candidate(server, &repo, cancel).await) }
+            })
+            .buffered(4);
+        tokio::pin!(reads);
+        while let Some((id, read)) = reads.next().await {
+            match read {
+                Ok(Some(item)) => {
+                    result.items.insert(id, item);
+                }
+                Ok(None) => {}
+                Err(_) => result.unavailable += 1,
+            }
+        }
+        // Refresh grants in one catalog snapshot after all Git reads, before
+        // computing counts or exposing metadata on either listener.
+        let granted = catalog::visible_matching(server, principal, None, |repo| {
+            result.items.contains_key(&repo.id)
+        })
+        .await?;
+        let ids: HashSet<_> = granted.into_iter().map(|row| row.repository.id).collect();
+        result.items.retain(|id, _| ids.contains(id));
+        Ok(result)
+    })
+    .await
+    .map_err(|_| Problem::Timeout)?
+}
+
 async fn discover(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -667,83 +850,72 @@ async fn discover(
     let Ok(admission) = read_admission::acquire_metadata(&server) else {
         return Ok(read_admission::busy());
     };
-    let cancel = server.cancellation.child_token();
-    let _guard = cancel.clone().drop_guard();
     let response = tokio::time::timeout(DEADLINE, async {
         let term = &query.term;
         let ranked = matches!(query.sort.as_str(), "relevance" | "updated");
         let visible = catalog::visible_matching(&server, &principal, None, |repo| {
             let address = format!("{}/{}", repo.config.owner, repo.config.name);
-            (ranked || address > query.after) && (address.to_lowercase().contains(term) || repo.config.description.to_lowercase().contains(term))
-        }).await?;
-        let mut candidates: Vec<_> = visible.into_iter().filter_map(|row| {
-            let cursor = query.cursor(&row);
-            (cursor > query.after).then_some((cursor, row.repository))
-        }).collect();
-        candidates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        let next = (candidates.len() > DISCOVERY_WINDOW)
-            .then(|| candidates[DISCOVERY_WINDOW - 1].0.clone());
-        let checked = stream::iter(candidates.into_iter().take(DISCOVERY_WINDOW))
-            .map(|(_, repo)| {
-                let (server, cancel, principal) = (&server, &cancel, &principal);
-                async move {
-                    let data = match open(server, &repo, None, cancel).await {
-                        Ok(data) => data,
-                        Err(problem) if missing_manifest(&problem) => return Ok(None),
-                        Err(problem) => return Err(problem),
-                    };
-                    data.operation.finish(Ok(())).await?;
-                    // A grant can change while opening Git. Only return metadata
-                    // after checking the current repository membership again.
-                    match app::membership(server, principal, &repo).await {
-                        Ok(_) => {}
-                        Err(app::Error::NotFound) => return Ok(None),
-                        Err(error) => return Err(error.into()),
-                    }
-                    Ok(Some(CatalogItem {
-                        tags: data.manifest.tags(),
-                        id: repo.id,
-                        owner: repo.config.owner.clone(),
-                        name: repo.config.name.clone(),
-                        description: repo.config.description.clone(),
-                        commit: data.snapshot.commit_oid().to_string(),
-                        configurations: data.manifest.configurations.len(),
-                        splits: data.manifest.splits().count(),
-                    }))
-                }
-            })
-            .buffered(4)
-            .collect::<Vec<Result<_, Problem>>>()
-            .await;
-        let mut unavailable = 0;
-        // Compute choices only from this authorized window. Filtering never
-        // expands the scan, even when a whole page has no matches.
-        let mut counts = std::collections::BTreeMap::new();
-        let items: Vec<_> = checked
+            (ranked || address > query.after)
+                && (address.to_lowercase().contains(term)
+                    || repo.config.description.to_lowercase().contains(term))
+        })
+        .await?;
+        let mut candidates: Vec<_> = visible
             .into_iter()
-            .filter_map(|result| match result {
-                Ok(Some(item)) => {
-                    // Within a facet, alternatives are inclusive. Counts keep
-                    // every other facet active, even on an empty result page.
-                    for tag in &item.tags {
-                        let group = tag.split_once(':').map(|(key, _)| key);
-                        let count = counts.entry(tag.clone()).or_insert(0usize);
-                        if query.matches(&item.tags, group) {
-                            *count += 1;
-                        }
-                    }
-                    query.matches(&item.tags, None).then_some(item)
-                }
-                Ok(None) => None,
-                Err(_) => {
-                    unavailable += 1;
-                    None
-                }
+            .filter_map(|row| {
+                let cursor = query.cursor(&row);
+                (cursor > query.after).then_some((cursor, row.repository))
             })
             .collect();
-        Ok::<_, Problem>(no_store(Json(
-            json!({ "items": items, "facets": counts.keys().collect::<Vec<_>>(), "counts": counts, "next": next, "unavailable": unavailable }),
-        )))
+        candidates.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        let checked = lookup(
+            &server,
+            &principal,
+            candidates.iter().map(|(_, repo)| repo.clone()).collect(),
+        )
+        .await?;
+        let incomplete = checked.checked < candidates.len();
+        let mut next = incomplete.then(|| candidates[checked.checked - 1].0.clone());
+        let mut counts = std::collections::BTreeMap::new();
+        let mut matches = Vec::new();
+        for (cursor, repo) in candidates.iter().take(checked.checked) {
+            let Some(item) = checked.items.get(&repo.id) else {
+                continue;
+            };
+            for tag in &item.tags {
+                let group = tag.split_once(':').map(|(key, _)| key);
+                let count = counts.entry(tag.clone()).or_insert(0usize);
+                if query.matches(&item.tags, group) {
+                    *count += 1;
+                }
+            }
+            if query.matches(&item.tags, None) {
+                matches.push((cursor, repo, item));
+            }
+        }
+        let total = matches.len();
+        if total > DISCOVERY_WINDOW {
+            next = Some(matches[DISCOVERY_WINDOW - 1].0.clone());
+        }
+        let items: Vec<_> = matches
+            .into_iter()
+            .take(DISCOVERY_WINDOW)
+            .map(|(_, repo, item)| CatalogItem {
+                tags: item.tags.clone(),
+                id: repo.id,
+                owner: repo.config.owner.clone(),
+                name: repo.config.name.clone(),
+                description: repo.config.description.clone(),
+                commit: item.commit.clone(),
+                configurations: item.configurations,
+                splits: item.splits,
+            })
+            .collect();
+        Ok::<_, Problem>(no_store(Json(json!({
+            "items": items, "facets": counts.keys().collect::<Vec<_>>(), "counts": counts,
+            "next": next, "unavailable": checked.unavailable, "matches": total,
+            "partial": incomplete || checked.unavailable > 0 || !query.after.is_empty()
+        }))))
     })
     .await
     .map_err(|_| Problem::Timeout)??;

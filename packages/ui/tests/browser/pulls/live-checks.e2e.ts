@@ -370,3 +370,95 @@ test("Checks opens the blocking report and keeps the inspected log while filteri
   await page.reload();
   await expect(page.locator(".check-run-heading h3")).toHaveText("build");
 });
+
+test("retrieval judgments link the first relevant hit to each tested snapshot", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const head = fixture.pull().head_oid;
+  const base = "b".repeat(40);
+  const root = `/api/repos/team/project/commits/${head}/check-runs`;
+  const check = {
+    id: 12,
+    head_sha: head,
+    name: "Search",
+    author: "Crab CI",
+    provider: "external",
+    status: "completed",
+    conclusion: "failure",
+    version: 1,
+  };
+  const report = {
+    repository: fixture.lifecycle.repositoryId,
+    config: "default",
+    split: "train",
+    base,
+    candidate: head,
+    k: 10,
+    queries: [
+      {
+        id: "near-five",
+        slice: "survey",
+        scores: [1000000, 630930],
+        hits: [
+          [1, 3],
+          [2, 5],
+        ],
+      },
+      {
+        id: "deleted",
+        slice: "survey",
+        scores: [1000000, 0],
+        hits: [[1, 0], null],
+      },
+    ],
+  };
+  await page.route(
+    (url) => url.pathname === root,
+    (route) =>
+      route.fulfill({
+        json: { sha: head, items: [check], next: null },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/12",
+    (route) =>
+      route.fulfill({
+        json: {
+          ...check,
+          output: {
+            title: "Comparison",
+            summary: "Review changed results",
+            annotations: [],
+            steps: [
+              {
+                name: "Retrieval quality",
+                status: "completed",
+                conclusion: "failure",
+                log: JSON.stringify(report),
+              },
+            ],
+          },
+        },
+      }),
+  );
+  await page.goto("/team/project/pull/1/checks?check=12");
+  const toggle = page.getByRole("button", { name: /Retrieval quality/ });
+  await expect(toggle).toBeVisible();
+  if ((await toggle.getAttribute("aria-expanded")) !== "true")
+    await toggle.click();
+  const table = page.getByRole("table", { name: /First relevant result/ });
+  await expect(table.getByText("Regressed")).toHaveCount(2);
+  await expect(table.getByText("No relevant hit")).toBeVisible();
+  for (const [side, rev, row] of [
+    ["base", base, "4"],
+    ["candidate", head, "6"],
+  ]) {
+    const hit = table.getByRole("link", {
+      name: new RegExp(`near-five ${side}`),
+    });
+    await expect(hit).toHaveAttribute("href", new RegExp(`${rev}.*row=${row}`));
+    await hit.focus();
+    await expect(hit).toBeFocused();
+  }
+});

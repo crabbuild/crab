@@ -1286,11 +1286,14 @@ explicit manifests without fetching a separate card.
 Repeat `tag` up to 16 times. Values in one group match as alternatives.
 Different groups must all match. For example,
 `?tag=language:fr&tag=language:en&tag=license:mit` matches MIT datasets
-in either language. `facets` lists choices in the authorized window before
-tag filtering. Each entry in `counts` uses the other groups' filters on
-that window. Counts can change between pages.
+in either language. `facets` lists choices before tag filtering. Each
+entry in `counts` uses the other groups' filters. `matches` counts all
+matches checked before pagination. With `partial: true`, counts cover
+only the checked segment after the cursor or exclude unavailable entries.
 
-Discovery checks up to 16 authorized candidates per page. `sort=name`
+The dataset follower indexes metadata for each verified source in memory.
+Discovery checks up to 16 cold candidates per request plus indexed entries
+in sort order. Each result page holds up to 16 matches. `sort=name`
 (default) orders by repository address. `sort=relevance` ranks exact name
 or address matches first, followed by name prefixes, name substrings,
 address substrings and description matches. `sort=updated` uses repository
@@ -1600,6 +1603,383 @@ With all distinct new
 files, budget one create per block, two per source for the file index and its
 reuse record, and one for the root. These figures exclude retries, Cell
 operations, storage-provider overhead and network latency.
+
+### Native Lance splits
+
+A version 3 manifest may mix inline files, sharded Parquet declarations and
+pinned Lance directories. Commit the manifest and complete table tree together.
+For example, this split opens the first mainline version even when later
+manifests are present.
+
+```json
+{
+  "version": 3,
+  "configurations": [{
+    "name": "default",
+    "splits": [{
+      "name": "train",
+      "format": "lance",
+      "path": "survey.lance",
+      "table_version": "1"
+    }]
+  }]
+}
+```
+
+The path is repository relative. Supply a positive canonical decimal version
+string, at most 9223372036854775807. External bases, blobs, branches and
+unsupported reader flags fail closed. The reader supports self-contained
+tables with deletion files and backfilled columns. The server accepts ordinary
+Git files up to 1 MiB each and verified LFS or Crab pointers.
+
+Build the separate decoder from the repository root. Install the resulting
+`crab-lance-reader` beside the server binary. Development tests use the
+decoder's debug build. macOS uses sandbox-exec. Linux requires seccomp
+with thread synchronization. The server image includes the decoder.
+The worker initializes Lance in private scratch, applies its resource
+limits and verifies file and network denial before reading table bytes.
+
+```sh
+cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
+```
+
+The image probe runs the installed decoder as the deployment user. It
+requires a successful Lance session, the Linux seccomp checks and a
+matching protocol handshake. From the repository root set `IMAGE` to
+the candidate image and test it under its deployment restrictions.
+
+```sh
+docker run --rm -i --entrypoint /bin/sh "$IMAGE" -s < crab/scripts/e2e/check_lance_image.sh
+```
+
+For a native installation with both binaries in `/usr/local/bin`, run
+`sh crab/scripts/e2e/check_lance_image.sh` as the service user.
+
+Expect both binary digests, a nonzero UID and `crab-lance/1`. Keep
+isolation enabled if the probe fails. Deploy the server and reader
+together. macOS permits directory creation and removal only within
+the worker's private scratch. The worker sets a zero file size limit.
+Run the [private qualification
+suite](../../../crab/docs/architecture/crab-datasets-lance.md#qualification-commands)
+for actual reads.
+
+At most four workers run at once, three per owner. Queue admission waits
+up to two seconds. A worker exchange has a 20-second deadline and a
+15-second CPU limit. Look for `dataset_lance_queue` and
+`dataset_lance_worker` in `Server-Timing`. Capacity responses identify
+the exhausted stage in `crab-dataset-busy`.
+
+1. Choose the pinned split in Data Studio or call `GET /index` with
+   `rev`, `config` and `split`. A successful response reports `state=ready`,
+   `lance`, live `rows` and one-based column IDs. No preparation job runs.
+2. Request `GET /rows` with `columns=1,3&offset=2&length=25`. Row indices
+   count live rows starting at zero. A copied row link uses one-based numbering.
+   Filter and text-search pages can be empty before the end. Follow
+   `next_offset` until null.
+3. Select **Profile** for a complete bounded scan or **Server SQL** for a
+   read-only query over `data`. Check the live count with
+   `SELECT count(*) AS rows FROM data`. Native splits have no converted
+   Parquet download, browser SQL or automatic Python import.
+
+A request allows 64 fields, 1,000 fragments, 128 reader messages, 4 MiB per
+range, 16 MiB of input and 8 MiB of Arrow IPC. Profiles admit 16,384 live rows.
+Budget failures never return a partial profile.
+
+### Exact vector search
+
+Writers can prepare an index from the row inspector under **Find similar**.
+Supply a fixed-size float32 vector field, dimension, metric, model identity
+and revision. Capture up to eight scalar columns for results and filtering.
+The server uses existing embeddings. It never calls a model provider.
+
+The equivalent `POST /jobs` body uses the same mutation headers and retry
+identity as ordinary preparation. Replace the example commit, request UUID
+and model information with the source's values.
+
+```json
+{
+  "operation": "prepare_search",
+  "request_id": "01956e1a-1b2c-7123-9123-0123456789ab",
+  "rev": "0123456789abcdef0123456789abcdef01234567",
+  "config": "default",
+  "split": "train",
+  "search": {
+    "field": "vector", "dimension": 768, "metric": "cosine",
+    "model": "survey", "revision": "r1", "columns": ["id", "label"]
+  }
+}
+```
+
+1. Poll `GET /jobs/{id}` until ready. Cancelling or failing a different
+   specification leaves the last successful binding available.
+2. Read `GET /search-index` with the pinned selectors. A null result means
+   no published index. The returned `spec` identifies the exact build.
+3. Send `POST /retrieve` with the same selectors, `spec`, `k` from 1 to 100
+   and `query` set to `{"row_idx": 17}`. This excludes the selected row.
+   Alternatively pass `vector`, `model` and `revision` together inside
+   `query`. Optional `conditions` use the filter predicate shape and apply
+   before ranking. Optional `columns` select stored result fields.
+4. Follow a returned `row_idx` at that exact commit. Lower distances sort first
+   with source order breaking ties. Metrics are squared Euclidean distance
+   (`l2`), cosine distance (`cosine`) and negative inner product (`dot`).
+   A stale binding returns 409. Model, dimension or query mismatches return 400.
+
+For [paired retrieval checks](checks.md#compare-pinned-retrieval-results),
+`POST /retrieve` also accepts a repository Git read token with HTTP Basic
+authentication. Supply the exact commit and prepared specification.
+Browser sessions still require the usual mutation headers. The read token
+cannot start a preparation job.
+
+Set `"unique_key": "id"` to require a projected column with one distinct,
+non-null signed 64-bit integer or nonempty string per row. Use one key
+type throughout the split. Validation covers all prepared partitions before
+filters and ranking. A successful response includes `unique_key` with
+`column`, the repository UUID in `repository` and the validated split's
+full row count in `rows`. Invalid keys
+return 400. Omit the option for ordinary search. Decode integer keys
+losslessly and use them to match documents
+across commits. Row positions may change.
+
+For the isolated attachment and append preview, see
+[managed Lance snapshots](managed-lance.md). Managed requests use a
+browser session and separate grants.
+
+The bounded implementation accepts one native Lance table or up to 32 inline
+Parquet files. A prepared conversion also needs a compatible physical vector
+column. Version 2 sharded schemas currently declare only scalar fields.
+Each Parquet input and sealed partition is limited to 8 MiB. The complete
+index admits 16,384 rows and 16 MiB of sealed data. Retrieval exhaustively
+scores the verified partitions. A changed model or revision requires a new
+build. Cross-commit reuse requires the same repository scope and source bytes.
+
+### Native indexed vector retrieval
+
+Use `POST /datasets/lance/nearest` under the repository API with a browser
+session, CSRF token and repository UUID. The request body is limited to
+128 KiB. Replace the example IDs with full Git commit IDs in this repository.
+Omit `base` for a single ranked lookup.
+
+```json
+{
+  "target": {
+    "rev": "1234567890abcdef1234567890abcdef12345678",
+    "config": "default", "split": "train"
+  },
+  "base": "abcdef0123456789abcdef0123456789abcdef01",
+  "field": "vector", "key": "id", "vector": [0.25, 1.0], "k": 10
+}
+```
+
+The [handler](../src/api/datasets/lance/nearest.rs) resolves each snapshot
+independently. The [worker](../lance-reader/src/nearest.rs) searches one
+existing local IVF_FLAT segment on a fixed-size float32 vector column.
+Use 1–4,096 finite components, 1–100 results and a string or integer key.
+Use distinct top-level column names without dots, backticks or leading
+underscores. Unsupported indexes fail without preparing a new one.
+
+The response contains `head` and a nullable `base`. Each includes `commit`,
+`table_version` and a `ranking` with the Lance metric, key type, covered
+and total fragment counts, and ordered `hits`. A hit contains a string
+`key` (including exact decimal integers), `distance` and nullable `row_idx`.
+Treat distances as Lance values for the returned metric. The worker probes
+up to four IVF partitions, applies deletions and searches uncovered fragments.
+Full fragment coverage still yields approximate results.
+
+Comparison scans the live key column in order at both revisions. Each side
+must have at most 16,384 rows, matching key types and metrics, and unique
+non-null keys. Keys must be nonempty, at most 512 bytes and free of control
+characters. Only comparison supplies zero-based live row indices. Single
+lookups skip the full key scan and make no uniqueness guarantee.
+Native request limits apply per side within one 25-second deadline. A
+failure returns no partial comparison. The caller must ensure the same
+embedding model and record identity convention across versions.
+
+### Read-only Lance REST catalog
+
+Use the [Lance REST catalog](https://lance.org/format/catalog/rest/) client
+from `pylance==11.0.0` and `lance-namespace==0.8.6`. The service root is
+`/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/{commit}`.
+Set the namespace client's `header.Authorization` to the same Basic
+authorization value used for the private dataset source API. Supply separate
+account S3 credentials and the Crab S3 endpoint in the client's storage options.
+
+| Operation under the service root | Support |
+| --- | --- |
+| `GET /v1/namespace/$/list` | Configurations containing eligible Lance splits |
+| `GET /v1/namespace/{config}/table/list` | Split names, paged with `limit` and `page_token` |
+| `POST /v1/table/{config}${split}/describe` | Commit-pinned S3 location and catalog-managed version resolution |
+| `POST /v1/table/{config}${split}/version/list` | The single declared version |
+| `POST /v1/table/{config}${split}/version/describe` | Exact declared version only |
+| Mutations and direct data APIs | Unsupported |
+
+Use the dollar delimiter and ASCII letters, digits, dots, hyphens and
+underscores in exposed names and path components. The client must honor
+managed versioning. Directly opening the S3 location can select a different
+manifest. The [private catalog test](../../../crab/scripts/e2e/qualify_lance_catalog.py)
+exercises both implicit and explicit lookup with the standard client.
+
+To open the example split above, use a repository read token and a separate
+[read-only S3 key](s3.md#create-an-s3-access-key). Set `catalog_url` to
+the trusted HTTPS server origin plus the service root with the full Git
+commit. Set `s3_endpoint` to the account listener's HTTPS URL.
+
+```python
+from base64 import b64encode
+from getpass import getpass
+import lance
+import lance_namespace
+
+authorization = b64encode(("crab:" + getpass("Git token: ")).encode()).decode()
+catalog = lance_namespace.connect("rest", {
+    "uri": catalog_url, "header.Authorization": "Basic " + authorization,
+})
+dataset = lance.dataset(
+    namespace_client=catalog,
+    table_id=["default", "train"],
+    storage_options={
+        "aws_endpoint": s3_endpoint,
+        "aws_region": "us-east-1",
+        "aws_virtual_hosted_style_request": "false",
+        "aws_access_key_id": getpass("S3 key ID: "),
+        "aws_secret_access_key": getpass("S3 secret: "),
+    },
+)
+print(dataset.version, dataset.count_rows())
+```
+
+For the example declaration, the printed version must be 1 even if a
+newer manifest is present. Compare the row count with Data Studio.
+
+### Publish one LanceDB transaction
+
+Start with a viewer-enabled Lance split in a version 3 declaration. The server needs the matching isolated Lance reader.
+[Data Studio](browser.md#review-a-lancedb-update) supports a mixed draft
+directly on a writable branch.
+
+Existing local scalar and vector indexes can stay in place. The validator
+checks the index metadata against the pinned parent and the replayed
+transaction. Existing indexed fragments retain their files. Deleted rows
+are masked and new or updated rows are in new fragments. Standard Lance
+queries can scan uncovered rows. Index-only queries can omit those rows.
+Do not submit index files, remote index bases or legacy segments without
+explicit fragment coverage.
+
+#### Preview rows from a browser session
+
+Send `POST /datasets/lance/preview` under the repository API with the
+session CSRF token and `X-Crab-Repository-Id`. Use the full parent Git
+commit and a full branch ref. This endpoint requires write access.
+The request body allows 1–100 changes and at most 4 MiB.
+
+```json
+{
+  "branch": "refs/heads/survey",
+  "parent": {
+    "rev": "1234567890abcdef1234567890abcdef12345678",
+    "config": "default",
+    "split": "train"
+  },
+  "table_version": "4",
+  "changes": [
+    { "op": "update", "row_idx": 0, "values": "{\"id\":9007199254740993}" },
+    { "op": "delete", "row_idx": 1 },
+    { "op": "append", "values": "{\"id\":12}" }
+  ]
+}
+```
+
+`row_idx` counts live rows from zero at the parent, before any changes.
+Target each existing row at most once. `values` is a JSON object encoded
+as a string so that browsers can preserve large integer tokens. An update
+merges fields into the original row. Missing nullable fields on append
+become null. Use UTF-8 strings, booleans, signed or unsigned integers,
+float32, float64 and lists of supported values. Fixed-size lists must
+match their declared lengths. Invalid types, unknown fields and updates
+that leave the stored row unchanged fail preview.
+
+The private response contains an ordered `diff` and a `proposal`. Each
+diff entry includes the original `row_idx` and `before` for existing
+rows, and `after` for written rows. Both images are JSON strings.
+Preview builds one Lance version in isolation and leaves Git unchanged.
+Data Studio stages large fragments as described below and POSTs the
+proposal to `/datasets/lance/commit`. Preserve the same file contents,
+target and UUID on every retry. Preview does not reserve
+a branch or waive publication checks.
+
+#### Stage an update in Python
+
+The optional [Python coordinator](../../../crab/scripts/lance_commit.py)
+requires Git, LanceDB 0.38.0, requests, a repository Git **write** token
+and a table in regular Git blobs or Git LFS. Fetch its branch into a trusted
+local checkout. The helper reads the exact commit, ignores working-tree
+changes and verifies the size and SHA-256 of each downloaded LFS object.
+
+Run Python with `crab/scripts` on `PYTHONPATH`. Substitute the API address,
+checkout, existing branch, fetched commit and a private recovery path outside
+the checkout. This example assumes an integer `id` column.
+
+```python
+from getpass import getpass
+from pathlib import Path
+import subprocess
+from lance_commit import stage, publish
+
+api = "https://crab.example/api/repos/team/private"
+checkout = Path("private")
+branch = "survey"
+parent = subprocess.check_output(
+    ["git", "-C", checkout, "rev-parse", "origin/" + branch], text=True
+).strip()
+token = getpass("Repository Git write token: ")
+request = Path.home() / "survey-append.json"
+stage(api, token, branch, parent, "default", "train",
+      lambda table: table.add([{"id": 4}]), request, checkout=checkout)
+print(publish(api, token, request))
+```
+
+Fetch the branch again. Verify that the printed commit has exactly the
+expected parent and that Data Studio shows the new rows at that commit.
+Replace the callback with one `table.update` or `table.delete` for other
+edits. Use a new recovery path and the refreshed parent for each operation.
+
+**Recovery files contain private table data.** The helper creates the file
+exclusively with mode 0600 before POST. Keep it until the outcome is known,
+then remove it. For a lost response or uncertain publication, call
+`publish(api, token, request)` again with the same file and account.
+Do not rerun the edit or change the UUID. Reconciliation needs access to
+the original parent. On a confirmed head conflict, fetch and replan.
+
+#### Shared publication contract
+
+| Operation under the repository API | Contract |
+| --- | --- |
+| `GET /datasets/lance/commit?rev=<full-sha>&config=default&split=train` | Returns `scope` with repository UUID, ownership epoch and placement generation, plus `table` with path and version |
+| `POST /datasets/lance/commit` | Send `scope`, `request_id` UUID, `branch` as a full heads ref, `parent` with the three GET parameters, parent `table_version` as a decimal string and `files` mapping table-relative paths to base64 bytes or staged references |
+| `201` | Receipt includes `request_id`, `repository_id`, `branch` and `commit`. A verified replay returns the original commit |
+| Conflict or rejection | A moved branch, changed scope, conflicting UUID, protected branch or invalid delta cannot publish a replacement |
+
+Submit exactly the new immutable files, including the transaction and
+successor manifest. The server updates the declaration. Native reader
+budgets apply throughout.
+
+| Limit | Budget |
+| --- | --- |
+| Submitted files | 2–64 per commit, 6 MiB of JSON |
+| Inline bytes | 900 KiB per file, 4 MiB decoded including the declaration |
+| Staged data fragments | 1 GiB total per commit, subject to repository upload limits |
+| Native preview | Up to 4 MiB of generated files before staging |
+| Python helper | Up to 1 GiB of materialized parent files |
+
+Only `data/*.lance` may use a staged reference. Data Studio uploads each
+fragment over 900 KiB to `PUT /uploads/lfs?sha256=<digest>&size=<bytes>`
+on the same repository with the session CSRF token and repository ID.
+Replace the base64 value with `{"sha256":"<64 lowercase hex digits>","size":1234}`.
+The Python helper uses the repository Git LFS endpoint. The validator
+requires a verified upload and reads bounded ranges from it. Publication
+adds the pointer, Git attributes, transaction, manifest and declaration in
+one commit. An interrupted upload may leave unreferenced LFS bytes.
+Creating tables, building indexes, changing schemas and staging through
+account S3 are outside this protocol.
 
 ### Load a split with an external client
 
@@ -1966,9 +2346,16 @@ These local tests do not measure live fleet latency or cost.
 #### Resumable background SQL
 
 Repository administrators can select **Run in background** on a prepared
-version-2 split. Submit an ungrouped `COUNT` or integer-column `SUM`,
+version-2 split. Submit a `COUNT` or integer-column `SUM`,
 `MIN` or `MAX` with optional filters. Multiple reductions and aliases are
-supported. Grouping, joins, DISTINCT, AVG, sorting and LIMIT require the
+supported. For up to 256 groups and 64 KiB of results, project a single
+text or integer group key, as in `SELECT label, COUNT(*) AS n FROM data GROUP BY label`.
+Null keys form one group. Oversized results fail without publishing partial rows.
+For ordered rows, project only text and integer columns, include every
+ORDER BY key and set LIMIT from 1 to 256. Multiple keys and explicit null
+placement are supported. Include a unique final key for repeatable ties.
+Each partition and the merged result must fit 64 KiB.
+Joins, DISTINCT, AVG, OFFSET and sorting grouped results require the
 synchronous endpoint. The planner rejects expressions that cannot be
 merged exactly before a job is queued.
 
@@ -1990,9 +2377,21 @@ eight replaced jobs, including SQL, actor, pinned root and aggregate
 state. Repeating a retained request ID with the same input is idempotent.
 The submitting administrator needs current access to read a result.
 Data Studio remembers the job ID for the split in tab session storage.
+Open **Recent results** to recover retained results for that exact split
+from another tab. **GET** `datasets/queries?rev=…&config=…&split=…` lists
+the caller's completed jobs newest first. **GET**
+`datasets/queries/{id}/export?format=jsonl` downloads the stored rows
+without rerunning SQL. CSV and Parquet use `format=csv` and `format=parquet`
+for nonempty results. Integers stay decimal strings, CSV protects formula-like
+text and column names sort alphabetically. Save a copy before the ninth
+subsequent query replaces the result.
 
 The existing dataset dispatcher checks for work on its regular pass.
 Up to three replicas process separate shard positions within each page.
+The starting lane rotates by page. In inventories with at most two pages,
+workers divide row groups on pages with one or two shards. This can open
+each footer on three workers. Status includes `completed_lanes` and
+`total_lanes` to track partition completion independently of checkpoints.
 One replica can drain all three lanes. Each worker rechecks account access,
 opens the pinned commit and validates the merge plan. It checkpoints after
 64 projected groups or 60 seconds at a group boundary.

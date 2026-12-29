@@ -13,6 +13,7 @@ export function useMutation(
   csrf: string,
   repo: Pick<Repository, "id" | "owner" | "name"> | null,
   session?: RequestSessionOwner | null,
+  parseSuccess?: (text: string) => unknown,
 ) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string>();
@@ -113,7 +114,9 @@ export function useMutation(
       });
       if (!lifetime.current()) return;
       const body: unknown = await lifetime.read(() =>
-        response.json().catch(() => null),
+        response.ok && parseSuccess
+          ? response.text().then(parseSuccess)
+          : response.json().catch(() => null),
       );
       if (!lifetime.current()) return;
       if (!response.ok) {

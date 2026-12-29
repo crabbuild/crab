@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { requiredRunOrder } from "./required-checks";
+import { RetrievalComparison } from "./retrieval";
 import type { PullRequest } from "./model";
 import { Disclosure } from "@/components/ui/collapsible";
 import { repoHref } from "@/lib/repository-route";
@@ -557,9 +558,21 @@ function CheckRunDetail({
                 </>
               }
             >
-              <pre>
-                <code>{step.log || "No log output was reported."}</code>
-              </pre>
+              {run.provider &&
+              run.provider !== "crab" &&
+              run.provider !== "crab_actions" &&
+              step.name === "Retrieval quality" &&
+              step.log ? (
+                <RetrievalComparison
+                  repo={repo}
+                  head={run.head_sha}
+                  log={step.log}
+                />
+              ) : (
+                <pre>
+                  <code>{step.log || "No log output was reported."}</code>
+                </pre>
+              )}
             </Disclosure>
           ))
         ) : (

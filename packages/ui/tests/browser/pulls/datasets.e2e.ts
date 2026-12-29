@@ -21,6 +21,22 @@ test("dataset review loads profiles only on demand at the recorded base and head
     const head = commit === head_oid;
     const action = url.pathname.split("/").at(-1);
     reads.push(action + "@" + commit);
+    if (action === "search-index")
+      return route.fulfill({
+        json: {
+          spec: (head ? "b" : "a").repeat(64),
+          rows: 2,
+          mode: "exact",
+          search: {
+            field: "vector",
+            metric: "cosine",
+            dimension: 128,
+            model: "survey",
+            revision: head ? "r2" : "r1",
+            columns: ["country"],
+          },
+        },
+      });
     if (action === "splits")
       return route.fulfill({
         json: {
@@ -104,6 +120,11 @@ test("dataset review loads profiles only on demand at the recorded base and head
       "splits@" + base_oid,
       "splits@" + head_oid,
     ].sort(),
+  );
+  await page.getByText("Vector search indexes").click();
+  await expect(page.getByText(/Distances cannot be compared/)).toBeVisible();
+  expect(reads.slice(-2).sort()).toEqual(
+    ["search-index@" + base_oid, "search-index@" + head_oid].sort(),
   );
 });
 
@@ -439,4 +460,135 @@ test("dataset review requests large splits on the server and checks complete pin
     new RegExp(head_oid + ".*row=10001"),
   );
   expect(reads).toBe(2);
+});
+
+test("replays one vector on the pinned PR revisions and shows a lost required key", async ({
+  page,
+}) => {
+  const fixture = await mockPullRequest(page);
+  const { base_oid, head_oid } = fixture.pull();
+  const config = "default",
+    split = "articles";
+  let calls = 0;
+  let rows = 0;
+  const snapshot = (commit: string, keys: string[]) => ({
+    commit,
+    table_version: commit === head_oid ? "4" : "3",
+    ranking: {
+      metric: "l2",
+      indexed_fragments: 1,
+      fragments: commit === head_oid ? 2 : 1,
+      hits: keys.map((key, i) => ({ key, row_idx: i + 1, distance: i / 2 })),
+    },
+  });
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const url = new URL(route.request().url());
+    const commit = url.searchParams.get("rev");
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit,
+          splits: ["train", split].map((name) => ({
+            config,
+            split: name,
+            viewer: true,
+            files: [],
+            lance: {
+              format: "lance",
+              path: name + ".lance",
+              table_version: commit === head_oid ? "4" : "3",
+            },
+          })),
+        },
+      });
+    if (url.pathname.endsWith("/rows")) {
+      rows++;
+      expect(commit).toBe(base_oid);
+      expect(url.searchParams.get("offset")).toBe("2");
+      expect(url.searchParams.get("length")).toBe("1");
+      return route.fulfill({
+        json: {
+          commit,
+          config,
+          split,
+          rows: [{ row_idx: 2, row: { vector: [-9, 1] } }],
+        },
+      });
+    }
+    if (url.pathname.endsWith("/profile"))
+      return route.fulfill({
+        json: {
+          commit,
+          config,
+          split,
+          state: "ready",
+          rows: 3,
+          columns: [],
+        },
+      });
+    expect(url.pathname).toMatch(/\/lance\/nearest$/);
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({
+      target: { rev: head_oid, config, split },
+      base: base_oid,
+      vector: [-9, 1],
+      key: "id",
+      field: "vector",
+      k: 2,
+    });
+    calls++;
+    return route.fulfill({
+      json: {
+        base: snapshot(base_oid, ["A17", "B09"]),
+        head: snapshot(calls === 1 ? head_oid : base_oid, ["B09", "C31"]),
+      },
+    });
+  });
+  await page.goto("/team/project/pull/1");
+  await page.getByText("Dataset changes", { exact: true }).click();
+  await page.getByRole("combobox", { name: "Compare dataset split" }).click();
+  await page.getByRole("option", { name: "default / articles" }).click();
+  await page.getByText("Compare retrieval", { exact: true }).click();
+  await page.getByLabel("Top results").fill("2");
+  await page.getByLabel("Required result").fill("A17");
+  await page.getByLabel("Base row number").fill("3");
+  expect(rows).toBe(0);
+  expect(calls).toBe(0);
+  const run = page.getByRole("button", { name: "Compare rankings" });
+  await run.click();
+  const results = page.getByRole("table", { name: "Native retrieval results" });
+  await expect(
+    page.getByText("Required result dropped out · A17"),
+  ).toBeVisible();
+  await expect(results).toContainText("Up 1");
+  await expect(results).toContainText("Left top 2");
+  await expect(results).toContainText("New to top 2");
+  await expect(results.getByRole("link", { name: /Open A17/ })).toHaveAttribute(
+    "href",
+    new RegExp(base_oid + ".*row=2"),
+  );
+  await expect(results.getByRole("link", { name: /Open C31/ })).toHaveAttribute(
+    "href",
+    new RegExp(head_oid + ".*row=3"),
+  );
+  await page.setViewportSize({ width: 390, height: 830 });
+  await results.scrollIntoViewIfNeeded();
+  await expect(results).toBeInViewport();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  expect(rows).toBe(1);
+  await page.getByRole("button", { name: "Paste a vector" }).click();
+  const vector = page.getByLabel("Query vector");
+  await vector.fill("[]");
+  await expect(results).toHaveCount(0);
+  await run.click();
+  await expect(page.getByText(/Enter a JSON array/)).toBeVisible();
+  expect(calls).toBe(1);
+  await vector.fill("[-9,1]");
+  await run.click();
+  await expect(
+    page.getByText(/does not match the selected revisions/),
+  ).toBeVisible();
+  await expect(results).toHaveCount(0);
 });

@@ -68,39 +68,6 @@ fn root_field(column: &str, field: &str) -> bool {
             .is_some_and(|root| root.replace("~1", "/").replace("~0", "~") == field)
 }
 
-fn contains(value: &Value, term: &str) -> bool {
-    match value {
-        Value::String(v) => v.to_lowercase().contains(term),
-        Value::Object(map) => map.values().any(|v| contains(v, term)),
-        Value::Array(list) => list.iter().any(|v| contains(v, term)),
-        _ => false,
-    }
-}
-
-fn matches_row(row: &Value, selection: &Selection) -> bool {
-    match selection {
-        Selection::Rows => true,
-        Selection::Search { term, column } => column.as_ref().map_or_else(
-            || contains(row, term),
-            |name| {
-                row.get(name)
-                    .or_else(|| row.pointer(name))
-                    .is_some_and(|v| contains(v, term))
-            },
-        ),
-        Selection::Filter { predicates, .. } => {
-            predicates.iter().all(|Predicate { column, op, value }| {
-                row.get(column)
-                    .or_else(|| row.pointer(column))
-                    .is_some_and(|actual| op.matches(actual, value))
-            })
-        }
-        Selection::Where { condition, .. } => {
-            condition.as_ref().is_none_or(|c| c.eval(row) == Some(true))
-        }
-    }
-}
-
 /// A row's `Where` sort keys, from `rows::cell`.
 type Keys = Vec<Option<(i64, Vec<u8>)>>;
 
@@ -212,7 +179,7 @@ impl Scan {
                 continue;
             }
             for row in json_rows(&batch)? {
-                if matches_row(&row, &self.selection) {
+                if rows::matches_row(&row, &self.selection) {
                     result.push(current);
                     if let (Some(keys), Selection::Where { order, .. }) =
                         (keys.as_mut(), &self.selection)
@@ -718,6 +685,17 @@ async fn sql_rows(
     cancel: &CancellationToken,
 ) -> Result<Response, Problem> {
     app::membership(server, principal, repo).await?;
+    if let Some(table) = data.0.lance(key) {
+        let (data, full) = data;
+        if full {
+            return Err(Problem::Capability);
+        }
+        let (source_rows, rows) =
+            lance::sql(server, principal, repo, data, table, cancel, query).await?;
+        return Ok(no_store(Json(
+            json!({"commit":key.commit.to_string(),"config":key.config,"split":key.split,"source_rows":source_rows,"rows":rows}),
+        )));
+    }
     let (stats, rows) = match observe(server, repo, key).await? {
         Some(Status::Complete(Receipt::Columnar { root, rows, .. })) => {
             let stats = load(server, repo, &root).await?.stats;

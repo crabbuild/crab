@@ -51,6 +51,16 @@ With an explicit `[huggingface].url`, the repository’s **Code** menu offers
 Hugging Face CLI and Python download examples for the revision being browsed.
 Private downloads use a Crab personal access token supplied through `HF_TOKEN`.
 
+## Find datasets
+
+Plain `list_datasets` includes readable repositories, including empty upload
+destinations. Request `expand=["tags", "sha"]` or filter to list resolved
+datasets. For example, use `api.list_datasets(language="fr", filter="license:mit")`.
+Repeated filters must all match. Supported groups are `language`, `license`,
+`format`, `modality`, `size_categories` and `task_categories`. Unsupported
+filter groups, expansions and full listings return HTTP 400. Follow the
+pagination link even on an empty page during indexing.
+
 ## Use the Hub clients
 
 Create a personal access token with the `repo` scope
@@ -150,8 +160,19 @@ than 48 files do not support interactive search or filtering.
 
 Version 2 inventories support preview, row pages and partial statistics
 after preparation. Rows follow the declared logical schema. Use a smaller
-`length` if a window exceeds the interactive budget. Search, filter and
-conversion metadata are unavailable for these inventories. Use the
+`length` if a window exceeds the interactive budget. Search and filter
+count all matches in splits of up to 250,000 rows. A scan shares one
+interactive budget across shards (16 groups, 96 column ranges, 32 MiB of
+source data). Ordered filters also need the matches to fit 10,000 rows
+and the 4 MiB page buffer. An incomplete count returns HTTP 422
+`TooBigContentError`. Use Data Studio SQL for larger queries.
+
+For a single prepared index page, `/parquet` can list Git and LFS shards
+when every file has a recorded SHA-256 and exactly matches the declared
+field mapping, order, types, nullability and Viewer features. Listing reads
+at most the root and one page per split. It omits projected inventories,
+multi-page indexes and previously prepared shards without that proof.
+Use the
 [sharded source API](repository-apis.md#browse-sharded-parquet) for physical files.
 
 For Parquet splits, keep column names, order, types and label mappings

@@ -1,3 +1,4 @@
+import { Retrieval } from "./retrieval";
 import { qualityReport } from "./quality";
 import { GateResult } from "./quality-checks";
 import { KeyReview } from "./key-review";
@@ -6,6 +7,7 @@ import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
+import type { SearchIndex } from "./similar";
 import { useState } from "react";
 import { Link } from "@/components/navigation/link";
 import { endpoint, useRequest, type Repository } from "@/lib/api";
@@ -20,7 +22,11 @@ type Repo = Pick<Repository, "id" | "owner" | "name">;
 type Side = { repo: Repo; rev: string };
 type Split = Pick<DatasetSplit, "config" | "split">;
 const key = ({ config, split }: Split) => JSON.stringify([config, split]);
-function useProfile({ repo, rev }: Side, split: Split | undefined) {
+function useProfile(
+  { repo, rev }: Side,
+  split: Split | undefined,
+  indexes: boolean,
+) {
   const state = useRequest<Ready | PendingPreparation>(
     split
       ? endpoint(repo, "datasets/profile", {
@@ -31,9 +37,20 @@ function useProfile({ repo, rev }: Side, split: Split | undefined) {
       : null,
     repo.id,
   );
+  const binding = useRequest<SearchIndex | null>(
+    indexes && split
+      ? endpoint(repo, "datasets/search-index", {
+          rev,
+          config: split.config,
+          split: split.split,
+        })
+      : null,
+    repo.id,
+  );
   const data = state.data;
   return {
     loading: state.loading,
+    binding,
     profile:
       data?.state === "ready" &&
       data.commit === rev &&
@@ -169,8 +186,13 @@ export function ProfileComparison({
   split: Split;
 }) {
   const [changedOnly, setChangedOnly] = useState(false);
-  const base = useProfile(before ?? after!, before ? split : undefined);
-  const head = useProfile(after ?? before!, after ? split : undefined);
+  const [indexes, setIndexes] = useState(false);
+  const base = useProfile(
+    before ?? after!,
+    before ? split : undefined,
+    indexes,
+  );
+  const head = useProfile(after ?? before!, after ? split : undefined, indexes);
   const left = base.profile,
     right = head.profile;
   const columns = (profile?: Ready) =>
@@ -200,6 +222,18 @@ export function ProfileComparison({
   const changed = fields.filter((f) => f.changed);
   const visible = comparing && changedOnly ? changed : fields;
   const unknown = fields.filter((f) => f.labels === null);
+  const model = (b: SearchIndex) =>
+    JSON.stringify([
+      b.search.field,
+      b.search.dimension,
+      b.search.model,
+      b.search.revision,
+      b.search.metric,
+    ]);
+  const incompatible =
+    base.binding.data &&
+    head.binding.data &&
+    model(base.binding.data) !== model(head.binding.data);
   const pending = !!((before && !left) || (after && !right));
   return (
     <div className="min-w-0 space-y-2 text-sm">
@@ -210,6 +244,12 @@ export function ProfileComparison({
           return (
             <Link key={i} className="underline" href={profileLink(side, split)}>
               {i ? "Selected" : "Base"} {short(side.rev)} ·{" "}
+              {profile?.lance && (
+                <>
+                  {profile.lance.path} · Lance v{profile.lance.table_version}{" "}
+                  ·{" "}
+                </>
+              )}
               {profile
                 ? formatCount(profile.rows, "row")
                 : loading
@@ -240,6 +280,40 @@ export function ProfileComparison({
           )}
         </>
       )}
+      <details onToggle={(event) => setIndexes(event.currentTarget.open)}>
+        <summary className="cursor-pointer font-medium">
+          Vector search indexes
+        </summary>
+        {indexes &&
+          ([base, head] as const).map(({ binding }, i) => {
+            if (!(i ? after : before)) return null;
+            const index = binding.data;
+            if (!index)
+              return (
+                <p key={i} className="text-xs">
+                  {i ? "Selected" : "Base"} ·{" "}
+                  {binding.loading
+                    ? "Loading…"
+                    : (binding.error ?? "No published index")}
+                </p>
+              );
+            const { field, model, revision, dimension, metric } = index.search;
+            return (
+              <p key={i} className="break-words text-xs">
+                {i ? "Selected" : "Base"} · {field} · {model} @ {revision} ·{" "}
+                {dimension} dimensions · {metric} ·{" "}
+                {index.rows.toLocaleString()} indexed rows · exact ·{" "}
+                {index.spec}
+              </p>
+            );
+          })}
+        {incompatible && (
+          <p role="status">
+            Different vector fields, models or metrics. Distances cannot be
+            compared.
+          </p>
+        )}
+      </details>
       {pending ? (
         <p>Checks require a prepared profile for each selected revision.</p>
       ) : (
@@ -381,7 +455,15 @@ export function ProfileComparison({
   );
 }
 
-export function PullDatasets({ before, after }: { before: Side; after: Side }) {
+export function PullDatasets({
+  before,
+  after,
+  csrf,
+}: {
+  before: Side;
+  after: Side;
+  csrf: string;
+}) {
   const [open, setOpen] = useState(false);
   const [chosen, choose] = useState("");
   const address = ({ repo, rev }: Side) =>
@@ -445,6 +527,20 @@ export function PullDatasets({ before, after }: { before: Side; after: Side }) {
                 };
               })}
             />
+            {before.repo.id === after.repo.id &&
+              a.get(selection)?.lance &&
+              b.get(selection)?.lance &&
+              a.get(selection)?.viewer &&
+              b.get(selection)?.viewer && (
+                <Retrieval
+                  key={"retrieval:" + selection}
+                  repo={after.repo}
+                  rev={after.rev}
+                  base={before.rev}
+                  split={split}
+                  csrf={csrf}
+                />
+              )}
             <ProfileComparison
               key={selection}
               review={

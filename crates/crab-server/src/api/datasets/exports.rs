@@ -2,8 +2,8 @@
 use super::*;
 use crate::cells::repository::{
     dataset_exports::{
-        Action, Change, Format, Inspect, Job, MAX_BYTES, MAX_ROWS, Outcome, PART_ROWS,
-        PARTITIONED_ROWS, Plan, State as ExportState, VIEW_BYTES, VIEW_ROWS, View,
+        Action, Change, Format, Inspect, Job, MAX_BYTES, MAX_ROWS, Outcome, PARTITIONED_ROWS, Plan,
+        State as ExportState, VIEW_BYTES, VIEW_ROWS, View,
     },
     dataset_jobs::{Artifact, Receipt, Status},
 };
@@ -82,17 +82,24 @@ async fn history(
         .into_iter()
         .rev()
         .map(|job| {
-            let parts=if job.state==ExportState::Ready{
-              job.parts.iter().enumerate().filter_map(|(index,part)|{
-                let artifact=part.artifact.as_ref().filter(|a|a.bytes>0)?;
-                Some(json!({"number":index+1,"matched":part.matched,"bytes":artifact.bytes,"blake3":blake3::Hash::from_bytes(artifact.digest).to_string()}))
-              }).collect::<Vec<_>>()
-            }else{Vec::new()};
+            let mut parts = Vec::new();
+            if job.state == ExportState::Ready {
+                for (position,index) in job.order().into_iter().enumerate() {
+                    let part = &job.parts[index];
+                    let Some(artifact) = part.artifact.as_ref().filter(|a|a.bytes>0) else {continue};
+                    let range = job.range(index);
+                    parts.push(json!({
+                        "number":position+1, "offset":range.start, "count":range.len(),
+                        "matched":part.matched, "bytes":artifact.bytes,
+                        "blake3":blake3::Hash::from_bytes(artifact.digest).to_string()
+                    }));
+                }
+            }
             json!({
                 "part_count":job.parts.len(),"completed":job.parts.iter().filter(|p|p.artifact.is_some()).count(),"parts":parts,
                 "id": job.id, "source": job.plan.target.split,
                 "offset": job.plan.offset, "count": job.plan.count,
-                "format": format(&job), "selection":job.plan.view.is_some(),"matched":job.matched,
+                "format": format(&job), "view":job.plan.view,"selection":job.plan.view.is_some(),"matched":job.matched,
                 "state": job.state, "created": job.created, "expires": job.expires,
                 "revoked": job.revoked, "attempts": job.attempts, "releases": job.releases,
                 "last_release": job.last_release, "bytes": job.artifact.as_ref().map(|a| a.bytes),
@@ -125,13 +132,14 @@ async fn submit(
     let key = tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
         .await
         .map_err(|_| Problem::Timeout)??;
-    let Some(Status::Complete(
-        Receipt::Ready { rows, .. }
-        | Receipt::Sharded { rows, .. }
-        | Receipt::Columnar { rows, .. },
-    )) = index::observe(&server, &repo, &key).await?
-    else {
-        return Err(input("Prepare the split before exporting rows"));
+    let state = index::observe(&server, &repo, &key).await?;
+    let (receipt, rows) = match state {
+        Some(Status::Complete(
+            receipt @ (Receipt::Ready { rows, .. }
+            | Receipt::Sharded { rows, .. }
+            | Receipt::Columnar { rows, .. }),
+        )) => (receipt, rows),
+        _ => return Err(input("Prepare the split before exporting rows")),
     };
     let (offset, count) = match (&req.view, req.offset, req.count) {
         (Some(view), None, None) => {
@@ -144,7 +152,7 @@ async fn submit(
             if view.partitioned {
                 if rows == 0 || rows > PARTITIONED_ROWS as u64 || view.sort.is_some() {
                     return Err(input(
-                        "Partitioned views require source order and 1 to 800,000 source rows",
+                        "Partitioned views require source order and 1 to 2,000,000 source rows",
                     ));
                 }
                 (0, rows as usize)
@@ -162,7 +170,31 @@ async fn submit(
         }
         _ => return Err(input("Select 1 to 10,000 source rows or a complete view")),
     };
+    let schema = if let Some(view) = req
+        .view
+        .as_ref()
+        .filter(|v| v.partitioned && v.format != Format::Jsonl)
+    {
+        let fields = tokio::time::timeout(
+            DEADLINE,
+            index::export_schema(&server, &repo, &key, &receipt, view.columns.as_deref()),
+        )
+        .await
+        .map_err(|_| Problem::Timeout)??;
+        if fields.is_empty()
+            || fields.len() > 1024
+            || fields
+                .keys()
+                .any(|s| s.is_empty() || s.contains('\0') || s.len() > 256)
+        {
+            return Err(input("Choose JSONL or select fewer, named fields"));
+        }
+        Some(fields)
+    } else {
+        None
+    };
     let plan = Plan {
+        schema,
         target: key.target(),
         actor: queries::actor(&server, &repo, &principal).await?,
         local: principal.is_local(),
@@ -171,7 +203,9 @@ async fn submit(
         view: req.view,
     };
     if serde_json::to_vec(&plan).map_err(index::Error::from)?.len() > 4096 {
-        return Err(input("Reduce the size of the export selection"));
+        return Err(input(
+            "Reduce the size of the export selection or choose JSONL",
+        ));
     }
     match change(
         &server,
@@ -256,7 +290,7 @@ async fn download(
         .ok_or(app::Error::NotFound)?;
     let part = match (job.parts.is_empty(), request.part) {
         (true, None) => None,
-        (false, Some(n)) if n > 0 && n <= job.parts.len() => Some(n - 1),
+        (false, Some(n)) if n > 0 && n <= job.parts.len() => Some(job.order()[n - 1]),
         _ => return Err(input("Select a valid export part")),
     };
     let artifact = match part {
@@ -328,9 +362,10 @@ async fn produce(
     server: &Server,
     repo: &Repository,
     job: &Job,
-    part: Option<usize>,
+    lease: Uuid,
     cancel: &CancellationToken,
-) -> Result<(Artifact, usize), Problem> {
+) -> Result<Action, Problem> {
+    let part = job.partition(lease);
     let principal = if job.plan.local && server.auth.is_none() {
         Principal::local().scoped_to_repository(Some(repo.id))
     } else {
@@ -346,8 +381,8 @@ async fn produce(
         let reader =
             sharded::Reader::new(server, &principal, repo, &data, cancel, &projections, None);
         let mut body = Vec::new();
-        let mut offset = part.map_or(job.plan.offset, |i| (i * PART_ROWS) as u64);
-        let end = part.map(|i| ((i + 1) * PART_ROWS).min(job.plan.count) as u64);
+        let mut offset = part.map_or(job.plan.offset, |i| job.range(i).start as u64);
+        let end = part.map(|i| job.range(i).end as u64);
         let mut previous = None;
         let mut cursor = None;
         let mut matched = 0;
@@ -395,6 +430,9 @@ async fn produce(
                 serde_json::to_writer(&mut body, &row.row).map_err(index::Error::from)?;
                 body.push(b'\n');
                 matched += 1;
+                if body.len() as u64 > limit(job) && part.is_some() {
+                    return Ok((body, matched));
+                }
                 if body.len() as u64 > limit(job) || matched > job.plan.count {
                     return Err(Problem::Budget);
                 }
@@ -417,14 +455,22 @@ async fn produce(
     .await;
     data.operation.finish(Ok(())).await?;
     let (body, matched) = result?;
+    // Split only a measured JSONL overflow, before creating any object.
+    // Storage failures and malformed pages must not fan out into retries.
+    if body.len() as u64 > limit(job) {
+        return Ok(Action::Split(lease));
+    }
     if part.is_some() && matched == 0 {
         queries::actor(server, repo, &principal).await?;
-        return Ok((
-            Artifact {
-                bytes: 0,
-                digest: *blake3::hash(&[]).as_bytes(),
-            },
-            0,
+        return Ok(Action::Finish(
+            lease,
+            Some((
+                Artifact {
+                    bytes: 0,
+                    digest: *blake3::hash(&[]).as_bytes(),
+                },
+                0,
+            )),
         ));
     }
     let output = format(job);
@@ -432,11 +478,15 @@ async fn produce(
         body
     } else {
         let stop = cancel.clone();
+        let schema = job.plan.schema.clone();
+        if part.is_some() && schema.is_none() {
+            return Err(index::Error::Invalid.into());
+        }
         tokio::task::spawn_blocking(move || {
             let text = std::str::from_utf8(&body).map_err(|_| index::Error::Invalid)?;
             match output {
-                Format::Csv => index::export_csv(text, VIEW_BYTES, &stop),
-                Format::Parquet => index::export_parquet(text, VIEW_BYTES, &stop),
+                Format::Csv => index::export_csv(text, VIEW_BYTES, &stop, schema.as_ref()),
+                Format::Parquet => index::export_parquet(text, VIEW_BYTES, &stop, schema.as_ref()),
                 Format::Jsonl => Err(index::Error::Invalid),
             }
         })
@@ -464,7 +514,7 @@ async fn produce(
         }
         Err(error) => return Err(index::Error::from(error).into()),
     }
-    Ok((artifact, matched))
+    Ok(Action::Finish(lease, Some((artifact, matched))))
 }
 
 pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<bool, Problem> {
@@ -479,11 +529,11 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
         let _guard = cancel.clone().drop_guard();
         match tokio::time::timeout(
             Duration::from_secs(150),
-            produce(server, repo, &job, job.partition(lease), &cancel),
+            produce(server, repo, &job, lease, &cancel),
         )
         .await
         {
-            Ok(Ok(artifact)) => Action::Finish(lease, Some(artifact)),
+            Ok(Ok(action)) => action,
             Ok(Err(Problem::Busy | Problem::Index(index::Error::Storage(_)))) | Err(_) => {
                 return Ok(false);
             }

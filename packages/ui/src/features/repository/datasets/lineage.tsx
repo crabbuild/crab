@@ -1,3 +1,4 @@
+import { Retrieval } from "./retrieval";
 import { Disclosure } from "@/components/ui/collapsible";
 import { FieldSelect } from "@/components/ui/field-select";
 import { useContext, useState } from "react";
@@ -18,7 +19,9 @@ export function Lineage({
   manifest,
   split,
   branch,
+  csrf,
 }: {
+  csrf: string;
   repo: Repository;
   refs: Refs;
   manifest: DatasetManifest;
@@ -39,7 +42,8 @@ export function Lineage({
       config: split.config,
       split: split.split,
       definition: manifest.definition,
-      files: split.files,
+      files: split.lance ? undefined : split.files,
+      lance: split.lance,
       upstream_record: manifest.imported
         ? "huggingface-source.json"
         : undefined,
@@ -167,6 +171,16 @@ export function Lineage({
               {reference}
             </pre>
           </Disclosure>
+          {split.lance && (
+            <Retrieval
+              key={comparison?.peeled ?? comparison?.oid ?? rev}
+              repo={repo}
+              rev={rev}
+              base={comparison?.peeled ?? comparison?.oid}
+              split={split}
+              csrf={csrf}
+            />
+          )}
           <ProfileComparison
             before={
               comparison

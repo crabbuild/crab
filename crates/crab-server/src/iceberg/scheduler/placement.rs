@@ -80,10 +80,9 @@ impl Workload {
 
     pub(super) fn assign(&self, prepared: &mut Prepared, index: usize, count: usize) {
         let layout = self.layout(count);
-        let scalar =
-            matches!(prepared.plan.plans.as_slice(), [p] if p.scalar() && p.exchange.is_none());
+        let independent = matches!(prepared.plan.plans.as_slice(), [p] if p.independent());
         for (input, slots) in prepared.inputs.iter_mut().zip(layout.slots) {
-            input.scan.partition(index, count, slots, scalar);
+            input.scan.partition(index, count, slots, independent);
         }
     }
 
@@ -110,8 +109,12 @@ impl Workload {
                 .collect();
             files.sort_unstable();
             for (std::cmp::Reverse(cost), i, n) in files {
-                let slot =
-                    (1..count).fold(0, |best, i| if loads[i] < loads[best] { i } else { best });
+                // Large compressed files can have many more rows than the
+                // byte-lightest slot can still take. Prefer a feasible slot.
+                let cap = u128::from(input.row_limit / count as u64);
+                let slot = (0..count)
+                    .min_by_key(|&slot| (rows[slot] + n > cap, loads[slot]))
+                    .unwrap_or_default();
                 loads[slot] += cost.max(1);
                 rows[slot] += n;
                 assigned[i] = slot;
@@ -168,6 +171,18 @@ mod tests {
         assert!(work.prefer_local_join());
         work.inputs[0] = input(&[20_000]);
         assert!(!work.prefer_local_join());
+    }
+
+    #[test]
+    fn placement_respects_remaining_rows_when_file_sizes_are_skewed() {
+        let work = Workload {
+            inputs: vec![Input {
+                files: vec![(600, 10), (100, 50), (1, 20)],
+                row_limit: 100,
+            }],
+        };
+        assert_eq!(work.width(2), Some(2));
+        assert_eq!(work.layout(2).slots[0], [0, 1, 0]);
     }
 
     #[test]

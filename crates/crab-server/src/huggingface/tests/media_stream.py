@@ -81,6 +81,24 @@ elif sys.argv[1] == "stream":
         page = json.load(response)
         assert page["num_rows_total"] == count
         assert page["rows"][0]["row"] == {"record_id": start + count - 1, "image": "pixel.png"}
+    for operation, parameters, expected in [
+        ("search", f"query=PIXEL&offset={count-1}", count),
+        ("filter", f"where=record_id%20%3E%20{start+count-2}", 1),
+    ]:
+        url = (os.environ["HF_ENDPOINT"].rstrip("/") + "/" + operation + "?dataset=" + repo +
+               f"&config=default&split=train&length=1&revision={view}&" + parameters)
+        with urlopen(Request(url, headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]}), timeout=30) as response:
+            page = json.load(response)
+            assert page["num_rows_total"] == expected
+            assert page["rows"][0]["row_idx"] == count - 1
+    url = (os.environ["HF_ENDPOINT"].rstrip("/") + "/filter?dataset=" + repo +
+           f"&config=default&split=train&orderby=record_id%20DESC&length=1&revision={view}")
+    try:
+        urlopen(Request(url, headers={"Authorization": "Bearer " + os.environ["HF_TOKEN"]}), timeout=30)
+    except HTTPError as error:
+        assert error.code == 422 and error.headers["X-Error-Code"] == "TooBigContentError"
+    else:
+        raise AssertionError("Oversized sort returned a partial result")
     base = os.environ["HF_ENDPOINT"].rstrip("/") + "/datasets/" + repo + "/resolve/" + pinned + "/"
     for path, prefix in [(s, b"PAR1") for s in shards] + [
         ("pixel.png", image[:8]), ("sample.wav", sound.getvalue()[:44])

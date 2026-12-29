@@ -1,7 +1,7 @@
 # Server-side SQL for Crab Tables
 
 **Crab v2 preview, 18 December 2026.** Foreground and background queries
-can use up to 16 replicas for scalar reductions and hash exchanges.
+can use up to 16 replicas for scalar reductions, ordered limits, background sorts and hash exchanges.
 See [scale qualification](iceberg-scale-qualification.md) for production gates.
 Dedicated worker pools and
 general distributed planning remain proposals. The
@@ -792,8 +792,10 @@ records or vector positions per input. The scanner keeps masks compressed
 and emits offsets only for selected groups. The browser limits are separate.
 
 Planning reads count toward the task's 16,384 logical reads and 1 GiB per
-input. Distributed single-input scalar counts, integer sums and averages have 2 GiB
-per foreground task. Each distributed background scalar task has 72 GiB.
+input. Distributed single-input counts, integer sums, averages and eligible
+ordered limits have 2 GiB per foreground task and 72 GiB per background task.
+Distributed background sorts also allow 72 GiB of scan input per task.
+Their sorted output must fit the smaller run budget below.
 The worker pipe has an independent cumulative allowance of the same size.
 Local execution, joins and exchange keep 1 GiB. Each encoded frame fits
 32 MiB and each group's expanded projected columns fit 64 MiB. Completed
@@ -878,7 +880,7 @@ Each replica opens its own retained Git reader and resolves the pinned
 tables. A plan fingerprint covers SQL, aliases, hints, schemas, snapshot
 IDs and ordered paths, sizes, row counts and delete positions. A peer reads
 its share of the files directly through Crab's validated range reader.
-For single-table whole-file scalar and grouped scans the coordinator
+For single-table whole-file scalar, ordered and grouped scans the coordinator
 stores per-slot assignment digests in the Cell. Each peer checks its
 pinned commit, logical plan, table UUID, schema and snapshot and verifies
 the page before opening any data source. Paths must belong to the table.
@@ -890,18 +892,31 @@ A mismatch aborts that task. If the proof is unavailable, a page exceeds
 1 MiB, or the query joins tables, peers independently verify the manifests
 and complete physical plan. Local replays also recheck the plan.
 
-When just one file survives for an eligible scalar scan, replicas inspect
-its footer and assign disjoint selected row groups by projected bytes and
-row count. They compare the footer, tail and object validator through the
-plan fingerprint. Each participating replica reads the footer, but only
-its own groups contribute rows. File-relative delete ordinals stay intact.
+For scalar and eligible ordered scans, the coordinator opens one file
+when its estimated cost is at least twice the cost of all other files
+combined. This includes the single-file case. Placement weighs its
+selected row groups by projected bytes and rows alongside the other
+whole files. A peer receives only its assigned physical group ordinals
+with the pinned storage target, validator and file-relative delete mask.
+The page digest covers that assignment. Without an assignment page,
+peers independently check the footer, tail and plan fingerprint.
+
+Each participating replica reads the shared footer. Files up to 64 KiB
+cost one GET per participant, covering all data. Larger files need a
+tail GET and a header GET, plus one more GET if the footer extends
+past the tail. Each slot then fetches its selected ranges outside the
+tail. Other files remain on one slot each. Physical file and group
+totals count the shared input once.
 
 The [placement planner](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
 evaluates eligible widths up to the number of files or selected groups.
 It estimates each file's cost as bytes plus eight bytes per physical row.
 Within each input it assigns largest files first to the least loaded slot,
-carrying load across join inputs. Path order breaks ties and determines
-the scan order within a slot.
+carrying load across join inputs. Prefer a slot with enough remaining
+rows before comparing loads. File order breaks ties. A split file runs
+first, followed by the remaining files in their original order.
+On takeover a successful peer can take another missing slot immediately,
+without waiting for a slower peer. Durable slot numbers stay unchanged.
 
 Starting at one slot, a wider layout must
 lower the busiest slot's estimated cost by at least one eighth to justify
@@ -945,8 +960,51 @@ that exceeds its budget can cause a fresh local execution at the same pin.
   groups and the final worker adds the partial results with overflow checks.
   For other distributed results the final worker checks schemas, total rows
   and IPC bytes before concatenation. Result order is unspecified.
-- Global ordering, LIMIT, HAVING, self-joins, arbitrary join predicates
-  and other unsupported distributed shapes use the existing local planner.
+- A projection over one table with an optional filter can use
+  [distributed top-N](../../../crates/crab-server/src/sql_worker/top_n.rs).
+  Use a literal LIMIT from 1 through 1,000, zero offset and ORDER BY
+  projected integer or string columns. Each partition returns at most N
+  candidates. A row below its local cutoff already has at least N rows ahead
+  of it. The final worker validates schemas and candidate counts and applies
+  the same ordering and limit to those rows, including null placement.
+  Use a unique last key to resolve ties. This still scans all matching input.
+- Background ORDER BY with no limit or offset can distribute the same
+  single-table projections and sort keys. See [external sorting](#distributed-external-sorting).
+- Unbounded foreground sorts, hidden sort keys, unordered limits, positive
+  offsets, HAVING, self-joins and other unsupported distributed shapes stay local.
+
+#### Distributed external sorting
+
+Submit a background query such as `SELECT id FROM t ORDER BY id DESC`.
+Use `recover=true` for durable admission and takeover. The scan workers
+apply delete masks, filters and projections, then DataFusion sorts each
+partition with the worker's 128 MiB execution pool and 512 MiB spill
+allowance. A sorted partition is called a run. All slots, including the
+coordinator's, checkpoint their runs under the current query lease.
+
+Each run fits inline or in at most eight 8 MiB private chunks. The
+[coordinator](../../../crates/crab-server/src/iceberg/query/streaming.rs)
+reserves the total checkpoint bytes on local disk, validates each block,
+checks matching IPC schemas and writes one Arrow stream per run. The
+[final worker](../../../crates/crab-server/src/sql_worker/ordered.rs)
+merges the disk streams in the requested key order with the same null
+placement. It returns pages under the usual single-credit protocol.
+The coordinator checks the total row count before publishing the result.
+Tied rows have no guaranteed relative order. Add a unique final sort key
+when consumers need a repeatable sequence.
+
+| Resource | Per attempt before retries |
+| --- | --- |
+| Scan output | Up to 64 MiB per run including frame overhead |
+| Final staging | Up to 1 GiB for 16 runs, released with the worker |
+| External run storage | For K chunks, K PUTs, up to K verification GETs, K merge GETs and K DELETEs on release. No additional LIST or HEAD |
+| Private result | Normal page, byte, expiry and tenant limits still apply |
+
+A takeover can read completed runs again without reopening their data
+files. It reconstructs local streams and restarts the final merge under
+a new attempt. An over-budget run fails the distributed attempt. Narrow
+the projection or filter the input. A new attempt cannot publish a
+partial export from a previous owner.
 
 #### Recovery and cost
 
@@ -955,7 +1013,7 @@ registers the actor, request, commit, partition count and fingerprint before
 dispatch. Each durable slot accepts its
 first completion under the active lease. Slot zero belongs to the coordinator.
 
-On fresh execution, only its final scalar or reducer output bypasses the
+On fresh execution, only its final scalar, top-N or buffered reducer output bypasses the
 ledger and base64 encoding. A successful fenced release still precedes
 delivery. Loss before release can cost one extra local task. Recovery
 persists all missing outputs before sealing.
@@ -1031,9 +1089,12 @@ extra per-query HEADs or LISTs. Inline maps add none of these operations.
 At 16 slots the external payload is bounded by 512 MiB plus 1,024 bytes
 of headers per attempt before retries. A failed write acknowledgement,
 lost release reply or interrupted cleanup can leave private objects under
-`table-uploads/shuffle-v1`. The existing staging sweep includes these
-after seven days, subject to its 10,000-object listing limit. Monitor
-that prefix and orphan growth. Deferred or sealed jobs retain their
+`table-uploads/shuffle-v1`. The hourly [staging sweep](../../../crates/crab-server/src/s3/multipart.rs)
+streams the entire repository staging prefix and removes entries older
+than seven days with at most eight deletes in flight. Budget one LIST
+per provider page and one DELETE per expired object before retries.
+At 1,000 keys per page, 10,001 entries require 11 LISTs and no HEADs or
+body GETs. A failed deletion leaves that key for a later pass. Deferred or sealed jobs retain their
 objects for takeover until release or expiry.
 
 For distributed background queries with disjoint result keys, the
@@ -1054,11 +1115,11 @@ GETs, K range GETs and K DELETEs on release. No HEAD or LIST is needed.
 At 16 partitions allow up to 1 GiB of temporary reducer data before retries,
 in addition to mapper spill and the independent result budget. A failed
 task can leave uncommitted chunks for the staging sweep. No global order
-is implied. Ordered or limited SQL stays local and additive scalars still
+is implied. Ordered limits use a separate bounded merge and additive scalars
 use their typed finalization step. Deploy the matching worker binary with
 each server. Drain in-flight exchanges before a mixed-version rollback.
 
-Buffered reducer and scalar outputs each fit the smaller of
+Buffered reducer outputs, top-N candidates and scalar outputs each fit the smaller of
 256 KiB and 1 MiB divided by the number of slots. The total raw reply
 budget stays at 1 MiB. The largest Cell-only exchange retains 16 MiB
 of map blocks and 1 MiB of
@@ -1074,8 +1135,9 @@ allow all retry IDs to expire (15 minutes from issuance plus up to 30
 seconds of clock skew). Let maintenance reclaim expired work, then deploy
 the same `crab-server` version on every replica. Mixing versions could admit the same ID twice.
 
-For an isolated fresh N-part scalar query the coordinator and peers use
-N + 2 Cell mutations and N stage or task reads. A shuffle uses 2N + 2
+For an isolated fresh N-part scalar or top-N query the coordinator and peers use
+N + 2 Cell mutations and N stage or task reads. A background sort also
+checkpoints slot zero, adding one mutation before result publication. A shuffle uses 2N + 2
 mutations and 2N reads (N − 1 peer scans, N − 1 peer reducers and
 two stage reads).
 
@@ -1301,6 +1363,12 @@ checkpoints commit. The unsealed result must be unreadable. Kill the
 coordinator, withhold retries for 115 seconds and check that the survivor
 publishes the original run using both completed map slots. Decode the
 export and verify every group exactly once.
+
+A fourth failure interrupts a descending background sort at the same
+publication boundary. The surviving process must reuse both sorted runs
+and publish the original query ID at the pinned commit. The check reads
+all 300,001 IDs directly in descending order so a concatenation of
+individually sorted partitions cannot pass.
 
 The test suspended the coordinator's Parquet GET, killed the process and
 withheld client retries for 115 seconds. The second server recovered the

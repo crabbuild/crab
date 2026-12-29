@@ -346,7 +346,7 @@ async fn inventory_preview_and_last_page_use_logical_fields_and_exact_ids() {
     let last = 9_007_199_254_740_993_i64;
     let history = git::history_with_entries(&[
         ("crab-datasets.json",0o100644,br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#),
-        ("schema.json",0o100644,br#"{"version":1,"fields":[{"id":1,"name":"key","type":"int64","nullable":true,"source":["id"]},{"id":2,"name":"optional","type":"utf8","nullable":true,"source":["missing"]}]}"#),
+        ("schema.json",0o100644,br#"{"version":1,"fields":[{"id":1,"name":"key","type":"int64","nullable":true,"source":["id"]},{"id":2,"name":"optional","type":"utf8","nullable":true,"source":["missing"]},{"id":3,"name":"title","type":"utf8","nullable":true,"source":["text"]}]}"#),
         ("inventory.json",0o100644,br#"{"version":1,"pages":["page.json"]}"#),
         ("page.json",0o100644,br#"{"version":1,"shards":[{"path":"first.parquet"},{"path":"last.parquet"}]}"#),
         ("first.parquet",0o100644,&parquet(&[1,2])),
@@ -362,11 +362,34 @@ async fn inventory_preview_and_last_page_use_logical_fields_and_exact_ids() {
     .await;
     f.prepare(&[("default", "train")]).await;
     let query = format!("dataset={DATASET}&config=default&split=train&revision={rev}");
+    let (status, _, listing) = f
+        .get(&format!("/parquet?dataset={DATASET}&revision={rev}"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listing["parquet_files"], json!([]));
+    assert_eq!(listing["failed"].as_array().unwrap().len(), 1);
     let (_, _, valid) = f.get(&format!("/is-valid?{query}")).await;
     assert_eq!(
         valid,
-        json!({"viewer":true,"preview":true,"search":false,"filter":false,"statistics":true})
+        json!({"viewer":true,"preview":true,"search":true,"filter":true,"statistics":true})
     );
+    for (operation, matches) in [
+        ("search?query=ROW&offset=2", 3),
+        (
+            "filter?where=key%20%3E%201%20AND%20optional%20IS%20NULL&orderby=key%20DESC",
+            2,
+        ),
+        ("filter?where=key%20%3D%209007199254740993", 1),
+    ] {
+        let (status, _, body) = f.get(&format!("/{operation}&{query}&length=1")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        conforms(&document(), "PaginatedResponse", &body).unwrap();
+        assert_eq!(body["num_rows_total"], matches);
+        assert_eq!(body["rows"][0]["row_idx"], 2);
+        assert_eq!(body["rows"][0]["row"]["key"], last);
+    }
+    let (status, _, _) = f.get(&format!("/filter?{query}&where=id%20%3D%201")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     for path in [
         format!("/first-rows?{query}"),
         format!("/rows?{query}&offset=2&length=1"),
@@ -378,7 +401,72 @@ async fn inventory_preview_and_last_page_use_logical_fields_and_exact_ids() {
         assert_eq!(body["features"][0]["name"], "key");
         let item = rows.last().unwrap();
         assert_eq!(item["row_idx"], 2);
-        assert_eq!(item["row"], json!({"key":last,"optional":null}));
+        assert_eq!(
+            item["row"],
+            json!({"key":last,"optional":null,"title":format!("row {last}")})
+        );
+    }
+    f.h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn identity_inventory_lists_pinned_downloads_without_reading_shard_bodies() {
+    let f = Fixture::empty().await;
+    let repo =
+        f.h.server
+            .repositories
+            .get(&("team".into(), "private".into()))
+            .unwrap();
+    let first = parquet(&[1, 2]);
+    let last = parquet(&[3]);
+    let history = git::history_with_entries(&[
+        ("crab-datasets.json",0o100644,br#"{"version":2,"configurations":[{"name":"default","splits":[{"name":"train","format":"parquet","schema":"schema.json","inventory":"inventory.json"}]}]}"#),
+        ("schema.json",0o100644,br#"{"version":1,"fields":[{"id":1,"name":"id","type":"int64","nullable":false,"source":["id"]},{"id":2,"name":"text","type":"utf8","nullable":false,"source":["text"]}]}"#),
+        ("inventory.json",0o100644,br#"{"version":1,"pages":["page.json"]}"#),
+        ("page.json",0o100644,br#"{"version":1,"shards":[{"path":"first.parquet"},{"path":"last.parquet"}]}"#),
+        ("first.parquet",0o100644,&first),
+        ("last.parquet",0o100644,&last),
+    ]);
+    let rev = history.oids[0].clone();
+    publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        history,
+        PointerCatalog::new(),
+    )
+    .await;
+    f.prepare(&[("default", "train")]).await;
+    f.counter.reset();
+    let (status, _, listing) = f
+        .get(&format!("/parquet?dataset={DATASET}&revision={rev}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listing}");
+    let files = listing["parquet_files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{listing}");
+    assert!(
+        f.counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.contains("dataset-shards-v1/"))
+            .count()
+            <= 2
+    );
+    assert_eq!(f.counter.put_requests(), 0);
+    for (file, expected) in files.iter().zip([first, last]) {
+        let url = file["url"].as_str().unwrap();
+        assert_eq!(file["size"], expected.len());
+        let response =
+            f.h.http
+                .get(url)
+                .bearer_auth(&f.token)
+                .send()
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-repo-commit"].to_str().unwrap(), rev);
+        let tag = super::convert::etag(&expected);
+        assert_eq!(response.headers()["etag"].to_str().unwrap(), tag);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), expected);
     }
     f.h.close().await;
 }

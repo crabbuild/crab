@@ -595,7 +595,10 @@ fn split(name: String, files: Vec<String>) -> Result<Split, Problem> {
     }
     Ok(Split {
         name,
-        source: Source::Inline(Inline { files }),
+        source: Source::Inline(Inline {
+            files,
+            extra: Default::default(),
+        }),
     })
 }
 

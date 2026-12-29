@@ -114,6 +114,37 @@ async fn dataset_read_token(h: &Harness) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dataset_read_token_can_query_a_pinned_spec_but_cannot_start_jobs() {
+    use reqwest::StatusCode;
+
+    let h = Harness::new(false).await;
+    let (commit, _) = publish(&h, "private").await;
+    let token = dataset_read_token(&h).await;
+    let root = format!("{}/api/repos/team/private/datasets", h.origin);
+    let query = json!({
+        "rev": commit, "config": "default", "split": "train", "spec": "a".repeat(64),
+        "k": 1, "query": {"row_idx": 0}, "columns": ["id"], "unique_key": "id"
+    });
+    let post = |path: &str| h.http.post(format!("{root}/{path}")).json(&query);
+    assert_eq!(
+        post("retrieve").send().await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected) in [
+        ("retrieve", StatusCode::CONFLICT),
+        ("jobs", StatusCode::UNAUTHORIZED),
+    ] {
+        let response = post(path)
+            .basic_auth("crab", Some(&token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn external_dataset_reads_pin_inventory_and_stream_private_parquet() {
     let h = Harness::new(false).await;
     let repo = h
@@ -201,15 +232,61 @@ async fn hugging_face_reads_a_private_git_and_lfs_split() {
     let h = Harness::new(false).await;
     let (commit, _) = publish(&h, "private").await;
     let token = dataset_read_token(&h).await;
-    let mut script = include_str!(concat!(
+    let example = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packages/ui/src/features/repository/datasets/python-example.py"
+    ));
+    let checks = r#"
+assert data.with_format("pandas")[:]["id"].tolist() == [1, 2, 3, 4]
+assert data.with_format("polars")[:]["id"].to_list() == [1, 2, 3, 4]
+assert data.with_format("torch")[:]["id"].tolist() == [1, 2, 3, 4]
+stream = load_dataset("parquet", data_files=files, split="train", storage_options=storage_options, streaming=True)
+assert [row["id"] for row in stream] == [1, 2, 3, 4]
+"#;
+    run_python_example(&h, &commit, &token, example, checks).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires python with lancedb, pyarrow, requests and fsspec HTTP"]
+async fn lancedb_reopens_a_private_paginated_split_in_source_order() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let (first, catalog) = native_parquet(&repo.layout, &parquet(&[(2, "first")])).await;
+    let last = parquet(&[(1, "last")]);
+    let commit = publish_sharded(&repo.layout, "refs/heads/main", &first, &last, catalog).await;
+    let token = dataset_read_token(&h).await;
+    let example = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/ui/src/features/repository/datasets/python-lancedb.py"
+    ));
+    let checks = r#"
+reopened = lancedb.connect(destination).open_table("data")
+assert reopened.to_arrow().column("id").to_pylist() == [2, 1]
+assert json.loads((destination / "source.json").read_text()) == {
+    "repository": repository, "rev": os.environ["DATASET_TEST_COMMIT"],
+    "config": "default", "split": "train",
+}
+"#;
+    run_python_example(&h, &commit, &token, example, checks).await;
+    h.close().await;
+}
+
+async fn run_python_example(h: &Harness, commit: &str, token: &str, example: &str, checks: &str) {
+    let mut script = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/ui/src/features/repository/datasets/python-source.py"
     ))
     .replace(
         "# Dataset selection",
         r#"
 from base64 import b64encode
 import os
+repository = {"owner": "team", "name": "private"}
 endpoint = os.environ["DATASET_TEST_SERVER"] + "/api/repos/team/private/datasets"
 params = {"rev": os.environ["DATASET_TEST_COMMIT"], "config": "default", "split": "train"}
 token = os.environ["DATASET_TEST_TOKEN"]
@@ -218,22 +295,16 @@ secret = b64encode(f"crab:{token}".encode()).decode("ascii")
 headers = {"Authorization": f"Basic {secret}"}
 "#,
     );
-    script.push_str(
-        r#"
-assert data.with_format("pandas")[:]["id"].tolist() == [1, 2, 3, 4]
-assert data.with_format("polars")[:]["id"].to_list() == [1, 2, 3, 4]
-assert data.with_format("torch")[:]["id"].tolist() == [1, 2, 3, 4]
-stream = load_dataset("parquet", data_files=files, split="train", storage_options=storage_options, streaming=True)
-assert [row["id"] for row in stream] == [1, 2, 3, 4]
-"#,
-    );
+    script.push_str(example);
+    script.push_str(checks);
     let scratch = tempfile::tempdir().unwrap();
     let result = tokio::process::Command::new("python")
         .args(["-B", "-c", &script])
+        .current_dir(scratch.path())
         .env("HF_HOME", scratch.path())
         .env("DATASET_TEST_SERVER", &h.origin)
-        .env("DATASET_TEST_COMMIT", &commit)
-        .env("DATASET_TEST_TOKEN", &token)
+        .env("DATASET_TEST_COMMIT", commit)
+        .env("DATASET_TEST_TOKEN", token)
         .output()
         .await
         .unwrap();
@@ -242,7 +313,6 @@ assert [row["id"] for row in stream] == [1, 2, 3, 4]
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    h.close().await;
 }
 
 struct ManagedPreparation {
@@ -518,10 +588,31 @@ async fn discovery_ranks_before_opening_manifests_and_continues_across_empty_pag
     let last = h.json(&format!("{ranked}&after={next}"), &alice).await;
     assert_eq!(last["items"][0]["name"], "a-private-15");
     assert!(last["next"].is_null());
-    let updated = "/api/datasets?sort=updated&tag=format:csv";
-    let empty = h.json(updated, &alice).await;
+    assert_eq!(first["partial"], true);
+    // Both windows have now populated the projection. A different sort
+    // must find both datasets before pagination, including the late hit.
+    let warm = h
+        .json("/api/datasets?sort=updated&tag=format:parquet", &alice)
+        .await;
+    assert_eq!(warm["matches"], 2);
+    assert_eq!(warm["counts"]["format:parquet"], 2);
+    assert_eq!(warm["partial"], false);
+    assert!(warm["next"].is_null());
+    let empty = h
+        .json("/api/datasets?sort=updated&tag=format:csv", &alice)
+        .await;
     assert_eq!(empty["items"], json!([]));
-    let next = empty["next"].as_str().unwrap();
+    assert_eq!(empty["matches"], 0);
+    assert!(empty["next"].is_null());
+    // Expiring the probes must restore the cold budget even when every
+    // repository still has a projection in memory.
+    for repo in h.server.repositories.values() {
+        repo.expire_browse_probe().await;
+    }
+    let updated = "/api/datasets?sort=updated&tag=format:csv";
+    let cold = h.json(updated, &alice).await;
+    assert_eq!(cold["items"], json!([]));
+    let next = cold["next"].as_str().unwrap();
     let last = h.json(&format!("{updated}&after={next}"), &alice).await;
     assert!(last["next"].is_null());
     assert_eq!(last["items"], json!([]));
@@ -1010,6 +1101,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
     let target = dataset_jobs::Target {
         scope: super::index::scope(&repo),
         split: dataset_jobs::Split {
+            search: None,
             commit: commit.to_string(),
             config: "default".into(),
             split: "train".into(),
@@ -2726,7 +2818,7 @@ async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit
                 let id = if head { 10002 - i } else { i };
                 format!(
                     "{}\n",
-                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1}})
+                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1},"sample":[{"note":"private"}]})
                 )
             })
             .collect::<String>();
@@ -2789,6 +2881,33 @@ async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit
     assert_eq!(
         duplicates["result"]["examples"].as_array().unwrap().len(),
         20
+    );
+    counter.reset();
+    let detailed = h
+        .json(&format!("{query}&keys=%5B%5D&detailed=true"), &cookie)
+        .await;
+    assert_eq!(detailed["rows"], 10002);
+    assert_eq!(detailed["commit"], commits[1]);
+    assert_eq!(
+        detailed["result"],
+        json!({
+            "counts":{},
+            "shapes":[["sample",null,"note","text"],["sample",null,"object"]]
+        })
+    );
+    let reads = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-index-v2/"))
+        .count();
+    assert!(
+        reads <= 2,
+        "At most one profile and one index per monitoring scan"
+    );
+    eprintln!(
+        "Detailed monitoring: {reads} index reads, {:?}, {} response bytes",
+        counter.counts(),
+        counter.response_bytes()
     );
     for key in ["value", "missing"] {
         let response = h
@@ -3147,6 +3266,141 @@ async fn background_exports_keep_all_sorted_matches_and_exact_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn partitioned_exports_share_one_schema_across_disjoint_source_fields() {
+    use reqwest::{Method, StatusCode};
+    let h = Harness::new_with_store(
+        false,
+        false,
+        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
+    )
+    .await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let mut body = "{\"early\":\"=hello\",\"value\":9007199254740993}\n".repeat(50_000);
+    body.push_str("{\"/literal/id\":\"real\",\"late\":true,\"value\":{\"nested\":1}}\n");
+    let rev = publish_history(
+        &repo.layout,
+        "refs/heads/main",
+        git::history_with_entries(&[("train.jsonl", 0o100644, body.as_bytes())]),
+        PointerCatalog::new(),
+    )
+    .await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    ready(
+        &h,
+        root,
+        &format!("rev={rev}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let path = format!("{root}/exports");
+    for format in ["csv", "parquet"] {
+        let id = uuid::Uuid::now_v7();
+        let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","view":{"partitioned":true,"format":format}});
+        assert_eq!(
+            h.write(Method::POST, &path, &cookie, request)
+                .await
+                .status(),
+            StatusCode::ACCEPTED
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let history = h.json(&path, &cookie).await;
+                let job = &history["items"][0];
+                match job["state"].as_str() {
+                    Some("ready") => {
+                        assert_eq!(job["parts"].as_array().unwrap().len(), 2);
+                        break;
+                    }
+                    Some("queued" | "running") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await
+                    }
+                    _ => panic!("unexpected export {job}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut first_schema = None;
+        for part in 1..=2 {
+            let response = h
+                .write(
+                    Method::POST,
+                    &format!("{path}/{id}?part={part}"),
+                    &cookie,
+                    json!({}),
+                )
+                .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = response.bytes().await.unwrap();
+            if format == "csv" {
+                let mut csv = csv::Reader::from_reader(bytes.as_ref());
+                assert_eq!(
+                    csv.headers().unwrap().iter().collect::<Vec<_>>(),
+                    ["/literal/id", "early", "late", "value"]
+                );
+                let first = csv.records().next().unwrap().unwrap();
+                let expected = if part == 1 {
+                    ["", "'=hello", "", "9007199254740993"]
+                } else {
+                    ["real", "", "true", r#"{"nested":1}"#]
+                };
+                assert_eq!(first.iter().collect::<Vec<_>>(), expected);
+            } else {
+                let file = SerializedFileReader::new(bytes).unwrap();
+                let schema = file.metadata().file_metadata().schema();
+                assert_eq!(first_schema.get_or_insert_with(|| schema.clone()), schema);
+                let row = file
+                    .get_row_iter(None)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .to_json_value();
+                assert_eq!(
+                    row["early"],
+                    if part == 1 {
+                        json!("=hello")
+                    } else {
+                        Value::Null
+                    }
+                );
+                assert_eq!(
+                    row["late"],
+                    if part == 2 { json!(true) } else { Value::Null }
+                );
+                assert!(row.get("/value/nested").is_none());
+                assert_eq!(
+                    row["/literal/id"],
+                    if part == 1 {
+                        Value::Null
+                    } else {
+                        json!("real")
+                    }
+                );
+                let value: Value = serde_json::from_str(row["value"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    value,
+                    if part == 1 {
+                        json!(9_007_199_254_740_993i64)
+                    } else {
+                        json!({"nested":1})
+                    }
+                );
+            }
+        }
+    }
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order() {
     use crab_storage::test_support::CountingObjectStore;
     use reqwest::{Method, StatusCode};
@@ -3183,7 +3437,10 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             labels
                 .typed::<ByteArrayType>()
                 .write_batch(
-                    &vec![ByteArray::from(vec![b'a'; 700]); chunk.len()],
+                    &vec![
+                        ByteArray::from(vec![b'a'; if start == 0 { 1400 } else { 700 }]);
+                        chunk.len()
+                    ],
                     None,
                     None,
                 )
@@ -3216,7 +3473,11 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             match job["state"].as_str() {
                 Some("ready") => {
                     assert_eq!(job["matched"], 100001);
-                    assert_eq!(job["parts"].as_array().unwrap().len(), 3);
+                    assert_eq!(job["parts"].as_array().unwrap().len(), 4);
+                    assert_eq!(job["view"]["columns"], "1,2");
+                    assert_eq!(job["parts"][1]["offset"], 25000);
+                    assert_eq!(job["parts"][1]["count"], 25000);
+                    assert_eq!(job["parts"][2]["offset"], 50000);
                     break;
                 }
                 Some("queued" | "running") => {
@@ -3237,7 +3498,7 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
     );
     let mut total = 0;
     let mut next = 1;
-    for i in 1..=3 {
+    for i in 1..=4 {
         let response = h
             .write(Method::POST, &format!("{url}?part={i}"), &cookie, json!({}))
             .await;
@@ -3247,7 +3508,10 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
         for row in std::str::from_utf8(&body).unwrap().lines() {
             let item = serde_json::from_str::<Value>(row).unwrap();
             assert_eq!(item["key"], next.to_string());
-            assert_eq!(item["label"].as_str().unwrap().len(), 700);
+            assert_eq!(
+                item["label"].as_str().unwrap().len(),
+                if next < 50001 { 1400 } else { 700 }
+            );
             assert!(item.get("description").is_none());
             next += 1;
         }
@@ -3260,7 +3524,7 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             .iter()
             .filter(|r| r.location.contains("dataset-exports-v1/"))
             .count(),
-        3
+        4
     );
     eprintln!(
         "Partitioned export: {total} bytes, {:?}, {} PUTs, {} response bytes",
@@ -3280,6 +3544,172 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
             .status(),
         StatusCode::NOT_FOUND
     );
+    h.close().await;
+    worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
+    use reqwest::{Method, StatusCode};
+    let h = Harness::new_with_store(
+        false,
+        false,
+        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
+    )
+    .await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let shard = |start| {
+        parquet(
+            &(start..start + 75)
+                .map(|id| (id, if id % 2 == 0 { "even" } else { "odd" }))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let (a, mut catalog) = native_parquet(&repo.layout, &shard(0)).await;
+    let (b, second) = native_parquet(&repo.layout, &shard(75)).await;
+    catalog.apply(&second).unwrap();
+    let rev = publish_sharded(&repo.layout, "refs/heads/main", &a, &b, catalog).await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    ready(
+        &h,
+        root,
+        &format!("rev={rev}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let path = format!("{root}/queries");
+    for sql in [
+        "SELECT key FROM data ORDER BY key LIMIT 257",
+        "SELECT key FROM data ORDER BY key LIMIT 3 OFFSET 1",
+        "SELECT key FROM data ORDER BY key",
+        "SELECT COUNT(*) FROM data GROUP BY label",
+        "SELECT label, COUNT(*) FROM data GROUP BY label LIMIT 1",
+    ] {
+        let request = json!({"request_id":uuid::Uuid::now_v7(),"rev":rev,"config":"default","split":"train","query":sql});
+        assert_eq!(
+            h.write(Method::POST, &path, &cookie, request)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT key, label FROM data WHERE key < 147 ORDER BY label ASC, key DESC LIMIT 3",
+            json!([{"key":"146","label":"even"},{"key":"144","label":"even"},{"key":"142","label":"even"}]),
+        ),
+        (
+            "SELECT key, description FROM data ORDER BY description NULLS LAST, key DESC LIMIT 2",
+            json!([{"key":"149","description":null},{"key":"148","description":null}]),
+        ),
+        (
+            "SELECT COUNT(*) AS n, SUM(key) AS total FROM data",
+            json!([{"n":"150","total":"11175"}]),
+        ),
+        (
+            "SELECT COUNT(*) AS n, label AS category, SUM(key) AS total FROM data WHERE key >= 2 GROUP BY label",
+            json!([{"category":"even","n":"74","total":"5550"},{"category":"odd","n":"74","total":"5624"}]),
+        ),
+        (
+            "SELECT description, MAX(key) AS last_id FROM data GROUP BY description",
+            json!([{"description":null,"last_id":"149"}]),
+        ),
+        (
+            "SELECT label, COUNT(*) AS n FROM data WHERE key < 0 GROUP BY label",
+            json!([]),
+        ),
+    ] {
+        let id = uuid::Uuid::now_v7();
+
+        let request =
+            json!({"request_id":id,"rev":rev,"config":"default","split":"train","query":sql});
+        let response = h.write(Method::POST, &path, &cookie, request).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let view = h.json(&format!("{path}/{id}"), &cookie).await;
+                if view["state"] != "running" {
+                    assert_eq!(view["rows"], expected, "{view}");
+                    assert_eq!(view["completed_lanes"], 3);
+                    assert_eq!(view["total_lanes"], 3);
+                    // Each lane fits one 64-group slice only with balanced ownership.
+                    assert_eq!(view["checkpoints"], 3);
+                    break;
+                }
+                assert!(view["rows"].is_null());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    let history = h
+        .json(
+            &format!("{path}?rev={rev}&config=default&split=train"),
+            &cookie,
+        )
+        .await;
+    let grouped = history
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["query"].as_str().unwrap().contains("AS category"))
+        .unwrap();
+    let id = grouped["id"].as_str().unwrap();
+    for format in ["csv", "parquet", "jsonl"] {
+        let url = format!("{}{path}/{id}/export?format={format}", h.origin);
+        let response = h
+            .http
+            .get(url)
+            .header("cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert!(
+            response.headers()["content-disposition"]
+                .to_str()
+                .unwrap()
+                .ends_with(format)
+        );
+        let bytes = response.bytes().await.unwrap();
+        match format {
+            "csv" => assert_eq!(&bytes[..], b"category,n,total\neven,74,5550\nodd,74,5624\n"),
+            "parquet" => {
+                let file = SerializedFileReader::new(bytes).unwrap();
+                assert_eq!(file.metadata().file_metadata().num_rows(), 2);
+                assert_eq!(
+                    file.get_row_iter(None)
+                        .unwrap()
+                        .next()
+                        .unwrap()
+                        .unwrap()
+                        .to_json_value(),
+                    json!({"category":"even","n":"74","total":"5550"})
+                );
+            }
+            _ => assert_eq!(
+                std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                    .collect::<Vec<_>>(),
+                [
+                    json!({"category":"even","n":"74","total":"5550"}),
+                    json!({"category":"odd","n":"74","total":"5624"})
+                ]
+            ),
+        }
+    }
     h.close().await;
     worker.await.unwrap().unwrap();
 }

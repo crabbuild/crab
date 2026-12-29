@@ -206,6 +206,28 @@ distributed joins and shuffles.
 | Catalog and migration | Paged catalogs, SQL views and registration are available. Registration requires managed storage. CTAS imports one snapshot into a new history. | Test cross-engine view dialects, long listings under concurrent changes and resumable migration of full histories including deletes, refs and statistics. Verify a manifest-by-manifest inventory before cutover. |
 | Git and table UX | The browser pins history links to a commit, pages through retained snapshots in groups of 50, compares totals, estimates referenced storage cost and restores a recent branch snapshot. Conflicting edits to the same pointer need resolution. | Add searchable history, named refs, policy dry runs and an explicit review flow for restores. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
 
+### Tables priorities after handoff qualification
+
+Use the [Tables browser guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+as the baseline for these checks.
+
+1. **Resume large catalog searches.** Finder builds a server index with
+   an 8 MiB budget per repository and commit. Page past that limit, evict
+   the index and change owners. Check for gaps and duplicate matches at
+   the pinned commit. Measure cold and warm catalog requests.
+2. **Preview schema edits before publication.** Compare already flags
+   top-level risks and previews a projection. Check proposed nested changes
+   by field ID against server validation, including reused names, defaults
+   and required fields. Refuse to apply a plan against a changed branch.
+3. **Deliver quality failures outside Tables.** Scheduled checks retain
+   results and the dashboard can show alerts while open. Test delivery
+   with no browser running, access revoked and a replica lost between
+   delivery and acknowledgement. Deduplicate alerts for the same failure.
+4. **Measure storage reclaimed.** File analysis shows size distributions,
+   compaction candidates and estimated GET savings. Measure rewrite cost
+   and bytes retained by Git roots. Verify reclaimed bytes after cleanup
+   with and without a tag pinning the original files.
+
 ## P2 — Broaden integration after correctness
 
 - Add incremental reads with a durable cursor over table UUID, Git commit and

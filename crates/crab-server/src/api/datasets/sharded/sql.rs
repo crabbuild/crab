@@ -1,6 +1,8 @@
 //! A worker can pull only the next projected group of the pinned split.
 use super::*;
-use crate::cells::repository::dataset_sql::{LANES, Position, Task};
+use crate::cells::repository::dataset_sql::{
+    Batch, LANES, MAX_ROWS, Position, RESULT_BYTES, Row, Task, result_bytes,
+};
 use crate::iceberg::scan_plan::{Operation, Reduction};
 use crate::iceberg::{
     CatalogError,
@@ -95,6 +97,8 @@ struct Cursor {
     shards: std::iter::Enumerate<std::vec::IntoIter<Shard>>,
     shard: usize,
     partition: Option<(usize, Position)>,
+    stripe_small_splits: bool,
+    striped: bool,
     current: Option<page::Opened>,
     group: usize,
     sent_header: bool,
@@ -107,6 +111,8 @@ impl Cursor {
             shards: Vec::new().into_iter().enumerate(),
             shard: 0,
             partition: task.map(|t| (t.lane, t.start)),
+            stripe_small_splits: task.is_some_and(|t| t.stripe_small_splits),
+            striped: false,
             current: None,
             group: 0,
             sent_header: false,
@@ -134,6 +140,13 @@ impl Cursor {
                 while let Some(group) = file.verified.groups.get(self.group) {
                     let index = self.group;
                     self.group += 1;
+                    if self.striped
+                        && self.partition.is_some_and(|(lane, _)| {
+                            group_lane(self.page - 1, self.shard, index) != lane
+                        })
+                    {
+                        continue;
+                    }
                     let start = if index == 0 {
                         0
                     } else {
@@ -163,9 +176,17 @@ impl Cursor {
                 }
                 self.current = None;
             }
+            // Rotate the first lane across pages so a long inventory of
+            // single-shard pages does not serialize on lane zero.
+            let rotation = if self.stripe_small_splits {
+                self.page.saturating_sub(1)
+            } else {
+                0
+            };
             if let Some((ordinal, shard)) = self.shards.find(|(i, s)| {
                 self.partition.is_none_or(|(lane, start)| {
-                    *i % LANES == lane && (self.page - 1, *i) >= (start.page, start.shard)
+                    (self.striped || (rotation + *i) % LANES == lane)
+                        && (self.page - 1, *i) >= (start.page, start.shard)
                 }) && projection.accepts(s.bounds)
             }) {
                 self.shard = ordinal;
@@ -187,6 +208,11 @@ impl Cursor {
                     .await?
                     .into_iter()
                     .enumerate();
+                // With fewer shards than lanes, share the groups instead.
+                // Limit duplicate footer reads to at most two short pages.
+                self.striped = self.stripe_small_splits
+                    && root.pages.len() < LANES
+                    && self.shards.len() < LANES;
             }
         }
     }
@@ -233,7 +259,7 @@ pub(in crate::api::datasets) async fn reductions(
     let plan = bind(&mut worker, sql, &root.schema, InputKind::Dataset).await?;
     if plan.reductions.is_empty() || plan.join {
         return Err(input(
-            "Background queries require ungrouped COUNT or integer SUM, MIN or MAX with optional filters",
+            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key, or projected text and integer columns with ORDER BY and LIMIT 1–256",
         ));
     }
     Ok(plan.reductions)
@@ -259,22 +285,37 @@ pub(in crate::api::datasets) async fn execute(
 pub(in crate::api::datasets) async fn partition(
     reader: &Reader<'_>,
     task: &Task,
-) -> Result<(Option<Position>, Vec<Option<String>>), Problem> {
+) -> Result<(Option<Position>, Option<Batch>), Problem> {
     let (rows, next) = scan(reader, &task.plan.root, &task.plan.sql, true, Some(task)).await?;
-    let [row] = rows.as_slice() else {
-        return Err(Error::Invalid.into());
+    let ops = &task.plan.reductions;
+    if rows.len() > MAX_ROWS {
+        return Ok((next, None));
+    }
+    let decode = |row: &Value| -> Result<Row, Error> {
+        ops.iter()
+            .map(|(name, _)| match row.get(name) {
+                Some(Value::String(text)) => Ok(Some(text.clone())),
+                Some(Value::Null) => Ok(None),
+                _ => Err(Error::Invalid),
+            })
+            .collect()
     };
-    let values = task
-        .plan
-        .reductions
+    let batch = if ops
         .iter()
-        .map(|(name, _)| match row.get(name) {
-            Some(Value::String(text)) => Ok(Some(text.clone())),
-            Some(Value::Null) => Ok(None),
-            _ => Err(Error::Invalid),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok((next, values))
+        .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
+    {
+        let rows = rows.iter().map(decode).collect::<Result<Vec<_>, _>>()?;
+        if result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
+            return Ok((next, None));
+        }
+        Batch::Multiple { rows }
+    } else {
+        let [row] = rows.as_slice() else {
+            return Err(Error::Invalid.into());
+        };
+        Batch::Scalar(decode(row)?)
+    };
+    Ok((next, Some(batch)))
 }
 
 async fn scan(
@@ -341,7 +382,7 @@ async fn scan(
             2 if plan.join => &mut cursors[1],
             _ => return Err(Error::Invalid.into()),
         };
-        // Only a proven scalar reduction may see a synthetic EOF. The Cell
+        // Only a proven mergeable plan may see a synthetic EOF. The Cell
         // merges its exact state and advances the pinned cursor atomically.
         if task.is_some()
             && groups > 0
@@ -366,4 +407,25 @@ async fn scan(
     let output = worker.output().await.map_err(worker_error)?;
     let rows: Vec<Value> = serde_json::from_slice(&output).map_err(Error::from)?;
     Ok((rows, next))
+}
+
+fn group_lane(page: usize, shard: usize, group: usize) -> usize {
+    (page + shard + group) % LANES
+}
+
+#[test]
+fn striped_groups_resume_at_absolute_ordinals_without_overlap() {
+    let mut visits = [0; 400];
+    for lane in 0..LANES {
+        for page in 0..2 {
+            for shard in 0..2 {
+                for group in 0..100 {
+                    if group_lane(page, shard, group) == lane {
+                        visits[page * 200 + shard * 100 + group] += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(visits, [1; 400]);
 }

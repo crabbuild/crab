@@ -6,6 +6,7 @@ use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES, REDUCE_CHUNKS
 use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS};
 use axum::body::Body;
 use bytes::Bytes;
+use futures_util::TryStreamExt;
 
 // StreamWriter emits V5 continuation framing. Each page includes the schema,
 // any dictionary replacements, and the end marker. A combined stream retains
@@ -227,25 +228,39 @@ impl Worker {
         inputs: &mut [InputScan],
         attempt: Attempt,
     ) -> Result<Payload, CatalogError> {
-        let mut upload = Upload::new(catalog)?;
         self.send(&super::super::tree::canonical(&Operation::Stream)?)
             .await?;
+        self.upload_pages(catalog, inputs, attempt, None).await
+    }
+
+    async fn upload_pages(
+        &mut self,
+        catalog: &Catalog,
+        inputs: &mut [InputScan],
+        attempt: Attempt,
+        expected_rows: Option<usize>,
+    ) -> Result<Payload, CatalogError> {
+        let mut upload = Upload::new(catalog)?;
         while let Some((_, frame)) = self.next_page(catalog, inputs, &mut upload.frames).await? {
             upload.push(catalog, attempt, frame).await?;
+        }
+        if expected_rows.is_some_and(|n| n != upload.frames.rows) {
+            return Err(busy());
         }
         upload.finish(catalog, attempt).await
     }
 
-    pub(super) async fn checkpoint_pages(
+    pub(in crate::iceberg) async fn checkpoint_pages(
         &mut self,
         catalog: &Catalog,
         request: Uuid,
         inline: usize,
+        inputs: &mut [InputScan],
     ) -> Result<Partition, CatalogError> {
         let mut state = Frames::default();
         let mut buffer = Vec::new();
         let mut chunks = Vec::new();
-        while let Some((rows, frame)) = self.next_page(catalog, &mut [], &mut state).await? {
+        while let Some((rows, frame)) = self.next_page(catalog, inputs, &mut state).await? {
             if buffer.len() + 8 + frame.len() > REDUCE_BYTES {
                 spill(catalog, request, &mut chunks, std::mem::take(&mut buffer)).await?;
             }
@@ -287,49 +302,122 @@ pub(in crate::iceberg) async fn merge(
     attempt: Attempt,
     parts: Vec<Part>,
 ) -> Result<Payload, CatalogError> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut upload = Upload::new(catalog)?;
     for part in parts {
-        if part.reduced.is_empty() {
-            let bytes = STANDARD.decode(part.data).map_err(|_| busy())?;
-            upload.consume(catalog, attempt, &bytes).await?;
-        } else {
-            for (id, block) in part.reduced {
-                authorize(catalog).await?;
-                let bytes =
-                    scheduler::shuffle::read(&catalog.repository, attempt.request, id, 0, &block)
-                        .await?;
-                upload.consume(catalog, attempt, &bytes).await?;
+        let mut blocks = std::pin::pin!(blocks(catalog, attempt, part));
+        while let Some(bytes) = blocks.try_next().await? {
+            let mut data = bytes.as_ref();
+            while !data.is_empty() {
+                let frame = upload.frames.take(&mut data)?;
+                upload.push(catalog, attempt, frame.to_vec()).await?;
             }
         }
     }
     upload.finish(catalog, attempt).await
 }
 
-impl Upload {
-    async fn consume(
-        &mut self,
-        catalog: &Catalog,
-        attempt: Attempt,
-        mut data: &[u8],
-    ) -> Result<(), CatalogError> {
-        use bytes::Buf;
-        if data.is_empty() {
-            return Err(busy());
-        }
-        while !data.is_empty() {
-            if data.len() < 8 {
+fn blocks(
+    catalog: &Catalog,
+    attempt: Attempt,
+    part: Part,
+) -> impl futures_util::Stream<Item = Result<Bytes, CatalogError>> + '_ {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use futures_util::{StreamExt, stream};
+    if part.reduced.is_empty() {
+        return stream::once(async move {
+            let bytes = STANDARD.decode(part.data).map_err(|_| busy())?;
+            if bytes.is_empty() || bytes.len() != part.bytes {
                 return Err(busy());
             }
-            let rows = data.get_u32_le() as usize;
-            let len = data.get_u32_le() as usize;
-            let (frame, tail) = data.split_at_checked(len).ok_or_else(busy)?;
-            self.frames.check(frame, rows)?;
-            self.push(catalog, attempt, frame.to_vec()).await?;
-            data = tail;
-        }
-        Ok(())
+            Ok(Bytes::from(bytes))
+        })
+        .left_stream();
     }
+    stream::iter(part.reduced)
+        .then(move |(id, block)| async move {
+            authorize(catalog).await?;
+            scheduler::shuffle::read(&catalog.repository, attempt.request, id, 0, &block).await
+        })
+        .right_stream()
+}
+
+impl Frames {
+    fn take<'a>(&mut self, data: &mut &'a [u8]) -> Result<&'a [u8], CatalogError> {
+        use bytes::Buf;
+        if data.len() < 8 {
+            return Err(busy());
+        }
+        let rows = data.get_u32_le() as usize;
+        let len = data.get_u32_le() as usize;
+        let (frame, tail) = data.split_at_checked(len).ok_or_else(busy)?;
+        self.check(frame, rows)?;
+        *data = tail;
+        Ok(frame)
+    }
+}
+
+// Materialize only verified runs in the final child's private directory.
+// A takeover reconstructs them from the sealed slots, never from local paths.
+pub(in crate::iceberg) async fn merge_sorted(
+    catalog: &Catalog,
+    attempt: Attempt,
+    parts: Vec<Part>,
+    statement: &[u8],
+    schemas: &[Vec<u8>],
+) -> Result<Payload, CatalogError> {
+    use crate::iceberg::scan_plan::run_name;
+    let partitions = parts.len();
+    let bytes = parts.iter().map(|part| part.bytes as u64).sum();
+    let scratch = catalog
+        .server
+        .local_staging
+        .create(bytes, &catalog.server.cancellation)
+        .await
+        .map_err(|_| busy())?;
+    let mut frames = Frames::default();
+    for (slot, part) in parts.into_iter().enumerate() {
+        let path = scratch.path().join(run_name(slot));
+        let mut options = tokio::fs::File::options();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .map_err(|_| busy())?;
+        let mut first = true;
+        let mut blocks = std::pin::pin!(blocks(catalog, attempt, part));
+        while let Some(bytes) = blocks.try_next().await? {
+            let mut data = bytes.as_ref();
+            let mut out = Vec::with_capacity(data.len());
+            while !data.is_empty() {
+                let frame = frames.take(&mut data)?;
+                append(&mut out, frame, frames.schema.len(), first, false)?;
+                first = false;
+            }
+            file.write_all(&out).await.map_err(|_| busy())?;
+        }
+        if first {
+            return Err(busy());
+        }
+        file.write_all(&END).await.map_err(|_| busy())?;
+        file.flush().await.map_err(|_| busy())?;
+    }
+    authorize(catalog).await?;
+    let mut worker = Worker::spawn(Some(scratch)).await?;
+    let plans = worker.prepare(statement, schemas).await?;
+    if !matches!(plans.as_slice(), [p] if p.ordered) {
+        return Err(busy());
+    }
+    worker
+        .send(&super::super::tree::canonical(&Operation::MergeSorted {
+            partitions,
+        })?)
+        .await?;
+    worker
+        .upload_pages(catalog, &mut [], attempt, Some(frames.rows))
+        .await
 }
 
 pub(super) async fn page(

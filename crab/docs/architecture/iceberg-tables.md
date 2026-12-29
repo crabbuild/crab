@@ -53,8 +53,11 @@ What runs:
   fails answers 409. A commit without an idempotency key can rebuild on a new
   head, up to four times. With an `Idempotency-Key`, a Repository Cell records
   the exact attempt and the native publication receipt settles its outcome
-  across replica restarts. Keyed catalog publications renew 30-second leases
-  so another replica can recover when an owner stops renewing.
+  across replica restarts. Keyed catalog publication leases expire after
+  15 seconds without renewal. A live publisher renews every five seconds.
+  Long publications can therefore require up to 12 renewals per minute
+  per continuously held lease, up from six. A short publication that
+  finishes before the first renewal incurs no renewal requests.
 - **Publication validation.** Git pushes, pull request merges, and catalog
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
   manifest lists, manifests, live data and delete files, and statistics belong
@@ -686,16 +689,110 @@ The server admits up to 128 waiting requests and tracks up to 128 table
 queues. A full queue or a wait over 120 seconds returns HTTP 503 before
 the client writes files. A failed release leaves the turn to expire.
 
-After a confirmed conflict or validation rejection, the writer refreshes
-and returns the error without resubmitting the batch. After a lost commit
-reply the writer refreshes once. It follows retained parents from the
+After PyIceberg exhausts its conflict retries or reports a validation
+rejection, the writer refreshes and returns the error. After a lost commit
+reply the writer reopens through `reconnect` when provided, otherwise it
+refreshes its current handle. It follows retained parents from the
 current snapshot to find the batch's `crab.append-id`. A later append can
 advance the head while the original receipt remains valid. Snapshots off
 that chain, including rolled-back writes, cannot confirm it. An unresolved
 failure blocks further appends. Record `writer.pending_id`, check that branch's
 snapshot history and resolve the original request before starting a new
-writer. Blindly retrying can duplicate rows. The writer keeps no durable
-record across process restarts.
+writer. Blindly retrying can duplicate rows. Without a journal, the
+pending ID lives only in the current process.
+
+### Recover during replica handoff
+
+Use a catalog loader that resolves the current replica for the same
+warehouse and branch. Reopen through a healthy endpoint on each call.
+The optional `reconnect` callback adds no requests on a successful append.
+
+```python
+from iceberg_append import TableAppender, during_handoff
+
+def load_events():
+    return catalog.load_table("analytics.events")
+
+writer = TableAppender(during_handoff(load_events), server_coordinated=True)
+snapshot_id = writer.append(batch, reconnect=load_events)
+```
+
+The writer verifies the warehouse, identifier and table UUID on reconnect.
+Before submitting a catalog commit, it can reacquire a turn and stage the
+Arrow batch again after a transient failure. For an opaque Arrow storage
+error, return a new catalog session from `reconnect` to allow one extra
+attempt. The surviving gateway can keep its original address.
+Restaging can upload the data and manifests again. Abandoned files remain
+subject to [normal cleanup](#maintenance-and-cleanup).
+
+Once catalog submission starts, recovery checks the current branch for
+the original receipt. With a journal, the client can also replay the
+exact request. It never stages a new transaction for an uncertain commit.
+
+Use `during_handoff` only for repeatable operations. It makes at most eight
+attempts with up to 31.5 seconds of jittered waits plus request time. Each
+retry can repeat the catalog reads or scan inside the callback. Avoid
+wrapping a full scan when retrying just the lookup will suffice. Permission
+errors and validation failures stop immediately.
+
+### Resume a producer after a restart
+
+Give each producer its own SQLite file on persistent local storage. Keep
+the directory private. The [journal](../../../crates/crab-server/deploy/iceberg_journal.py)
+contains commit metadata and manifest paths. It stores no credentials or
+Arrow batches. Use the same Crab deployment, account, warehouse and table
+when reopening the file. Keep a single active writer per file.
+
+```python
+from pathlib import Path
+
+writer = TableAppender(
+    during_handoff(load_events),
+    server_coordinated=True,
+    journal=Path("events-producer.sqlite"),
+)
+if writer.pending_id:
+    snapshot_id = writer.recover()
+else:
+    snapshot_id = writer.last_confirmed
+```
+
+Reconcile that snapshot with the source checkpoint before accepting the
+next batch. Submit new data with `writer.append(batch, reconnect=load_events)`.
+The journal keeps the latest confirmed snapshot ID until the next proposal.
+It cannot atomically advance an external source offset.
+
+Before the first POST, the client commits the exact request bytes, target
+and UUIDv7 key to SQLite. If the branch lacks the receipt, the client can
+send those same bytes and key to a healthy replica. The Repository Cell
+recognizes the original publication or finishes its frozen plan. The client
+accepts a stored success only if the snapshot is still on the current
+parent chain.
+
+If exact replay returns a definite commit conflict, the pending request
+is released. A live writer with retries enabled can use its retained
+Arrow batch to rebuild once on the new parent, with a fresh key. This
+shares the extra staging attempt with opaque upload failures and may
+repeat file PUTs. After a restart, `recover()` reports the conflict to
+the producer because the original batch is no longer in memory.
+
+On a coordinated submission, a 503 with `Retry-After: 1` gives the
+publisher up to two more attempts while it holds its turn. It waits
+one second and then two seconds. Each attempt uses the original request
+and key. A persistent outage returns to the normal handoff policy.
+
+Replay stops after 29 minutes from key generation, allowing a minute
+inside the advertised 30-minute window. A backward clock step can also
+stop replay. A retained receipt can still confirm the batch. If recovery
+cannot prove the outcome, preserve the file and investigate the original
+commit before sending more rows.
+
+Keyed commits add a Cell reservation and immutable replay artifact. Budget
+one artifact PUT per new proposal, up to 64 MiB, plus a verification GET
+when the store needs readback. Replaying a frozen artifact adds a GET.
+Publication and receipt checks incur their own requests.
+Artifacts currently remain in storage. Replaying the catalog request
+does not upload the data files again.
 
 ### Endpoints
 

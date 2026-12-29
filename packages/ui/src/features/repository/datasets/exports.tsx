@@ -1,7 +1,8 @@
 import { Disclosure } from "@/components/ui/collapsible";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
-import { useState } from "react";
+import { Progress } from "@/components/ui/progress";
+import { useEffect, useState } from "react";
 import { useMutation } from "@/components/discussion/mutations";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -18,13 +19,92 @@ const formats = {
   parquet: "application/vnd.apache.parquet",
 };
 type Format = keyof typeof formats;
+function save(blob: Blob, name: string) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+export function SavedResult({
+  repo,
+  id,
+  empty,
+}: {
+  repo: StudioView["repo"];
+  id: string;
+  empty: boolean;
+}) {
+  const capture = useRequestLifetime({ scope: repo.id, route: true });
+  const [status, setStatus] = useState<"idle" | "saving" | "failed">("idle");
+  async function download(format: Format) {
+    const lifetime = capture();
+    setStatus("saving");
+    try {
+      const response = await lifetime.fetch(
+        endpoint(repo, `datasets/queries/${encodeURIComponent(id)}/export`, {
+          format,
+        }),
+        {
+          headers: { "X-Crab-Repository-Id": repo.id },
+          signal: AbortSignal.timeout(35000),
+        },
+      );
+      if (
+        !response.ok ||
+        !response.headers.get("content-type")?.startsWith(formats[format])
+      )
+        throw new Error();
+      const blob = await lifetime.read(() => response.blob());
+      lifetime.check();
+      save(blob, `query-${id}.${format}`);
+      setStatus("idle");
+    } catch {
+      if (lifetime.current()) setStatus("failed");
+    }
+  }
+  return (
+    <div className="flex flex-wrap items-center gap-1 p-2 text-xs">
+      <span>Download saved result · {id.slice(-8)}</span>
+      {(["jsonl", "csv", "parquet"] as const).map(
+        (format) =>
+          (!empty || format === "jsonl") && (
+            <Button
+              key={format}
+              size="xs"
+              variant="outline"
+              disabled={status === "saving"}
+              onClick={() => download(format)}
+            >
+              Saved {format.toUpperCase()}
+            </Button>
+          ),
+      )}
+      {status === "failed" && (
+        <span role="alert">
+          Download unavailable. Check recent results and repository access.
+        </span>
+      )}
+    </div>
+  );
+}
+
 type Job = {
   format: Format;
   selection: boolean;
   matched: number | null;
   part_count: number;
   completed: number;
-  parts: { number: number; bytes: number; matched: number; blake3: string }[];
+  view: Record<string, unknown> | null;
+  parts: {
+    offset: number;
+    count: number;
+    number: number;
+    bytes: number;
+    matched: number;
+    blake3: string;
+  }[];
   id: string;
   source: { commit: string; config: string; split: string };
   state: string;
@@ -39,6 +119,73 @@ type Job = {
   revoked: number | null;
   attempts: number;
 };
+
+async function saveJsonl(
+  job: Job,
+  file: FileSystemFileHandle,
+  load: (part: number) => Promise<Response>,
+  signal: AbortSignal,
+  check: () => void,
+  progress: (done: number) => void,
+) {
+  const output = await file.createWritable();
+  try {
+    // Missing part numbers denote empty filtered ranges. Verify the
+    // nonempty ranges in source order before committing the file.
+    let last = 0,
+      end = 0,
+      matched = 0;
+    for (const [i, p] of job.parts.entries()) {
+      if (
+        p.number <= last ||
+        p.number > job.part_count ||
+        p.offset < end ||
+        p.offset + p.count > job.count ||
+        p.matched <= 0 ||
+        p.matched > p.count
+      )
+        throw new Error();
+      last = p.number;
+      end = p.offset + p.count;
+      const response = await load(p.number);
+      if (!response.body) throw new Error();
+      let size = 0,
+        rows = 0,
+        finalByte: number | undefined;
+      await response.body.pipeTo(
+        new WritableStream<Uint8Array<ArrayBuffer>>({
+          async write(chunk) {
+            check();
+            size += chunk.length;
+            if (size > p.bytes) throw new Error();
+            for (
+              let j = chunk.indexOf(10);
+              j >= 0;
+              j = chunk.indexOf(10, j + 1)
+            )
+              rows++;
+            if (chunk.length) finalByte = chunk.at(-1);
+            await output.write(chunk);
+          },
+        }),
+        { signal },
+      );
+      check();
+      if (size !== p.bytes || rows !== p.matched || finalByte !== 10)
+        throw new Error();
+      matched += rows;
+      progress(i + 1);
+    }
+    signal.throwIfAborted();
+    if (matched !== job.matched || job.completed !== job.part_count)
+      throw new Error();
+    check();
+    await output.close();
+  } catch (error) {
+    await output.abort().catch(() => {});
+    throw error;
+  }
+}
 
 export function Exports({
   view,
@@ -74,11 +221,31 @@ export function Exports({
     },
   );
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
-  async function download({ id, format }: Job, part?: number) {
+  const [saving, setSaving] = useState<{
+    id: string;
+    cancel: AbortController;
+    done: number;
+  }>();
+  const [saved, setSaved] = useState("");
+  const cancel = saving?.cancel;
+  useEffect(() => () => cancel?.abort(), [cancel]);
+  const picker = (
+    window as Window & {
+      showSaveFilePicker?: (options: {
+        suggestedName: string;
+      }) => Promise<FileSystemFileHandle>;
+    }
+  ).showSaveFilePicker;
+  async function download(job: Job, part?: number | "all") {
+    const { id, format } = job;
     const lifetime = capture();
+    const active = new AbortController();
+    const { signal } = active;
     setDownloading(true);
+    setSaved("");
     setError("");
-    try {
+    async function load(part?: number) {
+      signal.throwIfAborted();
       const response = await lifetime.fetch(
         endpoint(repo, "datasets/exports/" + id, { part: part?.toString() }),
         {
@@ -89,7 +256,7 @@ export function Exports({
             "Content-Type": "application/json",
           },
           body: "{}",
-          signal: AbortSignal.timeout(35000),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(35000)]),
         },
       );
       if (
@@ -97,21 +264,43 @@ export function Exports({
         !response.headers.get("content-type")?.startsWith(formats[format])
       )
         throw new Error();
+      return response;
+    }
+    try {
+      if (part === "all") {
+        if (!picker || format !== "jsonl") return;
+        const file = await picker.call(window, {
+          suggestedName: "dataset-" + id + ".jsonl",
+        });
+        lifetime.check();
+        setSaving({ id, cancel: active, done: 0 });
+        await saveJsonl(job, file, load, signal, lifetime.check, (done) =>
+          setSaving({ id, cancel: active, done }),
+        );
+        if (lifetime.current()) setSaved(id);
+        return;
+      }
+      const response = await load(part);
       const blob = await lifetime.read(() => response.blob());
       lifetime.check();
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download =
-        "dataset-" + id + (part ? "-part-" + part : "") + "." + format;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 60000);
-    } catch {
-      if (lifetime.current())
+      save(
+        blob,
+        "dataset-" + id + (part ? "-part-" + part : "") + "." + format,
+      );
+    } catch (reason) {
+      if (
+        lifetime.current() &&
+        !signal.aborted &&
+        !(reason instanceof DOMException && reason.name === "AbortError")
+      )
         setError(
-          "Download unavailable. Check export expiry and repository access.",
+          part === "all"
+            ? "Could not save the complete file. Check access, expiry and available disk space, then retry."
+            : "Download unavailable. Check export expiry and repository access.",
         );
     } finally {
       if (lifetime.current()) {
+        setSaving(undefined);
         setDownloading(false);
         history.retry();
       }
@@ -120,7 +309,10 @@ export function Exports({
   return (
     <Disclosure
       className="border-b px-3 py-2 text-sm"
-      onOpenChange={setOpen}
+      onOpenChange={(visible) => {
+        if (!visible) cancel?.abort();
+        setOpen(visible);
+      }}
       summaryClassName="font-medium"
       summary={
         matches
@@ -130,7 +322,7 @@ export function Exports({
     >
       <p className="my-2 text-xs text-muted-foreground">
         {partitioned
-          ? "Each part covers 50,000 source rows and up to 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV and Parquet schemas may differ between parts."
+          ? "Up to 64 parts. Ranges start at 50,000 source rows and split if JSONL exceeds 64 MiB. Applied filters and projection are preserved. Download nonempty parts in order. CSV headers and Parquet types stay consistent across parts. Choose JSONL to distinguish missing fields from nulls."
           : matches
             ? "Keeps the applied filters, sorting and projected fields from the beginning. Up to 100,000 matches, 256 pages and 64 MiB. Narrow the selection if it exceeds a limit."
             : "In source order, ignoring filters and sorting. Up to 10,000 rows and 16 MiB."}{" "}
@@ -145,7 +337,7 @@ export function Exports({
               setRequestId(crypto.randomUUID());
             }}
           />
-          Partition by source row · Up to 800,000 rows
+          Partition by source row · Up to 2,000,000 rows
         </Label>
       )}
       {matches?.sort && (
@@ -302,7 +494,85 @@ export function Exports({
             </div>
             {job.state === "ready" && job.part_count > 0 && (
               <div className="w-full space-y-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    const { id, source, view, count, matched, parts, expires } =
+                      job;
+                    const manifest = {
+                      repository: repo.id,
+                      id,
+                      source,
+                      view,
+                      count,
+                      matched,
+                      parts,
+                      expires,
+                    };
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(
+                      new Blob([JSON.stringify(manifest, null, 2)], {
+                        type: "application/json",
+                      }),
+                    );
+                    link.download = "dataset-" + id + "-manifest.json";
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+                  }}
+                >
+                  Download manifest
+                </Button>
                 {!job.parts.length && <p>No matching rows.</p>}
+                {job.format === "jsonl" &&
+                  job.parts.length > 1 &&
+                  (picker ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {saving?.id === job.id ? (
+                        <>
+                          <Progress
+                            aria-label="Parts saved"
+                            value={saving.done}
+                            max={job.parts.length}
+                          />
+                          <span role="status">
+                            Saving {saving.done} of {job.parts.length} files
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={saving.done === job.parts.length}
+                            onClick={() => saving.cancel.abort()}
+                          >
+                            Cancel save
+                          </Button>
+                        </>
+                      ) : (
+                        <>
+                          <Button
+                            size="sm"
+                            disabled={downloading}
+                            onClick={() => download(job, "all")}
+                          >
+                            Save one JSONL file ·{" "}
+                            {formatBytes(
+                              job.parts.reduce((sum, p) => sum + p.bytes, 0),
+                            )}
+                          </Button>
+                          {saved === job.id && (
+                            <span role="status">
+                              Saved all {job.matched?.toLocaleString()} rows
+                            </span>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      This browser supports individual downloads. Combine the
+                      nonempty JSONL parts in numerical order.
+                    </p>
+                  ))}
                 {job.parts.map((p) => (
                   <div className="break-all" key={p.number}>
                     <Button
@@ -313,6 +583,8 @@ export function Exports({
                     >
                       Download part {p.number} · {job.format.toUpperCase()}
                     </Button>{" "}
+                    Source rows {(p.offset + 1).toLocaleString()}–
+                    {(p.offset + p.count).toLocaleString()} ·{" "}
                     {p.matched.toLocaleString()} rows · {formatBytes(p.bytes)}
                     <code className="block text-xs">BLAKE3 {p.blake3}</code>
                   </div>
@@ -335,6 +607,7 @@ export function Exports({
                 variant="outline"
                 disabled={mutation.pending}
                 onClick={async () => {
+                  if (saving?.id === job.id) saving.cancel.abort();
                   await mutation.run(
                     endpoint(repo, "datasets/exports/" + job.id),
                     "DELETE",
