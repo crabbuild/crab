@@ -71,8 +71,15 @@ pub(super) fn append(base: &[u8], byte: u8) -> Vec<u8> {
 
 pub(super) fn no_base(
     _: &ObjectId,
-) -> std::result::Result<Option<BaseObject>, Box<dyn std::error::Error + Send + Sync>> {
+) -> std::result::Result<Option<StoredBase>, Box<dyn std::error::Error + Send + Sync>> {
     Ok(None)
+}
+
+/// A file of the repository. A pack that builds on it has to hold a copy.
+fn blob(data: &[u8]) -> StoredBase {
+    let data = data.to_vec();
+    let kind = Kind::Blob;
+    BaseObject { kind, data }.into()
 }
 
 fn entries(directory: &Path) -> usize {
@@ -109,7 +116,9 @@ fn a_prepared_pack_shares_quarantine_admission_and_failed_growth_releases_only_t
         },
     )
     .on_disk();
-    let wire = pack(&[(Header::Blob, vec![b'x'; 64 * 1024])]);
+    // The output needs a file of its own, because the pack repeats an object.
+    let entry = (Header::Blob, vec![b'x'; 64 * 1024]);
+    let wire = pack(&[entry.clone(), entry]);
     let incoming = quarantine(Cursor::new(wire), &space, limits(), || false, no_base).unwrap();
     let quarantine_bytes = held.load(Ordering::Relaxed);
     let cancelled = AtomicBool::new(false);
@@ -258,15 +267,17 @@ fn generated_and_quarantined_objects_produce_identical_artifacts() {
         )
         .unwrap(),
     ];
+    let entries = objects.map(|(kind, data)| {
+        let header = match kind {
+            Kind::Tree => Header::Tree,
+            Kind::Blob => Header::Blob,
+            _ => unreachable!(),
+        };
+        (header, data)
+    });
     let quarantined = quarantine(
-        Cursor::new(pack(&objects.map(|(kind, data)| {
-            let header = match kind {
-                Kind::Tree => Header::Tree,
-                Kind::Blob => Header::Blob,
-                _ => unreachable!(),
-            };
-            (header, data)
-        }))),
+        // Its objects are written again, because one of them comes twice.
+        Cursor::new(pack(&[&entries[..], &entries[..1]].concat())),
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
@@ -383,7 +394,8 @@ fn resolves_forward_ref_deltas_and_cleans_private_spools() {
         assert_eq!(accepted.read_object(&oid).unwrap().unwrap().data, object);
     }
     assert_eq!(accepted.objects().count(), objects.len());
-    assert_eq!(entries(temp.path()), 1);
+    // One directory holds the client's pack, and one its objects.
+    assert_eq!(entries(temp.path()), 2);
     drop(accepted);
     assert_eq!(entries(temp.path()), 0);
 }
@@ -403,10 +415,7 @@ fn resolves_thin_delta_and_verifies_external_base_identity() {
         || false,
         |requested| {
             assert_eq!(*requested, oid);
-            Ok(Some(BaseObject {
-                kind: Kind::Blob,
-                data: b"abc".to_vec(),
-            }))
+            Ok(Some(blob(b"abc")))
         },
     )
     .unwrap();
@@ -424,10 +433,7 @@ fn resolves_thin_delta_and_verifies_external_base_identity() {
             &ScratchSpace::new(temp.path(), limits()),
             limits(),
             || false,
-            |_| Ok(Some(BaseObject {
-                kind: Kind::Blob,
-                data: b"bad".to_vec()
-            }))
+            |_| Ok(Some(blob(b"bad")))
         ),
         Err(IncomingPackError::Invalid(
             "external base identity mismatch"
@@ -534,10 +540,7 @@ fn rejects_missing_bases_invalid_offsets_depth_and_cancelled_intake() {
                 ..limits()
             },
             || false,
-            |_| Ok(Some(BaseObject {
-                kind: Kind::Blob,
-                data: b"abc".to_vec()
-            }))
+            |_| Ok(Some(blob(b"abc")))
         ),
         Err(IncomingPackError::Limit("delta depth"))
     ));
@@ -598,10 +601,7 @@ fn rejects_overlong_headers_and_cancellation_after_base_lookup() {
         || cancel.get(),
         |_| {
             cancel.set(true);
-            Ok(Some(BaseObject {
-                kind: Kind::Blob,
-                data: b"abc".to_vec(),
-            }))
+            Ok(Some(blob(b"abc")))
         },
     );
     assert!(matches!(result, Err(IncomingPackError::Cancelled)));
@@ -713,7 +713,7 @@ fn native_git_full_and_thin_packs_reconstruct_byte_identical_objects() {
                     &["cat-file", &kind.to_string(), &oid.to_string()],
                     b"",
                 );
-                Ok(Some(BaseObject { kind, data }))
+                Ok(Some(BaseObject { kind, data }.into()))
             },
         )
         .unwrap();
@@ -828,8 +828,8 @@ fn verify_prepared_artifacts_with_native_git(
     verification
 }
 
-/// Commits versions of a file that differ in one line. Together they take more
-/// room than a rewritten push may.
+/// Commits versions of a file that differ in one line. Together they take more room
+/// than the decoded objects of a push that stay at hand.
 fn commit_versions(source: &Path, versions: usize) {
     std::fs::create_dir(source).unwrap();
     git(source, &["init", "-q"], b"");
@@ -845,22 +845,26 @@ fn commit_versions(source: &Path, versions: usize) {
 }
 
 #[test]
-fn a_large_push_is_stored_as_the_client_packed_it() {
+fn a_push_is_stored_as_the_client_packed_it() {
     use std::sync::atomic::AtomicBool;
 
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     commit_versions(&source, 12);
     let args = ["pack-objects", "--stdout", "--revs", "--delta-base-offset"];
-    let wire = git(&source, &args, b"HEAD\n");
+    let [large, small] = [b"HEAD\n", b"HEAD~9\n" as &[u8]].map(|revs| git(&source, &args, revs));
     let space = ScratchSpace::new(temp.path(), limits());
-    for space in [space.clone(), space.on_disk()] {
-        let accepted = quarantine(Cursor::new(&wire), &space, limits(), || false, no_base).unwrap();
+    let spaces = [space.clone(), space.on_disk()];
+    for (wire, space) in spaces
+        .iter()
+        .flat_map(|space| [(&large, space), (&small, space)])
+    {
+        let accepted = quarantine(Cursor::new(wire), space, limits(), || false, no_base).unwrap();
         let prepared = accepted
             .prepare(temp.path(), wire.len() as u64, &AtomicBool::new(false))
             .unwrap()
             .unwrap();
-        assert!(prepared.body().read().unwrap() == wire);
+        assert!(prepared.body().read().unwrap() == *wire);
         let verified = verify_prepared_artifacts_with_native_git(&accepted, &prepared, temp.path());
         assert!(
             String::from_utf8(verified)
@@ -874,14 +878,14 @@ fn a_large_push_is_stored_as_the_client_packed_it() {
 
         // The upload needs the pack for longer than validation needs its objects.
         drop(accepted);
-        assert!(prepared.body().read().unwrap() == wire);
+        assert!(prepared.body().read().unwrap() == *wire);
         drop(prepared);
         assert_eq!(entries(temp.path()), 1);
     }
 }
 
 #[test]
-fn a_large_thin_push_gains_only_the_objects_that_it_builds_on() {
+fn a_thin_push_gains_only_the_objects_that_it_builds_on() {
     use std::sync::atomic::AtomicBool;
 
     let temp = tempfile::tempdir().unwrap();
@@ -906,10 +910,7 @@ fn a_large_thin_push_gains_only_the_objects_that_it_builds_on() {
             |oid| {
                 bases.push(*oid);
                 let data = git(&source, &["cat-file", "blob", &oid.to_string()], b"");
-                Ok(Some(BaseObject {
-                    kind: Kind::Blob,
-                    data,
-                }))
+                Ok(Some(blob(&data)))
             },
         )
         .unwrap();
@@ -951,10 +952,7 @@ fn is_kept(wire: &[u8], known: &[&[u8]]) -> bool {
             let data = known
                 .iter()
                 .find(|data| object_id(Kind::Blob, data) == *oid);
-            Ok(data.map(|data| BaseObject {
-                kind: Kind::Blob,
-                data: data.to_vec(),
-            }))
+            Ok(data.map(|data| blob(data)))
         },
     )
     .unwrap();
@@ -967,7 +965,7 @@ fn is_kept(wire: &[u8], known: &[&[u8]]) -> bool {
     prepared.body().read().unwrap()[12..].starts_with(&wire[12..wire.len() - 20])
 }
 
-/// Two objects that take more room than a rewritten push may.
+/// Two objects that take more room than those of a push that stay at hand.
 pub(super) fn large() -> Vec<(Header, Vec<u8>)> {
     let objects = [vec![b'x'; 600 * 1024], vec![b'y'; 600 * 1024]];
     objects.map(|data| (Header::Blob, data)).to_vec()
@@ -1362,8 +1360,9 @@ fn prepared_artifacts_are_deterministic_and_empty_packs_need_no_artifacts() {
         (Header::Blob, b"second".to_vec()),
         (Header::Blob, Vec::new()),
     ];
+    // Each pack repeats an object, so its objects are written again.
     let first = quarantine(
-        Cursor::new(pack(&entries)),
+        Cursor::new(pack(&[&entries[..], &entries[..1]].concat())),
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
@@ -1398,50 +1397,132 @@ fn prepared_artifacts_are_deterministic_and_empty_packs_need_no_artifacts() {
     assert!(empty.prepare(temp.path(), 0, &flag).unwrap().is_none());
 }
 
-#[test]
-fn a_small_thin_push_stores_only_what_the_repository_lacks() {
+/// Prepares a pack for a repository that stores each of `known` as a delta of the next
+/// one, and the last one in full.
+fn prepare_for(known: &[&[u8]], entries: &[(Header, Vec<u8>)]) -> Option<PreparedPack> {
     use std::sync::atomic::AtomicBool;
     let temp = tempfile::tempdir().unwrap();
-    let base_id = object_id(Kind::Blob, b"abc");
-    let prepare = |program: Vec<u8>| {
-        let accepted = quarantine(
-            Cursor::new(pack(&[(Header::RefDelta { base_id }, program)])),
-            &ScratchSpace::new(temp.path(), limits()),
-            limits(),
-            || false,
-            |_| {
-                let data = b"abc".to_vec();
-                let kind = Kind::Blob;
-                Ok(Some(BaseObject { kind, data }))
-            },
-        )
-        .unwrap();
-        accepted
-            .prepare(temp.path(), 1024, &AtomicBool::new(false))
-            .unwrap()
-    };
-    let alone = quarantine(
-        Cursor::new(pack(&[(Header::Blob, b"abcd".to_vec())])),
+    let oids = known.iter().map(|data| object_id(Kind::Blob, data));
+    let oids = oids.collect::<Vec<_>>();
+    let accepted = quarantine(
+        Cursor::new(pack(entries)),
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
-        no_base,
+        |oid| {
+            let place = oids.iter().position(|known| known == oid);
+            Ok(place.map(|place| StoredBase {
+                chain: Some(oids[place + 1..].to_vec()),
+                ..blob(known[place])
+            }))
+        },
     )
     .unwrap();
-    let alone = alone.prepare(temp.path(), 1024, &AtomicBool::new(false));
-    let thin = prepare(append(b"abc", b'd')).unwrap();
-    assert_eq!(thin.content_hash(), alone.unwrap().unwrap().content_hash());
+    accepted
+        .prepare(temp.path(), 64 * 1024, &AtomicBool::new(false))
+        .unwrap()
+}
+
+/// A delta that adds a byte to `base`, which can lie in another pack.
+fn appended(base: &[u8], byte: u8) -> (Header, Vec<u8>) {
+    let base_id = object_id(Kind::Blob, base);
+    (Header::RefDelta { base_id }, append(base, byte))
+}
+
+fn is_packed(pack: &PreparedPack, data: &[u8]) -> bool {
+    let index = pack.index();
+    let oid = object_id(Kind::Blob, data);
+    index.windows(20).any(|bytes| bytes == oid.as_bytes())
+}
+
+#[test]
+fn a_thin_push_refers_to_what_the_repository_stores() {
+    let entries = [appended(b"abc", b'd'), appended(b"abc", b'e')];
+    let thin = prepare_for(&[b"abc"], &entries).unwrap();
+    assert!(thin.body().read().unwrap() == pack(&entries));
+    let base = object_id(Kind::Blob, b"abc");
+    assert_eq!(thin.external_delta_bases(), [base]);
+    assert_eq!((thin.object_count(), thin.external_delta_count()), (2, 2));
+    assert!(!is_packed(&thin, b"abc"));
+
+    let temp = tempfile::tempdir().unwrap();
+    let files = thin.write_files(temp.path());
+    let [index, reverse] = ["idx", "rev"].map(|extension| files.with_extension(extension));
+    let locations = crate::PackLocationIter::open(&index, &reverse, thin.size()).unwrap();
+    let kinds = crate::decode_pack_kind_metadata_with_external_deltas(thin.kinds(), locations);
+    let expected = [b"abcd", b"abce"].map(|data| {
+        let oid = object_id(Kind::Blob, data);
+        (oid, Kind::Blob, Some(base))
+    });
+    assert_eq!(kinds.unwrap(), expected);
 
     // A delta that builds its own base adds nothing.
-    assert!(prepare(rewrite(b"abc", b"abc")).is_none());
+    let base_id = base;
+    let itself = [(Header::RefDelta { base_id }, rewrite(b"abc", b"abc"))];
+    assert!(prepare_for(&[b"abc"], &itself).is_none());
+}
+
+#[test]
+fn a_thin_push_brings_a_base_whose_chain_would_get_too_long() {
+    // The stored versions of a file, the newest one first. The oldest one is full.
+    let versions = (0..=MAX_STORED_DEPTH as u8).rev();
+    let versions = versions.map(|n| (0..n).map(|byte| b'a' + byte).collect::<Vec<_>>());
+    let versions = versions.collect::<Vec<_>>();
+    let known = versions.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let depth = |pack: &PreparedPack, data: &[u8]| pack.delta_depth(&object_id(Kind::Blob, data));
+
+    // Seven deltas make the newest one. An eighth is one too many.
+    let newest = prepare_for(&known, &[appended(known[0], b'x')]).unwrap();
+    let next = [known[0], b"x"].concat();
+    assert!(is_packed(&newest, known[0]));
+    assert_eq!(depth(&newest, known[0]), Some(0));
+    assert_eq!(depth(&newest, &next), Some(1));
+    assert!(newest.external_delta_bases().is_empty());
+
+    let older = prepare_for(&known, &[appended(known[1], b'x')]).unwrap();
+    let next = [known[1], b"x"].concat();
+    assert!(!is_packed(&older, known[1]));
+    assert_eq!(depth(&older, &next), Some(MAX_STORED_DEPTH as u32));
+
+    // The deltas of the push itself count as well.
+    let two = prepare_for(&known, &[appended(known[1], b'x'), appended(&next, b'y')]).unwrap();
+    assert!(is_packed(&two, known[1]));
+    // Each base has its own chain.
+    let mixed = prepare_for(
+        &known,
+        &[appended(known[0], b'x'), appended(known[1], b'x')],
+    );
+    let mixed = mixed.unwrap();
+    assert!(is_packed(&mixed, known[0]) && !is_packed(&mixed, known[1]));
+    let outside = object_id(Kind::Blob, known[1]);
+    assert_eq!(mixed.external_delta_bases(), [outside]);
+}
+
+#[test]
+fn a_push_that_brings_an_object_back_does_not_make_it_depend_on_itself() {
+    // The repository stores `abcd` as a delta of `abc`, which comes again as a delta of
+    // `abcd`, as after a revert.
+    let known: [&[u8]; 3] = [b"abcd", b"abc", b"ab"];
+    let base_id = object_id(Kind::Blob, b"abcd");
+    let revert = |to: &[u8]| (Header::RefDelta { base_id }, rewrite(b"abcd", to));
+    let back = prepare_for(&known, &[revert(b"abc")]).unwrap();
+    assert!(is_packed(&back, b"abcd") && back.external_delta_bases().is_empty());
+    // The same goes for an object at the end of the chain.
+    let further = prepare_for(&known, &[revert(b"ab")]).unwrap();
+    assert!(is_packed(&further, b"abcd"));
+    // Any other object can refer to it.
+    let other = prepare_for(&known, &[revert(b"xyz")]).unwrap();
+    assert_eq!(other.external_delta_bases(), [base_id]);
 }
 
 #[test]
 fn preparation_bounds_and_corruption_fail_without_retaining_artifacts() {
     use std::sync::atomic::AtomicBool;
     let temp = tempfile::tempdir().unwrap();
+    // The pack repeats its object, which is written again for that.
+    let entry = (Header::Blob, b"test data".to_vec());
     let accepted = quarantine(
-        Cursor::new(pack(&[(Header::Blob, b"test data".to_vec())])),
+        Cursor::new(pack(&[entry.clone(), entry])),
         &ScratchSpace::new(temp.path(), limits()).on_disk(),
         limits(),
         || false,

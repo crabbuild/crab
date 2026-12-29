@@ -2010,10 +2010,11 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
             |oid| {
                 requested.push(*oid);
                 let object = handle.block_on(operation.read_object(*oid))?;
-                Ok(Some(BaseObject {
+                let base = BaseObject {
                     kind: object.kind,
                     data: object.data.to_vec(),
-                }))
+                };
+                Ok(Some(base.into()))
             },
         );
         handle

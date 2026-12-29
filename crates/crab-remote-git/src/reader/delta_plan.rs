@@ -70,15 +70,16 @@ impl RemoteGitReader {
         budget: &OperationBudget,
         cancellation: &CancellationToken,
     ) -> Result<(gix_hash::ObjectId, GitObjectLocator)> {
-        if let Some(base) = self
-            .local_delta_base(
-                locator.pack_id,
-                locator.location.pack_offset,
-                header,
-                budget,
-                cancellation,
-            )
-            .await?
+        if !names_outside_base(&locator, header)
+            && let Some(base) = self
+                .local_delta_base(
+                    locator.pack_id,
+                    locator.location.pack_offset,
+                    header,
+                    budget,
+                    cancellation,
+                )
+                .await?
         {
             return Ok(base);
         }

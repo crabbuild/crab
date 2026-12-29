@@ -1406,6 +1406,7 @@ impl RemoteGitRuntime {
         let bytes = object
             .data
             .len()
+            .saturating_add(object.chain.as_deref().map_or(0, std::mem::size_of_val))
             .saturating_add(std::mem::size_of::<GitObject>());
         let evicted = lock(&self.caches.object_cache).insert(key, object, bytes);
         if evicted > 0 {

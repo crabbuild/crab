@@ -1273,6 +1273,7 @@ async fn tree_gitlinks_are_not_dereferenced_as_superproject_objects() {
         oid: oid('1'),
         kind: gix_object::Kind::Tree,
         data: bytes::Bytes::from(tree_data),
+        chain: None,
     };
     let item = QueueItem {
         oid: oid('1'),

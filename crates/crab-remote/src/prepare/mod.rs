@@ -14,6 +14,7 @@ use bytes::Bytes;
 use crab_git::{
     incoming_pack::{
         self, BaseObject, IncomingPack, PreparedPack, ReceiveLimits, ScratchBody, ScratchSpace,
+        StoredBase,
     },
     receive_plan::{
         self, GraphLimits, GraphSource, ReceivedGraph, RefPolicy, RefUpdate, RefVisibility,
@@ -27,7 +28,9 @@ use crab_metadata::{
     },
     git_visibility::GitVisibilityEdit,
 };
-use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository, RepositoryRefs};
+use crab_remote_git::{
+    OperationContext, OperationKind, RemoteGitObject, RemoteGitRepository, RepositoryRefs,
+};
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use tokio::io::AsyncReadExt;
@@ -1120,9 +1123,32 @@ impl Source<'_> {
             None => Ok(vec![false; oids.len()]),
         }
     }
+
+    /// Read one object that a ref reaches.
+    fn object(&mut self, oid: &ObjectId) -> SourceResult<RemoteGitObject> {
+        self.walked += 1;
+        if self.walked == LONG_WALK {
+            self.operation.read_packs_ahead();
+        }
+        let read = self.operation.read_object(*oid);
+        Ok(self.reads.handle.block_on(read)?)
+    }
+
+    /// Read what a received delta builds on, and tell how the repository stores it.
+    fn stored_base(&mut self, oid: &ObjectId) -> SourceResult<Option<StoredBase>> {
+        // A locator hit alone cannot authorize a thin base.
+        if self.visible(&[*oid])?.contains(&false) {
+            return Ok(None);
+        }
+        let object = self.object(oid)?;
+        Ok(Some(StoredBase {
+            object: base_object(&object),
+            chain: object.chain.as_deref().map(<[ObjectId]>::to_vec),
+        }))
+    }
 }
 
-fn base_object(object: &crab_remote_git::RemoteGitObject) -> BaseObject {
+fn base_object(object: &RemoteGitObject) -> BaseObject {
     BaseObject {
         kind: object.kind,
         data: object.data.to_vec(),
@@ -1184,7 +1210,7 @@ impl GraphSource for Source<'_> {
     }
 
     fn read(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
-        // A locator hit alone cannot authorize a dangling object or thin base.
+        // A locator hit alone cannot authorize a dangling object.
         if self.visible(&[*oid])?.contains(&false) {
             return Ok(None);
         }
@@ -1192,13 +1218,7 @@ impl GraphSource for Source<'_> {
     }
 
     fn read_proven(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
-        self.walked += 1;
-        if self.walked == LONG_WALK {
-            self.operation.read_packs_ahead();
-        }
-        let read = self.operation.read_object(*oid);
-        let object = self.reads.handle.block_on(read)?;
-        Ok(Some(base_object(&object)))
+        Ok(Some(base_object(&self.object(oid)?)))
     }
 
     fn read_proven_together(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<BaseObject>>> {
@@ -1317,7 +1337,7 @@ pub async fn prepare_capsule_with_commit_observer(
                             &space,
                             options.pack,
                             || cancel.is_cancelled(),
-                            |oid| source.read(oid),
+                            |oid| source.stored_base(oid),
                         )?
                     }
                 }

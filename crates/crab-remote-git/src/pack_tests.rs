@@ -1129,6 +1129,7 @@ fn packed_entry(oid: u8, base_oid: Option<u8>) -> crate::reader::RemoteGitPacked
         header_size: 1,
         base_oid,
         bytes: Bytes::from_static(&[0, 0]),
+        has_outside_base: false,
     }
 }
 
@@ -1486,6 +1487,7 @@ fn valid_packed_entry(
         header_size,
         base_oid,
         bytes: Bytes::from(bytes),
+        has_outside_base: false,
     }
 }
 
@@ -1566,6 +1568,7 @@ fn pack_object_contains_raw_git_payload_without_loose_header() {
                 .expect("object ID"),
             kind: gix_object::Kind::Blob,
             data: Bytes::from_static(b"hello"),
+            chain: None,
         };
         write_object(&mut sink, &object).expect("write pack object");
     }
@@ -1599,6 +1602,7 @@ fn pack_writer_rejects_response_limit_before_writing_an_unbounded_temp_pack() {
         oid: ObjectId::from_hex(b"0000000000000000000000000000000000000000").expect("object ID"),
         kind: gix_object::Kind::Blob,
         data: Bytes::from(vec![b'x'; 128]),
+        chain: None,
     };
     let written = writer.file.stream_position().expect("pack position");
     let maximum = writer.max_bytes;

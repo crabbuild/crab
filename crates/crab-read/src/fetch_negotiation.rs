@@ -1106,6 +1106,7 @@ mod tests {
             oid: ObjectId::null(gix_hash::Kind::Sha1),
             kind,
             data: data.into(),
+            chain: None,
         }
     }
 

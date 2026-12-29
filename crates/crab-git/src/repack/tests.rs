@@ -863,7 +863,7 @@ fn overlapping_pack_union_preserves_delta_objects_without_duplicates() {
     }
 }
 
-/// Packs `revs` as a client pushes them, and stores that pack as the server does.
+/// Packs `revs` as a client pushes them, and adds the versions that its deltas need.
 fn thin_push(repository: &Path, revs: &str, directory: &Path) -> RepackSource {
     use crate::incoming_pack::{BaseObject, ReceiveLimits, ScratchSpace, quarantine};
 
@@ -888,7 +888,7 @@ fn thin_push(repository: &Path, revs: &str, directory: &Path) -> RepackSource {
         |oid| {
             let data = git(&["cat-file", "blob", &oid.to_string()], b"");
             let kind = gix_object::Kind::Blob;
-            Ok(Some(BaseObject { kind, data }))
+            Ok(Some(BaseObject { kind, data }.into()))
         },
     )
     .unwrap();

@@ -233,10 +233,8 @@ fn thin(base: ObjectId, base_data: Vec<u8>, kind: Kind, data: &[u8]) -> Incoming
         },
         || false,
         |oid| {
-            Ok((*oid == base).then(|| BaseObject {
-                kind,
-                data: base_data.clone(),
-            }))
+            let data = base_data.clone();
+            Ok((*oid == base).then(|| BaseObject { kind, data }.into()))
         },
     )
     .unwrap()

@@ -102,6 +102,19 @@ pub struct RemoteGitObject {
     pub kind: gix_object::Kind,
     /// Canonical uncompressed object payload, without the Git hash header.
     pub data: Bytes,
+    /// The objects that a read of the stored one builds first, its own base ahead of
+    /// that one's. The list of an object that is stored in full is empty. `None` stands
+    /// for a chain of more than eight objects.
+    pub chain: Option<Arc<[gix_hash::ObjectId]>>,
+}
+
+impl RemoteGitObject {
+    /// What a read builds first for a delta of this object.
+    fn chain_of_delta(&self) -> Option<Arc<[gix_hash::ObjectId]>> {
+        let chain = self.chain.as_deref()?;
+        let base = std::iter::once(self.oid);
+        (chain.len() < SHORT_CHAIN).then(|| base.chain(chain.iter().copied()).collect())
+    }
 }
 
 pub(crate) type GitObject = RemoteGitObject;
@@ -118,6 +131,9 @@ const MAX_COALESCED_SOURCE_GAP_BYTES: u64 = 64 * 1024;
 const MAX_COALESCED_SOURCE_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const DELTA_PREFETCH_BATCH_SIZE: usize = 50_000;
 const MATERIALIZE_CHUNK_SIZE: usize = 256;
+// The longest chain of deltas that an object lists, and that a read of one object builds
+// without keeping what lies between. Pushes make no longer ones.
+const SHORT_CHAIN: usize = 8;
 // Share of the read memory for delta bases that wait for the object cache.
 const SPARE_BASE_SHARE: usize = 32;
 pub(crate) const SCAN_BLOCK_BYTES: u64 = 64 * 1024;
@@ -192,6 +208,8 @@ pub(crate) struct RemoteGitPackedEntry {
     pub(crate) decompressed_size: u64,
     pub(crate) header_size: usize,
     pub(crate) base_oid: Option<gix_hash::ObjectId>,
+    /// Whether the pack is known to lack that base.
+    pub(crate) has_outside_base: bool,
     pub(crate) bytes: Bytes,
 }
 
@@ -962,7 +980,6 @@ impl RemoteGitReader {
         .await;
         match result {
             Ok(object) => {
-                self.verify_read_object(&object, cancellation).await?;
                 self.runtime
                     .insert_object(key, Arc::new(object.clone()))
                     .await;
@@ -1839,6 +1856,7 @@ impl RemoteGitReader {
             decompressed_size: parsed.decompressed_size,
             header_size,
             base_oid,
+            has_outside_base: names_outside_base(locator, parsed.header),
             bytes,
         })
     }
@@ -1988,11 +2006,11 @@ impl RemoteGitReader {
                             .is_some_and(|oid| !cached_bases.contains_key(&oid))
                         && entry.base_locator.is_none()
                 })
-                .map(|(key, entry)| (*key, entry.header))
+                .map(|(key, entry)| (*key, entry.header, entry.has_outside_base))
                 .collect::<Vec<_>>();
             let pending = !unresolved.is_empty();
             let mut external = Vec::new();
-            for (key, header) in unresolved {
+            for (key, header, is_outside) in unresolved {
                 let Header::RefDelta { base_id } = header else {
                     return Err(Error::Corrupt {
                         stage: CorruptionStage::Delta,
@@ -2005,6 +2023,10 @@ impl RemoteGitReader {
                     .await?
                 {
                     cached_bases.insert(base_id, base.as_ref().clone());
+                    continue;
+                }
+                if is_outside {
+                    external.push((key, base_id));
                     continue;
                 }
                 match self
@@ -2232,7 +2254,8 @@ impl RemoteGitReader {
         let mut pending = Vec::new();
         // Boxing recursive futures bounds their allocation, not the poll stack.
         // Keep physical traversal and delta unwinding iterative at every depth.
-        let (mut base, mut cached) = loop {
+        // The flag tells whether an object is checked, but not in the cache yet.
+        let (mut base, mut is_new) = loop {
             check_cancelled(cancellation)?;
             let (oid, locator) = current;
             let physical = (locator.pack_id, locator.location.pack_offset);
@@ -2242,6 +2265,8 @@ impl RemoteGitReader {
                     stage: CorruptionStage::Delta,
                 });
             }
+            // The last way below checks a full object, and puts it in the cache.
+            let is_checked = first_entry.is_none() && delta.root_size_limit.is_none();
             let packed = match (first_entry.take(), delta.root_size_limit.take()) {
                 (Some(entry), _) => entry,
                 (None, Some(maximum)) => {
@@ -2264,9 +2289,12 @@ impl RemoteGitReader {
                     oid,
                     kind,
                     data: packed.inflated,
+                    chain: packed.chain,
                 };
-                self.verify_read_object(&object, cancellation).await?;
-                break (object, false);
+                if !is_checked {
+                    self.verify_read_object(&object, cancellation).await?;
+                }
+                break (object, !is_checked);
             }
             if delta.remaining_depth == 0 {
                 delta.replan.store(true, Ordering::Release);
@@ -2283,6 +2311,7 @@ impl RemoteGitReader {
                 .copied();
             let local_base = match planned {
                 Some(base) => Some(base),
+                None if names_outside_base(&locator, packed.header) => None,
                 None => {
                     self.local_delta_base(
                         locator.pack_id,
@@ -2314,7 +2343,7 @@ impl RemoteGitReader {
                 .verified_cached_object(&key, delta.max_object_bytes, cancellation)
                 .await?
             {
-                break (object.as_ref().clone(), true);
+                break (object.as_ref().clone(), false);
             }
             let locator = match local_base {
                 Some((_, locator)) => locator,
@@ -2323,9 +2352,12 @@ impl RemoteGitReader {
             current = (base_oid, locator);
             delta.remaining_depth -= 1;
         };
+        // The hash of the requested object covers all that it is built from. A check of
+        // each step pays off in long chains only, where later reads can start from it.
+        let keeps_steps = pending.len() > SHORT_CHAIN;
         while let Some((oid, instructions)) = pending.pop() {
             check_cancelled(cancellation)?;
-            if !cached {
+            if is_new {
                 let key =
                     crate::runtime::ObjectCacheKey::new(&self.identity, self.generation, base.oid);
                 self.runtime
@@ -2340,6 +2372,8 @@ impl RemoteGitReader {
                 .charge(BudgetDimension::InflatedBytes, result_size as u64)
                 .await?;
             let token = cancellation.clone();
+            let is_checked = keeps_steps || pending.is_empty();
+            let chain = base.chain_of_delta();
             let kind = base.kind;
             let base_data = base.data;
             let reservation = self.runtime.resident.reserve(result_size)?;
@@ -2350,13 +2384,20 @@ impl RemoteGitReader {
                         .map_err(|error| map_delta_error(error, oid))?;
                     let data = delta::apply(&base_data, parsed, || token.is_cancelled())
                         .map_err(|error| map_delta_error(error, oid))?;
-                    verify_object(oid, kind, &data)?;
+                    if is_checked {
+                        verify_object(oid, kind, &data)?;
+                    }
                     check_cancelled(&token)?;
                     reservation.bind(Bytes::from(data))
                 })
                 .await?;
-            base = GitObject { oid, kind, data };
-            cached = false;
+            base = GitObject {
+                oid,
+                kind,
+                data,
+                chain,
+            };
+            is_new = is_checked;
         }
         Ok(base)
     }
@@ -2616,6 +2657,7 @@ impl RemoteGitReader {
                         return Ok(PackedEntry {
                             header,
                             inflated: object.data.clone(),
+                            chain: object.chain.clone(),
                         });
                     }
                     let maximum = shared_budget.remaining(BudgetDimension::FetchedBytes).await;
@@ -2676,21 +2718,16 @@ impl RemoteGitReader {
                                     oid,
                                     kind,
                                     data: packed.inflated.clone(),
+                                    chain: packed.chain.clone(),
                                 }),
                             )
                             .await;
                     }
-                    Ok(PackedEntry {
-                        header: packed.header,
-                        inflated: packed.inflated,
-                    })
+                    Ok(packed)
                 },
             )
             .await?;
-        Ok(PackedEntry {
-            header: packed.header,
-            inflated: packed.inflated.clone(),
-        })
+        Ok(packed.as_ref().clone())
     }
 
     async fn checked_packed_entry_end(
@@ -4364,6 +4401,14 @@ impl RemoteGitReader {
     }
 }
 
+/// Whether the captured row of an entry tells that its pack lacks the base.
+///
+/// Such a row needs no pack index. It can also describe an older entry of the same
+/// object, so it says nothing about a delta that names its base by an offset.
+fn names_outside_base(locator: &GitObjectLocator, header: Header) -> bool {
+    matches!(header, Header::RefDelta { .. }) && locator.metadata.delta_base_oid.is_some()
+}
+
 fn collect_missing_delta_bases(
     key: PackedEntryKey,
     depth: usize,
@@ -4639,6 +4684,7 @@ impl PackedEntryResolver {
             oid,
             kind,
             data: packed.inflated,
+            chain: packed.chain,
         })
     }
 
@@ -4663,6 +4709,7 @@ impl PackedEntryResolver {
             oid,
             kind: base.kind,
             data: reservation.bind(Bytes::from(data))?,
+            chain: base.chain_of_delta(),
         })
     }
 
@@ -4737,9 +4784,13 @@ fn order_completed_objects(
     Ok(ordered)
 }
 
+#[derive(Clone)]
 pub(crate) struct PackedEntry {
     pub(crate) header: Header,
     pub(crate) inflated: Bytes,
+    /// What [`RemoteGitObject::chain`] tells of a full object, which can come from the
+    /// cache.
+    pub(crate) chain: Option<Arc<[gix_hash::ObjectId]>>,
 }
 
 struct MetadataDelta {
@@ -4931,6 +4982,7 @@ fn inflate_entry(
     Ok(PackedEntry {
         header: entry.header,
         inflated: reservation.bind(Bytes::from(inflated))?,
+        chain: Some(Arc::default()),
     })
 }
 

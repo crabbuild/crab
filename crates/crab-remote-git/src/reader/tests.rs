@@ -1027,6 +1027,7 @@ async fn cached_metadata_avoids_origin_reads_and_keeps_pointer_body_limits() {
                     oid,
                     kind: gix_object::Kind::Blob,
                     data: data.clone(),
+                    chain: None,
                 }),
             )
             .await;
@@ -1109,6 +1110,7 @@ async fn corrupt_cached_object_is_discarded_and_reported() {
                         oid,
                         kind: gix_object::Kind::Blob,
                         data: data.clone(),
+                        chain: None,
                     }),
                 )
                 .await;
@@ -1193,6 +1195,7 @@ async fn large_cached_object_verification_preserves_async_progress_and_drains() 
         oid,
         kind: gix_object::Kind::Blob,
         data,
+        chain: None,
     });
     let retained = Arc::downgrade(&object);
     runtime.insert_object(key.clone(), object).await;
@@ -1302,6 +1305,7 @@ async fn admitted_packed_read_rechecks_verified_cache_and_caller_limits() {
                         Ok(PackedEntry {
                             header: Header::Tree,
                             inflated: Bytes::new(),
+                            chain: None,
                         })
                     },
                 )
@@ -1362,6 +1366,7 @@ async fn admitted_packed_read_rechecks_verified_cache_and_caller_limits() {
                     } else {
                         data.clone()
                     },
+                    chain: None,
                 }),
             )
             .await;
@@ -2888,6 +2893,7 @@ fn collects_each_missing_delta_base_once_across_requested_objects() {
             header_size: 1,
             base_oid,
             bytes: Bytes::new(),
+            has_outside_base: false,
         }
     };
     let entries = HashMap::from([

@@ -15,6 +15,7 @@ fn object(kind: gix_object::Kind, data: &[u8]) -> GitObject {
         oid: ObjectId::from(digest),
         kind,
         data: Bytes::copy_from_slice(data),
+        chain: None,
     }
 }
 

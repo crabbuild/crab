@@ -15,13 +15,14 @@ use crab_metadata::capsule_protocol::{
     materialize_visible_ref_heads, order_ref_controls, refs_before, select_ref_control_frontiers,
     select_ref_journal_controls,
 };
+use crab_metadata::git_object_locator::GitObjectLocator;
 use crab_metadata::shared_collections::{SharedList, SharedMap};
 use crab_remote_git::PackInventory;
 use crab_storage::{PendingObjects, Store, StoreLayout};
 use crab_xet::hash::MerkleHash;
 use futures_util::{StreamExt, TryStreamExt};
 use gix_hash::ObjectId;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio_util::sync::CancellationToken;
@@ -2001,7 +2002,7 @@ impl CapsuleRepositoryView {
                     max_input_bytes,
                     cancellation,
                 );
-                inline_locators.extend(locators.await?);
+                add_locators(&mut inline_locators, locators.await?);
             }
         }
         // Complete bounded frontiers reuse authenticated resident bytes;
@@ -2059,7 +2060,7 @@ impl CapsuleRepositoryView {
                     locations.object_count(),
                 )
                 .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
-                inline_locators.extend(inline_locators_for_pack(
+                let locators = inline_locators_for_pack(
                     descriptor.object_count(),
                     descriptor.git_checksum(),
                     pack_id,
@@ -2067,7 +2068,8 @@ impl CapsuleRepositoryView {
                     &reverse_path,
                     &locator,
                     pack.len() as u64,
-                )?);
+                )?;
+                add_locators(&mut inline_locators, locators);
                 // A complete capsule already authenticates these bytes. Reuse
                 // them instead of downloading the same source through the
                 // origin retained for metadata and non-materialized packs.
@@ -4526,12 +4528,7 @@ async fn physical_locators_for_members(
     layout: &StoreLayout<Store>,
     max_bytes: u64,
     cancel: &CancellationToken,
-) -> Result<
-    Vec<(
-        [u8; 20],
-        crab_metadata::git_object_locator::GitObjectLocator,
-    )>,
-> {
+) -> Result<Vec<([u8; 20], GitObjectLocator)>> {
     let payload_members = members
         .iter()
         .cloned()
@@ -4604,6 +4601,22 @@ async fn physical_locators_for_members(
     .map_err(|error| ReadError::Io(std::io::Error::other(error)))?
 }
 
+/// Add where further packs hold their objects. Later copies replace earlier ones.
+///
+/// A copy that needs another pack to decode replaces no copy that needs none.
+fn add_locators(
+    locators: &mut HashMap<[u8; 20], GitObjectLocator>,
+    found: impl IntoIterator<Item = ([u8; 20], GitObjectLocator)>,
+) {
+    let is_thin = |locator: &GitObjectLocator| locator.metadata.delta_base_oid.is_some();
+    for (oid, locator) in found {
+        match locators.entry(oid) {
+            hash_map::Entry::Occupied(kept) if is_thin(&locator) && !is_thin(kept.get()) => {}
+            entry => _ = entry.insert_entry(locator),
+        }
+    }
+}
+
 fn inline_locators_for_pack(
     object_count: u64,
     git_checksum: &str,
@@ -4612,8 +4625,7 @@ fn inline_locators_for_pack(
     reverse_path: &Path,
     locator_bytes: &Bytes,
     pack_size: u64,
-) -> Result<std::collections::HashMap<[u8; 20], crab_metadata::git_object_locator::GitObjectLocator>>
-{
+) -> Result<HashMap<[u8; 20], GitObjectLocator>> {
     let locations =
         crab_git::pack_locator::PackLocationIter::open(index_path, reverse_path, pack_size)
             .map_err(|error| corrupt_path("capsule Git locator", error.to_string()))?;
