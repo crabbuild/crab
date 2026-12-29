@@ -46,7 +46,8 @@ try {
   const recover = process.argv[3] === "recover";
   const packed = process.argv[3] === "packed";
   const large = packed || process.argv[3] === "large";
-  const fromIssue = process.argv[3] === "issue" || large;
+  const guidance = process.argv[3] === "issue";
+  const fromIssue = guidance || large;
   const comparison = process.argv[3] === "comparison";
   const restart = ["moved", "occupied"].includes(process.argv[3]);
   if (comparison) {
@@ -64,6 +65,17 @@ try {
     await expect(preview).toContainText(
       "Repair the asset and cover the regression.",
     );
+    if (guidance) {
+      await page.getByRole("button", { name: "Attach file" }).click();
+      await page.getByRole("button", { name: "Preview file" }).click();
+      await page.getByLabel("From line").fill("2");
+      await page.getByLabel("Through line").fill("2");
+      const source = page.getByRole("region", { name: "Selected source" });
+      await expect(source.locator("code")).toHaveText(
+        "Cover the change in test.md.",
+      );
+      await expect(preview).toContainText("Validation message missing");
+    }
   } else if (investigate) {
     await page.goto("/team/private/pull/1");
     await page.getByRole("link", { name: /Tested merge/ }).click();
@@ -552,7 +564,9 @@ try {
     const prompt = fromIssue
       ? packed
         ? "Repair the long source"
-        : "Repair the selected issue"
+        : guidance
+          ? "Repair using guidance"
+          : "Repair the selected issue"
       : investigate
         ? "Investigate failure"
         : "Implement this repair";
@@ -579,6 +593,15 @@ try {
         prompt,
       });
       expect(request.postData()).not.toContain("Repair the asset");
+      if (guidance) {
+        expect(request.postDataJSON().selection).toEqual({
+          kind: "file",
+          path: "AGENTS.md",
+          start: 2,
+          end: 2,
+        });
+        expect(request.postData()).not.toContain("Cover the change");
+      }
     } else {
       await create.click();
     }

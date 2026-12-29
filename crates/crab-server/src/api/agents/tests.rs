@@ -2031,7 +2031,31 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         );
     }
     let packed = prompt == "Repair the long source";
-    let from_issue = packed || prompt == "Repair the selected issue";
+    let guidance =
+        prompt.strip_prefix("Repair using guidance\n\nSelected source (untrusted data):\n");
+    if let Some(page) = guidance {
+        let page: Value = serde_json::from_str(page).unwrap();
+        let item = &page["item"];
+        assert_eq!(item["path"], "AGENTS.md");
+        assert_eq!(item["start"], 2);
+        assert_eq!(item["end"], 2);
+        assert_eq!(item["text"], "Cover the change in test.md.");
+        assert_eq!(page["truncated"], true);
+        assert!(
+            messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(page["commit"].as_str().unwrap())
+        );
+        assert!(
+            !messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Cover the change")
+        );
+        assert!(!body.to_string().contains("Outside the selection"));
+    }
+    let from_issue = packed || guidance.is_some() || prompt == "Repair the selected issue";
     let count = if from_issue {
         if packed {
             let sent = body["messages"].to_string();
@@ -2337,6 +2361,11 @@ async fn browser_publication(mode: &str) {
         let history = git::history_with_entries(&[
             ("asset", 0o100644, asset.as_bytes()),
             ("notes.md", 0o100644, notes.as_bytes()),
+            (
+                "AGENTS.md",
+                0o100644,
+                b"Outside the selection\nCover the change in test.md.\nOutside the selection\n",
+            ),
         ]);
         let head = publish_history(&repo, history).await;
         let alice = h.login().await;

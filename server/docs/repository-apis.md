@@ -606,7 +606,17 @@ check the original request ID even if the Ask has expired.
 
 ### Attach a source
 
-Open an ordinary UTF-8 file up to 256 KiB on a branch.
+To include repository guidance when starting Ask or Develop, choose
+**Attach file** beside the branch in **Agents**. This also works from an
+issue. Enter a repository-relative path such as `AGENTS.md` or
+`crates/crab-server/AGENTS.md` and choose **Preview file**. Crab reads the
+first 100 lines or fewer at the displayed commit. Adjust the range and
+review the preview before sending. **Remove attachment** unlocks the
+branch and keeps the draft prompt. Other entry points with a selection
+already use the single attachment slot.
+
+Use an ordinary UTF-8 file up to 256 KiB. To start from the code viewer
+instead, open the file on a branch.
 
 1. In **Code**, click a line number. Shift-click a second number to extend
    the range. A permalink such as `#L7-L9` also selects those lines.
@@ -619,8 +629,8 @@ Open an ordinary UTF-8 file up to 256 KiB on a branch.
 
 The browser sends the path, range and revision without copying the source
 text into the request. Crab attaches up to 4 KiB and reports truncation.
-The selection supplies initial context. The agent can still request other
-authorized reads at the same commit.
+Crab supplies guidance as untrusted data. It cannot change tool permissions.
+The agent can still request other authorized reads at the same commit.
 
 **Additional disclosure.** Set `review_context = true` only for a disposable
 repository approved for sharing PR comparisons, reviews and job logs.

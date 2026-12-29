@@ -390,6 +390,97 @@ test("Ask carries the highlighted source lines at the displayed commit", async (
   expect(submitted.postData()).not.toContain("// private");
 });
 
+test("attaching a guidance file previews only the chosen path and sends coordinates", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  await rejectSubmission(page, root);
+  const commit = "a".repeat(40);
+  const path = "crates/AGENTS.md";
+  const text = "Run the focused suite.";
+  const previews: string[] = [];
+  await page.route(
+    (url) => url.pathname === root + "/selection",
+    (route) => {
+      const request = route.request().postDataJSON();
+      previews.push(request.selection.path);
+      expect(request).toEqual({
+        profile: "pilot",
+        branch: "refs/heads/main",
+        expected_head: commit,
+        selection: { kind: "file", path, start: 1, end: 100 },
+      });
+      const item = { path, text, start: 1, end: 1 };
+      return route.fulfill({
+        json: {
+          commit,
+          item: previews.length === 1 ? { ...item, path: "another.md" } : item,
+        },
+      });
+    },
+  );
+  await page.setViewportSize({ width: 375, height: 740 });
+  await page.goto("/team/project/agents");
+  const prompt = page.getByLabel("Question", { exact: true });
+  await prompt.fill("How should I test this?");
+  const send = page.getByRole("button", { name: "Send question" });
+  const attach = page.getByRole("button", { name: "Attach file" });
+  const preview = page.getByRole("region", { name: "Selected source" });
+  const input = page.getByLabel("Repository path");
+  await attach.click();
+  await expect(input).toHaveValue("AGENTS.md");
+  await input.fill("../outside");
+  await expect(
+    page.getByRole("button", { name: "Preview file" }),
+  ).toBeDisabled();
+  await input.fill(path);
+  await input.press("Escape");
+  await expect(attach).toBeFocused();
+  expect(previews).toEqual([]);
+  await attach.click();
+  await input.fill(path);
+  await input.press("Enter");
+  await expect(page.getByLabel("From line")).toBeFocused();
+  await expect(page.getByRole("alert")).toContainText(
+    "selection is unavailable",
+  );
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await expect(page.getByLabel("Branch", { exact: true })).toBeDisabled();
+  await page.getByRole("button", { name: "Retry source" }).click();
+  await expect(preview.locator("code")).toHaveText(text);
+  await expect(preview).toContainText("Lines 1–1");
+  await page.getByRole("button", { name: "Remove attachment" }).click();
+  await expect(preview).toHaveCount(0);
+  await expect(prompt).toHaveValue("How should I test this?");
+  await expect(send).toBeEnabled();
+  await expect(page.getByLabel("Branch", { exact: true })).toBeEnabled();
+  await attach.click();
+  await input.fill(path);
+  await input.press("Enter");
+  await expect(preview.locator("code")).toHaveText(text);
+  expect(previews).toEqual([path, path, path]);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(375);
+  const request = page.waitForRequest(
+    (r) =>
+      r.method() === "POST" && new URL(r.url()).pathname === root + "/sessions",
+  );
+  await send.click();
+  const submitted = await request;
+  expect(submitted.postDataJSON()).toMatchObject({
+    mode: "ask",
+    branch: "refs/heads/main",
+    expected_head: commit,
+    selection: { kind: "file", path, start: 1, end: 100 },
+  });
+  expect(submitted.postData()).not.toContain(text);
+  expect(
+    await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])),
+  ).not.toContain(path);
+});
+
 test("changing the range retires private text and blocks sending withheld or stale excerpts", async ({
   page,
 }) => {

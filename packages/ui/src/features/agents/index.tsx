@@ -40,7 +40,7 @@ import { repoHref } from "@/lib/repository-route";
 import { retrySeconds, useConversation } from "./conversation";
 import { loadChanges, Review, type ReviewChanges } from "./review";
 import { useSelectedIssue } from "./issue";
-import { useSelectedSource } from "./selection";
+import { AttachFile, useSelectedSource } from "./selection";
 import { Transcript } from "./messages";
 import { ProfileSettings } from "./profiles";
 import { useMediaQuery } from "@/lib/media-query";
@@ -266,7 +266,10 @@ export default function Agents({
     // Keep a confirmed publication check mounted during a receipt refresh.
     { revision: detail?.revision },
   );
-  const file = !id && selection.get("from_file");
+  const [attached, setAttached] = useState<{ path: string; commit: string }>();
+  const file = !id && (attached?.path ?? selection.get("from_file"));
+  const selectedHead =
+    parent?.source.commit ?? attached?.commit ?? selection.get("at");
   const comparison = !id && selection.get("from_comparison");
   const review = !id && selection.get("from_pull");
   const run = !id && selection.get("from_run");
@@ -291,8 +294,9 @@ export default function Agents({
       start < 1 ||
       end < start ||
       end - start >= 100);
-  const attachment = file
-    ? { kind: "file", path: file, start, end }
+  const fileRange = file ? { path: file, start, end } : undefined;
+  const attachment = fileRange
+    ? { kind: "file", ...fileRange }
     : comparison
       ? {
           kind: "comparison",
@@ -369,7 +373,7 @@ export default function Agents({
       !invalidRange &&
       branch &&
       head &&
-      head === selection.get("at") &&
+      head === selectedHead &&
       caps.data?.disabled_reason !== "draining" &&
       (attachment.kind === "file" || repo.agent_review_context)
       ? JSON.stringify({
@@ -380,8 +384,11 @@ export default function Agents({
         })
       : null,
     head,
-    logRange,
+    fileRange ?? logRange,
   );
+  // A refreshed ref cannot silently move a manually selected excerpt.
+  const moved = !!attached && head !== attached.commit;
+  const sourceBlocked = moved || source.blocked;
   const promptIssue = promptError(
     prompt,
     profile?.limits.prompt_bytes ?? 16384,
@@ -425,7 +432,7 @@ export default function Agents({
     if (
       busy ||
       (delay && (action === "check" || action === "ask")) ||
-      (action === "ask" && !pending && source.blocked) ||
+      (action === "ask" && !pending && sourceBlocked) ||
       (issue.blocked && !pending && (action === "ask" || action === "resume"))
     )
       return;
@@ -627,11 +634,10 @@ export default function Agents({
   }
   if (
     attachment &&
+    !attached &&
     refs &&
     !pending &&
-    (!branch ||
-      !ref ||
-      ref.oid !== (parent?.source.commit ?? selection.get("at")))
+    (!branch || !ref || ref.oid !== selectedHead)
   ) {
     return (
       <p role="alert">
@@ -965,7 +971,39 @@ export default function Agents({
               Issue #{issueNumber} · version {issueVersion}
             </Link>
           )}
+          {!id &&
+            ref &&
+            !busy &&
+            !pending &&
+            !draining &&
+            !attachment &&
+            !fromAnswer && (
+              <AttachFile
+                key={ref.oid}
+                attach={(path) => {
+                  choose(ref.name);
+                  setStart(1);
+                  setEnd(100);
+                  setAttached({ path, commit: ref.oid });
+                }}
+              />
+            )}
+          {attached && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || !!pending}
+              onClick={() => setAttached(undefined)}
+            >
+              Remove attachment
+            </Button>
+          )}
         </div>
+        {moved && !pending && (
+          <p role="alert">
+            The branch changed. Remove the attachment and select the file again.
+          </p>
+        )}
         {issue.preview}
         {fromAnswer && parent && selectedText && (
           <section
@@ -1057,6 +1095,7 @@ export default function Agents({
             <label>
               From line{" "}
               <input
+                autoFocus={!!attached}
                 type="number"
                 className="w-20 rounded border bg-transparent p-1"
                 min={1}
@@ -1433,7 +1472,7 @@ export default function Agents({
                     !canSendPrompt ||
                     invalidAnswer ||
                     issue.blocked ||
-                    source.blocked ||
+                    sourceBlocked ||
                     invalidRange
                   }
                 >

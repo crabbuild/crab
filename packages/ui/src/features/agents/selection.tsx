@@ -1,9 +1,74 @@
 import { useEffect, useState } from "react";
+import { Paperclip } from "lucide-react";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 
-type LogRange = { start: number; end: number };
+type LineRange = { start: number; end: number };
+
+export function AttachFile({ attach }: { attach: (path: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [path, setPath] = useState("AGENTS.md");
+  const invalid =
+    path.split("/").some((part) => !part || part === "." || part === "..") ||
+    /[\p{Control}\p{Surrogate}]/u.test(path) ||
+    new TextEncoder().encode(path).length > 1024;
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button size="sm" variant="outline">
+          <Paperclip /> Attach file
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="sm:max-w-md">
+        <DialogTitle>Attach a repository file</DialogTitle>
+        <DialogDescription>
+          Choose guidance or source code at the selected commit. Preview the
+          excerpt and adjust the lines before sending it to the model.
+        </DialogDescription>
+        <form
+          className="grid gap-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (!invalid) attach(path);
+          }}
+        >
+          <label className="grid min-w-0 gap-2 text-sm font-medium">
+            Repository path
+            <Input
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              dir="ltr"
+              value={path}
+              onChange={(event) => setPath(event.target.value)}
+              className="font-mono"
+              aria-invalid={invalid}
+              aria-describedby={invalid ? "agent-path-error" : undefined}
+            />
+          </label>
+          {invalid && (
+            <p id="agent-path-error" className="text-sm text-destructive">
+              Enter a relative file path of up to 1,024 bytes without empty, dot
+              or parent segments.
+            </p>
+          )}
+          <Button type="submit" disabled={invalid}>
+            Preview file
+          </Button>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
 
 interface Page {
   commit?: string;
@@ -13,7 +78,7 @@ interface Page {
   changes?: { path: string; kind: string }[];
   body?: string;
   lines?: string;
-  range?: LogRange;
+  range?: LineRange;
   annotations?: string[];
 }
 
@@ -28,6 +93,9 @@ function excerpt(page: Page) {
 
 function unavailable(reason?: string) {
   switch (reason) {
+    case "missing_path":
+    case "missing_or_non_file":
+      return "No file at this path in the selected commit.";
     case "range_outside_file":
       return "The selected lines are outside this file.";
     case "sensitive_file":
@@ -44,7 +112,7 @@ export function useSelectedSource(
   csrf: string,
   body: string | null,
   head?: string,
-  range?: LogRange,
+  range?: LineRange & { path?: string },
 ) {
   const [result, setResult] = useState<{ page?: Page; error?: string }>();
   const [attempt, refresh] = useState(0);
@@ -54,6 +122,7 @@ export function useSelectedSource(
     reset: () => setResult(undefined),
   });
   const url = endpoint(repo, "agents/selection");
+  const path = range?.path;
   const start = range?.start;
   const end = range?.end;
   useEffect(() => {
@@ -77,7 +146,7 @@ export function useSelectedSource(
             error:
               response.status === 409
                 ? "The source changed. Reopen it to select the current version."
-                : response.status === 400 && start !== undefined
+                : response.status === 400 && start !== undefined && !path
                   ? "Choose lines on this log page that fit within 4 KiB."
                   : unavailable(),
           });
@@ -88,10 +157,18 @@ export function useSelectedSource(
           page.omitted ||
           page.commit !== head ||
           (start !== undefined &&
-            (page.range?.start !== start ||
-              page.range.end !== end ||
-              typeof page.lines !== "string" ||
-              page.annotations?.length)) ||
+            end !== undefined &&
+            (path
+              ? page.item?.path !== path ||
+                page.item.start !== start ||
+                !Number.isSafeInteger(page.item.end) ||
+                page.item.end < start ||
+                page.item.end > end ||
+                typeof page.item.text !== "string"
+              : page.range?.start !== start ||
+                page.range.end !== end ||
+                typeof page.lines !== "string" ||
+                page.annotations?.length)) ||
           typeof excerpt(page) !== "string"
         )
           setResult({ error: unavailable(page.omitted) });
@@ -117,7 +194,7 @@ export function useSelectedSource(
       controller.abort();
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [body, capture, csrf, end, head, repo.id, start, url]);
+  }, [body, capture, csrf, end, head, path, repo.id, start, url]);
 
   if (!body) return { blocked: false, preview: null };
   const page = result?.page;

@@ -113,7 +113,9 @@ check which step failed before starting another conversation.
 
 From an issue, choose **Ask Crab Agent** or **Implement with Agent**.
 Review **Issue text the model can read** before sending. Comments and
-attachments are excluded. If the issue changed, check any unconfirmed
+issue attachments are excluded. To add guidance from the repository,
+[attach one file](../../../crates/crab-server/docs/repository-apis.md#attach-a-source)
+and review both excerpts. If the issue changed, check any unconfirmed
 submission first. Then reopen the issue to start a conversation with
 its current text. An edit after approval leaves **Check publication**
 available for the original proposal.
