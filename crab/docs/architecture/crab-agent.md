@@ -1353,6 +1353,59 @@ including Ask. [Drain existing sessions](../../../crates/crab-server/CELLAR.md#d
 before replacing peers. Reapprove the new profile selections. Sessions
 pinned to the previous digest cannot continue on the new build.
 
+**2026-12-29, larger source files.** At `634fb414e` the
+[issue trial](../../../crates/crab-server/src/api/agents/tests.rs)
+used a 54,719-byte source file with Unicode, quotes and CRLF. Pi read
+the first excerpt, edited two passages and read line 1,553 of the new
+revision. Model requests contained neither the private snapshot nor
+an unread control line. [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
+checked both complete versions across three review pages, recovered a
+dropped publication reply and compared all three Git blobs with the
+approved edits. One branch and one linked draft appeared. Main stayed
+unchanged.
+
+The [workspace](../../../crates/crab-server/src/api/agents/workspace.rs)
+supports ordinary UTF-8 up to 64 KiB subject to the
+[encoded limits](../../../crates/crab-server/docs/repository-apis.md#edit-a-passage).
+Each passage must fit an excerpt from this revision and match once
+across the file. The browser withholds approval on an invalid size,
+incomplete stream or invalid UTF-8. The updated tool, workspace and guest
+change profile digests. [Drain the pilot](../../../crates/crab-server/CELLAR.md#drain-the-agent-pilot)
+and reapprove selected profiles, including Ask, before resuming.
+
+The macOS ARM64 runs used the local server harness, Cellar `2f1bf7fbc`,
+Node 24.15.0, Pi 1.4.0 and a loopback model with no provider charges.
+Worker SHA-256 was
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+Both suite fixtures used three pages. The larger case made one extra
+tool call. The 4,096-request and 16 MiB limits cover the entire browser
+flow. The counter groups LIST and DELETE streams. No COPY or multipart
+upload started.
+
+| Run | Requests | Full GET | Range | HEAD | PUT | LIST + DELETE | Bytes received |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain, suite | 2,115 | 1,385 | 187 | 294 | 149 | 100 | 1,625,512 |
+| Compressed, suite | 2,187 | 1,431 | 197 | 306 | 149 | 104 | 1,572,023 |
+| Compressed, focused | 2,193 | 1,437 | 197 | 306 | 149 | 104 | 1,574,024 |
+
+The [checkout trial](../../../crates/crab-server/CELLAR.md#check-the-committed-crab-tree)
+exported tree `4ffea1873e22ba8beb2973079660ada29a71d9c6` through local
+Git receive. After push maintenance, seven range GETs read 43,155,680
+bytes in 1.03 s for a 43,142,202-byte pack. Full GET, HEAD, LIST, PUT
+and DELETE counts were zero.
+
+The [guest](../../../crates/crab-server/tests/qualify_agent_guest.py)
+ran 34 cases on each of two root overlays in an Ubuntu 24.04.5 ARM64 VM
+with Docker 29.10.2, runsc `release-20261225.0`, Python 3.11.2 and Git
+2.39.5. Image ID was
+`sha256:da10f1ecbf5f7aeb2c6dcf1a6e8bbcd85767cd3a93532c4b90129ec5d185bcb4`.
+Both verified a compressed 64 KiB replacement by SHA-256 and rejected
+five malformed versions. At 128 MiB the full tree returned
+`checkout_space` before execution. At 512 MiB the guest verified 7,285
+files and 24 links and passed the session qualification unit tests.
+Both trials left zero containers. These separate local trials leave
+signed fleet execution and a live Develop run open.
+
 **2026-12-29, undoing edits.** At `8349cc927`, [Chromium](../../../packages/ui/scripts/smoke-agent.mjs)
 checked the approval box on a two-file proposal, then sent a follow-up
 to undo both edits. A whole-file write with identical bytes returned
