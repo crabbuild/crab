@@ -3433,7 +3433,7 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
     let shard = |start| {
         parquet(
             &(start..start + 75)
-                .map(|id| (id, "sample"))
+                .map(|id| (id, if id % 2 == 0 { "even" } else { "odd" }))
                 .collect::<Vec<_>>(),
         )
     };
@@ -3450,28 +3450,61 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
         &cookie,
     )
     .await;
-    let id = uuid::Uuid::now_v7();
     let path = format!("{root}/queries");
-    let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","query":"SELECT COUNT(*) AS n, SUM(key) AS total FROM data"});
-    let response = h.write(Method::POST, &path, &cookie, request).await;
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
-    tokio::time::timeout(std::time::Duration::from_secs(120), async {
-        loop {
-            let view = h.json(&format!("{path}/{id}"), &cookie).await;
-            if view["state"] != "running" {
-                assert_eq!(view["rows"], json!([{"n":"150","total":"11175"}]), "{view}");
-                assert_eq!(view["completed_lanes"], 3);
-                assert_eq!(view["total_lanes"], 3);
-                // Each lane fits one 64-group slice only with balanced ownership.
-                assert_eq!(view["checkpoints"], 3);
-                break;
+    for sql in [
+        "SELECT COUNT(*) FROM data GROUP BY label",
+        "SELECT label, COUNT(*) FROM data GROUP BY label LIMIT 1",
+    ] {
+        let request = json!({"request_id":uuid::Uuid::now_v7(),"rev":rev,"config":"default","split":"train","query":sql});
+        assert_eq!(
+            h.write(Method::POST, &path, &cookie, request)
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (sql, expected) in [
+        (
+            "SELECT COUNT(*) AS n, SUM(key) AS total FROM data",
+            json!([{"n":"150","total":"11175"}]),
+        ),
+        (
+            "SELECT COUNT(*) AS n, label AS category, SUM(key) AS total FROM data WHERE key >= 2 GROUP BY label",
+            json!([{"category":"even","n":"74","total":"5550"},{"category":"odd","n":"74","total":"5624"}]),
+        ),
+        (
+            "SELECT description, MAX(key) AS last_id FROM data GROUP BY description",
+            json!([{"description":null,"last_id":"149"}]),
+        ),
+        (
+            "SELECT label, COUNT(*) AS n FROM data WHERE key < 0 GROUP BY label",
+            json!([]),
+        ),
+    ] {
+        let id = uuid::Uuid::now_v7();
+
+        let request =
+            json!({"request_id":id,"rev":rev,"config":"default","split":"train","query":sql});
+        let response = h.write(Method::POST, &path, &cookie, request).await;
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            loop {
+                let view = h.json(&format!("{path}/{id}"), &cookie).await;
+                if view["state"] != "running" {
+                    assert_eq!(view["rows"], expected, "{view}");
+                    assert_eq!(view["completed_lanes"], 3);
+                    assert_eq!(view["total_lanes"], 3);
+                    // Each lane fits one 64-group slice only with balanced ownership.
+                    assert_eq!(view["checkpoints"], 3);
+                    break;
+                }
+                assert!(view["rows"].is_null());
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            assert!(view["rows"].is_null());
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
+    }
     h.close().await;
     worker.await.unwrap().unwrap();
 }

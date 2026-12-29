@@ -4,7 +4,7 @@ use crate::{
     auth::Identity,
     cells::repository::{
         dataset_jobs::{Receipt, Status},
-        dataset_sql::{Action, Change, Command, Inspect, Outcome, Plan, Position, Task},
+        dataset_sql::{Action, Batch, Change, Command, Inspect, Outcome, Plan, Position, Task},
     },
 };
 use axum::routing::post;
@@ -167,7 +167,8 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
     let _guard = cancel.clone().drop_guard();
     let execute = execute(server, repo, &task, &cancel);
     let action = match tokio::time::timeout(Duration::from_secs(150), execute).await {
-        Ok(Ok((next, values))) => Action::Complete {
+        Ok(Ok((_, None))) => Action::TooLarge { lease },
+        Ok(Ok((next, Some(values)))) => Action::Complete {
             lease,
             next,
             values,
@@ -189,7 +190,7 @@ async fn execute(
     repo: &Repository,
     task: &Task,
     cancel: &CancellationToken,
-) -> Result<(Option<Position>, Vec<Option<String>>), Problem> {
+) -> Result<(Option<Position>, Option<Batch>), Problem> {
     // Re-resolve account suspension and current repository grants on each
     // replica. A local job cannot cross into an authenticated deployment.
     let principal = if task.plan.local && server.auth.is_none() {

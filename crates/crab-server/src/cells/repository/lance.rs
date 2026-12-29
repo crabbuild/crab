@@ -181,7 +181,7 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 537;
+    const ID: u32 = 539;
     type Input = (Scope, Uuid);
     type Output = Option<(Entry, bool)>;
 

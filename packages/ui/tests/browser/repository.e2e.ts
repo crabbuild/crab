@@ -13207,13 +13207,17 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   await studio.getByRole("button", { name: "Restore scan" }).click();
   await expect(scan).toBeChecked();
   const job = crypto.randomUUID();
+  const grouped =
+    "SELECT label AS category, COUNT(*) AS background_count FROM data GROUP BY label";
+  await expect(studio.getByText(/256 groups/)).toBeVisible();
+  await studio.getByRole("textbox", { name: "Server SQL" }).fill(grouped);
   await page.route("**/api/repos/team/project/datasets/queries?*", (route) => {
     expect(route.request().method()).toBe("POST");
     expect(route.request().postDataJSON()).toMatchObject({
       rev: oid,
       config: "default",
       split: "train",
-      query: "SELECT count(*) AS rows FROM data",
+      query: grouped,
     });
     return route.fulfill({ status: 202, json: { id: job } });
   });
@@ -13229,12 +13233,18 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
           completed_lanes: 3,
           total_lanes: 3,
           source_rows: 2,
-          rows: [{ background_count: "2" }],
+          rows: [
+            { category: "group-alpha", background_count: "1" },
+            { category: "group-beta", background_count: "1" },
+          ],
         },
       }),
   );
   await studio.getByRole("button", { name: "Run in background" }).click();
-  await expect(studio.getByText("background_count")).toBeVisible();
+  await expect(
+    studio.getByRole("columnheader", { name: "background_count" }),
+  ).toBeVisible();
+  await expect(studio.getByText("group-beta")).toBeVisible();
   await expect(studio.getByText("Background · Full split")).toBeVisible();
   await expect(
     studio.getByText("3 of 3 partitions complete · 3 checkpoints"),
@@ -13244,7 +13254,9 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     .fill("SELECT MAX(key) FROM data");
   await page.reload();
   await studio.getByText("Server SQL · Whole-split counts").click();
-  await expect(studio.getByText("background_count")).toBeVisible();
+  await expect(
+    studio.getByRole("columnheader", { name: "background_count" }),
+  ).toBeVisible();
   await expect(studio.getByText("SQL edited.")).toBeVisible();
   await expect(
     studio.getByRole("checkbox", { name: /Scan entire split/ }),

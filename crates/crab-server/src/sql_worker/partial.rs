@@ -92,12 +92,13 @@ pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_
         input => input,
     };
     if !matches!(source,LogicalPlan::TableScan(s) if s.fetch.is_none())
-        || !agg.group_expr.is_empty()
+        || agg.group_expr.len() > 1
         || !(1..=32).contains(&project.expr.len())
     {
         return None;
     }
-    project
+    let mut key_seen = false;
+    let fields: Vec<_> = project
         .expr
         .iter()
         .enumerate()
@@ -106,7 +107,22 @@ pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_
                 return None;
             };
             let index = agg.schema.index_of_column(c).ok()?;
-            let Expr::AggregateFunction(f) = unalias(agg.aggr_expr.get(index)?) else {
+            let name = project.schema.field(i).name().clone();
+            if index < agg.group_expr.len() {
+                if key_seen
+                    || !matches!(
+                        project.schema.field(i).data_type(),
+                        DataType::Int64 | DataType::Utf8
+                    )
+                {
+                    return None;
+                }
+                key_seen = true;
+                return Some((name, Reduction::Group));
+            }
+            let Expr::AggregateFunction(f) =
+                unalias(agg.aggr_expr.get(index - agg.group_expr.len())?)
+            else {
                 return None;
             };
             if f.params.distinct || f.params.filter.is_some() || !f.params.order_by.is_empty() {
@@ -132,9 +148,11 @@ pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_
                     }
                 }
             };
-            Some((project.schema.field(i).name().clone(), reduction))
+            Some((name, reduction))
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    // A hidden key would fold distinct groups into the same output.
+    (key_seen != agg.group_expr.is_empty() && fields.len() > agg.group_expr.len()).then_some(fields)
 }
 
 // Limit the new state layout to projections of independent integer

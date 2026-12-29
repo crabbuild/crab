@@ -687,8 +687,9 @@ export function ServerSql({
       {background && (
         <p className="mt-2 text-xs text-muted-foreground">
           Background queries scan the full split and resume after interruption.
-          Use COUNT or integer SUM, MIN or MAX with optional filters and no
-          grouping.
+          Use COUNT or integer SUM, MIN or MAX with optional filters. To group,
+          select one text or integer key and include it in GROUP BY. Results are
+          limited to 256 groups and 64 KiB.
         </p>
       )}
       {mutation.error && <p role="alert">{mutation.error}</p>}
