@@ -570,6 +570,45 @@ async fn corrupt_pack_window_is_discarded_before_retry() {
 }
 
 #[tokio::test]
+async fn a_local_copy_with_a_damaged_entry_is_not_read_again() {
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let (mut reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+    let file = tempfile::tempfile().unwrap();
+    let blocks = crab_storage::LocalBlocks::new(file, 4 << 20);
+    // Only a store that knows its transport target keeps such copies.
+    let store = reader.store.clone().with_target_identity([3; 32]);
+    reader.store = store.with_local_blocks(blocks);
+    let path = repo_pack_path("repository", &pack_id);
+    let damaged = Bytes::from(vec![0; bytes.len()]);
+    reader.store.retain_local_blocks(&path, &damaged).await;
+    let locator = GitObjectLocator {
+        ordinal: 0,
+        pack_id,
+        location: GitObjectLocation {
+            pack_offset: 12,
+            entry_len: 8,
+            crc32: gix_features::hash::crc32(&bytes[12..20]),
+        },
+        metadata: Default::default(),
+    };
+    let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+    let cancellation = CancellationToken::new();
+    let read = || {
+        let oid = gix_hash::ObjectId::from([4; 20]);
+        reader.fetch_packed_entry(oid, locator, &budget, &cancellation)
+    };
+    let (rejected, retried) = (read().await, read().await);
+    runtime.shutdown().await;
+    assert_eq!(
+        (
+            matches!(rejected, Err(Error::PackedEntryCrcMismatch { .. })),
+            retried.unwrap()
+        ),
+        (true, bytes.slice(12..20))
+    );
+}
+
+#[tokio::test]
 async fn missing_pack_index_does_not_charge_unreceived_body_bytes() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).unwrap();

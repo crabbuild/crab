@@ -3,6 +3,7 @@ mod blame;
 mod history;
 mod membership;
 mod merge_base;
+mod path_changes;
 mod root_attribution;
 pub use blame::SharedBlame;
 pub use membership::CommitMembership;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use crab_xet::hash::MerkleHash;
 use gix_hash::ObjectId;
 
+use self::path_changes::PathChanges;
 use crate::commit_graph::CommitGraphIndex;
 use crate::objects::{RawTreeEntry, SharedTree, find_tree_entry_index, materialize_tree};
 use crate::state::RepositoryState;
@@ -317,8 +319,9 @@ impl RemoteGitSnapshot {
         let mut items = Vec::new();
         let mut next = Some(start);
         let mut visited = HashSet::new();
+        let mut changes = PathChanges::page(index, path, page.limit());
         while let Some(start) = next {
-            let Some(changed) = index.last_change(start, path, operation).await? else {
+            let Some(changed) = changes.last_change(start, operation).await? else {
                 break;
             };
             if !visited.insert(changed) {

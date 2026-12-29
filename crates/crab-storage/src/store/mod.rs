@@ -16,12 +16,14 @@
 //!   Callers never hand-build `PutOptions`.
 
 mod cdn_read;
+mod local_blocks;
 mod parallel_read;
 mod s3_checksum;
 mod verified_cache;
 pub use cdn_read::{
     CDN_PROBE_MAX_BYTES, CdnBindingInfo, CdnProbeResult, CdnReadAttempt, cdn_read_rejection,
 };
+pub use local_blocks::LocalBlocks;
 pub use verified_cache::VerifiedReadCache;
 
 use std::collections::HashSet;
@@ -181,6 +183,8 @@ pub struct Store {
     cdn: Option<Arc<crate::cdn::CdnRoute>>,
     capsule_control_cache: Option<Arc<dyn crate::cdn::CapsuleControlCache>>,
     verified_reads: Option<VerifiedReadCache>,
+    /// Copies on the local disk, and `inner` as the loads that fill them use it.
+    local_blocks: Option<(LocalBlocks, Arc<dyn ObjectStore>)>,
     capsule_reads: Option<Arc<Mutex<verified_cache::CapsuleReads>>>,
     pub(crate) read_authorization: Option<crate::read_authorization::BoundReadAuthorization>,
     direct_read_admissions: Vec<Arc<dyn crate::ReadAdmission>>,
@@ -250,6 +254,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            local_blocks: None,
             capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
@@ -306,6 +311,7 @@ impl Store {
             cdn: None,
             capsule_control_cache: None,
             verified_reads: None,
+            local_blocks: None,
             capsule_reads: None,
             read_authorization: None,
             direct_read_admissions: Vec::new(),
@@ -481,12 +487,16 @@ impl Store {
     #[must_use]
     pub fn with_read_admission(mut self, admission: Arc<dyn crate::ReadAdmission>) -> Self {
         self.direct_read_admissions.push(Arc::clone(&admission));
-        self.wrap_reads(|inner| {
-            Arc::new(crate::read_admission::AdmittedStore {
-                inner,
-                admission: Arc::clone(&admission),
-            })
-        })
+        let admitted = |inner, admission| -> Arc<dyn ObjectStore> {
+            Arc::new(crate::read_admission::AdmittedStore { inner, admission })
+        };
+        let local_blocks = self.local_blocks.take();
+        self = self.wrap_reads(|inner| admitted(inner, Arc::clone(&admission)));
+        self.local_blocks = local_blocks.map(|(blocks, origin)| {
+            let admission = Arc::new(local_blocks::LoadAdmission(admission));
+            (blocks, admitted(origin, admission))
+        });
+        self
     }
 
     pub(crate) fn wrap_reads(
@@ -495,6 +505,9 @@ impl Store {
     ) -> Self {
         self.read_wrapped = true;
         self.inner = wrap(self.inner);
+        self.local_blocks = self
+            .local_blocks
+            .map(|(blocks, origin)| (blocks, wrap(origin)));
         self.read_routes = self.read_routes.map(|routes| {
             Arc::new(
                 routes
@@ -761,6 +774,7 @@ impl Store {
     pub async fn put_direct_capsule(&self, path: &Path, bytes: Bytes) -> Result<bool> {
         let created = self.verified_create(path, bytes.clone(), true).await?;
         self.retain_uploaded_capsule(path, &bytes);
+        self.retain_local_blocks(path, &bytes).await;
         Ok(created)
     }
 
@@ -1784,11 +1798,8 @@ impl Store {
     /// Returns [`StorageError::NotFound`] if `path` does not exist, or
     /// the backend's error if the range is unsatisfiable.
     pub async fn range_get(&self, path: &Path, range: Range<u64>) -> Result<Bytes> {
-        if let Some(body) = self.retained_capsule(path).await?
-            && range.start < range.end
-            && range.end <= body.len() as u64
-        {
-            return Ok(body.slice(range.start as usize..range.end as usize));
+        if let Some(bytes) = self.retained_range(path, &range).await? {
+            return Ok(bytes);
         }
         let large_range = range
             .end

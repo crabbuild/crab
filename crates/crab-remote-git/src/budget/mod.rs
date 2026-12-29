@@ -82,6 +82,9 @@ pub(crate) enum PackReadAhead {
         pack: crab_xet::hash::MerkleHash,
         offsets: std::ops::Range<u64>,
     },
+    /// Versions of one file, which the next view of its history reads again. This can go
+    /// without them, so they take no more than this from its budget.
+    Versions(Arc<Mutex<WorkBudget>>),
 }
 
 #[derive(Clone)]
@@ -146,6 +149,20 @@ impl OperationBudget {
         matches!(self.owner, BudgetOwner::Shared(_))
     }
 
+    /// This budget for versions that the operation can do without.
+    ///
+    /// The operation would end with the first charge that its own budget refuses. One
+    /// beyond `limits` ends only the reads of these versions.
+    pub(crate) fn for_versions_ahead(&self, limits: OperationLimits) -> Self {
+        let limited = Arc::new(Mutex::new(WorkBudget::new(limits)));
+        Self {
+            read_ahead: Some(PackReadAhead::Versions(limited)),
+            // A shared read that turned this budget away must still admit the operation.
+            id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
+            ..self.clone()
+        }
+    }
+
     pub(crate) fn with_parent_read_admission(
         mut self,
         admission: Arc<dyn crab_storage::ReadAdmission>,
@@ -189,6 +206,9 @@ impl OperationBudget {
     }
 
     pub(crate) async fn charge(&self, dimension: BudgetDimension, amount: u64) -> Result<()> {
+        if let Some(PackReadAhead::Versions(limited)) = &self.read_ahead {
+            limited.lock().await.charge(dimension, amount)?;
+        }
         let result = match &self.owner {
             BudgetOwner::Operation(work) => work.lock().await.charge(dimension, amount),
             BudgetOwner::Shared(shared) => return Box::pin(shared.charge(dimension, amount)).await,
@@ -215,9 +235,23 @@ impl OperationBudget {
     }
 
     pub(crate) async fn remaining(&self, dimension: BudgetDimension) -> u64 {
-        match &self.owner {
+        let remaining = match &self.owner {
             BudgetOwner::Operation(work) => work.lock().await.remaining(dimension),
             BudgetOwner::Shared(shared) => Box::pin(shared.remaining(dimension)).await,
+        };
+        match &self.read_ahead {
+            Some(PackReadAhead::Versions(limited)) => {
+                remaining.min(limited.lock().await.remaining(dimension))
+            }
+            _ => remaining,
+        }
+    }
+
+    /// What is left to each of the callers that share this budget.
+    pub(crate) async fn remaining_for_all(&self, dimension: BudgetDimension) -> u64 {
+        match &self.owner {
+            BudgetOwner::Operation(work) => work.lock().await.remaining(dimension),
+            BudgetOwner::Shared(shared) => shared.remaining_for_all(dimension).await,
         }
     }
 
@@ -358,6 +392,10 @@ impl crab_storage::ReadAdmission for ReadBudgetAdmission {
 
     async fn received(&self, bytes: u64) {
         self.budget.received(bytes).await;
+    }
+
+    fn wants_copies(&self) -> bool {
+        matches!(self.budget.read_ahead, Some(PackReadAhead::Versions(_)))
     }
 
     async fn request(&self) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {

@@ -510,14 +510,14 @@ fn index_pack(pack_path: &Path, index_path: &Path) {
 }
 
 /// One pack, and where its entries are.
-struct SourcePack {
-    bytes: Vec<u8>,
-    inventory: GitPackInventoryEntry,
+pub(crate) struct SourcePack {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) inventory: GitPackInventoryEntry,
     locators: HashMap<[u8; 20], GitObjectLocator>,
 }
 
 impl SourcePack {
-    fn new(entries: Vec<crate::reader::RemoteGitPackedEntry>) -> Self {
+    pub(crate) fn new(entries: Vec<crate::reader::RemoteGitPackedEntry>) -> Self {
         let mut bytes = b"PACK\0\0\0\x02".to_vec();
         bytes.extend_from_slice(&(entries.len() as u32).to_be_bytes());
         let mut locations = Vec::new();
@@ -568,7 +568,7 @@ impl SourcePack {
     }
 
     /// A repository that has only this pack.
-    fn repository(
+    pub(crate) fn repository(
         &self,
         store: crab_storage::Store,
         sources: HashMap<MerkleHash, crate::reader::RemoteGitPackSource>,
@@ -1463,7 +1463,7 @@ fn blob_oid(data: &[u8]) -> ObjectId {
     ObjectId::from(<[u8; 20]>::from(Sha1::digest(object)))
 }
 
-fn valid_packed_entry(
+pub(crate) fn valid_packed_entry(
     oid: ObjectId,
     header: Header,
     data: &[u8],

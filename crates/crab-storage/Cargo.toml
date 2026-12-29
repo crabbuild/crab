@@ -22,6 +22,7 @@ async-trait = { workspace = true }
 base64 = "0.22"
 blake3 = { workspace = true }
 bytes = { workspace = true }
+crc32fast = { workspace = true }
 crab-types = { workspace = true }
 futures-util = { workspace = true }
 hyper = "1"

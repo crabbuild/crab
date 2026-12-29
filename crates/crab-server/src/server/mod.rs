@@ -702,7 +702,7 @@ enum Role {
 async fn run(config: Config, role: Role) -> Result<()> {
     config.validate()?;
     let s3_gateway = config.s3_gateway()?;
-    let root = crate::storage_root::StorageRoot::build(&config.storage)?;
+    let mut root = crate::storage_root::StorageRoot::build(&config.storage)?;
     let lfs_transfers = config
         .storage
         .lfs_transfer_origin
@@ -768,6 +768,13 @@ async fn run(config: Config, role: Role) -> Result<()> {
         source: Box::new(source),
     })?
     .with_clones(&clones);
+    // Without a name, the file ends with this process.
+    let blocks = crab_storage::LocalBlocks::new(
+        tempfile::tempfile_in(&session_dir)?,
+        budget.block_cache_bytes(),
+    );
+    let local_staging = local_staging.with_blocks(&blocks);
+    root.store = root.store.with_local_blocks(blocks);
     if let Some((bytes, sessions)) = local_staging.restart_inventory_usage() {
         tracing::info!(
             retained_bytes = bytes,

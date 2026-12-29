@@ -41,8 +41,10 @@ is also the workload-identity and backup boundary.
 Each process retains up to 64 MiB of verified immutable capsule metadata from
 that root in memory. Later repository captures reuse unchanged run controls,
 sections and pages after repeating their hash checks, instead of reading the
-same ranges again. Mutable roots and refs, and ranges larger than 64 KiB,
-always read the bucket.
+same ranges again. Mutable roots and refs always read the bucket.
+
+Larger ranges, and pages that have left this memory, come from
+[copies on the local disk](limits.md#disk-and-shutdown).
 
 ```toml
 listen = "127.0.0.1:8788"

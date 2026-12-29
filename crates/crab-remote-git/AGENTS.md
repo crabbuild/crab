@@ -61,9 +61,16 @@ this crate opens no stored manifest or ref journal.
   Sources: `crates/crab-remote-git/src/pack_space.rs` and `pack.rs`.
 - All reads of a process share `ResidentBudget`, and a read that finds no memory fails
   at once. Whatever a read keeps for later has to give way first, as the caches and the
-  spare delta bases do. Pack generation waits in a `Room` before it reads a part. Never
-  wait for a room while holding a permit of the same one.
+  spare delta bases do. Pack generation waits in a `Room` before it reads a part, and a
+  walk before it reads ahead. Never wait for a room while holding a permit of the same one.
   Sources: `crates/crab-remote-git/src/resident.rs` and `reader/mod.rs`.
+- Walks along the history of a path read ahead through `PathChanges`. That may only fill
+  caches: it charges requests and bytes but no logical work, and never fails or changes the
+  walk. Results and logical charges must be the same with and without it. Charge what it
+  reads through `OperationBudget::for_versions_ahead`. The first charge that an operation's
+  own budget refuses ends the operation, also for others who wait for the same blame.
+  Sources: `crates/crab-remote-git/src/snapshot/path_changes.rs`,
+  `operation/version_prefetch.rs`, `budget/mod.rs`.
 - Preserve complete-path byte ordering and exclusive continuation when seeking recursive blob pages; an S3-sized page must not traverse or hydrate the complete repository.
   Source: `crates/crab-remote-git/src/tree_listing.rs`.
 

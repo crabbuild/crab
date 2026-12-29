@@ -27,6 +27,11 @@ integration surfaces should be recorded here before release.
   files that another branch already has. Each one used to read what every branch
   of the repository reaches. Fetches by clients that still have a deleted branch
   did the same.
+- Blame, file history and the last commit of each file open much faster on Crab
+  Server the first time. They used to read the browse index and the versions of a
+  file from object storage one after the other. A server now keeps a bounded copy
+  of the index on its disk and reads many versions together. The copies are only a
+  cache, and a restart begins without them.
 - A reader who knows the ID of a removed commit can no longer get it from Crab
   Server while an Actions run retains it. A fetch with local history, a Crab file
   download or an Iceberg query used to return it.

@@ -91,7 +91,8 @@ fields only to the provider construction boundary.
   [`crab-metadata`](../crab-metadata/README.md).
 - Caching belongs to [`crab-cache-store`](../crab-cache-store/README.md), which wraps
   this facade without changing origin semantics. The facade itself keeps only
-  caller-attached, bounded retention of verified immutable reads.
+  caller-attached, bounded retention of verified immutable reads and
+  [copies on the local disk](docs/transport.md#keep-copies-on-the-local-disk).
 - `Store::flush_staged_writes` is the publication barrier for protected pushes;
   finalizers must wait for it before committing metadata.
 

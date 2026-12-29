@@ -304,6 +304,18 @@ impl Store {
         Ok(bytes)
     }
 
+    /// The part of a retained capsule that `range` names, if that has all of it.
+    pub(super) async fn retained_range(
+        &self,
+        path: &Path,
+        range: &Range<u64>,
+    ) -> crate::Result<Option<Bytes>> {
+        let body = self.retained_capsule(path).await?;
+        Ok(body
+            .filter(|body| range.start < range.end && range.end <= body.len() as u64)
+            .map(|body| body.slice(range.start as usize..range.end as usize)))
+    }
+
     /// Retain small verified ranges and identity-bound bodies from this store and its clones.
     ///
     /// Only reads with a bound transport target are retained. CDN routes keep
@@ -383,7 +395,7 @@ impl Store {
             if let Some(value) = self.reuse_verified(path, range.clone(), &verify).await? {
                 return Ok(value);
             }
-            let bytes = self.range_get(path, range.clone()).await?;
+            let bytes = self.range_get_immutable(path, range.clone()).await?;
             self.verify_and_retain(path, range, bytes, &verify).await
         })
     }
@@ -440,7 +452,8 @@ impl Store {
     /// Verify origin bytes for one exact immutable range and retain them.
     ///
     /// `bytes` must be exactly `range` of `path` as this store's origin
-    /// returned it, never an edge response. Rejected bytes are not retained.
+    /// returned it, never an edge response. Rejected bytes are not retained, and
+    /// a local copy of them is dropped.
     pub async fn verify_and_retain<T, E, F, Fut>(
         &self,
         path: &Path,
@@ -454,10 +467,16 @@ impl Store {
     {
         let length = range.end.checked_sub(range.start);
         let retained = self
-            .verified_read_key(path, range)
+            .verified_read_key(path, range.clone())
             .filter(|_| length == Some(bytes.len() as u64))
             .map(|entry| (entry, bytes.clone()));
-        let value = verify(bytes).await?;
+        let value = match verify(bytes).await {
+            Ok(value) => value,
+            Err(error) => {
+                self.drop_local_blocks(path, &range);
+                return Err(error);
+            }
+        };
         if let Some(((cache, key), bytes)) = retained {
             if let Some((local, digest, _)) = self.local_capsule(cache, &key) {
                 local.retain(&digest, &bytes).await;

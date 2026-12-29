@@ -4,6 +4,7 @@ mod delta_plan;
 mod edge_batch;
 mod edge_entry;
 mod index_batch;
+mod local_files;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -671,9 +672,9 @@ impl RemoteGitReader {
         pack_id: &MerkleHash,
         start: u64,
         end: u64,
-    ) -> Result<Option<(ObjectPath, std::ops::Range<u64>)>> {
+    ) -> Result<(ObjectPath, std::ops::Range<u64>)> {
         let Some(source) = self.pack_source(pack_id) else {
-            return Ok(None);
+            return Ok((repo_pack_path(&self.repo_prefix, pack_id), start..end));
         };
         if start > end || end > source.pack_size {
             return Err(Error::Corrupt {
@@ -690,7 +691,7 @@ impl RemoteGitReader {
             .ok_or(Error::Corrupt {
                 stage: CorruptionStage::PackEntry,
             })?;
-        Ok(Some((path, range)))
+        Ok((path, range))
     }
 
     async fn read_pack_range(
@@ -834,20 +835,13 @@ impl RemoteGitReader {
                     .await?,
             ),
         };
-        let (path, range) = self
-            .pack_path_range(pack_id, fetch_start, fetch_end)?
-            .unwrap_or_else(|| {
-                (
-                    repo_pack_path(&self.repo_prefix, pack_id),
-                    fetch_start..fetch_end,
-                )
-            });
+        let (path, range) = self.pack_path_range(pack_id, fetch_start, fetch_end)?;
         let store = self.store.clone().with_read_admission(admission);
         let origin_permit = self.runtime.origin_permit(cancellation).await?;
         let bytes = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Error::Cancelled),
-            bytes = store.range_get(&path, range) => bytes?,
+            bytes = store.range_get_immutable(&path, range) => bytes?,
         };
         observe_storage_read("range_get", bytes.len() as u64);
         drop(origin_permit);
@@ -1635,11 +1629,8 @@ impl RemoteGitReader {
             })?;
             let parsed = self
                 .parse_packed_entry(*oid, locator, bytes, &plan.selected, budget, cancellation)
-                .await;
-            if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
-                self.runtime.discard_pack_bytes().await;
-            }
-            entries.push(parsed?);
+                .await?;
+            entries.push(parsed);
         }
         Ok(())
     }
@@ -1704,13 +1695,8 @@ impl RemoteGitReader {
                 let bytes = self
                     .read_coalesced_range(range, budget, cancellation)
                     .await?;
-                let parsed = self
-                    .parse_packed_range(range, bytes, &plan.selected, budget, cancellation)
-                    .await;
-                if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
-                    self.runtime.discard_pack_bytes().await;
-                }
-                parsed
+                self.parse_packed_range(range, bytes, &plan.selected, budget, cancellation)
+                    .await
             })
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
@@ -1784,9 +1770,7 @@ impl RemoteGitReader {
         cancellation: &CancellationToken,
     ) -> Result<RemoteGitPackedEntry> {
         let (pack_id, pack_offset) = (locator.pack_id, locator.location.pack_offset);
-        if gix_features::hash::crc32(&bytes) != locator.location.crc32 {
-            return Err(Error::PackedEntryCrcMismatch { oid });
-        }
+        self.verify_packed_entry_crc(oid, locator, &bytes).await?;
         let parsed = gix_pack::data::Entry::from_bytes(&bytes, pack_offset, 20)
             .map_err(|source| Error::PackEntry { oid, source })?;
         let maximum = if parsed.header.as_kind().is_some() {
@@ -2481,7 +2465,7 @@ impl RemoteGitReader {
         let bytes = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Error::Cancelled),
-            bytes = store.range_get(path, start..end) => bytes?,
+            bytes = store.range_get_immutable(path, start..end) => bytes?,
         };
         observe_storage_read("range_get", bytes.len() as u64);
         drop(origin_permit);
@@ -2877,6 +2861,11 @@ impl RemoteGitReader {
             // Reject this read without retrying origin. A later request must
             // not inherit a speculative window containing corrupt entry bytes.
             self.runtime.discard_pack_bytes().await;
+            let start = locator.location.pack_offset;
+            let end = start.saturating_add(locator.location.entry_len);
+            if let Ok((path, range)) = self.pack_path_range(&locator.pack_id, start, end) {
+                self.store.drop_local_blocks(&path, &range);
+            }
             return Err(Error::PackedEntryCrcMismatch { oid });
         }
         Ok(())
@@ -3477,11 +3466,7 @@ impl RemoteGitReader {
                 .await?;
             stream::once(async move { Ok(pack) }).boxed()
         } else {
-            let (path, range) =
-                self.pack_path_range(&pack_id, 0, expected_size)?
-                    .ok_or(Error::Corrupt {
-                        stage: CorruptionStage::PackEntry,
-                    })?;
+            let (path, range) = self.pack_path_range(&pack_id, 0, expected_size)?;
             let store = self
                 .store
                 .clone()

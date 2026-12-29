@@ -72,6 +72,6 @@ pub use provider_store::{
 };
 pub use retry::{RetryClass, RetryPolicy, retry, retry_class};
 pub use store::{
-    ETag, ImmutableCreateOutcome, ImmutableWriteVerification, MultipartUploadSource, StagedWrite,
-    StorageObjectStream, StorageReadKind, Store, VerifiedReadCache,
+    ETag, ImmutableCreateOutcome, ImmutableWriteVerification, LocalBlocks, MultipartUploadSource,
+    StagedWrite, StorageObjectStream, StorageReadKind, Store, VerifiedReadCache,
 };

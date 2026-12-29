@@ -147,8 +147,9 @@ fn cell_runtime_budget_admits_small_volumes_with_headroom() {
             CellRuntimeBudget::from_resources(local_resources(3 * GIB, free_disk, 10_000)).unwrap();
         assert!(budget.local_disk().capacity() >= MIN_LOCAL_DISK_BYTES);
         assert!(budget.disk_reserve_bytes >= GIB);
+        let caches = budget.lfs_cache_bytes() + budget.block_cache_bytes();
         assert_eq!(
-            budget.local_disk().capacity() + budget.lfs_cache_bytes() + budget.disk_reserve_bytes,
+            budget.local_disk().capacity() + caches + budget.disk_reserve_bytes,
             free_disk
         );
     }

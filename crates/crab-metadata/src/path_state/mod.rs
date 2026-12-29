@@ -28,7 +28,7 @@ pub struct PathStateLayerPages {
 }
 
 #[cfg(feature = "storage")]
-pub use reader::PathStateReader;
+pub use reader::{PathChange, PathStateReader};
 #[cfg(feature = "storage")]
 mod storage;
 

@@ -494,8 +494,9 @@ impl LayeredVisibilityReader {
                 "complete checkpoint visibility exceeds its byte budget",
             ));
         }
+        let section = self.range.offset()..self.range.end()?;
         let bytes = store
-            .range_get(&self.path, self.range.offset()..self.range.end()?)
+            .range_get_immutable(&self.path, section.clone())
             .await?;
         let (range, descriptor) = (self.range.clone(), self.descriptor.clone());
         let snapshot = decode::run(move || {
@@ -508,7 +509,9 @@ impl LayeredVisibilityReader {
             }
             LayeredVisibilitySnapshot::decode(&bytes)
         });
-        let snapshot = snapshot.await?;
+        let snapshot = snapshot
+            .await
+            .inspect_err(|_| store.drop_local_blocks(&self.path, &section))?;
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }

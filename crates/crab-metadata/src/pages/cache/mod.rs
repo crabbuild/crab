@@ -587,7 +587,7 @@ impl PageCache {
                 }
                 let body = scan
                     .bytes
-                    .get_or_try_init(|| store.range_get(path, region.clone()))
+                    .get_or_try_init(|| store.range_get_immutable(path, region.clone()))
                     .await?;
                 if body.len() as u64 != size {
                     return Err(corruption("metadata scan region is truncated"));
@@ -608,7 +608,7 @@ impl PageCache {
                 .is_some_and(|region| region.start <= range.start && range.end <= region.end)
                 || expanded > maximum
             {
-                return Ok(store.range_get(path, range).await?);
+                return Ok(store.range_get_immutable(path, range).await?);
             }
             // Cold bulk scans use one transfer without evicting point proofs.
             // Pin complete warm spans so concurrent eviction cannot manufacture I/O.
@@ -622,7 +622,7 @@ impl PageCache {
                 None
             };
             if length > READ_AHEAD_BYTES && warm.is_none() {
-                return Ok(store.range_get(path, range).await?);
+                return Ok(store.range_get_immutable(path, range).await?);
             }
             let capacity = usize::try_from(length)
                 .map_err(|_| corruption("metadata range length cannot be represented"))?;
@@ -659,7 +659,7 @@ impl PageCache {
         if let Some(body) = self.state()?.block(block.start) {
             return Ok(body);
         }
-        let body = store.range_get(path, block.clone()).await?;
+        let body = store.range_get_immutable(path, block.clone()).await?;
         if body.len() as u64 != block.end - block.start {
             return Err(corruption("metadata read-ahead block is truncated"));
         }

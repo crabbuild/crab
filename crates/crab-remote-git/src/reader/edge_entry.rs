@@ -27,11 +27,8 @@ impl RemoteGitReader {
             return origin().await;
         };
         let end = self.checked_packed_entry_end(locator, budget).await?;
-        let Some((path, range)) =
-            self.pack_path_range(&locator.pack_id, locator.location.pack_offset, end)?
-        else {
-            return origin().await;
-        };
+        let (path, range) =
+            self.pack_path_range(&locator.pack_id, locator.location.pack_offset, end)?;
         let attempt_cancel = cancellation.child_token();
         let _cancel_on_exit = attempt_cancel.clone().drop_guard();
         let store = self
