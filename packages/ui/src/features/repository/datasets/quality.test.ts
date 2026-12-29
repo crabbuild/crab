@@ -326,6 +326,19 @@ it("enforces nested types and exact class share boundaries in the downloaded che
     }));
     const evidence = capture(baseline, labels);
     expect(JSON.stringify(evidence)).not.toContain("private");
+    for (const counts of [
+      { label: [1, 1] },
+      { label: [4] },
+      { label: [-1, 5] },
+    ]) {
+      expect(() =>
+        workflow(report, [file], "daily", 0, "manifest", 0, {
+          ...evidence,
+          counts,
+          shift: 25,
+        }),
+      ).toThrow("Incomplete detailed checks");
+    }
     const source = workflow(report, [file], "daily", 0, "manifest", 0, {
       ...evidence,
       shift: 25,

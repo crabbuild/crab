@@ -15415,3 +15415,105 @@ test("Data Studio checks duplicates and applies a pinned contract without sharin
   });
   expect(reads).toBe(2);
 });
+
+test("Data Studio validates large monitoring scans before downloading the scheduled check", async ({
+  page,
+}) => {
+  const pin = { config: "default", split: "train", commit: oid };
+  let scans = 0,
+    reads = 0;
+  await page.route("**/api/repos/team/project/datasets/*?*", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const rows = 10002;
+    if (pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...pin, viewer: true, files: ["train.jsonl"] }],
+        },
+      });
+    if (pathname.endsWith("/profile") || pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          ...pin,
+          rows,
+          state: "ready",
+          truncated: false,
+          class_names: { label: ["cat", "dog"] },
+          columns: [
+            {
+              name: "label",
+              absent: 0,
+              nulls: 0,
+              types: { number: rows },
+              categories: [],
+              numeric: null,
+            },
+            {
+              name: "sample",
+              absent: 0,
+              nulls: 0,
+              types: { array: rows },
+              categories: [],
+              numeric: null,
+            },
+          ],
+        },
+      });
+    if (pathname.endsWith("/review")) {
+      expect(searchParams.get("detailed")).toBe("true");
+      expect(searchParams.get("rev")).toBe(oid);
+      expect(searchParams.get("keys")).toBe("[]");
+      scans++;
+      return route.fulfill({
+        json: {
+          ...pin,
+          base: null,
+          keys: [],
+          rows,
+          result: {
+            counts: { label: [5001, scans === 1 ? 5000 : 5001] },
+            shapes: [["sample", null, "text"]],
+          },
+        },
+      });
+    }
+    reads++;
+    return route.abort();
+  });
+  await page.goto("/team/project/datasets/" + oid + "?panel=profile");
+  await page.getByRole("button", { name: "Quality report" }).click();
+  const report = page.getByRole("region", { name: "Dataset quality report" });
+  await report.getByText("Require a quality check").click();
+  await expect(report.getByText(/Crab Server scans up to/)).toBeVisible();
+  expect(scans).toBe(0);
+  await report.getByText("Scan for detailed checks").click();
+  await expect(report.getByRole("alert")).toContainText(
+    "Incomplete detailed checks",
+  );
+  await expect(report.getByText("Download workflow")).toHaveCount(0);
+  await report.getByText("Clear detailed checks").click();
+  await report.getByText("Scan for detailed checks").click();
+  await expect(report.getByText("Detailed checks included")).toBeVisible();
+  const saving = page.waitForEvent("download");
+  await report.getByText("Download workflow").click();
+  const yaml = await readFile(await (await saving).path(), "utf8");
+  const policy = JSON.parse(
+    Buffer.from(
+      yaml.split("python3 -I - '")[1].split("'")[0],
+      "base64",
+    ).toString(),
+  );
+  expect(policy).toMatchObject({
+    ...pin,
+    rows: 10002,
+    evidence: {
+      counts: { label: [5001, 5001] },
+      shapes: [["sample", null, "text"]],
+      shift: 5,
+    },
+  });
+  expect(yaml).toContain("30 5 * * *");
+  expect({ scans, reads }).toEqual({ scans: 2, reads: 0 });
+});

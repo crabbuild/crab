@@ -254,6 +254,38 @@ async fn load(
     Ok(profile)
 }
 
+pub(in crate::api::datasets) async fn monitor_classes(
+    server: &Server,
+    repo: &Repository,
+    key: &Key,
+    receipt: &Receipt,
+) -> Result<BTreeMap<String, Vec<u64>>, Problem> {
+    let names = match receipt {
+        Receipt::Ready { profile, rows, .. } => {
+            let profile = load(repo, key, profile, *rows).await?;
+            if profile.truncated {
+                return Err(input("Detailed checks need a complete profile"));
+            }
+            profile.class_names
+        }
+        Receipt::Columnar { root, rows, .. } => {
+            let summary = columnar::load(server, repo, root).await?.stats;
+            if summary.rows != *rows {
+                return Err(Error::Invalid.into());
+            }
+            summary.class_names
+        }
+        _ => return Err(input("Detailed checks require a version 1 split")),
+    };
+    if names.values().map(Vec::len).sum::<usize>() > 4096 {
+        return Err(Problem::Budget);
+    }
+    Ok(names
+        .into_iter()
+        .map(|(name, labels)| (name, vec![0; labels.len()]))
+        .collect())
+}
+
 /// Returns the profile columns of a prepared Split in the Data Studio
 /// `/profile` shape, and whether the profile leaves anything out.
 ///

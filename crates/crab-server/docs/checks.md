@@ -82,8 +82,14 @@ A changed definition, path list, class mapping, unsupported option or
 unreadable pointer fails the job. Review and reapprove changes to membership
 or labels. The default check compares top-level types and class names.
 
-For nested or class-labeled data, **Scan for detailed checks** reads up to
-10,000 rows, 100 pages and 16 MiB from a pinned split. The workflow compares
+For nested or class-labeled data, **Scan for detailed checks** reads
+a pinned split locally through 10,000 rows (100 pages and 16 MiB).
+For 10,001 to 250,000 rows Crab Server scans up to 512 pages and 256 MiB
+of serialized rows within 25 seconds. It returns class counts and nested field signatures
+without row values. A failed scan blocks detailed workflow downloads.
+Clear the scan to retry or use top-level checks alone.
+
+The workflow compares
 the set of observed nested paths and types across the split, with array
 positions grouped together. It also restricts the absolute change in each
 declared class ID’s share of all rows, in percentage points. Review nested

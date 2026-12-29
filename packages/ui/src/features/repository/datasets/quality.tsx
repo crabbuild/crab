@@ -1,4 +1,5 @@
 import { maxScanRows, useWholeSplit } from "./whole-split";
+import { useServerReview, serverRows } from "./server-review";
 import { capture, workflow } from "./quality-workflow";
 import { useDuplicates, Contract } from "./quality-checks";
 import type { Repository } from "@/lib/api";
@@ -228,9 +229,20 @@ function Workflow({
   const hasClasses = Object.keys(report.class_names).length > 0;
   const detailed =
     hasClasses || report.fields.some((f) => f.types.array || f.types.object);
-  const scan = useWholeSplit(repo, report, active);
+  const large = report.rows > maxScanRows;
+  const scan = useWholeSplit(repo, report, active && !large);
+  const remote = useServerReview<ReturnType<typeof capture>>(
+    repo,
+    report,
+    [],
+    active && large,
+    undefined,
+    true,
+  );
   const evidence = useMemo(() => {
-    if (!scan.data || !active) return;
+    if (!active) return;
+    if (large) return remote.result;
+    if (!scan.data) return;
     try {
       return capture(scan.data, report.class_names);
     } catch (error) {
@@ -239,8 +251,9 @@ function Workflow({
           error instanceof Error ? error.message : "Cannot capture schema.",
       };
     }
-  }, [scan.data, active, report.class_names]);
+  }, [scan.data, active, report.class_names, large, remote.result]);
   const scanFailure =
+    remote.error ||
     scan.error ||
     (evidence && "error" in evidence ? evidence.error : undefined);
   let source, failure;
@@ -252,7 +265,7 @@ function Workflow({
       Number(tolerance),
       definition,
       Number(shrink),
-      evidence && "counts" in evidence
+      evidence && !("error" in evidence)
         ? { ...evidence, shift: Number(shift) }
         : undefined,
     );
@@ -281,12 +294,14 @@ function Workflow({
       </Disclosure>
       {detailed &&
         !report.partial &&
-        (report.rows <= maxScanRows ? (
+        (report.rows <= serverRows ? (
           <div className="grid gap-2 rounded-md border p-3">
             <p>
               Scan all rows to check nested fields, types and declared class
-              shares. Includes nested field names in the workflow. Up to 100
-              pages and 16 MiB.
+              shares. Includes nested field names in the workflow.{" "}
+              {large
+                ? "Crab Server scans up to 250,000 rows, 512 pages and 256 MiB. Only counts and field types return to your browser."
+                : "Up to 100 pages and 16 MiB."}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <Button
@@ -316,14 +331,19 @@ function Workflow({
                 <p role="alert">{scanFailure}</p>
               ) : (
                 <p role="status">
-                  {evidence
+                  {evidence && !failure
                     ? "Detailed checks included"
-                    : "Reading the pinned split…"}
+                    : failure
+                      ? "Detailed checks unavailable"
+                      : "Reading the pinned split…"}
                 </p>
               ))}
           </div>
         ) : (
-          <p>Detailed checks require at most 10,000 rows.</p>
+          <p>
+            Detailed checks require at most 250,000 rows. Top-level monitoring
+            is still available.
+          </p>
         ))}
       <div className="flex flex-wrap items-center gap-2">
         Monitor at 05:30 UTC
