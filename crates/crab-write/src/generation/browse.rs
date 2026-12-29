@@ -10,6 +10,11 @@ use super::*;
 pub struct BuiltBrowseGraph {
     indexes: BrowseIndexes,
     graph: SplitCommitGraph,
+    /// Path state to continue, if this pass has opened any.
+    ///
+    /// The graph can hold commits that no ref reaches any more. This covers them,
+    /// so the build must not start over from an earlier commit.
+    progress: Option<PathStateProgress>,
 }
 
 impl BuiltBrowseGraph {
@@ -23,6 +28,27 @@ impl BuiltBrowseGraph {
     #[must_use]
     pub fn indexes(&self) -> &BrowseIndexes {
         &self.indexes
+    }
+
+    /// Whether stored path state lacks only a few commits of this graph.
+    ///
+    /// The complete record then follows at once, so readers need none without
+    /// path state before it.
+    #[must_use]
+    pub fn completes_soon(&self) -> bool {
+        let stored = self
+            .progress
+            .as_ref()
+            .and_then(|(stored, _)| stored.as_ref());
+        stored.is_some_and(|stored| {
+            let attributed = stored.descriptor().commit_count;
+            let missing = self
+                .graph
+                .descriptor
+                .commit_count
+                .saturating_sub(attributed);
+            missing <= PATH_STATE_CHECKPOINT_COMMITS
+        })
     }
 
     /// Finish path attribution without reloading the just-verified graph.
@@ -41,6 +67,7 @@ impl BuiltBrowseGraph {
             snapshot,
             &self.indexes,
             &self.graph,
+            self.progress.clone(),
             options,
             cancel,
         )
@@ -68,6 +95,12 @@ pub async fn build_graph(
 }
 
 /// Build the graph with verified closure and candidate commits in physical read order.
+///
+/// If `previous` names this very snapshot, its stored graph and path state are
+/// verified as a whole before the pass uses them. Otherwise an append verifies the
+/// parts that it reads, and [`WriteError::StoredIndex`] asks for a pass without
+/// `previous`. So a push costs what it changes, and a later pass over the same
+/// refs still finds and repairs any other damage.
 pub async fn build_graph_with_candidates(
     layout: &StoreLayout<Store>,
     repository: &RemoteGitRepository,
@@ -85,32 +118,43 @@ pub async fn build_graph_with_candidates(
     let store = layout.store();
     let manifest = &snapshot.manifest;
     let limits = options.object_limits();
+    let max_path_bytes = limits.max_path_state_bytes;
+    let unchanged = previous.filter(|previous| previous.state_digest() == snapshot.manifest_etag);
+    let verify = unchanged.is_some();
+    let is_current = |graph: &SplitCommitGraph| {
+        graph.descriptor.generation == manifest.generation
+            && graph.descriptor.pack_index_hash == manifest.pack_index_hash
+            && graph.descriptor.git_validation_digest == manifest.git_validation_digest
+            && graph.descriptor.commit_ordinal_digest.is_some()
+    };
     let mut old_graph = None;
-    let mut old_paths = None;
+    let mut progress = (None, None);
     if let Some(previous) = previous {
-        match load_split_commit_graph(
-            store,
-            layout,
-            previous.commit_graph_hash(),
-            limits.max_commit_graph_bytes,
-        )
-        .await
-        {
+        let (hash, max_bytes) = (previous.commit_graph_hash(), limits.max_commit_graph_bytes);
+        let graph = if verify {
+            load_split_commit_graph(store, layout, hash, max_bytes).await
+        } else {
+            open_split_commit_graph(store, layout, hash, max_bytes).await
+        };
+        match graph {
             Ok(graph) => {
-                if let Some(path_hash) = previous.path_state_hash() {
-                    match load_path_state(
-                        store,
-                        layout,
-                        path_hash,
-                        &graph,
-                        limits.max_path_state_bytes,
-                    )
-                    .await
-                    {
-                        Ok(paths) => old_paths = Some(paths),
-                        Err(error) if immutable_metadata_unavailable(&error) => {}
-                        Err(error) => return Err(error.into()),
-                    }
+                if let Some(hash) = previous.path_state_hash() {
+                    progress.0 =
+                        complete_path_state(store, layout, &graph, hash, max_path_bytes, verify)
+                            .await?;
+                }
+                if progress.0.is_none() {
+                    // This record's build did not end, or its result is damaged.
+                    progress =
+                        path_state_progress(store, layout, &graph, max_path_bytes, verify).await?;
+                } else if let Some(previous) = unchanged
+                    && is_current(&graph)
+                {
+                    return Ok(BuiltBrowseGraph {
+                        indexes: previous.clone(),
+                        graph,
+                        progress: Some(progress),
+                    });
                 }
                 old_graph = Some(graph);
             }
@@ -119,32 +163,8 @@ pub async fn build_graph_with_candidates(
         }
     }
     check_cancelled(cancel)?;
-    // A superseded partial graph may retain commits no longer reachable from
-    // these refs. Without complete attribution to reuse, start from current
-    // roots so path construction never authorizes a retained unreachable commit.
-    if previous.is_some_and(|previous| previous.state_digest() != snapshot.manifest_etag)
-        && old_paths.is_none()
-    {
-        old_graph = None;
-    }
-    if let Some(previous) = previous
-        && previous.state_digest() == snapshot.manifest_etag
-        && old_graph.as_ref().is_some_and(|graph| {
-            graph.descriptor.generation == manifest.generation
-                && graph.descriptor.pack_index_hash == manifest.pack_index_hash
-                && graph.descriptor.git_validation_digest == manifest.git_validation_digest
-                && graph.descriptor.commit_ordinal_digest.is_some()
-        })
-        && (previous.path_state_hash().is_none() || old_paths.is_some())
-        && let Some(graph) = old_graph.take()
-    {
-        return Ok(BuiltBrowseGraph {
-            indexes: previous.clone(),
-            graph,
-        });
-    }
     let roots = commit_roots(repository, manifest, cancel).await?;
-    let inputs = collect_commit_graph_inputs(
+    let mut inputs = collect_commit_graph_inputs(
         repository,
         old_graph.as_ref(),
         &roots,
@@ -152,6 +172,33 @@ pub async fn build_graph_with_candidates(
         cancel,
     )
     .await?;
+    // An old graph may retain commits no longer reachable from these refs.
+    // Unless their attribution can be reused, start from the current roots, so
+    // path construction never authorizes a retained unreachable commit.
+    let attributed = progress
+        .0
+        .as_ref()
+        .map_or(0, |paths| paths.descriptor().commit_count);
+    let parents = inputs.iter().flat_map(|input| &input.parents);
+    let tips = roots.iter().chain(parents).copied();
+    if old_graph
+        .as_ref()
+        .is_some_and(|graph| !reaches_all_from(graph, attributed, tips))
+    {
+        (old_graph, progress) = (None, (None, None));
+        inputs = collect_commit_graph_inputs(repository, None, &roots, commit_candidates, cancel)
+            .await?;
+    }
+    if let Some(previous) = unchanged
+        && previous.path_state_hash().is_none()
+        && let Some(graph) = old_graph.take_if(|graph| is_current(graph))
+    {
+        return Ok(BuiltBrowseGraph {
+            indexes: previous.clone(),
+            graph,
+            progress: Some(progress),
+        });
+    }
     // Capsule browse has no released eager-graph contract. Its owner rebuilds
     // paged layers while the shipped manifest graph keeps its existing encoding.
     let write = append_paged_commit_graph(
@@ -161,7 +208,8 @@ pub async fn build_graph_with_candidates(
         manifest.git_validation_digest.clone(),
         &roots,
         inputs,
-    )?
+    )
+    .map_err(append_error)?
     .ok_or_else(|| {
         WriteError::Internal("remote commit graph traversal was incomplete".to_owned())
     })?;
@@ -170,31 +218,38 @@ pub async fn build_graph_with_candidates(
     // Upload proved the stored objects equal this write, so reuse its validated
     // graph instead of downloading and decoding every layer again.
     let graph = write.into_graph(limits.max_commit_graph_bytes)?;
-    if let Some(paths) = old_paths.filter(|paths| path_state_is_prefix(paths, &graph)) {
-        let (progress, replace_checkpoint) =
-            path_state_progress(store, layout, &graph, limits.max_path_state_bytes).await?;
-        if progress.as_ref().is_none_or(|progress| {
-            progress.descriptor().commit_count < paths.descriptor().commit_count
-        }) {
-            // Checkpoint monotonicity applies to verified progress. Replace a
-            // corrupt observed descriptor before publishing the new graph, or
-            // restart loses the only reusable attribution for retained commits.
-            let write = append_path_state(Some(paths), &graph, Vec::new())?;
-            upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
-            publish_path_state_checkpoint(
-                store,
-                layout,
-                &graph,
-                &write.descriptor_hash,
-                write.commit_count(),
-                replace_checkpoint.as_deref(),
-            )
-            .await?;
+    let progress = match progress.0 {
+        Some(paths) => {
+            let (stored, replace_checkpoint) =
+                path_state_progress(store, layout, &graph, max_path_bytes, verify).await?;
+            let attributed = paths.descriptor().commit_count;
+            match stored.filter(|stored| stored.descriptor().commit_count >= attributed) {
+                Some(stored) => Some((Some(stored), None)),
+                None => {
+                    // Checkpoint monotonicity applies to verified progress. Replace a
+                    // corrupt observed descriptor before publishing the new graph, or
+                    // restart loses the only reusable attribution for retained commits.
+                    let write = append_path_state(Some(paths), &graph, Vec::new())?;
+                    upload_path_state(store, layout, &write, max_path_bytes).await?;
+                    publish_path_state_checkpoint(
+                        store,
+                        layout,
+                        &graph,
+                        &write.descriptor_hash,
+                        write.commit_count(),
+                        replace_checkpoint.as_deref(),
+                    )
+                    .await?;
+                    Some((Some(write.into_index()), None))
+                }
+            }
         }
-    }
+        None => None,
+    };
     Ok(BuiltBrowseGraph {
         indexes: BrowseIndexes::new(snapshot.manifest_etag.clone(), graph_hash, None)?,
         graph,
+        progress,
     })
 }
 
@@ -219,7 +274,7 @@ pub async fn build_path_state(
     )
     .await?;
     build_verified_path_state(
-        layout, repository, snapshot, indexes, &graph, options, cancel,
+        layout, repository, snapshot, indexes, &graph, None, options, cancel,
     )
     .await
 }
@@ -247,6 +302,7 @@ async fn build_verified_path_state(
     snapshot: &manifest_store::RepositorySnapshot,
     indexes: &BrowseIndexes,
     graph: &SplitCommitGraph,
+    progress: Option<PathStateProgress>,
     options: RepositoryOptions,
     cancel: &CancellationToken,
 ) -> Result<BrowseIndexes> {
@@ -259,23 +315,31 @@ async fn build_verified_path_state(
         ));
     }
     let store = layout.store();
-    let limits = options.object_limits();
+    let max_path_bytes = options.object_limits().max_path_state_bytes;
     let graph_hash = indexes.commit_graph_hash();
     let mut build = PathStateBuild::new(graph);
-    let (mut base, mut replace_checkpoint) =
-        path_state_progress(store, layout, graph, limits.max_path_state_bytes).await?;
+    let (mut base, mut replace_checkpoint) = match progress {
+        Some(progress) => progress,
+        None => path_state_progress(store, layout, graph, max_path_bytes, true).await?,
+    };
     let first = base
         .as_ref()
         .map_or(0, |index| index.descriptor().commit_count);
     let mut inputs = checkpoint_inputs(repository, graph, first, cancel).await?;
     loop {
         check_cancelled(cancel)?;
+        if let Some(base) = &mut base {
+            build
+                .read_stored(store, layout, base, &inputs, max_path_bytes)
+                .await
+                .map_err(append_error)?;
+        }
         let encoding_started = Instant::now();
         let write = build.append(base, inputs)?;
         tracing::debug!(target: "crab_remote::index_build", phase = "path_encoding", elapsed_us = encoding_started.elapsed().as_micros() as u64);
         let storage_started = Instant::now();
         if write.commit_count() == graph.descriptor.commit_count {
-            upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
+            upload_path_state(store, layout, &write, max_path_bytes).await?;
             tracing::debug!(target: "crab_remote::index_build", phase = "path_storage", elapsed_us = storage_started.elapsed().as_micros() as u64);
             let complete = BrowseIndexes::new(
                 snapshot.manifest_etag.clone(),
@@ -296,7 +360,7 @@ async fn build_verified_path_state(
         // follows its upload, the next append follows publication, and both
         // sides drain before an error returns.
         let storage = async {
-            upload_path_state(store, layout, &write, limits.max_path_state_bytes).await?;
+            upload_path_state(store, layout, &write, max_path_bytes).await?;
             build
                 .publish_checkpoint(
                     store,

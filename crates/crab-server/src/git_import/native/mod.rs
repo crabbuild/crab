@@ -1057,7 +1057,7 @@ pub(super) async fn publish_updates(
                 })
                 .map(|update| update.name.clone())
                 .collect::<BTreeSet<_>>();
-            let (plan, evidence) = crab_remote::prepare::plan_verified(
+            let (plan, evidence, history) = crab_remote::prepare::plan_verified(
                 reader,
                 visibility_index,
                 received,
@@ -1084,6 +1084,7 @@ pub(super) async fn publish_updates(
                     watched_directory: None,
                     retained_tips: BTreeMap::new(),
                     borrow_closures: false,
+                    history: server.histories.of(&repository.identity),
                 },
             )
             .await
@@ -1166,6 +1167,9 @@ pub(super) async fn publish_updates(
                     )
                     .await?;
                 }
+            }
+            if let Some(history) = history {
+                server.histories.keep(&repository.identity, history);
             }
             if let Some(fence) = fence {
                 fence.finished(server, repository).await;

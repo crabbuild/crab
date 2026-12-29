@@ -621,6 +621,109 @@ async fn retained_prepared_heads_require_current_activation() {
     assert!(capture_ref_heads(&layout, &root).await.is_err());
 }
 
+async fn put_empty_head(
+    layout: &StoreLayout<Store>,
+    root: &super::super::RepositoryRoot,
+    name: &str,
+) {
+    let head = CapsuleRefHead::from_root(name, root.ref_epoch().to_owned(), None, None).unwrap();
+    let path = layout.capsule_ref_head_path(&capsule_ref_name_key(name));
+    let body = head.encode().unwrap();
+    layout.store().put_overwrite(&path, body).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_capture_is_current_until_a_head_changes() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    for change in ["none", "write", "create", "delete"] {
+        let capture = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+        match change {
+            "write" => put_empty_head(&layout, &root, "refs/heads/unchanged").await,
+            "create" => put_empty_head(&layout, &root, "refs/heads/new").await,
+            "delete" => {
+                let name = capsule_ref_name_key("refs/heads/changed");
+                let path = layout.capsule_ref_head_path(&name);
+                store.inner.delete(&path).await.unwrap();
+            }
+            _ => {}
+        }
+        let listing = RefHeadListing::read(&layout).await.unwrap();
+        assert_eq!(capture.is_current(&listing), change == "none", "{change}");
+    }
+}
+
+#[tokio::test]
+async fn only_strong_identities_prove_a_capture_current() {
+    for identity in [
+        Identity::ETag,
+        Identity::Version,
+        Identity::WeakETag,
+        Identity::NullVersion,
+        Identity::EmptyVersion,
+        Identity::Absent,
+    ] {
+        let (layout, root, store) = fixture(identity, false, false).await;
+        store.replacements.lock().unwrap().clear();
+        let capture = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+        let listing = RefHeadListing::read(&layout).await.unwrap();
+        let is_strong = matches!(identity, Identity::ETag | Identity::Version);
+        assert_eq!(capture.is_current(&listing), is_strong, "{identity:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_capture_with_an_open_decision_is_never_current() {
+    let (layout, root, store, preparing, _) = prepared_head_fixture().await;
+    store.replacements.lock().unwrap().clear();
+    let open = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+    // This moves the ref without a write to its head.
+    let path = layout.capsule_transaction_path(preparing.activation_id());
+    let committed = preparing.commit().unwrap().encode().unwrap();
+    layout
+        .store()
+        .put_overwrite(&path, committed)
+        .await
+        .unwrap();
+    let listing = RefHeadListing::read(&layout).await.unwrap();
+    assert!(!open.is_current(&listing));
+    let decided = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+    assert!(decided.is_current(&listing));
+}
+
+#[tokio::test]
+async fn no_listing_proves_a_capture_with_accepted_pushes_current() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    let capture = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+    let shown = capture.with_accepted(&root, std::iter::empty()).unwrap();
+    let listing = RefHeadListing::read(&layout).await.unwrap();
+    assert!(!shown.is_current(&listing));
+}
+
+#[tokio::test]
+async fn a_capture_from_a_listing_ends_with_another_one() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    let listing = RefHeadListing::read(&layout).await.unwrap();
+    // The first listing overlaps the read of the root, so a push can fall between them.
+    put_empty_head(&layout, &root, "refs/heads/new").await;
+    let capture = RefHeadSnapshot::capture_listed(&layout, &root, listing, None);
+    let capture = capture.await.unwrap();
+    let names = capture.heads().iter().map(|head| head.ref_name());
+    let expected = [
+        "refs/heads/changed",
+        "refs/heads/new",
+        "refs/heads/unchanged",
+    ];
+    assert!(names.eq(expected));
+    store.lists.store(0, Ordering::SeqCst);
+    let listing = RefHeadListing::read(&layout).await.unwrap();
+    let capture = RefHeadSnapshot::capture_listed(&layout, &root, listing, None);
+    capture.await.unwrap();
+    assert_eq!(store.lists.load(Ordering::SeqCst), 2);
+}
+
 #[tokio::test]
 async fn bounded_diagnostics_bypass_retained_ref_heads() {
     let (layout, root, store) = fixture(Identity::ETag, false, false).await;

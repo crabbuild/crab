@@ -495,10 +495,14 @@ These files live in the process's own folder below `sessions` in the data
 directory. The process holds a lock there while it runs. The next one to start
 deletes every folder whose lock is free, so a crash leaks no disk.
 
-[Identical clones](src/git/clones.rs) of one process share a pack. Its key names
+[Identical fetches](src/git/clones.rs) of one process share a pack. Its key names
 the wants, depth and filter, not the refs, so a push to another branch doesn't
-end the sharing. Clients that have history, or that name refs to leave out,
-always get a pack of their own.
+end the sharing.
+
+- For a client with complete history, the key also names every commit that the
+  client says it has. Each request still negotiates on its own.
+- Clients with shallow or partial history, or that name refs to leave out,
+  always get a pack of their own.
 
 A reply starts after two seconds even if its pack is not there yet. Stock Git
 then gets empty packets until it is. Clients without `sideband-all`, such as
@@ -507,9 +511,10 @@ the pack of another clone, they plan it themselves after two seconds to learn
 that boundary.
 
 A finished pack stays for five minutes. It gives way at once to a push or a
-fetch that needs its disk space.
+fetch that needs its disk space. At most 64 packs stay, and those of updates
+leave first.
 
-A node also keeps the small replies to clones that it relays. It names the tag
+A node also keeps the small shared replies that it relays. It names the tag
 of its copy when it relays the same request again. The owner still checks each
 request and selects its pack. It answers with the tag alone if its own reply has
 the same one, and the node sends its copy. The tag is a digest of the whole
@@ -668,7 +673,7 @@ The publisher must recheck the same base while holding writer authority. A graph
 
 | Decoded objects | Stored pack | Reason |
 | --- | --- | --- |
-| Up to 1 MiB together | Every object in full, sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
+| Up to 1 MiB together | Every object that the client sent, in full and sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
 | More | The client's pack, byte for byte | Its deltas keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. |
 
 A kept pack must still be independent. If the client left out delta bases that the
@@ -686,8 +691,9 @@ Preparation then creates:
 - Crab object-kind sidecar
 - Git pack identity, Blake3 body identity, size, and object count
 
-The indexed OID set must equal the quarantined OID set. Preparation writes the
-version 2 index after normalized validation and verifies it through the locator.
+The index must name every quarantined object, except for bases that the repository
+supplied and the stored form does not need. Preparation writes the version 2 index
+after normalized validation and verifies it through the locator.
 
 An empty deletion-only request needs no pack. Partial output and sidecars remain private and disappear with their temporary owner.
 
@@ -736,6 +742,8 @@ The difference is exact in both directions. An object too many would let a fetch
 
 Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
 
+The first push of a repository leaves one recorded tip for each ref. A branch that starts at an older commit would have to list everything beneath it. The planner therefore also lists what lies between some older commits of the default branch. They are 32 commits apart near the tip and further apart behind it. This node keeps them in memory ([`repository/history.rs`](src/repository/history.rs)) until a checkpoint records them. Without them such a push takes longer, and its evidence is still exact.
+
 Only a [logged push](#build-on-another-branch) uses the closure of a ref that it does not move. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
 
 Native Git receive requires an active allow rule for non-fast-forward branch
@@ -762,6 +770,8 @@ What does the wanted commit reach beyond that?
   ├─ Up to 1,024 commits are not         → walk them and compare their trees
   └─ More are missing                    → compare the complete closures
 ```
+
+A recorded step can bring many commits, for example all that one push brought. If the client already has some of them, a walk over the others leaves out what it has. The walk ends early if the client lacks far more commits than it named, because it would cost more than it saves.
 
 | Rule | Reason |
 | --- | --- |
@@ -1081,8 +1091,9 @@ before the reply. Only Cellar's own durability remains.
 
 | Publication | Path |
 | --- | --- |
-| Git pushes that change up to 256 branches or tags | Log |
-| Other ref namespaces, more than 256 refs, ref names above 125 bytes, a first branch that has to become the default one | Direct |
+| Git pushes of branches and tags | Log |
+| Other ref namespaces, ref names above 125 bytes, a first branch that has to become the default one | Direct |
+| More than 256 refs in a repository with webhooks, whose deliveries then name a receipt instead of the refs | Direct |
 | Merges, browser edits, ref APIs and S3 or Hub writes | Direct |
 | Forks, mirrors, imports and organizations under billing | Direct |
 | Deletions that retarget stacked pull requests, issue closures in other repositories | Direct |
@@ -1146,15 +1157,41 @@ which list what a push packs and what its refs show. See
 A Cell runs one request after another, and each has to become durable. The owner
 keeps up to four [appends](src/git/receive/push_log/appends.rs) on their way.
 Pushes that find all four taken go together in the next one, up to 32 pushes and
-2 MiB. Each ref counts as 8 KiB beside the leaves, so an append changes at most
-256 refs.
+2 MiB. Each ref counts as 2 KiB beside the leaves, so an append changes at most
+1,024 refs, which is what one push can name.
 
 | In one append | What happens |
 | --- | --- |
 | Policy changed, or another session took over | It refuses all pushes, as it would refuse each |
 | The access check of one push expired | Only that push is checked and sent again |
 | It fails for another reason | Nothing is committed. Each push goes alone and reports its own error |
-| Its reply is lost | Each push waits for the session to close, then looks up its receipt |
+| Its reply is lost | Each push waits for the session to close, then looks for its transaction in the log |
+
+#### Store each push in one row
+
+Every node that proves a commit writes each changed page of the Cell's database
+several times. So a push changes few pages: it adds
+[one row](src/cells/repository/git_log/record.rs) with all that belongs to it.
+Its leaf is compressed.
+
+```text
+git push                             later, for 32 or more pushes at once
+  → add one row to the log             → move their hints to the readers' records
+      names    request, transaction    → keep their names as one receipts row
+      header   accepted refs, hints    → delete their rows
+      leaf     compressed
+```
+
+Later appends file the installed pushes, the oldest first. A log that ends its
+session files the rest, so nothing is left in it when a direct publication starts.
+Filing a push of many refs can outlast the access check of the pushes that wait
+behind it. They are then checked again, but the append keeps what it filed.
+
+| Reader | Finds a push that is not filed yet |
+| --- | --- |
+| Recent pushes of a user, attribution of a merge | In the log's rows, before it looks at the records |
+| A client that repeats its request | In the log's rows, then in the receipts |
+| The next owner | In the log's rows. It installs what the origin lacks |
 
 #### Share storage writes
 
@@ -1178,12 +1215,18 @@ own from the entry's facts, and only the worker builds those of the origin. See
 Fetches, clones and ref lists on the owner read refs from the open view instead
 of object storage. It opens as soon as a client asks for the refs to push to,
 while that client still builds its request. Three Git reads within ten seconds
-open it too, because opening costs about as many requests as one fetch. It
-closes ten seconds after the last push or Git read.
+open it too, because opening costs about as many requests as one fetch.
 
 A client lists refs and asks for their commits in two requests. While the view
 is closed, the second one uses the refs that a client listed within the last ten
 seconds, if they name every commit that it wants.
+
+Without an open view, a request asks object storage for the root and for a list
+of the ref heads at the same time. If neither changed, it uses the
+[last view](src/repository/views.rs) of the repository. If one did, it reads
+only what that view lacks. A new session starts from the last view as well, and
+leaves the one of the origin behind when its log ends. These views may take 1/32
+of the process's memory.
 
 Only the owner can accept a push, so its view was complete when it last proved
 that it is the owner. A node that lost the repository closes its view and
@@ -1214,9 +1257,9 @@ leaves did not change.
 The view names each push by its own leaf, which the origin may only have inside
 a run. A session therefore keeps those leaves in memory, and so does every view
 derived from it. The worker moves the session to the origin's runs after each
-checkpoint, or once 32 MiB of installed leaves gather. A clone that started
-before keeps the earlier leaves until it ends. If only reads come for ten seconds,
-the session ends, and the one that they open next starts without leaves.
+checkpoint, once 32 MiB of installed leaves gather, and before it ends the log. A
+clone that started before keeps the earlier leaves until it ends. Caches copy the
+parts of a leaf that they keep, so none of them holds on to a leaf.
 
 The leaves of all repositories may take an eighth of the process's memory. A
 push that finds no room there goes direct. That also ends its session and frees
@@ -1235,6 +1278,22 @@ repository that has more than 2 GiB of them.
 GitHub names the repository of a GraphQL request in its body. The handler finds
 it there and forwards the request like any other. Forks take no logged pushes
 and open no view, so object storage always has their refs.
+
+#### Stay open after a push
+
+Opening a session takes four to seven requests to object storage one after another.
+The push that ends a pause would wait for them, so the session outlasts the pause.
+
+| Once | The worker |
+| --- | --- |
+| No push came for ten seconds | Ends the log. Nobody has to recover it if the owner stops, and the session keeps no leaves. The next push starts the log again |
+| No push came for five minutes, and no Git read for ten seconds | Closes the session |
+| A gate of garbage collection closes | Closes the session, because the sweep waits for its pin |
+| Cellar unloads the Cell after the log ended | Closes the session. Other nodes ask the owner of each pin whether it still runs, which would load the Cell again |
+
+An open session reads the two gates every ten seconds. Five minutes of that cost
+less than opening another one. A session only stays open that long while its view
+is one of the last views that the server keeps, so both share one memory limit.
 
 #### Read a repository that another node owns
 
@@ -1287,8 +1346,14 @@ rules and the auto-merge setting, and the append compares both.
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 
 A client that repeats the same request within an hour gets the original answer
-unless its refs moved since. Leaves above 1 MiB go to object storage before the
-append, and their entry names the stored object.
+unless its refs moved since. Receipts of the latest 131,072 pushes stay that long.
+Earlier ones can go after ten minutes, because a search may have to read them all.
+
+The server searches only if it knows every commit that the request names. A push
+that lost a race usually brings a new one, so it is refused without a search.
+
+Leaves above 1 MiB go to object storage before the append, and their entry names
+the stored object.
 
 A copy of the Git prefix alone lacks the pushes that still wait in the log.
 Keep the whole storage root, which also holds the Cells.
@@ -1300,7 +1365,8 @@ Update other programs that open the storage root directly as well, such as the
 S3 gateway and the CLI. New versions read everything that older ones wrote.
 
 There is no way back once a push has been logged. Older nodes know nothing of
-the log. Older versions also refuse a ref head whose run holds several pushes,
+the log or, as v2.0.0-alpha.3 and v2.0.0-alpha.4, refuse the rows of newer ones.
+Older versions also refuse a ref head whose run holds several pushes,
 and [evidence that starts from another branch](../crab-metadata/docs/visibility.md#start-from-another-refs-closure).
 To return to one, restore the whole storage root from
 [before the upgrade](deploy/operations.md#replace-a-version-or-restore-a-deployment).
@@ -1477,11 +1543,26 @@ holds no admission permit and opens its view when it runs.
 Shutdown, an explicit repair and a reader that needs the new index wake the
 timer. Every other direct publication keeps normal scheduling.
 Active builds still finish under the existing worker and sweep rules.
-While accepted pushes still wait for object storage, a pass that no reader asked
-for leaves the browse indexes to a later one. The next write would supersede
-them, and building them costs what the whole repository holds.
-A busy repository can therefore show pending browse indexes for longer.
 Foreground checkpoints and publication fencing are independent of this timer.
+
+A pass that no reader asked for leaves the browse indexes to a later one in two
+cases:
+
+- Accepted pushes still wait for object storage. The next write would supersede
+  the indexes.
+- The last build took longer than 1.5 seconds and ended less than twenty times
+  that long ago. A build names every object, so it takes longer the larger the
+  repository is. With this pause it takes less than a twentieth of the time.
+
+A busy or very large repository can therefore show pending browse indexes for
+longer. A background poll builds them after the pause, and a reader that needs
+them gets a build at once.
+
+Only after a build that failed does a reader wait too: up to 30 seconds at first and
+twice as long after each further failure, but never longer than after a success. A
+failure can last, for example once an index outgrows its size limit. The pass still
+brings the refs in the Repository Cell up to date for pull request filters, and
+`tree-attribution` tells the browser when the next build can start.
 
 The three-minute maintenance budget applies only to catalog-only publication.
 A pass that also builds the browse indexes runs until it completes. With such a
@@ -1585,7 +1666,7 @@ The design is backed by component, composition, provider, and independent-client
 | Snapshot-bound lookup | `FileIndexLookupSession::for_snapshot` | Later-generation isolation, scan budget, and retained-admission tests |
 | Combined Crab and LFS proof | `dependency_proof` and `LfsObjectStore` | Mixed pointer, deduplication, corruption, receipt bypass, and origin-only tests |
 | Authoritative LFS path locking | `receive_plan::changed_paths`, `crab-lfs::LfsLockManager`, and `receive::publish` | Raw-path unit cases, shared-guard HTTP test, and native change-and-revert rejection |
-| Logged push commit, order, recovery and authority | `receive::push_log` and the Repository Cell's `git_log` | `git_log_tests.rs`, `peer_e2e_tests/push_log.rs` with stock Git and held object storage, `organizations/tests/logged_pushes.rs` |
+| Logged push commit, order, recovery and authority | `receive::push_log` and the Repository Cell's `git_log` | `git_log/tests.rs`, `peer_e2e_tests/push_log.rs` with stock Git and held object storage, `organizations/tests/logged_pushes.rs` |
 | Leases and uncertain outcome | `crab-remote::publication` | Contention, durable-holder recovery, marker readback, and cancellation tests |
 | Journal and namespace gate | `crab-write::journal` | Conflicting sibling refs, atomic batches, compaction, and holder-safe cleanup tests |
 | Read readiness | `crab-write::generation` | Superseded state, missing proof, cancellation, catalog close, and repeated pass tests |

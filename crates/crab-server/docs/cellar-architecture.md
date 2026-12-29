@@ -182,7 +182,11 @@ grants. Cellar resolves live node ownership from the repository UUID.
    that is no longer the owner refuses the request before it starts, and the
    ingress node sends it to the next owner. The ingress node answers the first
    request of a Git fetch itself, because that answer names only what the server
-   can do. Private dispatch re-enters the same
+   can do. For ten minutes after it admitted a client to a repository, later Git
+   requests with the same credential go to that owner before the ingress node
+   checks anything else. The owner checks them in full. If it refuses one, the
+   ingress node checks the request itself before it answers.
+   Private dispatch re-enters the same
    admission boundary and accepts a forwarded request only on the owner. The
    commit of a push checks the owner's epoch, so an owner that answered within
    250 ms skips the check before it. If it refuses the push, it first proves

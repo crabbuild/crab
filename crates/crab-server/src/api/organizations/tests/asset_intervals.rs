@@ -168,7 +168,10 @@ pub(super) async fn verify_checkpoint_receipt(
             1,
             crate::integrity::MAX_CONTROL_BYTES,
             &h.server.cancellation,
-            Some(observer.as_ref()),
+            crab_remote::checkpoint::Publisher {
+                observer: Some(observer.as_ref()),
+                ..Default::default()
+            },
         )
         .await;
         assert!(
@@ -207,7 +210,10 @@ pub(super) async fn verify_checkpoint_receipt(
         1,
         crate::integrity::MAX_CONTROL_BYTES,
         &h.server.cancellation,
-        Some(observer.as_ref()),
+        crab_remote::checkpoint::Publisher {
+            observer: Some(observer.as_ref()),
+            ..Default::default()
+        },
     )
     .await;
     let after_digest = if fault == Some(CheckpointFault::BeforeWrite) {

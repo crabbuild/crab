@@ -12,12 +12,16 @@ use crab_git::pack::VerifiedPackIdentity;
 use crab_git::repack::{GeometricRepackedPack, RepackSource};
 use crab_metadata::capsule_protocol::{
     CapsuleGitPack, CatalogInput, LayeredCheckpoint, LayeredObjectMember,
-    LayeredVisibilitySnapshot, PackLayer, PackSourceDescriptor, source_catalog_digest,
+    LayeredVisibilitySnapshot, PackLayer, PackSourceDescriptor, load_layered_checkpoint_control,
+    source_catalog_digest,
 };
 #[cfg(test)]
 use crab_metadata::capsule_protocol::{PackMemberDescriptor, PackRange, PackSourceKind};
 use crab_storage::{Store, StoreLayout};
+use crab_write::capsule_protocol::RootTransitionObserver;
 use tokio_util::sync::CancellationToken;
+
+use crate::prepare::BranchHistory;
 
 mod base_verification;
 use base_verification::BASE_VERIFICATION_BYTES;
@@ -39,6 +43,19 @@ const LAYERED_PACK_MEMBER_TARGET: usize = 8;
 const LAYERED_SUFFIX_BYTE_BUDGET: u64 = 512 * 1024 * 1024;
 // For callers that do not measure the disk behind their temporary directory.
 const UNMEASURED_SCRATCH: u64 = u64::MAX;
+
+/// What the publisher of a checkpoint adds to the view that it captured.
+#[derive(Clone, Copy, Default)]
+pub struct Publisher<'a> {
+    /// Learns of each root replacement at its exact CAS.
+    pub observer: Option<&'a dyn RootTransitionObserver>,
+    /// Older tips from the first push. They make maintenance publish a checkpoint,
+    /// which then holds them, unless their branch was rewritten since.
+    pub history: Option<&'a BranchHistory>,
+    /// Whether this publisher answers all reads of the repository. The checkpoint
+    /// then leaves out hints that only clients of its own bytes use.
+    pub answers_reads: bool,
+}
 
 /// Publication status and logical pack-body work completed by maintenance.
 ///
@@ -70,6 +87,22 @@ impl CheckpointOutcome {
                 .checked_add(next.pack_bytes_written)
                 .ok_or(CheckpointError::AccountingOverflow)?,
         })
+    }
+}
+
+/// Pending publications that background maintenance folds into a checkpoint.
+#[derive(Clone, Copy)]
+struct Due {
+    threshold: u32,
+    bytes: u64,
+}
+
+impl Due {
+    fn is_met(self, publications: u64, bytes: u64, has_checkpoint: bool) -> bool {
+        if publications == 0 {
+            return self.threshold == 0 && !has_checkpoint;
+        }
+        publications >= u64::from(self.threshold) || bytes >= self.bytes
     }
 }
 
@@ -202,8 +235,9 @@ pub async fn publish_capsule_checkpoint(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    let publisher = Publisher::default();
     Ok(
-        publish_capsule_checkpoint_observed(layout, threshold, maximum_bytes, cancel, None)
+        publish_capsule_checkpoint_observed(layout, threshold, maximum_bytes, cancel, publisher)
             .await?
             .work,
     )
@@ -228,18 +262,18 @@ pub async fn publish_capsule_checkpoint_with_receipt(
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await
 }
 
-/// Publish one logical checkpoint with evidence at its exact root CAS.
+/// Publish one logical checkpoint on behalf of `publisher`.
 pub async fn publish_capsule_checkpoint_observed(
     layout: &StoreLayout<Store>,
     threshold: u32,
     maximum_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     publish_due_checkpoint(
         layout,
@@ -247,7 +281,7 @@ pub async fn publish_capsule_checkpoint_observed(
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        observer,
+        publisher,
     )
     .await
 }
@@ -258,7 +292,7 @@ async fn publish_due_checkpoint(
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     let started = Instant::now();
@@ -292,7 +326,7 @@ async fn publish_due_checkpoint(
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
-        observer,
+        publisher,
     )
     .await
 }
@@ -311,19 +345,22 @@ pub async fn maintain_capsule_repository(
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: u64::MAX,
+    };
     maintain_repository(
         layout,
-        threshold,
-        u64::MAX,
+        due,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await
 }
 
-/// Observe each logical or physical root replacement in a maintenance pass.
+/// Run both phases of [`maintain_capsule_repository`] on behalf of `publisher`.
 ///
 /// Fewer publications than `threshold` get a checkpoint once they take `due_bytes`.
 /// Without it, a few large ones can grow past what this pass and readers can open.
@@ -333,49 +370,75 @@ pub async fn maintain_capsule_repository_observed(
     due_bytes: u64,
     maximum_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: due_bytes,
+    };
     maintain_repository(
         layout,
-        threshold,
-        due_bytes,
+        due,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        observer,
+        publisher,
     )
     .await
 }
 
 async fn maintain_repository(
     layout: &StoreLayout<Store>,
-    threshold: u32,
-    due_bytes: u64,
+    due: Due,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointOutcome, CheckpointError> {
     check_cancelled(cancel)?;
     let root = crab_write::capsule_protocol::open_root(layout).await?;
-    let view = crab_read::capsule_protocol::open_view_from_root_with_metadata(
-        layout,
-        root,
-        crab_read::capsule_protocol::CapsuleReadLimits {
+    let stored = root.record().root().checkpoint().cloned();
+    let capture =
+        crab_read::capsule_protocol::CapsuleRepositoryCapture::from_root(layout.clone(), root)
+            .await?;
+    check_cancelled(cancel)?;
+    let activity = capture.activity()?;
+    let logical_due = publisher.history.is_some()
+        || due.is_met(
+            activity.capsule_count(),
+            activity.frontier_bytes(),
+            stored.is_some(),
+        );
+    // Most passes have nothing to do, which refs and the checkpoint's footer
+    // tell. Complete metadata lists every object that a ref reaches, so to open
+    // it first would cost more after each push than the push itself.
+    if !logical_due {
+        let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES);
+        let merge = match &stored {
+            Some(pointer) => {
+                let checkpoint = load_layered_checkpoint_control(layout, pointer).await?;
+                maintenance_merge(checkpoint.sources(), limit)?
+            }
+            None => None,
+        };
+        if merge.is_none() {
+            return Ok(CheckpointOutcome::default());
+        }
+    }
+    let view = capture
+        .metadata_view(crab_read::capsule_protocol::CapsuleReadLimits {
             max_capsule_bytes: maximum_bytes,
             max_frontier_bytes: maximum_bytes,
-        },
-    )
-    .await?;
+        })
+        .await?;
     let outcome = maintain_from_view(
         layout,
         &view,
-        threshold,
-        due_bytes,
+        due,
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
-        observer,
+        publisher,
     )
     .await?;
     outcome.checkpointed.combine(outcome.repacked)
@@ -393,15 +456,18 @@ pub async fn maintain_capsule_repository_from_view(
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
+    let due = Due {
+        threshold,
+        bytes: u64::MAX,
+    };
     maintain_from_view(
         layout,
         view,
-        threshold,
-        u64::MAX,
+        due,
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await
 }
@@ -409,20 +475,19 @@ pub async fn maintain_capsule_repository_from_view(
 async fn maintain_from_view(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    threshold: u32,
-    due_bytes: u64,
+    due: Due,
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<MaintenanceOutcome, CheckpointError> {
     check_cancelled(cancel)?;
-    let count = view.capsule_count()?;
-    let logical_due = if count > 0 {
-        count >= u64::from(threshold) || view.frontier_bytes() >= due_bytes
-    } else {
-        threshold == 0 && view.layered_checkpoint().is_none()
-    };
+    let logical_due = publisher.history.is_some()
+        || due.is_met(
+            view.capsule_count()?,
+            view.frontier_bytes(),
+            view.layered_checkpoint().is_some(),
+        );
     let logical = if logical_due {
         publish_checkpoint(
             layout,
@@ -435,7 +500,7 @@ async fn maintain_from_view(
             maximum_bytes,
             maximum_scratch_bytes,
             cancel,
-            observer,
+            publisher,
         )
         .await?
     } else {
@@ -470,7 +535,11 @@ async fn maintain_from_view(
                 maximum_bytes,
                 maximum_scratch_bytes,
                 cancel,
-                observer,
+                // The checkpoint that this phase replaces has it already.
+                Publisher {
+                    history: None,
+                    ..publisher
+                },
             )
             .await?
         }
@@ -551,7 +620,7 @@ pub async fn repack_capsule_repository_from_view(
             CatalogInput::Durable(catalog.map(Box::new)),
             maximum_bytes,
             cancel,
-            None,
+            Publisher::default(),
         )
         .await?;
     }
@@ -597,7 +666,7 @@ pub async fn publish_capsule_checkpoint_from_view(
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await?
     .work)
@@ -610,7 +679,7 @@ async fn checkpoint_publication_from_view(
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     if view.capsule_count()? < u64::from(threshold) {
@@ -632,7 +701,7 @@ async fn checkpoint_publication_from_view(
         maximum_bytes,
         maximum_scratch_bytes,
         cancel,
-        observer,
+        publisher,
     ))
     .await
 }
@@ -659,7 +728,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_from_view(
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await?
     .work)
@@ -685,7 +754,7 @@ pub async fn publish_capsule_checkpoint_with_catalog_root_from_view(
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await?
     .work)
@@ -742,7 +811,7 @@ async fn publish_checkpoint(
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     view.root().root().require_current_format()?;
     check_cancelled(cancel)?;
@@ -763,7 +832,7 @@ async fn publish_checkpoint(
         catalog,
         maximum_bytes,
         cancel,
-        observer,
+        publisher,
     )
     .await
 }
@@ -777,7 +846,7 @@ async fn merge_and_publish(
     catalog: CatalogInput,
     maximum_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     view.root().root().require_current_format()?;
     let started = Instant::now();
@@ -807,7 +876,7 @@ async fn merge_and_publish(
             cancel,
             allow_footer_consolidation: true,
             upgrade_epoch: None,
-            observer,
+            publisher,
         },
     )
     .await?;
@@ -871,7 +940,7 @@ pub async fn repack_capsule_checkpoint_from_root(
         maximum_bytes,
         UNMEASURED_SCRATCH,
         cancel,
-        None,
+        Publisher::default(),
     )
     .await?
     .work)
@@ -883,7 +952,7 @@ async fn repack_checkpoint_from_view(
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
     cancel: &CancellationToken,
-    observer: Option<&dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     check_cancelled(cancel)?;
     let checkpoint = view.layered_checkpoint().ok_or_else(|| {
@@ -901,7 +970,7 @@ async fn repack_checkpoint_from_view(
         CatalogInput::Durable(checkpoint.catalog().cloned().map(Box::new)),
         maximum_bytes,
         cancel,
-        observer,
+        publisher,
     )
     .await
 }
@@ -911,7 +980,7 @@ struct PublicationPolicy<'a> {
     cancel: &'a CancellationToken,
     allow_footer_consolidation: bool,
     upgrade_epoch: Option<&'a str>,
-    observer: Option<&'a dyn crab_write::capsule_protocol::RootTransitionObserver>,
+    publisher: Publisher<'a>,
 }
 
 async fn publish_layered_sources(
@@ -927,7 +996,7 @@ async fn publish_layered_sources(
         cancel,
         allow_footer_consolidation,
         upgrade_epoch,
-        observer,
+        publisher,
     } = policy;
     if upgrade_epoch.is_none() {
         view.root().root().require_current_format()?;
@@ -938,6 +1007,11 @@ async fn publish_layered_sources(
         // The first format's steps can repeat objects that the older tip had.
         // The closure of that tip, derived from such a step, would lack them.
         visibility_index.forget_history();
+    }
+    if let Some(history) = publisher.history
+        && !history.record(&mut visibility_index, view.refs())
+    {
+        tracing::info!("older tips of a rewritten branch were not recorded");
     }
     checkpoint_phase("visibility_index", started);
     let generation = view.root().root().generation();
@@ -966,6 +1040,7 @@ async fn publish_layered_sources(
             sources.clone(),
             catalog.clone(),
             Some(visibility),
+            !publisher.answers_reads,
             view.ref_head_cache(),
             if maximum_bytes == 0 {
                 u64::MAX
@@ -1042,7 +1117,7 @@ async fn publish_layered_sources(
             view.root_snapshot().clone(),
             &checkpoint,
             frontier,
-            observer,
+            publisher.observer,
         )
         .await
     };

@@ -12,7 +12,7 @@ fn legacy_page_and_reference_keep_their_wire_encoding() {
     let expected = vec![(0u32.to_be_bytes().to_vec(), b"x".to_vec())];
     assert!(matches!(
         decode(raw, &reference, Kind::Records, raw.len() as u64, "legacy"),
-        Ok(Page::Leaf(rows)) if rows == expected
+        Ok(Page::Leaf(leaf)) if leaf.to_rows() == expected
     ));
     let mut writer = Writer::default();
     let written = writer.tree(Kind::Records, expected).unwrap();

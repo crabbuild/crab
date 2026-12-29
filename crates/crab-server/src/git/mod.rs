@@ -88,7 +88,7 @@ pub(crate) enum GitError {
     Read(#[from] crab_read::ReadError),
     #[error("Git transfer admission failed")]
     Coordination(#[from] crab_coordination::CoordinationError),
-    #[error("the pack for several identical clones failed")]
+    #[error("the pack for several identical fetches failed")]
     Shared(#[source] Arc<GitError>),
     #[error("a slow download gave its disk space to another one")]
     GaveWay,
@@ -502,6 +502,7 @@ async fn fetch(
         // Waiting for another client's pack uses nothing up.
         permit = None;
     }
+    let (mut common, mut update) = (Vec::new(), None);
     let selection = match &clone {
         // This reply is multiplexed throughout, so it can carry empty packets while its
         // client waits for others.
@@ -513,8 +514,15 @@ async fn fetch(
                 Some(_) => None,
                 None => Some(server.acquire_git_transfer(&cancel).await?),
             };
-            match select(&view, &repository, advertised, &request, &cancel).await? {
-                Reply::Pack(selection) => Some(selection),
+            match select(&server, &view, &repository, advertised, &request, &cancel).await? {
+                Reply::Pack {
+                    haves,
+                    joined,
+                    selection,
+                } => {
+                    (common, update) = (haves, joined);
+                    selection
+                }
                 Reply::Acknowledgments(common) => {
                     wire::write_acknowledgments(&mut response, &common, band, &cancel).await?;
                     return Ok((
@@ -526,11 +534,12 @@ async fn fetch(
             }
         }
     };
-    if let Some(selection) = &selection
-        && !request.done
-    {
+    if update.as_ref().is_some_and(|update| !update.is_first) {
+        permit = None;
+    }
+    if !request.done && !common.is_empty() {
         wire::write_packet(&mut response, b"acknowledgments\n", band, &cancel).await?;
-        for oid in selection.common_haves() {
+        for oid in &common {
             wire::write_packet(
                 &mut response,
                 format!("ACK {oid}\n").as_bytes(),
@@ -559,16 +568,17 @@ async fn fetch(
         }
         wire::write_delimiter(&mut response, &cancel).await?;
     }
-    // The boundary of a native or shared response is known once its pack is there,
-    // so its shallow-info and packfile lines follow generation.
-    let planned = matches!(selection, Some(FetchSelection::Planned(_)));
+    // The boundary of a native clone or a shared one is known once its pack is there,
+    // so its shallow-info and packfile lines follow generation. An update has none.
+    let planned = update.is_some() || matches!(selection, Some(FetchSelection::Planned(_)));
     if planned {
         wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
     } else if selection.is_some() && is_follower {
         // This reply stays silent until its pack is there, so it must not wait for others.
         clone = None;
     }
-    let is_shared = clone.is_some();
+    let shared = clone.or(update);
+    let is_shared = shared.is_some();
     let build = {
         let (server, cancel) = (Arc::clone(&server), cancel.clone());
         async move {
@@ -588,8 +598,8 @@ async fn fetch(
                 };
                 generate(&repository, &selection, &request, &cancel).await
             };
-            match &clone {
-                Some(clone) => clone.pack(&cancel, build).await,
+            match &shared {
+                Some(shared) => shared.pack(&cancel, build).await,
                 None => build.await,
             }
         }
@@ -737,7 +747,7 @@ async fn join_clones(
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
 ) -> Result<Option<clones::Joined>, GitError> {
-    let Some(key) = clones::Key::new(repository, refs, request) else {
+    let Some(key) = clones::Key::clone_of(repository, refs, request) else {
         return Ok(None);
     };
     let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
@@ -752,11 +762,19 @@ async fn join_clones(
 enum Reply {
     /// The client names more history first, or it only asked for common history.
     Acknowledgments(Vec<gix_hash::ObjectId>),
-    Pack(FetchSelection),
+    Pack {
+        /// What both sides are known to have.
+        haves: Vec<gix_hash::ObjectId>,
+        /// Set if clients with the same request share the pack.
+        joined: Option<clones::Joined>,
+        /// Empty if an earlier client selects the pack.
+        selection: Option<FetchSelection>,
+    },
 }
 
 /// Negotiate one fetch, and select its pack once the client named enough history.
 async fn select(
+    server: &Server,
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
@@ -764,33 +782,68 @@ async fn select(
     cancel: &CancellationToken,
 ) -> Result<Reply, GitError> {
     let is_pending = request.wants.is_empty() || (request.wait_for_done && !request.done);
-    // A client that continues complete history needs only the difference. The
-    // view's closures answer that without reading all of its objects.
-    let is_continued = request.is_ordinary() && !request.haves.is_empty();
-    if (is_continued || request.wants.is_empty())
-        && let VisibilityReconciliation::Paged(closures) = view.git_visibility().await?
-    {
-        let (wants, haves) = (&request.wants, &request.haves);
-        let mut negotiation = FetchNegotiation::open(&closures, refs, wants, haves, cancel).await?;
+    let (mut joined, mut selection) = (None, None);
+    if let Some(mut negotiation) = negotiate(view, refs, request, cancel).await? {
         if is_pending || (!request.done && !negotiation.is_ready().await?) {
             let common = negotiation.common_haves().await?;
             return Ok(Reply::Acknowledgments(common));
         }
-        let selection = negotiation.plan(repository, request.include_tags).await?;
-        if let Some(selection) = selection {
-            return Ok(Reply::Pack(selection));
+        let haves = negotiation.known_haves();
+        if !haves.is_empty() {
+            let key = clones::Key::update(repository, refs, request);
+            let update = server.clones.join(key, &server.metrics);
+            if !update.is_first {
+                return Ok(Reply::Pack {
+                    haves,
+                    joined: Some(update),
+                    selection: None,
+                });
+            }
+            joined = Some(update);
         }
+        selection = negotiation.plan(repository, request.include_tags).await?;
     }
     if request.wants.is_empty() {
         let visibility = view.git_visibility_index().await?;
         let common = request.visible_haves(&visibility, &names(refs));
         return Ok(Reply::Acknowledgments(common));
     }
-    let selection = plan(view, repository, refs, request, cancel).await?;
-    if is_pending || (!request.done && selection.common_haves().is_empty()) {
-        return Ok(Reply::Acknowledgments(selection.common_haves().to_vec()));
+    let selection = match selection {
+        Some(selection) => selection,
+        None => plan_completely(view, repository, refs, request, cancel).await?,
+    };
+    let haves = selection.common_haves().to_vec();
+    if is_pending || (!request.done && haves.is_empty()) {
+        return Ok(Reply::Acknowledgments(haves));
     }
-    Ok(Reply::Pack(selection))
+    Ok(Reply::Pack {
+        haves,
+        joined,
+        selection: Some(selection),
+    })
+}
+
+/// Compare a request with the closures that the view reads by page.
+///
+/// A client that continues complete history needs only the difference, and these
+/// closures answer that without reading all of their objects. Returns `None` if the
+/// request or the view needs the complete closures.
+async fn negotiate<'a>(
+    view: &CapsuleRepositoryView,
+    refs: &'a RepositoryRefs,
+    request: &wire::FetchRequest,
+    cancel: &'a CancellationToken,
+) -> Result<Option<FetchNegotiation<'a>>, GitError> {
+    let is_continued = request.is_ordinary() && !request.haves.is_empty();
+    if !is_continued && !request.wants.is_empty() {
+        return Ok(None);
+    }
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
+        return Ok(None);
+    };
+    let (wants, haves) = (&request.wants, &request.haves);
+    let negotiation = FetchNegotiation::open(&closures, refs, wants, haves, cancel).await?;
+    Ok(Some(negotiation))
 }
 
 fn names(refs: &RepositoryRefs) -> Vec<String> {
@@ -798,8 +851,25 @@ fn names(refs: &RepositoryRefs) -> Vec<String> {
     names.collect()
 }
 
-/// Select a pack from the complete closures of the visible refs.
+/// Select a pack without a word to its client.
 async fn plan(
+    view: &CapsuleRepositoryView,
+    repository: &RemoteGitRepository,
+    refs: &RepositoryRefs,
+    request: &wire::FetchRequest,
+    cancel: &CancellationToken,
+) -> Result<FetchSelection, GitError> {
+    if let Some(negotiation) = negotiate(view, refs, request, cancel).await? {
+        let selection = negotiation.plan(repository, request.include_tags).await?;
+        if let Some(selection) = selection {
+            return Ok(selection);
+        }
+    }
+    plan_completely(view, repository, refs, request, cancel).await
+}
+
+/// Select a pack from the complete closures of the visible refs.
+async fn plan_completely(
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
@@ -820,12 +890,11 @@ async fn plan(
         filter: request.filter.clone(),
     };
     let native = native_fetch(repository, &visibility, &names, &semantic, cancel).await?;
-    Ok(match native {
-        Some(selection) => FetchSelection::Native(selection),
-        None => FetchSelection::Planned(
-            plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?,
-        ),
-    })
+    if let Some(selection) = native {
+        return Ok(FetchSelection::Native(selection));
+    }
+    let plan = plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?;
+    Ok(FetchSelection::Planned(Box::new(plan)))
 }
 
 /// Build the pack that a plan selected.
@@ -837,12 +906,13 @@ async fn generate(
 ) -> Result<GeneratedPack, GitError> {
     let pack = match selection {
         FetchSelection::Planned(plan) => {
-            let bases = if request.thin_pack {
-                plan.common_haves.as_slice()
+            let (bases, completed) = if request.thin_pack {
+                (plan.common_haves.as_slice(), plan.completed.as_ref())
             } else {
-                &[]
+                (&[][..], None)
             };
-            let pack = repository.generate_pack_with_bases(&plan.object_ids, bases, cancel);
+            let objects = &plan.object_ids;
+            let pack = repository.generate_pack_with_bases(objects, bases, completed, cancel);
             pack.await?.with_shallow_boundary(plan.shallow.clone())
         }
         FetchSelection::Native(selection) => {

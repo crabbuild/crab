@@ -1,7 +1,7 @@
 use std::io::Cursor;
 
 use super::*;
-use crate::incoming_pack::tests::{append, checksum, large, limits, no_base, pack};
+use crate::incoming_pack::tests::{append, checksum, large, limits, no_base, pack, rewrite};
 
 fn receive(wire: Vec<u8>, space: &ScratchSpace) -> IncomingPack {
     quarantine(Cursor::new(wire), space, limits(), || false, no_base).unwrap()
@@ -93,4 +93,57 @@ fn a_damaged_spool_fails_a_read_instead_of_changing_its_bytes() {
         read(&accepted, &chain[2]),
         Err(IncomingPackError::Invalid("object identity mismatch"))
     ));
+}
+
+#[test]
+fn trees_differ_as_the_deltas_between_them_tell() {
+    // Versions of a directory: a chain of six, and one more that builds on the second.
+    let version = |edits: &[u8]| {
+        let entries = (0..40_u8).map(|name| {
+            let oid = [if edits.contains(&name) { 2 } else { 1 }; 20];
+            [format!("100644 {name:02}\0").as_bytes(), &oid].concat()
+        });
+        entries.collect::<Vec<_>>()
+    };
+    let versions = [
+        version(&[]),
+        version(&[3]),
+        version(&[3, 7]),
+        version(&[7]),
+        version(&[7, 30]),
+        version(&[0, 7, 30]),
+        version(&[3, 39]),
+    ];
+    let bases = [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(1)];
+    let trees = versions.each_ref().map(|entries| entries.concat());
+    let mut entries = large();
+    for (tree, base) in trees.iter().zip(bases) {
+        entries.push(match base {
+            None => (Header::Tree, tree.clone()),
+            Some(base) => {
+                let base_id = object_id(Kind::Tree, &trees[base]);
+                (Header::RefDelta { base_id }, rewrite(&trees[base], tree))
+            }
+        });
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let accepted = receive(pack(&entries), &ScratchSpace::new(temp.path(), limits()));
+    let oids = trees.each_ref().map(|tree| object_id(Kind::Tree, tree));
+    let bytes = |node: &Node| {
+        let entries = node.entries().map(|entry| (entry.name.to_vec(), entry.oid));
+        entries.collect::<Vec<_>>()
+    };
+    let lacking = |entries: &[Vec<u8>], other: &[Vec<u8>]| {
+        let entries = entries.iter().filter(|entry| !other.contains(entry));
+        bytes(&Node::valid_tree(entries.flatten().copied().collect()))
+    };
+    for (old, before) in versions.iter().enumerate() {
+        for (new, after) in versions.iter().enumerate() {
+            let (removed, added) = accepted.difference(&oids[old], &oids[new]).unwrap();
+            let expected = (lacking(before, after), lacking(after, before));
+            assert_eq!((bytes(&removed), bytes(&added)), expected, "{old} {new}");
+        }
+    }
+    let file = object_id(Kind::Blob, &large()[0].1);
+    assert!(accepted.difference(&oids[0], &file).is_none());
 }

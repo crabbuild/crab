@@ -83,9 +83,9 @@ OFS/REF deltas retain the same Git format, identity checks, and output byte limi
 ### Keep the client's pack for a large push
 
 Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
-read away. A larger push keeps the client's pack byte for byte, because its deltas
-hold a long history in a tenth of the room. Bases that a thin pack left out are
-appended in full.
+read away. The bases that the repository supplied are not among them. A larger push
+keeps the client's pack byte for byte, because its deltas hold a long history in a
+tenth of the room. Bases that a thin pack left out are appended in full.
 
 Other packs and readers have to work with a kept pack. If one breaks a rule,
 quarantine stores all of its objects and preparation writes a new pack from them:
@@ -208,9 +208,10 @@ planners. Its answers hold only for the pinned source that gave them.
 | How the work stays proportional to the push | Effect |
 | --- | --- |
 | A received tree is compared with the tree it replaces | Only changed entries need a check |
-| The source answers questions in batches | One level of the graph needs one lookup |
+| The source answers questions in batches | One level of the graph needs one lookup, and so do all branches of a push at old commits |
 | Connectivity is checked last | A push that breaks several rules may name another rule first |
 | A walk through old history reads the trees of one level together and keeps none of them | A branch from an old commit needs few round trips and little memory |
+| A search for a known tip reads the next commits of every line of history together | A push of many old branches needs one round trip per step, not one per commit |
 
 The planner checks every incoming object, supports
 raw-byte tree names and external gitlinks, and rejects malformed/sortedness/mode

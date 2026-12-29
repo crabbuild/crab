@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use bstr::ByteSlice;
 use bytes::Bytes;
 use gix_hash::ObjectId;
-use gix_object::{Kind, TreeRefIter};
+use gix_object::{Kind, TreeRefIter, tree};
 
 use crate::pointer_detect::PointerKind;
 
@@ -24,6 +24,16 @@ pub(crate) struct TreeEntryRef<'a> {
     pub(crate) name: &'a [u8],
     pub(crate) oid: ObjectId,
     pub(crate) mode: u16,
+}
+
+impl<'a> From<tree::EntryRef<'a>> for TreeEntryRef<'a> {
+    fn from(entry: tree::EntryRef<'a>) -> Self {
+        Self {
+            name: entry.filename.as_bytes(),
+            oid: entry.oid.to_owned(),
+            mode: entry.mode.value(),
+        }
+    }
 }
 
 impl TreeEntryRef<'_> {
@@ -108,11 +118,7 @@ impl Node {
     pub(crate) fn entries(&self) -> impl Iterator<Item = TreeEntryRef<'_>> {
         TreeRefIter::from_bytes(&self.tree, gix_hash::Kind::Sha1)
             .map_while(Result::ok)
-            .map(|entry| TreeEntryRef {
-                name: entry.filename.as_bytes(),
-                oid: entry.oid.to_owned(),
-                mode: entry.mode.value(),
-            })
+            .map(TreeEntryRef::from)
     }
 
     /// Number of [`Self::links`] and gitlinks, which bounds the work on this object.

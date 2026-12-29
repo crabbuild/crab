@@ -54,6 +54,20 @@ pub(crate) struct Attribution {
     pub predecessors: BTreeMap<String, Option<String>>,
 }
 
+impl Attribution {
+    /// What this push did to one of its refs.
+    fn transition(&self, reference: &str) -> Option<Transition> {
+        let RefVersion { epoch, transaction } = self.publication.clone();
+        Some(Transition {
+            epoch,
+            transaction,
+            previous: self.predecessors.get(reference)?.clone(),
+            authority: self.authority,
+            actor: blake3::Hash::from(self.actor).to_string(),
+        })
+    }
+}
+
 /// One push of one ref in a document of its own. A single list of them would
 /// make every push rewrite all earlier ones.
 #[derive(Deserialize, Serialize)]
@@ -85,6 +99,16 @@ fn find<T>(
     reference: &str,
     mut visit: impl FnMut(Transition) -> Option<T>,
 ) -> Result<Option<T>> {
+    // The log holds the latest pushes before it files them here.
+    for push in super::git_log::unfiled(context)? {
+        let (_, hints) = push?;
+        let link = hints
+            .attribution
+            .and_then(|push| push.transition(reference));
+        if let Some(found) = link.and_then(&mut visit) {
+            return Ok(Some(found));
+        }
+    }
     let prefix = prefix(reference);
     let mut before = None;
     loop {
@@ -109,25 +133,23 @@ impl Mutation for Record {
     type Output = ();
 
     fn execute(context: &mut Transaction<'_>, input: Attribution) -> Result<MutationResult<()>> {
-        let RefVersion { epoch, transaction } = &input.publication;
-        for (reference, previous) in input.predecessors {
-            let prefix = prefix(&reference);
+        for reference in input.predecessors.keys() {
+            let Some(link) = input.transition(reference) else {
+                continue;
+            };
+            let prefix = prefix(reference);
             let newest = context.documents::<Transition>(&prefix, None, 1)?.pop();
             let next = match newest {
                 // Each attempt has its own transaction. A repeated command
                 // must not record one twice.
-                Some((_, link)) if link.transaction == *transaction => continue,
+                Some((_, newest)) if newest.transaction == link.transaction => continue,
                 Some((key, _)) => sequence(&prefix, &key)?.saturating_add(1),
                 None => 0,
             };
-            let link = Transition {
-                epoch: epoch.clone(),
-                transaction: transaction.clone(),
-                previous,
-                authority: input.authority,
-                actor: blake3::Hash::from(input.actor).to_hex().to_string(),
-            };
             context.put_document(&format!("{prefix}{next:020}"), &link)?;
+            if next < MAX_TRANSITIONS {
+                continue;
+            }
             for (key, old) in context.documents_after::<Transition>(&prefix, None, 2)? {
                 let expired = sequence(&prefix, &key)?.saturating_add(MAX_TRANSITIONS) <= next;
                 // Failed attempts must not evict the last proven publication.

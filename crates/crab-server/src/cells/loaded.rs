@@ -1,4 +1,5 @@
-//! Keeps Cells loaded while something on this server depends on them.
+//! Keeps Cells loaded while something on this server depends on them, and tells when
+//! the Cell of a repository is unloaded.
 use super::{Error, Result};
 use cellar::{
     engine_api::RequestBody,
@@ -134,6 +135,52 @@ impl Drop for Publishing {
             if publication.guards == 0 {
                 repositories.remove(&self.repository);
             }
+        }
+    }
+}
+
+/// The Repository Cells that are loaded in this process, each with its epoch.
+#[derive(Default)]
+pub(super) struct LoadedCells(Mutex<HashMap<Uuid, (u64, CancellationToken)>>);
+
+/// Belongs to one instance of a Repository Cell. Cellar drops both when it unloads it.
+pub(super) struct Loaded {
+    cells: Arc<LoadedCells>,
+    repository: Uuid,
+    unloaded: CancellationToken,
+}
+
+impl LoadedCells {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, (u64, CancellationToken)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn enter(self: &Arc<Self>, repository: Uuid, epoch: u64) -> Loaded {
+        let unloaded = CancellationToken::new();
+        self.lock().insert(repository, (epoch, unloaded.clone()));
+        Loaded {
+            cells: self.clone(),
+            repository,
+            unloaded,
+        }
+    }
+
+    /// Cancelled once the Cell that was loaded in `epoch` is unloaded.
+    pub(super) fn unloaded(&self, repository: Uuid, epoch: u64) -> Option<CancellationToken> {
+        let cells = self.lock();
+        let (current, unloaded) = cells.get(&repository)?;
+        (*current == epoch).then(|| unloaded.clone())
+    }
+}
+
+impl Drop for Loaded {
+    fn drop(&mut self) {
+        self.unloaded.cancel();
+        let mut cells = self.cells.lock();
+        let current = cells.get(&self.repository);
+        // The next instance can have entered before the last one goes away.
+        if current.is_some_and(|(_, unloaded)| unloaded.is_cancelled()) {
+            cells.remove(&self.repository);
         }
     }
 }

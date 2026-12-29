@@ -23,7 +23,7 @@ async fn a_waiting_projection_leaves_payload_capacity_available() {
         crab_metadata::capsule_protocol::PointerCatalog::new(),
     )
     .await;
-    let view = repo.open_git_view().await.unwrap();
+    let view = repo.open_git_view(&h.server).await.unwrap();
     let cancel = h.server.cancellation.child_token();
     let reuse = ProjectionReuse::default();
     let admission = &h.server.dataset_projections;

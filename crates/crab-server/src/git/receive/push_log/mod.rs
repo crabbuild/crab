@@ -11,6 +11,10 @@
 //! run. The capture and every view of it therefore keep those leaves in memory. The
 //! worker replaces the capture by one that names the origin's runs from time to time.
 //!
+//! After a quiet moment the worker ends the log, so that nobody has to recover it. The
+//! session stays open for a while and starts the log again with the next push, which
+//! saves that push the requests of another opening.
+//!
 //! Frequent fetches keep a session open as well. They then find refs in its view
 //! instead of reading them from the origin each time.
 
@@ -27,8 +31,7 @@ use bytes::Bytes;
 use crab_coordination::PublicationPin;
 use crab_lfs::LockRecord;
 use crab_metadata::capsule_protocol::{
-    CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction, CommittedActivations,
-    RootSnapshot,
+    CapsulePointer, CapsuleRefHead, CapsuleRun, CapsuleTransaction,
 };
 use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryView};
 use crab_remote::publication::{GcWriters, LogPin};
@@ -56,7 +59,7 @@ use crate::{
         repository::{
             collaboration::links::commits,
             git_log::{
-                self, Append, Authority, Entry, FindRequest, Group, Load, Outcome, Submission,
+                self, Append, Authority, Entry, FindRequest, Group, Leaf, Load, Outcome, Submission,
             },
             git_publication::{Admit, Hints, PolicyVersion},
         },
@@ -64,6 +67,7 @@ use crate::{
     repository::{
         GIT_VIEW_LIMITS, Repository,
         settings::{RefPolicy, assemble_ref_policy},
+        views::Opened,
     },
     server::{Server, http::owner, webhooks},
     transfer_admission::TransferPermit,
@@ -86,6 +90,8 @@ const RESUME_WINDOW: Duration = Duration::from_secs(2);
 /// Bounds the effect of a lock change that another process made without this owner.
 const LFS_LOCKS_AGE: Duration = Duration::from_secs(10);
 const APPEND_ATTEMPTS: usize = 5;
+/// Leaves up to this size take a fraction of a millisecond to compress.
+const PACKED_HERE: usize = 64 * 1024;
 /// Longest preparation that may keep pushes off the refs that it builds on.
 const QUICK_PREPARATION: Duration = Duration::from_millis(500);
 /// Git reads within `IDLE` that open a session. One clone makes two of them.
@@ -244,11 +250,17 @@ impl AsRef<[u8]> for KeptLeaf {
 
 #[derive(Default)]
 struct Progress {
+    /// Name of the session in the Cell's log. It gets another one each time that the
+    /// log ends, because no append from before may enter afterwards.
+    id: Uuid,
+    /// First log position under this name.
+    opened: u64,
     /// Accepted entries that the worker has not installed, by log position.
     entries: BTreeMap<u64, Arc<Accepted>>,
     /// Leaf bytes of `entries`.
     bytes: usize,
-    /// Leaf bytes that the view keeps in memory although the origin has them.
+    /// Leaf bytes that the view keeps in memory although the origin has them. A leaf
+    /// without any counts as one, so this is zero only if the view names no leaf.
     kept: usize,
     /// Installed positions above `applied`.
     installed: BTreeSet<u64>,
@@ -260,6 +272,8 @@ struct Progress {
     wanted: u64,
     /// Appends that have not reported their outcome.
     appending: usize,
+    /// The worker ends the log. Appends wait until the next one starts.
+    ending: bool,
     closing: bool,
     /// An append may have committed without this process knowing its position.
     unresolved: bool,
@@ -270,6 +284,24 @@ struct Progress {
 }
 
 impl Progress {
+    /// Start behind a log that has ended.
+    fn start(&mut self, log: &git_log::State) {
+        self.id = Uuid::now_v7();
+        self.opened = log.next;
+        self.applied = log.applied;
+        self.recorded = log.applied;
+    }
+
+    /// Whether no push entered the log since it started, and none is on its way.
+    fn is_unused(&self) -> bool {
+        self.appending == 0 && self.newest() < self.opened
+    }
+
+    /// Whether the origin has every push of the log, and none is on its way.
+    fn is_quiet(&self) -> bool {
+        self.appending == 0 && self.entries.is_empty()
+    }
+
     fn has_room(&self) -> bool {
         self.entries.len() + self.appending < ROOM && self.bytes < ROOM_BYTES
     }
@@ -291,7 +323,7 @@ impl Progress {
         for sequence in sequences {
             if let Some(accepted) = self.entries.remove(sequence) {
                 self.bytes -= accepted.bytes();
-                self.kept += accepted.bytes();
+                self.kept += accepted.bytes().max(1);
             }
             self.installed.insert(*sequence);
         }
@@ -302,9 +334,6 @@ impl Progress {
 }
 
 struct Session {
-    id: Uuid,
-    /// Next log position when this session loaded the log.
-    opened: u64,
     epoch: u64,
     placement: u64,
     /// The repository's own rules. Pushes read its organization's rules themselves.
@@ -324,13 +353,6 @@ struct Session {
     progress: watch::Sender<Progress>,
     /// The worker has stopped. `Live::epoch` tells whether the log is settled.
     closed: CancellationToken,
-}
-
-/// One Git view and the refs that it was opened for.
-#[derive(Clone)]
-struct Opened {
-    refs: Arc<CapsuleRepositoryCapture>,
-    view: Arc<CapsuleRepositoryView>,
 }
 
 impl Session {
@@ -372,7 +394,8 @@ impl Session {
     fn retire(&self, unresolved: bool) {
         self.progress.send_modify(|progress| {
             progress.closing = true;
-            progress.unresolved |= unresolved;
+            // An unused log has no entries that someone would have to find.
+            progress.unresolved |= unresolved && !progress.is_unused();
         });
     }
 
@@ -381,7 +404,7 @@ impl Session {
         let mut changes = self.progress.subscribe();
         loop {
             let reserved = self.progress.send_if_modified(|progress| {
-                let reserves = !progress.closing && progress.has_room();
+                let reserves = !progress.closing && !progress.ending && progress.has_room();
                 progress.appending += usize::from(reserves);
                 reserves
             });
@@ -409,18 +432,18 @@ impl Session {
     ) -> cells::Result<Option<Outcome>> {
         let send = async |pushes| {
             let (policy, auto_merge) = self.policy();
-            let (applied, seen) = {
+            // The log cannot end meanwhile, because each of these pushes holds a slot.
+            let (session, opened, applied) = {
                 let progress = self.progress.borrow();
-                (progress.applied, progress.newest())
+                (progress.id, progress.opened, progress.applied)
             };
             let group = Group {
-                session: self.id,
-                opened: self.opened,
+                session,
+                opened,
                 epoch: self.epoch,
                 policy,
                 auto_merge,
                 applied,
-                seen,
                 pushes,
             };
             let identity = crate::app::mutation_identity().map_err(cells::Error::sdk)?;
@@ -442,7 +465,7 @@ impl Session {
         if alone {
             return Ok(send(vec![push]).await?.pop());
         }
-        let text = push.leaf.iter().map(String::len).sum::<usize>();
+        let text = push.leaf.as_ref().map_or(0, Leaf::text_len);
         let refs = push.transaction.edits().len();
         let bytes = text + refs * REF_BYTES;
         self.appends.commit(push, bytes, send).await
@@ -609,9 +632,11 @@ impl PushLog {
         Some(Arc::clone(&first.view))
     }
 
+    /// Do as if no client had come for a while.
     #[cfg(test)]
-    pub(crate) fn forget_replaced(&self) {
+    pub(crate) fn forget_clients(&self) {
         lock(&self.replaced).clear();
+        *lock(&self.reads) = Default::default();
     }
 
     /// Note a Git read, and open a session once reads become frequent.
@@ -636,14 +661,19 @@ impl PushLog {
     /// Open a session once a client asks for the refs to push to.
     ///
     /// The client needs a moment to build its request, and opening takes several
-    /// requests to storage one after another.
+    /// requests to storage one after another. An open session can lack the LFS locks.
     pub(crate) fn expect_push(
         self: &Arc<Self>,
         server: &Arc<Server>,
         repo: &Arc<Repository>,
         epoch: u64,
     ) {
-        if self.can_open(repo) {
+        let lacks_locks = || {
+            // Whoever holds these reads them already, or relies on them.
+            let locks = self.lfs_locks.try_read();
+            locks.is_ok_and(|locks| !LfsLocks::are_current(locks.as_ref(), epoch))
+        };
+        if self.can_open(repo) || (self.is_open() && lacks_locks()) {
             self.open_early(server, repo, epoch, true);
         }
     }
@@ -673,15 +703,16 @@ impl PushLog {
         let (log, repo) = (Arc::clone(self), Arc::clone(repo));
         let opener = Arc::clone(server);
         server.receives.spawn(async move {
-            let opened = async {
-                let opened = log.open(&opener, &repo, epoch).await?;
-                if opened && push {
-                    // The push checks the paths that it changes against these.
-                    drop(log.lfs_locks(&repo, epoch, &opener.cancellation).await?);
+            // The push checks the paths that it changes against these.
+            let locks = async {
+                if push {
+                    let locks = log.lfs_locks(&repo, epoch, &opener.cancellation);
+                    drop(locks.await?);
                 }
-                Ok::<_, ReceiveError>(opened)
+                Ok::<_, ReceiveError>(())
             };
-            let opened = opened.await;
+            let (opened, locks) = tokio::join!(log.open(&opener, &repo, epoch), locks);
+            let opened = locks.and(opened);
             if let Err(error) = &opened {
                 tracing::debug!(repository = %repo.id, %error, "Git push log stayed closed");
             }
@@ -807,7 +838,7 @@ impl PushLog {
         if page.epoch != epoch {
             return Err(unavailable());
         }
-        let gate = if page.state.is_settled() {
+        let gate = if page.state.has_ended() {
             gate
         } else {
             tracing::info!(repository = %repo.id, epoch, "installing accepted Git pushes");
@@ -1009,7 +1040,16 @@ impl PushLog {
             epoch,
             attempt: Uuid::now_v7(),
         };
-        let pin = match LogPin::acquire(&self.origin, attempt).await {
+        let decisions = async {
+            // Load the log before the decisions and refs. A direct publication
+            // after this point then makes the session's first append fail.
+            let page = client.query::<Load>(repo.id, None, 0).await?.output;
+            let admission = client.query::<Admit>(repo.id, None, ()).await?.output;
+            Ok::<_, cells::Error>((page, admission))
+        };
+        // Always wait for the pin as well. A half-made one would outlive this opening.
+        let (pin, decisions) = tokio::join!(LogPin::acquire(&self.origin, attempt), decisions);
+        let pin = match pin {
             Ok(pin) => pin,
             // The direct path reports a sweep or handoff to its client.
             Err(error) => {
@@ -1018,18 +1058,7 @@ impl PushLog {
             }
         };
         let session = async {
-            // Load the log before the decisions and refs. A direct publication
-            // after this point then makes the session's first append fail.
-            let page = client
-                .query::<Load>(repo.id, None, 0)
-                .await
-                .map_err(authority)?
-                .output;
-            let admission = client
-                .query::<Admit>(repo.id, None, ())
-                .await
-                .map_err(authority)?
-                .output;
+            let (page, admission) = decisions.map_err(authority)?;
             if page.epoch != epoch || admission.epoch != epoch || !page.state.is_settled() {
                 return Err(unavailable());
             }
@@ -1040,9 +1069,16 @@ impl PushLog {
                 retire_completed(repo, cleanup).await?;
             }
             repo.git_activations.select(&self.origin, admission.recent);
-            let root = crab_write::capsule_protocol::open_root(&self.origin).await?;
-            let view = self.capture_origin(root, Some(&repo.git_activations));
-            let view = view.await?;
+            // Entries build on what this reads, so the pin has to protect it by now. The
+            // listing that announced a push usually left the same refs.
+            let last = server.last_views.latest(&repo.identity).await;
+            let last = last.as_ref().map(|last| &*last.refs);
+            let recent = Some(&repo.git_activations);
+            let refs = CapsuleRepositoryCapture::current(self.origin.clone(), last, recent).await?;
+            let opened = Opened {
+                refs: Arc::new(self.without_leaves(&refs)),
+                view: server.last_views.open(&repo.identity, refs).await?,
+            };
             let rules = assemble_ref_policy(
                 repo,
                 admission.protections,
@@ -1051,23 +1087,23 @@ impl PushLog {
             )?;
             Ok(Some((
                 page.state,
-                view,
+                opened,
                 Arc::new(rules),
                 admission.auto_merge,
                 admission.actions.workflows,
             )))
         }
         .await;
-        let (state, view, rules, auto_merge, tracks_workflows) = match session {
+        let (state, opened, rules, auto_merge, tracks_workflows) = match session {
             Ok(Some(session)) => session,
             other => {
                 pin.release().await;
                 return other.map(|_| false);
             }
         };
+        let mut progress = Progress::default();
+        progress.start(&state);
         let session = Arc::new(Session {
-            id: Uuid::now_v7(),
-            opened: state.next,
             epoch,
             placement: repo.identity.placement_generation(),
             rules,
@@ -1075,26 +1111,24 @@ impl PushLog {
             tracks_workflows,
             pin,
             turns: TaskTracker::new(),
-            view: Mutex::new(Arc::new(view)),
+            view: Mutex::new(Arc::clone(&opened.refs)),
             swap: tokio::sync::Mutex::default(),
-            git_view: tokio::sync::Mutex::default(),
+            git_view: tokio::sync::Mutex::new(Some(opened)),
             appends: Appends::default(),
-            progress: watch::Sender::new(Progress {
-                applied: state.applied,
-                recorded: state.applied,
-                ..Progress::default()
-            }),
+            progress: watch::Sender::new(progress),
             closed: CancellationToken::new(),
         });
         self.outlast_leases().await;
         // The worker removes the session when it ends, which can be at once.
         self.live
             .send_modify(|live| live.session = Some(Arc::clone(&session)));
+        let unloaded = client.unloaded(repo.id, epoch);
         let installer = Installer::new(Arc::clone(self), client, repo.id, session.placement, epoch);
+        let views = (Arc::clone(&server.last_views), repo.identity.clone());
+        let shutdown = server.cancellation.clone();
+        let worker = Worker::new(installer, session, views, unloaded, shutdown);
         // Shutdown drains this tracker before it stops the Cell runtime.
-        server
-            .receives
-            .spawn(Worker::new(installer, session, server.cancellation.clone()).run());
+        server.receives.spawn(worker.run());
         tracing::info!(
             repository = %repo.id,
             epoch,
@@ -1104,14 +1138,10 @@ impl PushLog {
         Ok(true)
     }
 
-    /// Capture the origin's refs for a view of this log, without any accepted leaf.
-    async fn capture_origin(
-        &self,
-        root: RootSnapshot,
-        recent: Option<&CommittedActivations>,
-    ) -> crab_read::Result<CapsuleRepositoryCapture> {
+    /// Let a view of this log start from refs of the origin, without any accepted leaf.
+    fn without_leaves(&self, refs: &CapsuleRepositoryCapture) -> CapsuleRepositoryCapture {
         let layout = self.origin.with_pending_objects(&PendingObjects::default());
-        CapsuleRepositoryCapture::capture(layout, root, recent).await
+        refs.with_layout(layout)
     }
 
     /// Wait until the origin has every push accepted before this call.
@@ -1155,17 +1185,13 @@ impl PushLog {
         epoch: u64,
         cancel: &CancellationToken,
     ) -> Result<RwLockReadGuard<'_, Option<LfsLocks>>> {
-        let fresh = |locks: &Option<LfsLocks>| {
-            let locks = locks.as_ref().filter(|locks| locks.epoch == epoch);
-            locks.is_some_and(|locks| locks.read.elapsed() < LFS_LOCKS_AGE)
-        };
         let locks = self.lfs_locks.read().await;
-        if fresh(&locks) {
+        if LfsLocks::are_current(locks.as_ref(), epoch) {
             return Ok(locks);
         }
         drop(locks);
         let mut locks = self.lfs_locks.write().await;
-        if !fresh(&locks) {
+        if !LfsLocks::are_current(locks.as_ref(), epoch) {
             let read = Instant::now();
             *locks = Some(LfsLocks {
                 epoch,
@@ -1180,6 +1206,14 @@ impl PushLog {
     #[cfg(test)]
     pub(crate) async fn hold(&self, name: &str) -> OwnedRwLockWriteGuard<()> {
         self.tips.of(name).write_owned().await
+    }
+
+    /// Close the open session now, as if nobody had used it for a while.
+    #[cfg(test)]
+    pub(crate) async fn end_session(&self) {
+        let session = self.live.borrow().session.clone().unwrap();
+        session.retire(false);
+        session.closed.cancelled().await;
     }
 
     /// Let `count` pushes of the open session arrive and then `change` end before it
@@ -1205,6 +1239,14 @@ pub(super) struct LfsLocks {
     epoch: u64,
     read: Instant,
     pub(super) records: Vec<LockRecord>,
+}
+
+impl LfsLocks {
+    /// Whether a push to the owner in `epoch` can rely on these.
+    fn are_current(locks: Option<&Self>, epoch: u64) -> bool {
+        let is_young = |locks: &Self| locks.read.elapsed() < LFS_LOCKS_AGE;
+        locks.is_some_and(|locks| locks.epoch == epoch && is_young(locks))
+    }
 }
 
 /// Wait for another publication of this repository within the ref update budget.
@@ -1311,17 +1353,6 @@ impl Turn {
         Ok(())
     }
 
-    /// Tips of refs that this push builds on.
-    fn lent(
-        &self,
-        view: &CapsuleRepositoryCapture,
-        lenders: &BTreeSet<String>,
-    ) -> Result<Vec<Option<String>>> {
-        let view = view.ref_view()?;
-        let tips = lenders.iter().map(|name| view.refs().get(name).cloned());
-        Ok(tips.collect())
-    }
-
     /// Whether the origin cannot take another large leaf behind the heads of this push.
     fn is_full_of_large_leaves(&self) -> Result<bool> {
         Ok(self.current()?.values().any(|head| {
@@ -1392,7 +1423,7 @@ impl Turn {
             webhooks,
             replaced,
         } = push;
-        let (leaf, chunks) = if is_large(&accepted.leaf) {
+        let (leaf, packed) = if is_large(&accepted.leaf) {
             if self.is_full_of_large_leaves()? {
                 return Ok(Commit::Direct);
             }
@@ -1401,21 +1432,22 @@ impl Turn {
             let store = self.log.origin.store();
             let body = leaf.bytes().clone();
             store.put_direct_capsule(&path, body).await?;
-            (None, Vec::new())
+            (None, None)
         } else {
             // The direct path also ends the session, which frees what its view keeps.
             let Some(bytes) = server.leaf_memory.keep(leaf.bytes().clone()) else {
+                let bytes = accepted.leaf.size();
+                tracing::warn!(repository = %repo.id, bytes, "no memory is left to log a Git push");
                 return Ok(Commit::Direct);
             };
-            let chunks = git_log::encode_leaf(&bytes);
-            (Some(KeptRun { run: leaf, bytes }), chunks)
+            let packed = pack(bytes.clone()).await?;
+            (Some(KeptRun { run: leaf, bytes }), Some(packed))
         };
         let entry = Entry {
             placement: self.session.placement,
             accepted,
-            chunks: chunks.len(),
         };
-        if !entry.fits() {
+        if !entry.fits(packed.as_ref()) {
             return Ok(Commit::Direct);
         }
         let lenders = entry.accepted.refs.iter();
@@ -1427,7 +1459,8 @@ impl Turn {
             let error = "a logged push has to hold the refs that it builds on";
             return Err(crab_write::WriteError::Internal(error.to_owned()).into());
         }
-        let lent = self.lent(&self.view, &lenders)?;
+        // The evidence of this push stays with this view when it joins another session.
+        let built_on = Arc::clone(&self.view);
         let deletes = transaction
             .edits()
             .iter()
@@ -1437,6 +1470,7 @@ impl Turn {
         self.slot = None;
         let mut refused = None;
         let mut alone = false;
+        let mut seen = None;
         let mut granted = Some(granted);
         for _ in 0..APPEND_ATTEMPTS {
             let started = Instant::now();
@@ -1454,7 +1488,9 @@ impl Turn {
                 granted = None;
                 continue;
             };
-            if self.lent(&self.session.view(), &lenders)? != lent {
+            let newest = self.session.view();
+            let has_moved = |name: &String| newest.tip(name) != built_on.tip(name);
+            if lenders.iter().any(has_moved) {
                 let can_hold = !self.is_repeated && self.opened.elapsed() < QUICK_PREPARATION;
                 return Ok(Commit::Moved(can_hold.then_some(lenders)));
             }
@@ -1470,14 +1506,18 @@ impl Turn {
                 }
             };
             granted = Some(current);
+            // Later attempts repeat this position, so that the Cell also finds a commit
+            // of this one if its reply gets lost.
+            let seen = *seen.get_or_insert_with(|| self.session.progress.borrow().newest());
             let submission = Submission {
                 authority: current,
                 events: self.events.clone(),
                 replaces: !replaced.is_empty(),
                 request: self.request.clone(),
+                seen,
                 transaction: transaction.clone(),
                 entry: entry.clone(),
-                leaf: chunks.clone(),
+                leaf: packed.clone(),
                 hints: hints.clone(),
                 closure: closure.clone(),
                 webhooks: webhooks.clone(),
@@ -1584,7 +1624,7 @@ impl Turn {
             find_request(server, repo, &self.request).await
         };
         match settled.await {
-            Ok(found) => Ok(found.as_ref() == Some(transaction)),
+            Ok(found) => Ok(found == Some(transaction.id()?)),
             Err(error) => {
                 tracing::warn!(repository = %repo.id, ?error, "Git push outcome is unknown");
                 Err(unavailable())
@@ -1596,6 +1636,16 @@ impl Turn {
 /// Whether the owner stores this leaf itself, because the log does not take it.
 fn is_large(leaf: &CapsulePointer) -> bool {
     leaf.size() > git_log::MAX_LEAF as u64
+}
+
+/// Compress a leaf for the log, elsewhere if that takes long enough to delay others.
+async fn pack(leaf: Bytes) -> Result<Leaf> {
+    let packed = if leaf.len() <= PACKED_HERE {
+        Leaf::pack(&leaf)
+    } else {
+        tokio::task::spawn_blocking(move || Leaf::pack(&leaf)).await?
+    };
+    Ok(packed.map_err(authority)?)
 }
 
 impl Slot {
@@ -1638,11 +1688,13 @@ impl Slot {
 }
 
 /// Find the latest transaction that the log committed for one client request.
+///
+/// The digest of a request covers its ref updates, so the transaction made the same.
 pub(super) async fn find_request(
     server: &Server,
     repo: &Repository,
     request: &str,
-) -> Result<Option<CapsuleTransaction>> {
+) -> Result<Option<String>> {
     // Fixtures and administrative commands have no Cell to ask.
     let Some(client) = server.cells() else {
         return Ok(None);

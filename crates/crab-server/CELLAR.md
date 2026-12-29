@@ -916,7 +916,9 @@ ready matrix ranges and their digest changes with that representation.
   durability checks.
 - Transport requests and replies use bounded JSON.
 - Named public repository requests confirm the Repository Cell owner before
-  dispatch. Concurrent public Iceberg SQL requests for one repository
+  dispatch. A small one can go to a recent owner at once, which then
+  [confirms it](docs/cellar-architecture.md#end-to-end-read-and-write-path).
+  Concurrent public Iceberg SQL requests for one repository
   can share a lookup only if all joined before the Cellar call started.
   Never cache a proof across calls. Forwarded requests and explicit
   revalidation each perform their own lookup.
@@ -945,9 +947,9 @@ ready matrix ranges and their digest changes with that representation.
 - Receipts expire after the request expiry plus a 24-hour retention window.
   Later mutations prune them in bounded steps.
 - The push log's `Append` keeps no such receipt, because it would add several
-  database pages to every push. Its pushes leave receipts of their own, and it
-  recognizes a repetition by them. If the refs of a push have moved on since, a
-  repetition commits nothing.
+  database pages to every push. The log knows the request and the transaction of
+  each push for an hour, and `Append` recognizes a repetition by them. If the refs
+  of a push have moved on since, a repetition commits nothing.
 - The typed client retries one unavailable mutation response. The retry uses
   the identical serialized request and receipt identity, within the original
   30-second deadline. This recovers an ambiguous peer disconnect during handoff

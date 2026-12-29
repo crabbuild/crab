@@ -1,24 +1,45 @@
 //! Lazy lookups bound to an authenticated descriptor.
 use crab_storage::{Store, StoreLayout};
-use std::collections::BTreeMap;
+use futures_util::{StreamExt, TryStreamExt};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{
     PathStateDescriptor, PathStateNodeRef, PathStateRecord, PathStateSummary, Result, codec,
-    corrupt, corruption, validate_path,
+    corrupt, corrupt_at, corruption, validate_path,
 };
-use crate::pages::{self as paged, Kind, PageRef, PageWork};
+use crate::error::MetadataError;
+use crate::pages::{self, Kind, PageCache, PageRef, PageWork, Rows};
 use crate::split_commit_graph::{CommitGraphLayerRef, CommitGraphView};
+
+/// Stored and decoded bytes that one lookup may read, however large its index is.
+const MAX_QUERY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Verified path attribution with bounded, shared immutable-page caching.
 #[derive(Debug)]
 pub struct PathStateReader {
-    descriptor: PathStateDescriptor,
+    layers: LayerPages,
     graph_layers: Vec<CommitGraphLayerRef>,
-    paths: Vec<object_store::path::Path>,
     descriptor_bytes: u64,
     max_bytes: u64,
-    cache: paged::PageCache,
 }
+
+/// Page reads from the layers of one verified descriptor.
+#[derive(Debug)]
+pub(super) struct LayerPages {
+    descriptor: PathStateDescriptor,
+    paths: Vec<object_store::path::Path>,
+    cache: PageCache,
+}
+
+/// Keys to find in one tree of one layer.
+struct TreeKeys<'a> {
+    layer: usize,
+    root: &'a PageRef,
+    keys: Vec<Vec<u8>>,
+}
+
+/// Value, reset and child map of one stored node.
+pub(super) type NodePage = (Option<u32>, Option<u32>, Option<PageRef>);
 
 struct ChildBatch {
     root: PageRef,
@@ -42,18 +63,11 @@ impl PathStateReader {
         {
             return corrupt("path-state descriptor does not match its commit graph");
         }
-        let paths = descriptor
-            .layers
-            .iter()
-            .map(|layer| layout.repo_path(&layer.path))
-            .collect();
         Ok(Self {
-            descriptor,
+            layers: LayerPages::new(descriptor, layout),
             graph_layers: graph.descriptor().layers.clone(),
-            paths,
             descriptor_bytes,
-            max_bytes,
-            cache: paged::PageCache::default(),
+            max_bytes: max_bytes.min(MAX_QUERY_BYTES),
         })
     }
 
@@ -96,9 +110,11 @@ impl PathStateReader {
         paths: &[&[u8]],
         visible: bool,
     ) -> Result<Vec<Option<PathStateSummary>>> {
+        let layers = &self.layers;
         // Scalars can match two rebuilt graphs with different ordinals. The
         // immutable layer identities pin the ordering verified during load.
-        if !matches_graph(&self.descriptor, graph) || self.graph_layers != graph.descriptor().layers
+        if !matches_graph(&layers.descriptor, graph)
+            || self.graph_layers != graph.descriptor().layers
         {
             return corrupt("path-state query graph identity changed");
         }
@@ -113,9 +129,9 @@ impl PathStateReader {
             .await?
             .remove(0)
             .ok_or_else(|| corruption("start commit is absent from graph"))?;
-        let mut work = PageWork::new(self.max_bytes, self.descriptor_bytes);
-        let start = self
-            .records(store, graph, &[start_ordinal], &mut work)
+        let work = PageWork::new(self.max_bytes, self.descriptor_bytes);
+        let start = layers
+            .records(store, graph, &[start_ordinal], &work)
             .await?
             .remove(0);
         let mut nodes = vec![start.root; paths.len()];
@@ -127,7 +143,7 @@ impl PathStateReader {
             .collect::<Vec<_>>();
         let mut pending = (0..paths.len()).collect::<Vec<_>>();
         while !pending.is_empty() {
-            let states = self.nodes(store, &nodes, &pending, &mut work).await?;
+            let states = layers.nodes(store, &nodes, &pending, &work).await?;
             let mut components = BTreeMap::<usize, Vec<(usize, &[u8], PageRef)>>::new();
             for (&position, state) in pending.iter().zip(states) {
                 resets[position] = resets[position].max(state.1);
@@ -143,39 +159,41 @@ impl PathStateReader {
                     .or_default()
                     .push((position, component, children));
             }
-            let mut children = BTreeMap::<(usize, u64), ChildBatch>::new();
-            for (layer, requests) in components {
-                let names = self.descriptor.layers[layer]
-                    .pages
-                    .names
-                    .as_ref()
-                    .ok_or_else(|| corruption("children have no component directory"))?;
-                let keys = requests
-                    .iter()
-                    .map(|(_, name, _)| blake3::hash(name).as_bytes().to_vec())
-                    .collect::<Vec<_>>();
-                let values = self
-                    .cache
-                    .lookup(
-                        store,
-                        &self.paths[layer],
+            let directories = components
+                .iter()
+                .map(|(&layer, requests)| {
+                    let names = layers.descriptor.layers[layer].pages.names.as_ref();
+                    Ok(TreeKeys {
                         layer,
-                        0..self.descriptor.layers[layer].bytes,
-                        names,
-                        Kind::Names,
-                        &keys,
-                        &mut work,
-                    )
-                    .await?;
-                for ((position, component, root), (key, value)) in
-                    requests.into_iter().zip(keys.into_iter().zip(values))
+                        root: names
+                            .ok_or_else(|| corruption("children have no component directory"))?,
+                        keys: requests
+                            .iter()
+                            .map(|(_, name, _)| blake3::hash(name).as_bytes().to_vec())
+                            .collect(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let found_names = layers
+                .lookups(store, Kind::Names, &directories, &work)
+                .await?;
+            let mut children = BTreeMap::<(usize, u64), ChildBatch>::new();
+            for ((directory, requests), values) in directories
+                .into_iter()
+                .zip(components.into_values())
+                .zip(found_names)
+            {
+                let (layer, names) = (directory.layer, directory.root);
+                for ((position, component, root), (key, value)) in requests
+                    .into_iter()
+                    .zip(directory.keys.into_iter().zip(values))
                 {
                     let Some(value) = value else {
                         found[position] = false;
                         continue;
                     };
                     let (ordinal, name) =
-                        codec::decode_name(&key, &value, self.paths[layer].as_ref())?;
+                        codec::decode_name(&key, &value, layers.paths[layer].as_ref())?;
                     if name != component || ordinal >= names.count {
                         return corrupt("component identity or ordinal mismatch");
                     }
@@ -193,32 +211,29 @@ impl PathStateReader {
                 }
             }
             pending.clear();
-            for ((layer, _), batch) in children {
-                let keys = batch
-                    .requests
-                    .iter()
-                    .map(|(_, ordinal)| ordinal.to_be_bytes().to_vec())
-                    .collect::<Vec<_>>();
-                let values = self
-                    .cache
-                    .lookup(
-                        store,
-                        &self.paths[layer],
-                        layer,
-                        0..self.descriptor.layers[layer].bytes,
-                        &batch.root,
-                        Kind::Children,
-                        &keys,
-                        &mut work,
-                    )
-                    .await?;
+            let maps = children
+                .iter()
+                .map(|(&(layer, _), batch)| TreeKeys {
+                    layer,
+                    root: &batch.root,
+                    keys: batch
+                        .requests
+                        .iter()
+                        .map(|(_, ordinal)| ordinal.to_be_bytes().to_vec())
+                        .collect(),
+                })
+                .collect::<Vec<_>>();
+            let found_children = layers.lookups(store, Kind::Children, &maps, &work).await?;
+            for (((layer, _), batch), values) in children.into_iter().zip(found_children) {
                 for ((position, _), value) in batch.requests.into_iter().zip(values) {
                     let Some(value) = value else {
                         found[position] = false;
                         continue;
                     };
-                    let child = codec::decode_child(&value, self.paths[layer].as_ref())?;
-                    self.validate_node(child, Some(nodes[position]))?;
+                    let child = codec::decode_child(&value, layers.paths[layer].as_ref())?;
+                    layers
+                        .descriptor
+                        .validate_node(child, Some(nodes[position]))?;
                     nodes[position] = child;
                     pending.push(position);
                 }
@@ -227,7 +242,7 @@ impl PathStateReader {
         let positions = (0..paths.len())
             .filter(|position| found[*position])
             .collect::<Vec<_>>();
-        let states = self.nodes(store, &nodes, &positions, &mut work).await?;
+        let states = layers.nodes(store, &nodes, &positions, &work).await?;
         let mut ordinals = resets.clone();
         for (position, (value, reset, _)) in positions.into_iter().zip(states) {
             let reset = resets[position].max(reset);
@@ -255,8 +270,8 @@ impl PathStateReader {
             return corrupt("path attribution points to a future commit");
         }
         let requested = ordinals.iter().flatten().copied().collect::<Vec<_>>();
-        let mut records = self
-            .records(store, graph, &requested, &mut work)
+        let mut records = layers
+            .records(store, graph, &requested, &work)
             .await?
             .into_iter();
         ordinals
@@ -278,49 +293,167 @@ impl PathStateReader {
             })
             .collect()
     }
+}
 
-    async fn records(
+impl LayerPages {
+    pub(super) fn new(descriptor: PathStateDescriptor, layout: &StoreLayout<Store>) -> Self {
+        Self {
+            paths: descriptor
+                .layers
+                .iter()
+                .map(|layer| layout.repo_path(&layer.path))
+                .collect(),
+            descriptor,
+            cache: PageCache::default(),
+        }
+    }
+
+    /// Look keys up in several trees side by side.
+    ///
+    /// So a cold query waits as long as its deepest tree takes, however many layers
+    /// it reads.
+    async fn lookups(
+        &self,
+        store: &Store,
+        kind: Kind,
+        trees: &[TreeKeys<'_>],
+        work: &PageWork,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let reads = trees.iter().map(|TreeKeys { layer, root, keys }| {
+            let mut work = work.clone();
+            async move {
+                let source = 0..self.descriptor.layers[*layer].bytes;
+                let path = &self.paths[*layer];
+                let read = self
+                    .cache
+                    .lookup(store, path, *layer, source, root, kind, keys, &mut work);
+                self.finish(store, *layer, read).await
+            }
+        });
+        futures_util::stream::iter(reads.collect::<Vec<_>>())
+            .buffered(pages::LAYER_READS)
+            .try_collect()
+            .await
+    }
+
+    /// Read all rows of one tree through `cache`.
+    async fn scan(
+        &self,
+        store: &Store,
+        cache: &PageCache,
+        layer: usize,
+        root: &PageRef,
+        kind: Kind,
+        work: &mut PageWork,
+    ) -> Result<Rows> {
+        let source = 0..self.descriptor.layers[layer].bytes;
+        let read = cache.scan(store, &self.paths[layer], layer, source, root, kind, work);
+        self.finish(store, layer, read).await
+    }
+
+    /// Finish a read, and tell a layer that lost its end from storage that fails.
+    ///
+    /// Providers refuse a range behind the end of an object like any other request,
+    /// but only a layer that is known to be damaged gets rebuilt.
+    async fn finish<T>(
+        &self,
+        store: &Store,
+        layer: usize,
+        read: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let result = read.await;
+        let path = &self.paths[layer];
+        if let Err(MetadataError::Storage { .. }) = &result
+            && let Ok(found) = store.head(path).await
+            && found.size != self.descriptor.layers[layer].bytes
+        {
+            return corrupt_at(path.as_ref(), "path-state layer length mismatch");
+        }
+        result
+    }
+
+    /// Read every component name of one layer by the ordinal in its child maps.
+    pub(super) async fn names(
+        &self,
+        store: &Store,
+        layer: usize,
+        work: &mut PageWork,
+    ) -> Result<Vec<Arc<[u8]>>> {
+        let reference = &self.descriptor.layers[layer];
+        let Some(root) = &reference.pages.names else {
+            return Ok(Vec::new());
+        };
+        // The encoder writes this directory first, so one request covers it.
+        let region = 0..root.offset + u64::from(root.bytes);
+        let cache = if region.end <= PageCache::MAX_SCAN_BYTES {
+            PageCache::for_scan(region)
+        } else {
+            PageCache::default()
+        };
+        let rows = self.scan(store, &cache, layer, root, Kind::Names, work);
+        codec::decode_names(rows.await?, self.paths[layer].as_ref())
+    }
+
+    /// Read the complete child map of one node whose layer has these `names`.
+    pub(super) async fn children(
+        &self,
+        store: &Store,
+        node: PathStateNodeRef,
+        root: &PageRef,
+        names: &[Arc<[u8]>],
+        work: &mut PageWork,
+    ) -> Result<BTreeMap<Arc<[u8]>, PathStateNodeRef>> {
+        let layer = node.layer as usize;
+        let path = &self.paths[layer];
+        self.scan(store, &self.cache, layer, root, Kind::Children, work)
+            .await?
+            .into_iter()
+            .map(|(key, value)| {
+                let (_, name, child) =
+                    codec::decode_named_child(&key, &value, names, path.as_ref())?;
+                self.descriptor.validate_node(child, Some(node))?;
+                Ok((name, child))
+            })
+            .collect()
+    }
+
+    pub(super) async fn records(
         &self,
         store: &Store,
         graph: CommitGraphView<'_>,
         ordinals: &[u32],
-        work: &mut PageWork,
+        work: &PageWork,
     ) -> Result<Vec<PathStateRecord>> {
         let mut grouped = BTreeMap::<usize, Vec<(usize, u32)>>::new();
         for (position, &ordinal) in ordinals.iter().enumerate() {
             let layer = self
                 .descriptor
-                .layers
-                .partition_point(|layer| layer.base_ordinal <= ordinal)
-                .checked_sub(1)
-                .ok_or_else(|| corruption("record layer is absent"))?;
-            let reference = &self.descriptor.layers[layer];
-            if ordinal - reference.base_ordinal >= reference.commit_count {
-                return corrupt("record ordinal is out of bounds");
-            }
+                .layer_of(ordinal)
+                .ok_or_else(|| corruption("record ordinal is out of bounds"))?;
             grouped.entry(layer).or_default().push((position, ordinal));
         }
-        let mut output = vec![None; ordinals.len()];
-        let commits = graph.records(store, ordinals).await?;
-        for (layer, requests) in grouped {
-            let reference = &self.descriptor.layers[layer];
-            let keys = requests
-                .iter()
-                .map(|(_, ordinal)| (ordinal - reference.base_ordinal).to_be_bytes().to_vec())
-                .collect::<Vec<_>>();
-            let values = self
-                .cache
-                .lookup(
-                    store,
-                    &self.paths[layer],
+        let trees = grouped
+            .iter()
+            .map(|(&layer, requests)| {
+                let reference = &self.descriptor.layers[layer];
+                let position = |ordinal: u32| (ordinal - reference.base_ordinal).to_be_bytes();
+                TreeKeys {
                     layer,
-                    0..self.descriptor.layers[layer].bytes,
-                    &reference.pages.records,
-                    Kind::Records,
-                    &keys,
-                    work,
-                )
-                .await?;
+                    root: &reference.pages.records,
+                    keys: requests
+                        .iter()
+                        .map(|(_, ordinal)| position(*ordinal).to_vec())
+                        .collect(),
+                }
+            })
+            .collect::<Vec<_>>();
+        let (commits, found) = futures_util::future::try_join(
+            graph.records(store, ordinals),
+            self.lookups(store, Kind::Records, &trees, work),
+        )
+        .await?;
+        let mut output = vec![None; ordinals.len()];
+        for ((layer, requests), values) in grouped.into_iter().zip(found) {
             for ((position, _), value) in requests.into_iter().zip(values) {
                 let value = value.ok_or_else(|| corruption("positional record is missing"))?;
                 let record = codec::decode_record(&value, self.paths[layer].as_ref())?;
@@ -332,7 +465,7 @@ impl PathStateReader {
                 {
                     return corrupt("path-state record does not match its commit ordinal");
                 }
-                self.validate_node(record.root, None)?;
+                self.descriptor.validate_node(record.root, None)?;
                 if record.root.layer as usize > layer {
                     return corrupt("record root points to a future layer");
                 }
@@ -345,42 +478,37 @@ impl PathStateReader {
             .collect()
     }
 
-    async fn nodes(
+    pub(super) async fn nodes(
         &self,
         store: &Store,
         nodes: &[PathStateNodeRef],
         positions: &[usize],
-        work: &mut PageWork,
-    ) -> Result<Vec<(Option<u32>, Option<u32>, Option<PageRef>)>> {
+        work: &PageWork,
+    ) -> Result<Vec<NodePage>> {
         let mut grouped = BTreeMap::<usize, Vec<(usize, PathStateNodeRef)>>::new();
         for (output, &position) in positions.iter().enumerate() {
             let node = nodes[position];
-            self.validate_node(node, None)?;
+            self.descriptor.validate_node(node, None)?;
             grouped
                 .entry(node.layer as usize)
                 .or_default()
                 .push((output, node));
         }
+        let trees = grouped
+            .iter()
+            .map(|(&layer, requests)| TreeKeys {
+                layer,
+                root: &self.descriptor.layers[layer].pages.nodes,
+                keys: requests
+                    .iter()
+                    .map(|(_, node)| node.index.to_be_bytes().to_vec())
+                    .collect(),
+            })
+            .collect::<Vec<_>>();
+        let found = self.lookups(store, Kind::Nodes, &trees, work).await?;
         let mut output = vec![None; positions.len()];
-        for (layer, requests) in grouped {
+        for ((layer, requests), values) in grouped.into_iter().zip(found) {
             let reference = &self.descriptor.layers[layer];
-            let keys = requests
-                .iter()
-                .map(|(_, node)| node.index.to_be_bytes().to_vec())
-                .collect::<Vec<_>>();
-            let values = self
-                .cache
-                .lookup(
-                    store,
-                    &self.paths[layer],
-                    layer,
-                    0..self.descriptor.layers[layer].bytes,
-                    &reference.pages.nodes,
-                    Kind::Nodes,
-                    &keys,
-                    work,
-                )
-                .await?;
             for ((position, _), value) in requests.into_iter().zip(values) {
                 let value = value.ok_or_else(|| corruption("positional node is missing"))?;
                 let node = codec::decode_node(&value, reference.bytes, self.paths[layer].as_ref())?;
@@ -399,27 +527,6 @@ impl PathStateReader {
             .into_iter()
             .map(|node| node.ok_or_else(|| corruption("node result is incomplete")))
             .collect()
-    }
-
-    fn validate_node(
-        &self,
-        node: PathStateNodeRef,
-        parent: Option<PathStateNodeRef>,
-    ) -> Result<()> {
-        let layer = self
-            .descriptor
-            .layers
-            .get(node.layer as usize)
-            .ok_or_else(|| corruption("node layer is absent"))?;
-        if node.index >= layer.node_count
-            || parent.is_some_and(|parent| {
-                node.layer > parent.layer
-                    || (node.layer == parent.layer && node.index >= parent.index)
-            })
-        {
-            return corrupt("node reference is out of bounds or cyclic");
-        }
-        Ok(())
     }
 }
 

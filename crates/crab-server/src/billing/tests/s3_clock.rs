@@ -331,7 +331,10 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
             1,
             crate::integrity::MAX_CONTROL_BYTES,
             cancellation,
-            Some(observer),
+            crab_remote::checkpoint::Publisher {
+                observer: Some(observer),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();

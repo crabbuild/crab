@@ -74,6 +74,11 @@ pub enum WriteError {
     Storage(#[from] crab_storage::StorageError),
     #[error("publication metadata operation failed")]
     Metadata(#[from] crab_metadata::error::MetadataError),
+    /// An append could not go on from what an earlier pass stored.
+    ///
+    /// Building the browse indexes without an earlier record repairs damage.
+    #[error("stored browse index cannot be continued")]
+    StoredIndex(#[source] crab_metadata::error::MetadataError),
     #[error("remote Git publication read failed")]
     RemoteGit(#[from] crab_remote_git::Error),
     #[error("Git pack evidence is invalid")]

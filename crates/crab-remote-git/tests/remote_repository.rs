@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use crab_git::{PackLocationIter, repack::NativeFetch, write_pack_reverse_index};
+use crab_metadata::capsule_protocol::CapturedVisibility;
 use crab_metadata::git_object_locator::{
     GitLocatorCoverage, GitObjectLocation, GitObjectLocatorEntry, GitObjectLocatorWriter,
     GitPackLocatorRecord,
@@ -21,12 +22,12 @@ use crab_metadata::manifests::{
     BulkData, Manifest, PackManifestEntry, compact_pack_index, compact_shard_index,
 };
 use crab_remote_git::{
-    BlameUnsupportedReason, ChangeKind, ContentClassification, CursorError, DiffClassification,
-    DirectoryMetadata, EntryKind, EntryMode, Error, GeneratedPackLease, GeneratedPackLeaseAttempt,
-    GeneratedPackLeaseError, GeneratedPackLeaseProvider, GitPath, HistoryTraversal, ObjectLimits,
-    OperationKind, OperationLimits, PackSpace, PageCursor, PageRequest, RemoteGitRepository,
-    RemoteGitRuntime, RepositoryOptions, Revision, RuntimeOptions, TreeListingItem,
-    TreeListingRequest,
+    BlameUnsupportedReason, ChangeKind, CompletedClosures, ContentClassification, CursorError,
+    DiffClassification, DirectoryMetadata, EntryKind, EntryMode, Error, GeneratedPackLease,
+    GeneratedPackLeaseAttempt, GeneratedPackLeaseError, GeneratedPackLeaseProvider, GitPath,
+    GitVisibilityIndex, HistoryTraversal, ObjectLimits, OperationKind, OperationLimits, PackSpace,
+    PageCursor, PageRequest, RemoteGitRepository, RemoteGitRuntime, RepositoryOptions, Revision,
+    RuntimeOptions, TreeListingItem, TreeListingRequest,
 };
 use crab_storage::{Store, StoreLayout};
 use crab_xet::hash::MerkleHash;
@@ -1927,7 +1928,7 @@ async fn thin_subset_pack_uses_only_client_proven_delta_bases() {
 
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], &CancellationToken::new())
+        .generate_pack_with_bases(&[fixture.target], &[base], None, &CancellationToken::new())
         .await
         .expect("generate thin subset pack");
 
@@ -1937,18 +1938,39 @@ async fn thin_subset_pack_uses_only_client_proven_delta_bases() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn external_thin_subset_pack_keeps_the_proven_base_outside_the_pack() {
+async fn a_delta_keeps_only_a_base_that_a_completed_closure_holds() {
     let fixture = publish(DeltaKind::Ref, false, RepositoryOptions::default()).await;
     let base = fixture_ref_delta_base(&fixture);
+    let name = "refs/heads/main".to_owned();
+    let tips = BTreeMap::from([(name.clone(), fixture.target.to_string())]);
 
-    let generated = fixture
-        .repository
-        .generate_pack_with_external_bases(&[fixture.target], &[base], &CancellationToken::new())
-        .await
-        .expect("generate external-base thin subset pack");
+    for holds_base in [true, false] {
+        let mut objects = vec![fixture.target.to_string()];
+        objects.extend(holds_base.then(|| base.to_string()));
+        let closures = BTreeMap::from([(name.clone(), objects)]);
+        let none = "0".repeat(64);
+        let index = GitVisibilityIndex::new(0, none.clone(), none, closures).expect("closures");
+        let visibility = CapturedVisibility::new(fixture.store.clone(), index, &tips);
+        let visibility = visibility.expect("captured closures");
+        let wanted = visibility.closure(&name).expect("wanted closure");
+        let completed = CompletedClosures::new(visibility, vec![wanted]);
+        let generated = fixture
+            .repository
+            .generate_pack_with_bases(
+                &[fixture.target],
+                &[fixture.root_commit],
+                Some(&completed),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("generate thin subset pack");
 
-    assert_eq!(generated.object_count(), 1);
-    strict_thin_pack(generated.path(), &fixture.source_git_dir);
+        let pack = fs::read(generated.path()).expect("read generated pack");
+        let entry = gix_pack::data::Entry::from_bytes(&pack[12..], 12, 20).expect("only entry");
+        let is_kept = matches!(entry.header, Header::RefDelta { base_id } if base_id == base);
+        assert_eq!(is_kept, holds_base);
+        strict_thin_pack(generated.path(), &fixture.source_git_dir);
+    }
     fixture.runtime.shutdown().await;
 }
 
@@ -1961,7 +1983,7 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
     let cancel = CancellationToken::new();
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], &cancel)
+        .generate_pack_with_bases(&[fixture.target], &[base], None, &cancel)
         .await
         .expect("generate actual thin pack");
     let operation = fixture

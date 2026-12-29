@@ -356,6 +356,19 @@ impl Mutation for QueuePublication {
     }
 }
 
+/// Ref changes that fit into the document of one delivery, whatever their names are.
+const MAX_CHANGES: usize = 256;
+
+/// Whether [`push_committed`] can store the deliveries of a push with so many ref changes.
+///
+/// Those of a direct publication name its receipt instead.
+pub(in crate::cells::repository) fn can_deliver(
+    context: &mut Transaction<'_>,
+    changes: usize,
+) -> crate::cells::Result<bool> {
+    Ok(changes <= MAX_CHANGES || !HasSubscribers::execute(context, ())?)
+}
+
 /// Ref changes that a transaction makes, for events that commit with it.
 pub(in crate::cells::repository) fn changes(
     transaction: &crab_metadata::capsule_protocol::CapsuleTransaction,

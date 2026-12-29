@@ -242,20 +242,28 @@ pub(super) fn graph_with_commits(count: u8) -> SplitCommitGraph {
 fn decode_write(write: &PathStateWrite, graph: &SplitCommitGraph) -> PathStateIndex {
     let descriptor: PathStateDescriptor =
         serde_json::from_slice(&write.descriptor_bytes).expect("descriptor");
+    validate_descriptor_shape(&descriptor).expect("descriptor shape");
     let layers = write
         .layers
         .iter()
-        .map(|layer| {
-            decode_layer(
-                &layer.bytes,
-                &layer.reference,
+        .enumerate()
+        .map(|(position, object)| {
+            let layer = decode_layer(
+                &object.bytes,
+                &object.reference,
                 "layer",
                 &mut crate::pages::PageAudit::new(u64::MAX),
             )
-            .expect("layer")
+            .expect("layer");
+            validate_layer(&descriptor, position, &layer, graph).expect("valid layer");
+            LayerState::Whole(layer)
         })
         .collect();
-    PathStateIndex::new(descriptor, layers, graph).expect("index")
+    PathStateIndex {
+        descriptor,
+        layers,
+        graph_commits: graph.descriptor.commit_count,
+    }
 }
 
 #[test]
@@ -383,7 +391,7 @@ fn checkpoint_append_and_compaction_preserve_all_historical_path_values() {
         base = Some(index);
     }
     let resumed = base.unwrap();
-    assert!(resumed.layers().len() < 40);
+    assert!(resumed.layers.len() < 40);
     for n in 1..=40 {
         let paths = [b"tree/\xff".as_slice(), b"tree/stable".as_slice()];
         assert_eq!(
@@ -392,6 +400,150 @@ fn checkpoint_append_and_compaction_preserve_all_historical_path_values() {
             "commit {n}"
         );
     }
+}
+
+fn edit(n: u8) -> PathStateInput {
+    PathStateInput {
+        oid: [n; 20],
+        first_parent: (n > 1).then(|| [n - 1; 20]),
+        author: Vec::new(),
+        author_seconds: i64::from(n),
+        message: vec![n],
+        mutations: vec![PathStateMutation {
+            path: format!("tree/{}/file-{n}", n % 3).into_bytes(),
+            present: true,
+            reset: n % 5 == 0,
+        }],
+    }
+}
+
+#[test]
+fn a_merge_gives_the_layer_that_one_append_would_have_written() {
+    let graph = graph_with_commits(9);
+    let append = |base: &PathStateIndex, commits: std::ops::RangeInclusive<u8>| {
+        append_path_state(Some(base.clone()), &graph, commits.map(edit).collect())
+            .unwrap()
+            .index
+    };
+    let base = append_path_state(None, &graph, (1..=4).map(edit).collect())
+        .unwrap()
+        .index;
+    let whole = |layer: &LayerState| match layer {
+        LayerState::Whole(layer) => layer.clone(),
+        #[cfg(feature = "storage")]
+        LayerState::Stored(_) => panic!("a write holds all layers"),
+    };
+    // Appends merge nothing before there are three layers.
+    let parts = append(&append(&base, 5..=6), 7..=9);
+    let last = whole(&parts.layers[2]);
+    let merged = compact_layers(parts.layers[1..2].to_vec(), last, 1).unwrap();
+    assert_eq!(merged, whole(&append(&base, 5..=9).layers[1]));
+}
+
+/// Appends of a history by the commits and the decoded bytes that each one adds.
+struct Appends {
+    layers: Vec<PathStateLayerRef>,
+    template: PathStateLayerRef,
+    added: u64,
+    /// Decoded bytes that all merges wrote again.
+    rewritten: u64,
+}
+
+impl Appends {
+    fn new() -> Self {
+        let write = append_path_state(None, &graph(), vec![edit(1)]).unwrap();
+        Self {
+            layers: Vec::new(),
+            template: write.layers[0].reference.clone(),
+            added: 0,
+            rewritten: 0,
+        }
+    }
+
+    /// Add one layer and return how many bytes of earlier ones it merged.
+    fn append(&mut self, commits: u32, bytes: u64) -> u64 {
+        let first = compaction_start(&self.layers, commits);
+        let merged = self.layers.split_off(first);
+        let old = merged
+            .iter()
+            .map(PathStateLayerRef::decoded_bytes)
+            .sum::<u64>();
+        self.layers.push(PathStateLayerRef {
+            commit_count: commits + merged.iter().map(|layer| layer.commit_count).sum::<u32>(),
+            decoded_bytes: Some(old + bytes),
+            ..self.template.clone()
+        });
+        self.added += bytes;
+        self.rewritten += old;
+        old
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+    #[test]
+    fn appends_keep_few_layers_and_merge_little(
+        // Bytes and commits of each append in the parts of a history.
+        parts in proptest::collection::vec((16_u32..26, 0_u32..11), 1..5),
+    ) {
+        let mut appends = Appends::new();
+        let share = DEFAULT_MAX_PATH_STATE_BYTES / parts.len() as u64;
+        for (part, (bytes, commits)) in parts.into_iter().enumerate() {
+            while appends.added < share * (part as u64 + 1) {
+                let merged = appends.append(1 << commits, 1 << bytes);
+                let layers = appends.layers.len();
+                proptest::prop_assert!(layers <= MAX_LAYERS_BEFORE_COMPACTION);
+                // Without room for one more layer the last one has to be merged.
+                let is_full = layers == MAX_LAYERS_BEFORE_COMPACTION;
+                proptest::prop_assert!(merged <= MAX_WHOLE_BYTES || is_full);
+            }
+        }
+        let (rewritten, added) = (appends.rewritten, appends.added);
+        proptest::prop_assert!(rewritten <= 6 * added, "{rewritten} of {added} bytes");
+    }
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn an_index_from_a_write_holds_its_newest_layers() {
+    let graph = graph_with_commits(3);
+    let mut index = append_path_state(None, &graph, vec![edit(1)])
+        .unwrap()
+        .index;
+    for n in 2..=3 {
+        index = append_path_state(Some(index), &graph, vec![edit(n)])
+            .unwrap()
+            .index;
+    }
+    for layer in &mut index.descriptor.layers {
+        layer.decoded_bytes = Some(10);
+    }
+    let stored = |bytes| {
+        let index = index.clone().released(bytes);
+        let layers = index.layers.iter();
+        layers.map(LayerState::is_stored).collect::<Vec<_>>()
+    };
+    let expected = [
+        [true, true, false],
+        [true, false, false],
+        [false, false, false],
+    ];
+    assert_eq!([stored(0), stored(20), stored(30)], expected);
+}
+
+#[cfg(feature = "storage")]
+#[test]
+fn a_layer_is_read_whole_only_if_it_fits_beside_the_others() {
+    let graph = graph_with_commits(2);
+    let base = append_path_state(None, &graph, vec![edit(1)]).unwrap();
+    let write = append_path_state(Some(base.index), &graph, vec![edit(2)]).unwrap();
+    let mut index = write.index.released(0);
+    let has_room = [MAX_WHOLE_BYTES - 10, MAX_WHOLE_BYTES - 9].map(|bytes| {
+        index.descriptor.layers[0].decoded_bytes = Some(bytes);
+        index.descriptor.layers[1].decoded_bytes = Some(10);
+        index.has_room_for(0)
+    });
+    assert_eq!(has_room, [true, false]);
 }
 
 #[test]
@@ -499,9 +651,9 @@ async fn checkpoint_round_trip_resumes_a_verified_graph_prefix() {
     .await
     .expect("publish checkpoint");
 
-    let resumed = load_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
+    let resumed = open_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
         .await
-        .expect("load checkpoint")
+        .expect("open checkpoint")
         .expect("checkpoint exists");
 
     assert_eq!(resumed.descriptor.commit_count, 1);
@@ -575,7 +727,7 @@ async fn cached_checkpoint_version_cannot_overwrite_newer_progress() {
         .publish_checkpoint(&store, &layout, &hashes[1], 2, None)
         .await
         .unwrap();
-    let resumed = load_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
+    let resumed = open_path_state_checkpoint(&store, &layout, &graph, DEFAULT_MAX_PATH_STATE_BYTES)
         .await
         .unwrap()
         .unwrap();

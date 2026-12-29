@@ -1,6 +1,6 @@
 //! Exact per-ref reachability evidence for canonical visibility publication.
 
-use std::collections::hash_map::Entry;
+use std::collections::{VecDeque, hash_map::Entry};
 
 use super::*;
 
@@ -34,6 +34,15 @@ pub enum RefVisibility {
     Additive { added: Vec<ObjectId> },
     /// The sorted complete new closure, replacing any previous visibility.
     Replacement { objects: Vec<ObjectId> },
+}
+
+/// What `to` reaches and `from`, an older commit of the same branch, does not.
+#[derive(Debug, PartialEq, Eq)]
+pub struct HistoryStep {
+    pub from: ObjectId,
+    pub to: ObjectId,
+    /// In ascending order.
+    pub added: Vec<ObjectId>,
 }
 
 /// Observes the verified messages of commits outside the pinned prior closure.
@@ -79,7 +88,8 @@ pub fn plan_visibility_with_commits<R: Received, S: VisibilitySource, C: Fn() ->
         });
     }
     if !priors.is_empty() {
-        let (mut reached, content) = validator.history(new, &priors, observe)?;
+        let mut reached = Reached::default();
+        let content = validator.history(&mut reached, new, &priors, observe)?;
         // Content cannot lead to a commit or tag that the history does not reach.
         let mut leads_on = true;
         for prior in &priors {
@@ -112,24 +122,69 @@ pub fn beyond_priors<R: Received, S: VisibilitySource, C: Fn() -> bool>(
 ) -> Result<Option<Vec<ObjectId>>> {
     let priors = source.prior_tips();
     let mut validator = Validator::new(graph, source, limits, cancelled);
-    let reached = validator
-        .history(tip, &priors, None)
-        .and_then(|(mut reached, content)| {
-            validator.content(&mut reached, content, &priors)?;
-            Ok(reached)
-        });
-    match reached {
-        Ok(reached) => Ok(Some(reached.beyond_priors())),
+    let mut reached = Reached::default();
+    let walked = validator
+        .history(&mut reached, tip, &priors, None)
+        .and_then(|content| validator.content(&mut reached, content, &priors));
+    match walked {
+        Ok(()) => Ok(Some(reached.beyond_priors())),
         Err(ReceivePlanError::Limit(_)) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
+/// Splits what `tip` reaches at commits of its first-parent history.
+///
+/// Each step starts where the one before ends, and the last one ends at `tip`. So
+/// they turn the complete closure of `tip` into the closures of all these commits.
+/// Newer steps are shorter. The oldest are left out if all of them would list more
+/// than `max_objects`.
+pub fn history_steps<R: Received, S: VisibilitySource, C: Fn() -> bool>(
+    graph: &mut ReceivedGraph<'_, R>,
+    tip: ObjectId,
+    source: &mut S,
+    limits: GraphLimits,
+    max_objects: usize,
+    cancelled: C,
+) -> Result<Vec<HistoryStep>> {
+    let mut validator = Validator::new(graph, source, limits, cancelled);
+    let mut reached = Reached::default();
+    let mut steps = VecDeque::new();
+    let mut listed = 0;
+    let mut from = None;
+    for to in validator.milestones(tip)? {
+        // No later commit may add its links before this walk ends. A cover would
+        // otherwise rely on a tree that `to` does not reach.
+        let content = validator.history(&mut reached, to, &[], None)?;
+        validator.content(&mut reached, content, &[])?;
+        let added = sorted(std::mem::take(&mut reached.order));
+        if let Some(from) = from.replace(to) {
+            listed += added.len();
+            steps.push_back(HistoryStep { from, to, added });
+        }
+        while listed > max_objects
+            && let Some(step) = steps.pop_front()
+        {
+            listed -= step.added.len();
+        }
+    }
+    Ok(steps.into())
+}
+
 /// Links that a walk looks ahead for objects to read together.
 const LOOK_AHEAD: usize = 1024;
 
-fn sorted(oids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
-    let mut oids = oids.collect::<Vec<_>>();
+/// Fewest first parents that a [`HistoryStep`] covers.
+///
+/// A new branch from a commit between two steps costs a walk down to the older one.
+const LEAST_STEP: usize = 32;
+
+/// How many times its own length a longer step lies away from the tip.
+///
+/// People start branches at recent commits more often than at old ones.
+const STEP_DISTANCE: usize = 64;
+
+fn sorted(mut oids: Vec<ObjectId>) -> Vec<ObjectId> {
     oids.sort_unstable();
     oids
 }
@@ -138,6 +193,8 @@ fn sorted(oids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
 #[derive(Default)]
 struct Reached {
     objects: HashMap<ObjectId, Kind>,
+    /// The same objects as the walk found them.
+    order: Vec<ObjectId>,
     /// Members of the prior closures. The walk does not follow their links.
     members: HashSet<ObjectId>,
     /// Trees whose links the closure holds although the walk did not visit them.
@@ -158,6 +215,7 @@ impl Reached {
             Entry::Occupied(seen) => same_kind(link.oid, link.kind, *seen.get()),
             Entry::Vacant(object) => {
                 object.insert(link.kind);
+                self.order.push(link.oid);
                 next.push(link);
                 Ok(())
             }
@@ -168,13 +226,9 @@ impl Reached {
         self.objects.contains_key(oid) || self.implied.contains(oid)
     }
 
-    fn beyond_priors(self) -> Vec<ObjectId> {
-        let members = self.members;
-        sorted(
-            self.objects
-                .into_keys()
-                .filter(|oid| !members.contains(oid)),
-        )
+    fn beyond_priors(mut self) -> Vec<ObjectId> {
+        self.order.retain(|oid| !self.members.contains(oid));
+        sorted(self.order)
     }
 }
 
@@ -194,23 +248,53 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         new: ObjectId,
         observe: Option<&mut CommitObserver<'_>>,
     ) -> Result<RefVisibility> {
-        let (mut reached, content) = self.history(new, &[], observe)?;
+        let mut reached = Reached::default();
+        let content = self.history(&mut reached, new, &[], observe)?;
         self.content(&mut reached, content, &[])?;
         Ok(RefVisibility::Replacement {
-            objects: sorted(reached.objects.into_keys()),
+            objects: sorted(reached.order),
         })
     }
 
-    /// Find the commits and tags that `new` reaches, and what else they link to.
+    /// Commits on the first-parent history of `tip`, from the oldest to `tip` itself.
+    fn milestones(&mut self, tip: ObjectId) -> Result<Vec<ObjectId>> {
+        let mut milestones = vec![tip];
+        let mut commit = tip;
+        while self.kind(commit)? == Kind::Tag {
+            self.step()?;
+            commit = self.target(commit)?;
+        }
+        if self.kind(commit)? == Kind::Commit {
+            let mut distance = 0;
+            let mut next = LEAST_STEP;
+            loop {
+                let node = self.load(commit)?;
+                let Some(parent) = parents(&node).next() else {
+                    break;
+                };
+                self.step()?;
+                commit = parent;
+                distance += 1;
+                if distance == next {
+                    milestones.push(commit);
+                    next += LEAST_STEP.max(distance / STEP_DISTANCE);
+                }
+            }
+        }
+        milestones.reverse();
+        Ok(milestones)
+    }
+
+    /// Find the commits and tags that `new` reaches, and list what else they link to.
     ///
-    /// Does not follow what a prior tip reaches.
+    /// Does not follow what `reached` holds already or a prior tip reaches.
     fn history(
         &mut self,
+        reached: &mut Reached,
         new: ObjectId,
         priors: &[ObjectId],
         mut observe: Option<&mut CommitObserver<'_>>,
-    ) -> Result<(Reached, Vec<Link>)> {
-        let mut reached = Reached::default();
+    ) -> Result<Vec<Link>> {
         let mut history = Vec::new();
         let mut content = Vec::new();
         let link = Link {
@@ -220,13 +304,13 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         };
         reached.add(link, &mut history)?;
         while !history.is_empty() {
-            let links = self.visit(&mut reached, history, priors, observe.as_deref_mut())?;
+            let links = self.visit(reached, history, priors, observe.as_deref_mut())?;
             let (commits, trees): (Vec<_>, Vec<_>) =
                 links.into_iter().partition(|link| is_history(link.kind));
             history = commits;
             content.extend(trees);
         }
-        Ok((reached, content))
+        Ok(content)
     }
 
     /// Find the trees and blobs that `content` leads to.

@@ -5,11 +5,13 @@ use super::super::{
 use super::*;
 use crate::split_commit_graph::SplitCommitGraph;
 use bytes::Bytes;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use object_store::{ObjectStoreExt, memory::InMemory};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::Duration;
 
 async fn fixture() -> (
     Store,
@@ -134,6 +136,67 @@ async fn query_reads_only_dependency_pages_and_caches_verified_results() {
     assert_eq!((cold < full, bytes.load(Ordering::Relaxed)), (true, 0));
 }
 
+#[tokio::test(start_paused = true)]
+async fn files_from_several_layers_take_no_longer_than_the_slowest_of_them() {
+    let graph = super::super::tests::graph_with_commits(4);
+    let slow = Arc::new(ThrottledStore::new(
+        InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let store = Store::new(Arc::clone(&slow) as Arc<dyn object_store::ObjectStore>);
+    let layout = StoreLayout::new(store.clone(), "several-layers".to_owned());
+    // Each commit adds a directory with far fewer files than the last one, so no
+    // layers merge.
+    let mut index = None;
+    let mut hash = String::new();
+    for (n, files) in [(1, 3000), (2, 400), (3, 50), (4, 1)] {
+        let input = PathStateInput {
+            oid: [n; 20],
+            first_parent: (n > 1).then(|| [n - 1; 20]),
+            author: b"author".to_vec(),
+            author_seconds: i64::from(n),
+            message: vec![n],
+            mutations: (0..files)
+                .map(|index| PathStateMutation {
+                    path: format!("{n}/name-{index:04}").into_bytes(),
+                    present: true,
+                    reset: false,
+                })
+                .collect(),
+        };
+        let write = append_path_state(index, &graph, vec![input]).unwrap();
+        upload_path_state(&store, &layout, &write, DEFAULT_MAX_PATH_STATE_BYTES)
+            .await
+            .unwrap();
+        hash = write.descriptor_hash.clone();
+        index = Some(write.into_index());
+    }
+    assert_eq!(index.unwrap().descriptor.layers.len(), 4);
+    let request = Duration::from_millis(100);
+    slow.config_mut(|config| config.wait_get_per_call = request);
+    let view = CommitGraphView::Materialized(&graph);
+    let time = async |paths: &[&[u8]]| {
+        let maximum = DEFAULT_MAX_PATH_STATE_BYTES;
+        let cold = PathStateReader::load(&store, &layout, &hash, view, maximum)
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        cold.latest(&store, view, &[4; 20], paths).await.unwrap();
+        began.elapsed().as_millis() / request.as_millis()
+    };
+    let files: [&[u8]; 4] = [
+        b"1/name-0000",
+        b"2/name-0000",
+        b"3/name-0000",
+        b"4/name-0000",
+    ];
+    let mut slowest = 0;
+    for file in files {
+        slowest = slowest.max(time(&[file]).await);
+    }
+    assert_eq!(time(&files).await, slowest);
+}
+
 #[tokio::test]
 async fn query_rejects_a_rebuilt_graph_with_matching_scalar_identity() {
     let (store, layout, mut graph, write) = fixture().await;
@@ -210,10 +273,11 @@ async fn cache_identity_includes_the_page_kind() {
     )
     .await
     .unwrap();
-    let layer = &reader.descriptor.layers[1];
-    let (path, records) = (&reader.paths[1], &layer.pages.records);
+    let layers = &reader.layers;
+    let layer = &layers.descriptor.layers[1];
+    let (path, records) = (&layers.paths[1], &layer.pages.records);
     let fetch = |kind| {
-        reader
+        layers
             .cache
             .fetch(&store, path, 1, 0..layer.bytes, records, kind)
     };

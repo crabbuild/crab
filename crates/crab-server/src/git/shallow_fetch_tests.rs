@@ -352,7 +352,8 @@ async fn a_long_fetch_does_not_need_local_disk_for_every_pack() {
     // Three quarters of this hold any response, but not the packs beside it.
     let budget = DiskBudget::new(2 * LARGE as u64);
     let disk = LocalStaging::new(disk.path().join("responses"), budget, 0).unwrap();
-    let runtime = crab_remote_git::RemoteGitRuntime::default().with_pack_space(Arc::new(disk));
+    let disk = Arc::new(disk.with_clones(&server.clones));
+    let runtime = crab_remote_git::RemoteGitRuntime::default().with_pack_space(disk);
     Arc::get_mut(&mut server).unwrap().runtime = Arc::new(runtime);
     let (url, stop, http) = serve(&server).await;
     let source = tempfile::tempdir().unwrap();

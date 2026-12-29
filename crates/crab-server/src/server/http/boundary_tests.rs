@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 
 #[test]
@@ -96,4 +98,15 @@ fn repository_tokens_are_only_considered_on_exact_integration_routes() {
     ] {
         assert!(!integration_api_path(path), "{path}");
     }
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_wait_for_what_runs_beside_its_check() {
+    let check = async {
+        tokio::task::yield_now().await;
+        Err::<(), _>("refused")
+    };
+    let refused = beside(check, Result::is_err, std::future::pending());
+    let refused = tokio::time::timeout(Duration::from_secs(10), refused).await;
+    assert_eq!(refused, Ok(Err("refused")));
 }

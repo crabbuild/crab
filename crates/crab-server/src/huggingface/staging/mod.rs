@@ -642,7 +642,7 @@ impl PublishedXorbs {
             .await
             .map_err(HubError::content)?;
         let view = repository
-            .open_git_view()
+            .open_git_view(server)
             .await
             .map_err(HubError::service)?;
         let lookup = view

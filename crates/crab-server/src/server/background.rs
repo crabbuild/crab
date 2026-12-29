@@ -8,6 +8,7 @@ use crate::{
         Address,
         directory::notifications::{FilingSweep, SweepFiling},
     },
+    git::receive::fence,
     repository::{MaintenanceSchedule, MaintenanceTrigger},
 };
 use futures_util::StreamExt;
@@ -25,6 +26,11 @@ const PROJECTION_PROBE_MAX: Duration = Duration::from_secs(60);
 const PROJECTION_SWEEP_BATCH: usize = 16;
 const PROJECTION_RETRY_BASE: Duration = Duration::from_secs(10);
 const PROJECTION_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
+/// How long a sweep takes for granted that another node owns a repository with a pin.
+///
+/// A push log keeps its pin for minutes, and otherwise every other node would ask for
+/// its owner at each sweep.
+const OWNED_ELSEWHERE: Duration = Duration::from_secs(60);
 const AUDIT_INTERVAL: Duration = Duration::from_secs(1);
 const AUDIT_IDLE_MAX: Duration = Duration::from_secs(10);
 
@@ -34,11 +40,13 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
     };
     let root = catalog.root();
     let global = root.path(".crab").to_string();
+    let mut elsewhere = HashMap::<Uuid, Instant>::new();
     loop {
         tokio::select! {
             () = server.cancellation.cancelled() => return Ok(()),
             () = tokio::time::sleep(Duration::from_secs(10)) => {}
         }
+        elsewhere.retain(|_, asked| asked.elapsed() < OWNED_ELSEWHERE);
         let pins = crab_coordination::PublicationPin::repositories(root.store.inner(), &global)?;
         let mut batches = pins.chunks(16);
         loop {
@@ -60,17 +68,23 @@ pub(super) async fn sweep_git_publications(server: Arc<Server>) -> Result<()> {
                 // An active local leader still holds the plan leases. Leave its
                 // pins to that turn or the next sweep after an interrupted commit.
                 // An open push log has already recovered both and holds a pin.
-                if let Some(repo) = server.repositories.by_id(id)
-                    && !repo.push_log.is_open()
-                    && repo.git_publication.try_lock().is_ok()
-                    && let Err(error) = crate::git::receive::fence::recover_on_owner(
-                        &server,
-                        &repo,
-                        &server.cancellation,
-                    )
-                    .await
+                let Some(repo) = server.repositories.by_id(id) else {
+                    continue;
+                };
+                if repo.push_log.is_open()
+                    || repo.git_publication.try_lock().is_err()
+                    || elsewhere.contains_key(&id)
                 {
-                    tracing::debug!(repository = %id, %error, "Git publication recovery deferred");
+                    continue;
+                }
+                match fence::recover_on_owner(&server, &repo, &server.cancellation).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        elsewhere.insert(id, Instant::now());
+                    }
+                    Err(error) => {
+                        tracing::debug!(repository = %id, %error, "Git publication recovery deferred");
+                    }
                 }
             }
         }

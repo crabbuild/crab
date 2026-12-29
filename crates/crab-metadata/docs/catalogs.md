@@ -105,6 +105,13 @@ remaining after required control metadata within the 8 MiB footer bound. Large
 transitions remain complete in authenticated visibility pages; missing hints use
 the existing verified Git traversal.
 
+Hints are optional. They save requests for a client that reads the repository
+itself. Crab Server opens checkpoints for all of its clients and looks into the
+visibility pages, so it writes checkpoints without hints.
+
+A checkpoint can also record how a ref grew before its first recorded push. See
+`GitVisibilityIndex::record_earlier_steps`.
+
 Required metadata that cannot fit returns `CheckpointFooterSize` so the
 publication owner can consolidate physical sources.
 

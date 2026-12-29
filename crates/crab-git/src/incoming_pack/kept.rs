@@ -4,12 +4,15 @@ use std::sync::Mutex;
 
 use lru::LruCache;
 
-use super::{resolve::Link, *};
+use super::{changes::Changes, resolve::Link, *};
 
 /// Memory for the objects of the last reads. Git stores the newest version of a file
 /// in full and each older one as a delta, but validation starts with the oldest. What
 /// such a read builds on its way is what the next ones ask for.
 const MAX_RECENT: usize = if cfg!(test) { 64 << 10 } else { 8 << 20 };
+
+/// How many deltas may lie between two trees. Building both is no slower from then on.
+const MAX_STEPS: usize = 64;
 
 /// The file that a client sent.
 pub(super) struct ClientPack {
@@ -42,6 +45,8 @@ pub(super) struct KeptEntry {
     pub(super) inflated: u64,
     pub(super) inflated_size: usize,
     pub(super) base: Option<Link>,
+    /// What this version of a directory changes in `base`.
+    pub(super) changes: Option<Box<Changes>>,
 }
 
 pub(super) struct Reader {
@@ -127,6 +132,30 @@ impl KeptPack {
     /// The objects that the client left out because the repository has them.
     pub(super) fn missing(&self) -> &[KeptEntry] {
         &self.entries[self.received..]
+    }
+
+    /// Tells what turns one tree into another, if the deltas between them do.
+    pub(super) fn difference(&self, mut old: usize, mut new: usize) -> Option<Changes> {
+        let (mut back, mut forth) = (Vec::new(), Vec::new());
+        while old != new {
+            if back.len() + forth.len() == MAX_STEPS {
+                return None;
+            }
+            // The deeper one of two different entries is not what both build on.
+            let (left, right) = (&self.entries[old], &self.entries[new]);
+            if left.depth > right.depth {
+                let changes = left.changes.as_ref()?;
+                back.push((&*changes.added, &*changes.removed));
+                old = left.base?.position();
+            } else {
+                let changes = right.changes.as_ref()?;
+                forth.push((&*changes.removed, &*changes.added));
+                new = right.base?.position();
+            }
+        }
+        Some(Changes::along(
+            back.into_iter().chain(forth.into_iter().rev()),
+        ))
     }
 
     /// Returns the object of an entry, which is verified since it last left a file.

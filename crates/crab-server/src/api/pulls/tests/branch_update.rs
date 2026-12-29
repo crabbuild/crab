@@ -116,7 +116,7 @@ async fn rebase_updates_the_exact_head_and_replaces_its_visibility() {
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
-    let view = repo.open_git_view().await.unwrap();
+    let view = repo.open_git_view(&h.server).await.unwrap();
     assert!(
         !view
             .git_visibility_index()

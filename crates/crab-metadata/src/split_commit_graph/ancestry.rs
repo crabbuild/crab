@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::BTreeSet;
 
-#[cfg(any(feature = "storage", test))]
-use super::corrupt_at;
-use super::{CommitGraphLayer, Result, corrupt};
+use super::{
+    CommitGraphLayer, CommitGraphLayerRef, CommitGraphRecord, Result, corrupt, corrupt_at,
+};
+use crate::pages::{HeldPages, Kind, PageRef, Rows};
+use crate::validation::corrupt_object;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reference {
@@ -31,7 +33,6 @@ impl Reference {
         bytes
     }
 
-    #[cfg(any(feature = "storage", test))]
     pub(super) fn decode(bytes: &[u8], path: &str) -> Result<Self> {
         if bytes.len() != 37 {
             return corrupt_at(path, "invalid ancestry reference length");
@@ -85,7 +86,6 @@ impl Node {
         bytes
     }
 
-    #[cfg(any(feature = "storage", test))]
     pub(super) fn decode(bytes: &[u8], expected: Reference, path: &str) -> Result<Self> {
         if !matches!(bytes.len(), 6 | 80) || *blake3::hash(bytes).as_bytes() != expected.hash {
             return corrupt_at(path, "ancestry node identity or length mismatch");
@@ -129,82 +129,148 @@ impl Node {
     }
 }
 
+/// Sets that one layer of an earlier graph stores.
+struct StoredLayer {
+    base_ordinal: u32,
+    roots: PageRef,
+    nodes: PageRef,
+    pages: HeldPages,
+}
+
+/// The ancestor sets that the commits of a graph add to its stored layers.
+///
+/// Stored sets are read as new commits build on them, so an append costs what
+/// it adds. Without stored layers, the index makes the sets of all commits.
+#[derive(Default)]
 pub(super) struct Index {
-    pub(super) roots: Vec<Reference>,
+    stored: Vec<StoredLayer>,
+    /// Ordinal of the first commit that no stored layer has.
+    first: u32,
+    /// One set for each commit from `first` on.
+    roots: Vec<Reference>,
     nodes: BTreeMap<[u8; 32], Node>,
+    /// The first commit that needs each node, for nodes that no stored layer has.
     first_use: BTreeMap<[u8; 32], u32>,
 }
 
 impl Index {
-    pub(super) fn build(layers: &[CommitGraphLayer]) -> Result<Self> {
-        let mut index = Self {
-            roots: Vec::new(),
-            nodes: BTreeMap::new(),
-            first_use: BTreeMap::new(),
-        };
-        for layer in layers {
-            for record in &layer.records {
-                let ordinal = u32::try_from(index.roots.len()).map_err(|_| {
-                    crate::validation::corrupt_object("ancestry", "ordinal exceeds u32")
-                })?;
-                let mut root = None;
-                for parent in &record.parents {
-                    let parent_root =
-                        index.roots.get(*parent as usize).copied().ok_or_else(|| {
-                            crate::validation::corrupt_object(
-                                "ancestry",
-                                "parent is not earlier than child",
-                            )
-                        })?;
-                    root = Some(match root {
-                        None => parent_root,
-                        Some(root) => index.union(root, parent_root)?,
-                    });
-                }
-                let leaf = index.intern(Node::new(ordinal, 0, None));
-                let root = match root {
-                    None => leaf,
-                    Some(root) => index.union(root, leaf)?,
-                };
-                index.roots.push(root);
-            }
+    /// Index the sets of all commits in `layers`, a complete graph.
+    ///
+    /// `stored` holds the verified bytes of the layers in `references`, which are
+    /// the oldest of the graph, or nothing.
+    pub(super) fn build(
+        references: &[CommitGraphLayerRef],
+        stored: Vec<bytes::Bytes>,
+        layers: &[CommitGraphLayer],
+    ) -> Result<Self> {
+        let mut index = Self::default();
+        for (reference, bytes) in references.iter().zip(stored) {
+            let pages = reference
+                .pages
+                .as_ref()
+                .ok_or_else(|| corrupt_object("ancestry", "stored layer has no sets"))?;
+            index.stored.push(StoredLayer {
+                base_ordinal: reference.base_ordinal,
+                roots: pages.ancestry_roots.clone(),
+                nodes: pages.ancestry_nodes.clone(),
+                pages: HeldPages::new(bytes, reference.path.clone()),
+            });
+            index.first = reference
+                .base_ordinal
+                .checked_add(reference.commit_count)
+                .ok_or_else(|| corrupt_object("ancestry", "layer range overflow"))?;
         }
-        // Union can create transient nodes. Only closure reachable from committed
-        // roots belongs in the on-disk directory; its first use fixes the layer.
-        for (ordinal, root) in index.roots.iter().copied().enumerate() {
-            let mut pending = vec![root];
-            while let Some(reference) = pending.pop() {
-                if index.first_use.contains_key(&reference.hash) {
-                    continue;
-                }
-                index.first_use.insert(reference.hash, ordinal as u32);
-                if let Some(children) = index.node(reference)?.children {
-                    pending.extend(children);
-                }
-            }
+        let records = layers.iter().flat_map(|layer| &layer.records);
+        for (ordinal, record) in records.enumerate().skip(index.first as usize) {
+            let ordinal = u32::try_from(ordinal)
+                .map_err(|_| corrupt_object("ancestry", "ordinal exceeds u32"))?;
+            index.add(ordinal, record)?;
         }
         Ok(index)
     }
 
-    pub(super) fn rows(&self, start: u32, count: u32) -> Result<crate::pages::Rows> {
+    fn add(&mut self, ordinal: u32, record: &CommitGraphRecord) -> Result<()> {
+        let mut root = None;
+        for parent in &record.parents {
+            let parent = self.root(*parent)?;
+            root = Some(match root {
+                None => parent,
+                Some(root) => self.union(root, parent)?,
+            });
+        }
+        let leaf = self.intern(Node::new(ordinal, 0, None));
+        let root = match root {
+            None => leaf,
+            Some(root) => self.union(root, leaf)?,
+        };
+        self.roots.push(root);
+        // Union can create transient nodes. Only closure reachable from committed
+        // roots belongs in the on-disk directory; its first use fixes the layer.
+        let mut pending = vec![root];
+        while let Some(reference) = pending.pop() {
+            if self.first_use.contains_key(&reference.hash)
+                || self.stored_node(reference)?.is_some()
+            {
+                continue;
+            }
+            self.first_use.insert(reference.hash, ordinal);
+            if let Some(children) = self.node(reference)?.children {
+                pending.extend(children);
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the root and node rows of a layer of `count` commits from `start` on.
+    ///
+    /// The layer takes over the rows of all stored layers that it covers.
+    pub(super) fn rows(&self, start: u32, count: u32) -> Result<(Rows, Rows)> {
         let end = start
             .checked_add(count)
-            .ok_or_else(|| crate::validation::corrupt_object("ancestry", "layer range overflow"))?;
-        self.first_use
-            .iter()
-            .filter(|(_, ordinal)| **ordinal >= start && **ordinal < end)
-            .map(|(hash, _)| {
-                Ok((
-                    hash.to_vec(),
-                    self.nodes
-                        .get(hash)
-                        .ok_or_else(|| {
-                            crate::validation::corrupt_object("ancestry", "node disappeared")
-                        })?
-                        .encode(),
-                ))
-            })
-            .collect()
+            .ok_or_else(|| corrupt_object("ancestry", "layer range overflow"))?;
+        let covered = start..end;
+        let (mut roots, mut nodes) = (Rows::new(), Rows::new());
+        for layer in &self.stored {
+            if covered.contains(&layer.base_ordinal) {
+                roots.extend(layer.pages.rows(&layer.roots, Kind::CommitAncestryRoots)?);
+                nodes.extend(layer.pages.rows(&layer.nodes, Kind::CommitAncestryNodes)?);
+            }
+        }
+        for (ordinal, root) in (self.first..).zip(&self.roots) {
+            if covered.contains(&ordinal) {
+                roots.push((ordinal.to_be_bytes().to_vec(), root.encode()));
+            }
+        }
+        for (hash, ordinal) in &self.first_use {
+            if covered.contains(ordinal) {
+                let node = self
+                    .nodes
+                    .get(hash)
+                    .ok_or_else(|| corrupt_object("ancestry", "node disappeared"))?;
+                nodes.push((hash.to_vec(), node.encode()));
+            }
+        }
+        nodes.sort();
+        Ok((roots, nodes))
+    }
+
+    fn root(&mut self, ordinal: u32) -> Result<Reference> {
+        if let Some(added) = ordinal.checked_sub(self.first) {
+            return self
+                .roots
+                .get(added as usize)
+                .copied()
+                .ok_or_else(|| corrupt_object("ancestry", "parent is not earlier than child"));
+        }
+        let (key, kind) = (ordinal.to_be_bytes(), Kind::CommitAncestryRoots);
+        let mut layers = self.stored.iter_mut().rev();
+        let row = layers
+            .find(|layer| layer.base_ordinal <= ordinal)
+            .map(|layer| layer.pages.find(&layer.roots, kind, &key))
+            .transpose()?
+            .flatten()
+            .ok_or_else(|| corrupt_object("ancestry", "required root is absent"))?;
+        Reference::decode(&row, "ancestry root")
     }
 
     fn intern(&mut self, node: Node) -> Reference {
@@ -212,14 +278,31 @@ impl Index {
         node.reference
     }
 
-    fn node(&self, reference: Reference) -> Result<Node> {
-        let node = self.nodes.get(&reference.hash).copied().ok_or_else(|| {
-            crate::validation::corrupt_object("ancestry", "required node is absent")
-        })?;
-        if node.reference != reference {
-            return corrupt("ancestry reference changed");
+    fn node(&mut self, reference: Reference) -> Result<Node> {
+        if let Some(node) = self.nodes.get(&reference.hash).copied() {
+            if node.reference != reference {
+                return corrupt("ancestry reference changed");
+            }
+            return Ok(node);
         }
+        let row = self
+            .stored_node(reference)?
+            .ok_or_else(|| corrupt_object("ancestry", "required node is absent"))?;
+        let node = Node::decode(&row, reference, "ancestry node")?;
+        self.nodes.insert(reference.hash, node);
         Ok(node)
+    }
+
+    fn stored_node(&mut self, reference: Reference) -> Result<Option<Vec<u8>>> {
+        for layer in &mut self.stored {
+            let row = layer
+                .pages
+                .find(&layer.nodes, Kind::CommitAncestryNodes, &reference.hash)?;
+            if row.is_some() {
+                return Ok(row);
+            }
+        }
+        Ok(None)
     }
 
     fn union(&mut self, left: Reference, right: Reference) -> Result<Reference> {
@@ -263,7 +346,7 @@ impl Index {
             return corrupt("ancestry branches overlap");
         }
         let last = u32::try_from(right.end() - 1)
-            .map_err(|_| crate::validation::corrupt_object("ancestry", "interval exceeds u32"))?;
+            .map_err(|_| corrupt_object("ancestry", "interval exceeds u32"))?;
         let height = (32 - (left.start ^ last).leading_zeros()) as u8;
         let mask = u32::MAX.checked_shl(u32::from(height)).unwrap_or(0);
         let start = left.start & mask;
@@ -284,9 +367,10 @@ impl Index {
             return corrupt("ancestry coverage differs from the verified DAG");
         }
         for hash in self.first_use.keys() {
-            let node = self.nodes.get(hash).ok_or_else(|| {
-                crate::validation::corrupt_object("ancestry", "verified node disappeared")
-            })?;
+            let node = self
+                .nodes
+                .get(hash)
+                .ok_or_else(|| corrupt_object("ancestry", "verified node disappeared"))?;
             let first_use = self.first_use[hash];
             if rows.get(hash).is_none_or(|(bytes, start, count)| {
                 *bytes != node.encode() || first_use < *start || first_use - *start >= *count
@@ -298,7 +382,7 @@ impl Index {
     }
 
     #[cfg(test)]
-    fn members(&self, root: Reference) -> Result<BTreeSet<u32>> {
+    fn members(&mut self, root: Reference) -> Result<BTreeSet<u32>> {
         let mut members = BTreeSet::new();
         let mut pending = vec![root];
         while let Some(reference) = pending.pop() {

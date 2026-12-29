@@ -70,7 +70,7 @@ async fn preview(
         super::read_admission::acquire_bulk(&server).map_err(|_| app::Error::MergeBusy)?;
     server.catch_up(&source).await?;
     let (fork_refs, upstream_refs) =
-        tokio::try_join!(fork.open_git_view(), source.open_git_view())?;
+        tokio::try_join!(fork.open_git_view(&server), source.open_git_view(&server))?;
     let fork_oid = fork_refs.refs().get(&input.branch);
     let upstream_oid = upstream_refs.refs().get(&input.branch);
     let state = match (fork_oid, upstream_oid) {

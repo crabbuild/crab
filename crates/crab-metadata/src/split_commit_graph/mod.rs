@@ -107,6 +107,8 @@ pub struct SplitCommitGraph {
     pub descriptor: CommitGraphDescriptor,
     pub layers: Vec<CommitGraphLayer>,
     oid_to_ordinal: HashMap<[u8; 20], u32>,
+    /// Bytes of every paged layer, if the graph was opened for an append.
+    stored: Vec<bytes::Bytes>,
 }
 
 /// One new immutable layer object produced by append or compaction.
@@ -126,6 +128,20 @@ pub struct CommitGraphWrite {
     graph_layers: Vec<CommitGraphLayer>,
 }
 
+impl CommitGraphDescriptor {
+    /// Refuse a graph that takes more than `max_bytes` with its own `descriptor_bytes`.
+    fn admit(&self, descriptor_bytes: u64, max_bytes: u64) -> Result<()> {
+        let mut layers = self.layers.iter();
+        let total = layers.try_fold(descriptor_bytes, |total, layer| {
+            total.checked_add(layer.bytes)
+        });
+        if total.is_none_or(|total| total > max_bytes) {
+            return corrupt("commit graph exceeds its byte limit");
+        }
+        Ok(())
+    }
+}
+
 impl CommitGraphWrite {
     /// Consume uploaded bytes and validate the graph they encode in memory.
     ///
@@ -133,16 +149,8 @@ impl CommitGraphWrite {
     /// the bound readers apply on load, so a pass never builds on a graph that
     /// readers would reject.
     pub fn into_graph(self, max_bytes: u64) -> Result<SplitCommitGraph> {
-        let bytes = self
-            .descriptor
-            .layers
-            .iter()
-            .try_fold(self.descriptor_bytes.len() as u64, |total, layer| {
-                total.checked_add(layer.bytes)
-            });
-        if bytes.is_none_or(|bytes| bytes > max_bytes) {
-            return corrupt("commit graph exceeds its byte limit");
-        }
+        self.descriptor
+            .admit(self.descriptor_bytes.len() as u64, max_bytes)?;
         SplitCommitGraph::new(self.descriptor, self.graph_layers)
     }
 }
@@ -176,6 +184,7 @@ impl SplitCommitGraph {
             descriptor,
             layers,
             oid_to_ordinal,
+            stored: Vec::new(),
         };
         validate_graph_records(&graph)?;
         if graph
@@ -216,6 +225,11 @@ impl SplitCommitGraph {
     #[must_use]
     pub fn ordinal_digest(&self) -> String {
         ordinal_digest(&self.layers, self.descriptor.commit_count)
+    }
+
+    /// Return the positional digest that a graph of only the first `count` commits has.
+    pub(crate) fn prefix_digest(&self, count: u32) -> Option<String> {
+        (count <= self.descriptor.commit_count).then(|| ordinal_digest(&self.layers, count))
     }
 
     /// Return an exact ancestry answer when both commits are in this complete graph.
@@ -653,7 +667,8 @@ fn update_split_commit_graph(
         .as_ref()
         .map(|graph| graph.descriptor.layers.clone())
         .unwrap_or_default();
-    let mut layers = base.map_or_else(Vec::new, |graph| graph.layers);
+    let (mut layers, mut stored) =
+        base.map_or_else(Default::default, |graph| (graph.layers, graph.stored));
     if new_commit_count > 0 {
         layers.push(CommitGraphLayer {
             base_ordinal: first_new_ordinal,
@@ -688,11 +703,7 @@ fn update_split_commit_graph(
         return Ok(None);
     }
 
-    let ancestry = if encoding == Encoding::Paged {
-        Some(ancestry::Index::build(&layers)?)
-    } else {
-        None
-    };
+    let mut ancestor_sets = None;
     let mut layer_refs = Vec::with_capacity(layers.len());
     let mut layer_objects = Vec::new();
     for (index, layer) in layers.iter().enumerate() {
@@ -704,12 +715,15 @@ fn update_split_commit_graph(
             continue;
         }
         let (bytes, pages) = if encoding == Encoding::Paged {
-            let (bytes, pages) = paged::encode_layer(
-                layer,
-                ancestry.as_ref().ok_or_else(|| {
-                    crate::validation::corrupt_object("graph", "ancestry construction is absent")
-                })?,
-            )?;
+            let sets = match &ancestor_sets {
+                Some(sets) => sets,
+                None => {
+                    let stored = std::mem::take(&mut stored);
+                    let sets = ancestry::Index::build(&existing_layer_refs, stored, &layers)?;
+                    &*ancestor_sets.insert(sets)
+                }
+            };
+            let (bytes, pages) = paged::encode_layer(layer, sets)?;
             (bytes, Some(pages))
         } else {
             (encode_commit_graph_layer(layer)?, None)
@@ -877,37 +891,15 @@ pub async fn load_split_commit_graph(
     descriptor_hash: &str,
     max_bytes: u64,
 ) -> Result<SplitCommitGraph> {
-    let (descriptor, mut fetched_bytes) =
+    let (descriptor, descriptor_bytes) =
         read_split_commit_graph_descriptor(store, router, descriptor_hash, max_bytes).await?;
-    let descriptor_path = router.bulk_manifest_path("commit-graph", descriptor_hash);
+    descriptor.admit(descriptor_bytes, max_bytes)?;
     let mut layers = Vec::with_capacity(descriptor.layers.len());
     let mut ancestry_roots = Vec::new();
     let mut ancestry_nodes = BTreeMap::new();
-    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(fetched_bytes));
+    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(descriptor_bytes));
     for reference in &descriptor.layers {
-        fetched_bytes = fetched_bytes.checked_add(reference.bytes).ok_or_else(|| {
-            MetadataError::CorruptObject {
-                path: descriptor_path.to_string(),
-                reason: "commit graph byte count overflow".to_owned(),
-            }
-        })?;
-        if fetched_bytes > max_bytes {
-            return Err(MetadataError::CorruptObject {
-                path: descriptor_path.to_string(),
-                reason: format!("commit graph exceeds {max_bytes} byte limit"),
-            });
-        }
-        let path = router.repo_path(&reference.path);
-        let expected = decode_hash(&reference.hash, path.as_ref())?;
-        let bytes = store
-            .verify_bounded(&path, &expected, reference.bytes)
-            .await?;
-        if bytes.len() as u64 != reference.bytes {
-            return Err(MetadataError::CorruptObject {
-                path: path.to_string(),
-                reason: "commit graph layer byte length mismatch".to_owned(),
-            });
-        }
+        let (path, bytes) = read_layer(store, router, reference).await?;
         layers.push(match &reference.pages {
             Some(pages) => {
                 let decoded =
@@ -928,9 +920,64 @@ pub async fn load_split_commit_graph(
     }
     let graph = SplitCommitGraph::new(descriptor, layers)?;
     if Encoding::for_descriptor(&graph.descriptor) == Encoding::Paged {
-        ancestry::Index::build(&graph.layers)?.validate_layers(&ancestry_roots, &ancestry_nodes)?;
+        ancestry::Index::build(&[], Vec::new(), &graph.layers)?
+            .validate_layers(&ancestry_roots, &ancestry_nodes)?;
     }
     Ok(graph)
+}
+
+/// Open a graph for an append to it, taking its ancestor sets as they are stored.
+///
+/// This verifies the bytes of every layer and all commits. The append reads only
+/// the ancestor sets that its commits build on, so its cost does not grow with
+/// the history. [`load_split_commit_graph`] also proves that each stored set
+/// follows from the commits.
+#[cfg(feature = "storage")]
+pub async fn open_split_commit_graph(
+    store: &Store,
+    router: &StoreLayout<Store>,
+    descriptor_hash: &str,
+    max_bytes: u64,
+) -> Result<SplitCommitGraph> {
+    let (descriptor, descriptor_bytes) =
+        read_split_commit_graph_descriptor(store, router, descriptor_hash, max_bytes).await?;
+    descriptor.admit(descriptor_bytes, max_bytes)?;
+    let mut layers = Vec::with_capacity(descriptor.layers.len());
+    let mut stored = Vec::new();
+    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(descriptor_bytes));
+    for reference in &descriptor.layers {
+        let (path, bytes) = read_layer(store, router, reference).await?;
+        layers.push(match &reference.pages {
+            Some(pages) => {
+                let layer =
+                    paged::decode_records(&bytes, reference, pages, path.as_ref(), &mut audit)?;
+                audit.leave_layer();
+                stored.push(bytes);
+                layer
+            }
+            None => decode_commit_graph_layer(&bytes, path.as_ref())?,
+        });
+    }
+    let mut graph = SplitCommitGraph::new(descriptor, layers)?;
+    graph.stored = stored;
+    Ok(graph)
+}
+
+#[cfg(feature = "storage")]
+async fn read_layer(
+    store: &Store,
+    router: &StoreLayout<Store>,
+    reference: &CommitGraphLayerRef,
+) -> Result<(object_store::path::Path, bytes::Bytes)> {
+    let path = router.repo_path(&reference.path);
+    let expected = decode_hash(&reference.hash, path.as_ref())?;
+    let bytes = store
+        .verify_bounded(&path, &expected, reference.bytes)
+        .await?;
+    if bytes.len() as u64 != reference.bytes {
+        return corrupt_at(path.as_ref(), "commit graph layer byte length mismatch");
+    }
+    Ok((path, bytes))
 }
 
 /// Load and content-verify only the small split-graph descriptor.
@@ -1177,14 +1224,13 @@ fn ordinal_digest(layers: &[CommitGraphLayer], commit_count: u32) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"crab commit ordinal identity\0");
     hasher.update(&commit_count.to_le_bytes());
-    for layer in layers {
-        for record in &layer.records {
-            hasher.update(&record.oid);
-            hasher.update(&record.tree_oid);
-            hasher.update(&(record.parents.len() as u32).to_le_bytes());
-            for parent in &record.parents {
-                hasher.update(&parent.to_le_bytes());
-            }
+    let records = layers.iter().flat_map(|layer| &layer.records);
+    for record in records.take(commit_count as usize) {
+        hasher.update(&record.oid);
+        hasher.update(&record.tree_oid);
+        hasher.update(&(record.parents.len() as u32).to_le_bytes());
+        for parent in &record.parents {
+            hasher.update(&parent.to_le_bytes());
         }
     }
     hasher.finalize().to_hex().to_string()

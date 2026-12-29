@@ -1791,7 +1791,7 @@ async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
 }
 
 #[tokio::test]
-async fn copies_load_a_checkpoint_once_and_only_while_one_of_them_uses_it() {
+async fn copies_load_a_small_checkpoint_once_between_them() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     let requests = Arc::new(AtomicU64::new(0));
@@ -1816,7 +1816,7 @@ async fn copies_load_a_checkpoint_once_and_only_while_one_of_them_uses_it() {
         first.and(second).unwrap();
         loads.push(requests.load(Relaxed));
     }
-    assert_eq!(loads, [1, 2]);
+    assert_eq!(loads, [1, 1]);
 }
 
 #[tokio::test]

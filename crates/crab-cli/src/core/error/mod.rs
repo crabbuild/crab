@@ -2068,7 +2068,8 @@ impl From<crab_write::WriteError> for CrabError {
             crab_write::WriteError::Timestamp(source) => Self::from(source),
             crab_write::WriteError::Storage(source) => Self::from(source),
             crab_write::WriteError::Coordination(source) => Self::from(source),
-            crab_write::WriteError::Metadata(source) => Self::from(source),
+            crab_write::WriteError::Metadata(source)
+            | crab_write::WriteError::StoredIndex(source) => Self::from(source),
             crab_write::WriteError::RemoteGit(source) => Self::from(source),
             crab_write::WriteError::Git(source) => Self::from(source),
             crab_write::WriteError::GitLocator(source) => Self::from(source),

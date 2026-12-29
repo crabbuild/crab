@@ -22,7 +22,7 @@ fn dictionary_and_filter_pages_have_distinct_wire_kinds() {
         let size = body.len() as u64;
         assert_ne!(kind as u8, other as u8);
         assert!(
-            matches!(decode(body, &root, kind, size, "fixture"), Ok(Page::Leaf(actual)) if actual == rows)
+            matches!(decode(body, &root, kind, size, "fixture"), Ok(Page::Leaf(leaf)) if leaf.to_rows() == rows)
         );
         assert!(decode(body, &root, other, size, "fixture").is_err());
         let mut forged = root.clone();

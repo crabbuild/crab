@@ -1177,6 +1177,7 @@ impl LayeredCheckpoint {
             sources,
             CatalogInput::New(pointer_catalog),
             visibility,
+            true,
             None,
             MAX_CHECKPOINT_BYTES,
         )
@@ -1199,18 +1200,24 @@ impl LayeredCheckpoint {
             sources,
             CatalogInput::Durable(catalog.map(Box::new)),
             visibility,
+            true,
             None,
             MAX_CHECKPOINT_BYTES,
         )
     }
 
     /// Build complete metadata, admitting captured ref heads only within the publication budget.
+    ///
+    /// With `has_hints`, the footer repeats the newest steps between ref tips. Clients
+    /// that read the repository themselves then need no visibility pages for a small
+    /// fetch. Everyone else downloads and parses the hints for nothing.
     pub fn build_with_catalog(
         covered_generation: u64,
         covered_root_digest: &str,
         sources: Vec<PackSourceDescriptor>,
         catalog: CatalogInput,
         visibility: Option<LayeredVisibilitySnapshot>,
+        has_hints: bool,
         ref_heads: Option<&RefHeadCache>,
         maximum_bytes: u64,
     ) -> Result<Self> {
@@ -1294,7 +1301,7 @@ impl LayeredCheckpoint {
                 maximum: MAX_CHECKPOINT_FOOTER_BYTES,
             });
         }
-        if let Some(snapshot) = visibility.as_ref() {
+        if let Some(snapshot) = visibility.as_ref().filter(|_| has_hints) {
             footer.visibility_transitions = snapshot
                 .recent_transitions(MAX_CHECKPOINT_FOOTER_BYTES - footer_bytes.len() + 2)?;
             footer_bytes = serde_json::to_vec(&footer)

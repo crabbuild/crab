@@ -42,8 +42,8 @@ pub use objects::{
 };
 pub use operation::{OperationContext, OperationKind, ShallowClosureSelection};
 pub use pack::{
-    DownloadedPackInventory, GENERATED_PACK_CACHE_VERSION, GeneratedPack, GeneratedPackCacheKey,
-    GeneratedPackLease, GeneratedPackLeaseAttempt, GeneratedPackLeaseError,
+    CompletedClosures, DownloadedPackInventory, GENERATED_PACK_CACHE_VERSION, GeneratedPack,
+    GeneratedPackCacheKey, GeneratedPackLease, GeneratedPackLeaseAttempt, GeneratedPackLeaseError,
     GeneratedPackLeaseProvider, GeneratedPackRequestCacheError, GeneratedPackRequestCacheKey,
     PackDownloadProgress,
 };

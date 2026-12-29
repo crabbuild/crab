@@ -842,6 +842,71 @@ fn checkpoint_history_retains_one_fetch_interval() {
     );
 }
 
+/// Refs that hold the objects from 1 to their tip.
+fn numbered_refs(tips: &[(&str, u32)]) -> GitVisibilityIndex {
+    let objects = |tip| (1..=tip).map(|number| format!("{number:040x}")).collect();
+    let refs = tips
+        .iter()
+        .map(|(name, tip)| ((*name).to_owned(), objects(*tip)));
+    GitVisibilityIndex::new(4, "a".repeat(64), "b".repeat(64), refs.collect()).unwrap()
+}
+
+fn numbered(number: u32) -> GitVisibilityOid {
+    decode_oid(&format!("{number:040x}")).unwrap()
+}
+
+fn numbered_step(from: u32, to: u32, added: &[u32]) -> GitVisibilityStep {
+    GitVisibilityStep {
+        from: numbered(from),
+        to: numbered(to),
+        added: added.iter().copied().map(numbered).collect(),
+    }
+}
+
+#[test]
+fn earlier_steps_tell_what_older_tips_lack() {
+    let name = "refs/heads/main";
+    let mut index = numbered_refs(&[(name, 6)]);
+    // The dictionary appends the objects of this push, whatever their order.
+    let hex = |number: u32| format!("{number:040x}");
+    let added = vec![hex(0), hex(9)];
+    let push = GitVisibilityEdit::from_delta_objects(Some(hex(6)), hex(9), added, Vec::new());
+    index.apply_ref_edit(name.to_owned(), &push).unwrap();
+    let steps = [numbered_step(2, 4, &[3, 4]), numbered_step(4, 6, &[5, 6])];
+    assert!(index.record_earlier_steps(name, &numbered(9), &steps));
+    index.validate().unwrap();
+    let since = [2, 4, 6].map(|tip| {
+        let have = [numbered(tip)];
+        let objects = index.incremental_objects(name, &numbered(9), &have);
+        BTreeSet::from_iter(objects.unwrap())
+    });
+    let expected: [&[u32]; 3] = [&[0, 3, 4, 5, 6, 9], &[0, 5, 6, 9], &[0, 9]];
+    let expected = expected.map(|numbers| numbers.iter().copied().map(numbered).collect());
+    assert_eq!(since, expected);
+}
+
+#[test]
+fn earlier_steps_that_do_not_fit_their_ref_change_nothing() {
+    let name = "refs/heads/main";
+    let index = numbered_refs(&[(name, 6), ("refs/heads/other", 8)]);
+    let ends_elsewhere = vec![numbered_step(2, 4, &[3, 4])];
+    let has_a_gap = vec![numbered_step(1, 3, &[2, 3]), numbered_step(4, 6, &[5, 6])];
+    let adds_what_only_another_ref_has = vec![numbered_step(4, 6, &[5, 6, 8])];
+    let adds_an_unknown_object = vec![numbered_step(4, 6, &[5, 6, 9])];
+    let starts_outside = vec![numbered_step(8, 6, &[5, 6])];
+    let misfits = [
+        Vec::new(),
+        ends_elsewhere,
+        has_a_gap,
+        adds_what_only_another_ref_has,
+        adds_an_unknown_object,
+        starts_outside,
+    ];
+    let mut changed = index.clone();
+    let fits = misfits.map(|steps| changed.record_earlier_steps(name, &numbered(6), &steps));
+    assert_eq!((fits, changed), ([false; 6], index));
+}
+
 #[test]
 fn fast_forward_delta_positions_are_catalog_sorted() {
     let oid = |value: usize| format!("{value:040x}");

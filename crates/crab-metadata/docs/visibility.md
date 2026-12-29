@@ -231,8 +231,10 @@ caches.
 
 Scalar header reads and actual-set inspection share
 the pager's encoded-work admission. Complete materialization verifies the captured
-section hash and descriptor, checks canonical delta bytes, and retains immutable
-shared results.
+section hash and descriptor and checks canonical delta bytes. A server can keep
+readers for a long time, so a reader keeps only a small result. Callers that need the
+index of a large checkpoint at the same time share it, and it leaves memory with the
+last of them.
 
 Metadata owns shared lazy closure reconciliation for catalog and Git captures. A
 many-ref Git control reads its tips' edit evidence concurrently, at most 16 at

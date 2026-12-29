@@ -1,6 +1,7 @@
 use super::super::paged::decode_layer;
 use super::*;
 use object_store::ObjectStoreExt;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -86,6 +87,45 @@ async fn graph_point_queries_preserve_duplicates_without_reading_whole_layers() 
         .await
         .unwrap();
     assert_eq!(observed.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lookup_takes_no_longer_in_a_graph_of_more_layers() {
+    let slow = Arc::new(ThrottledStore::new(
+        object_store::memory::InMemory::new(),
+        ThrottleConfig::default(),
+    ));
+    let store = Store::new(Arc::clone(&slow) as Arc<dyn object_store::ObjectStore>);
+    let layout = StoreLayout::new(store.clone(), "several-layers".to_owned());
+    let mut graph = None;
+    let mut hashes = Vec::new();
+    for (start, count) in [(0, 10_000), (10_000, 100), (10_100, 1)] {
+        let additions = inputs(start, count);
+        let (index, digest) = ("a".repeat(64), "b".repeat(64));
+        let tips = [oid(start + count - 1)];
+        let write = append_paged_commit_graph(graph, 1, index, digest, &tips, additions)
+            .unwrap()
+            .unwrap();
+        upload_split_commit_graph(&store, &layout, &write)
+            .await
+            .unwrap();
+        graph = Some(open(&store, &layout, &write.descriptor_hash).await);
+        hashes.push(write.descriptor_hash);
+    }
+    assert_eq!(graph.unwrap().descriptor.layers.len(), 3);
+    let request = std::time::Duration::from_millis(100);
+    slow.config_mut(|config| config.wait_get_per_call = request);
+    let time = async |hash: &str| {
+        let maximum = DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES;
+        let cold = CommitGraphReader::load(&store, &layout, hash, maximum)
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        let found = cold.ordinals(&store, &[oid(5_000)]).await.unwrap();
+        assert_eq!(found, [Some(5_000)]);
+        began.elapsed().as_millis() / request.as_millis()
+    };
+    assert_eq!(time(&hashes[2]).await, time(&hashes[0]).await);
 }
 
 #[tokio::test]
@@ -382,6 +422,108 @@ async fn decreasing_append_sizes_cannot_grow_the_layer_directory_without_bound()
     );
 }
 
+async fn open(store: &Store, layout: &StoreLayout<Store>, hash: &str) -> SplitCommitGraph {
+    open_split_commit_graph(store, layout, hash, DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES)
+        .await
+        .unwrap()
+}
+
+fn append(base: SplitCommitGraph, additions: Vec<CommitGraphInput>) -> Result<CommitGraphWrite> {
+    let roots = additions.iter().map(|input| input.oid).collect::<Vec<_>>();
+    let (index, digest) = ("a".repeat(64), "b".repeat(64));
+    append_paged_commit_graph(Some(base), 2, index, digest, &roots, additions).map(Option::unwrap)
+}
+
+/// Append `batches` to an opened and to a loaded graph, and expect equal bytes.
+///
+/// A load verifies every ancestor set against the commits.
+async fn compare_appends(batches: impl IntoIterator<Item = Vec<CommitGraphInput>>) {
+    let (store, layout, first, _) = fixture(1).await;
+    let mut hash = first.descriptor_hash;
+    for additions in batches {
+        let loaded =
+            load_split_commit_graph(&store, &layout, &hash, DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES)
+                .await
+                .unwrap();
+        let expected = append(loaded, additions.clone()).unwrap();
+        let actual = append(open(&store, &layout, &hash).await, additions).unwrap();
+        // The descriptor names each layer by the hash of its bytes.
+        assert_eq!(actual.descriptor_bytes, expected.descriptor_bytes);
+        upload_split_commit_graph(&store, &layout, &actual)
+            .await
+            .unwrap();
+        hash = actual.descriptor_hash;
+    }
+    load_split_commit_graph(&store, &layout, &hash, DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES)
+        .await
+        .unwrap();
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn an_opened_graph_continues_like_a_loaded_one(
+        edges in proptest::collection::vec(proptest::collection::vec(0u32..u32::MAX, 0..4), 1..100),
+        batch in 1usize..24,
+        shrink in 0usize..4,
+    ) {
+        let mut additions = (1..).zip(&edges).map(|(index, edges)| CommitGraphInput {
+            oid: oid(index),
+            tree_oid: oid(index + 1_000),
+            commit_time: i64::from(index % 7),
+            parents: edges.iter().map(|edge| oid(edge % index)).collect(),
+        }).collect::<Vec<_>>();
+        // Batches that shrink leave several layers, and equal ones merge them.
+        let mut batches = Vec::new();
+        let mut length = batch;
+        while !additions.is_empty() {
+            let rest = additions.split_off(length.min(additions.len()));
+            batches.push(std::mem::replace(&mut additions, rest));
+            length = length.saturating_sub(shrink).max(1);
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(compare_appends(batches));
+    }
+}
+
+#[tokio::test]
+async fn an_opened_graph_carries_its_smallest_layers_beyond_the_layer_bound() {
+    let mut next = 1;
+    compare_appends((1..=40).rev().map(|count| {
+        let batch = inputs(next, count);
+        next += count;
+        batch
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn an_append_without_commits_keeps_every_layer() {
+    let (store, layout, initial, _) = fixture(8).await;
+    let graph = open(&store, &layout, &initial.descriptor_hash).await;
+    let layers = graph.descriptor.layers.clone();
+    let write = append(graph, Vec::new()).unwrap();
+    let descriptor = decode_commit_graph_descriptor(&write.descriptor_bytes, "append").unwrap();
+    assert_eq!((descriptor.layers, write.layers.len()), (layers, 0));
+}
+
+#[tokio::test]
+async fn an_append_fails_on_an_ancestor_set_that_its_layer_lacks() {
+    use super::super::ancestry::Reference;
+    let (store, layout, mut write, _) = fixture(7).await;
+    resign_ancestry(&mut write, |roots, nodes| {
+        let last = Reference::decode(&roots[6].1, "last").unwrap();
+        nodes.remove(last.hash.as_slice()).unwrap();
+    });
+    upload_split_commit_graph(&store, &layout, &write)
+        .await
+        .unwrap();
+    let graph = open(&store, &layout, &write.descriptor_hash).await;
+    let error = append(graph, inputs(7, 1)).unwrap_err();
+    assert!(error.to_string().contains("required node is absent"));
+}
+
 proptest::proptest! {
     #[test]
     fn paged_graph_matches_eager_graph_for_branching_parent_orders(selectors in proptest::collection::vec(0u8..8, 1..40)) {
@@ -515,24 +657,12 @@ async fn missing_ancestry_nodes_cannot_become_a_negative_membership_answer() {
     );
 }
 
-#[tokio::test]
-async fn full_validation_rejects_a_resigned_set_that_grants_a_non_ancestor() {
-    use super::super::ancestry::Reference;
-    use crate::pages::{self, Kind, Writer};
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
-    let layout = StoreLayout::new(store.clone(), "forged-ancestry".to_owned());
-    let mut additions = inputs(0, 4);
-    additions[2].parents = vec![oid(0)];
-    let mut write = append_paged_commit_graph(
-        None,
-        1,
-        "a".repeat(64),
-        "b".repeat(64),
-        &[oid(3)],
-        additions,
-    )
-    .unwrap()
-    .unwrap();
+/// Change the ancestor sets in the only layer of `write` and sign it again.
+fn resign_ancestry(
+    write: &mut CommitGraphWrite,
+    change: impl FnOnce(&mut pages::Rows, &mut BTreeMap<Vec<u8>, Vec<u8>>),
+) {
+    use crate::pages::{Kind, Writer};
     let object = &mut write.layers[0];
     let roots = object.reference.pages.as_ref().unwrap();
     let scan = |root: &crate::PageRef, kind| {
@@ -548,19 +678,10 @@ async fn full_validation_rejects_a_resigned_set_that_grants_a_non_ancestor() {
     let records = scan(&roots.records, Kind::CommitRecords);
     let oids = scan(&roots.oids, Kind::CommitOids);
     let mut ancestry_roots = scan(&roots.ancestry_roots, Kind::CommitAncestryRoots);
-    let old = Reference::decode(&ancestry_roots[3].1, "old").unwrap();
-    let fake = vec![0, 2, 0, 0, 0, 0];
-    let reference = Reference {
-        hash: *blake3::hash(&fake).as_bytes(),
-        start: 0,
-        height: 2,
-    };
-    ancestry_roots[3].1 = reference.encode();
     let mut nodes = scan(&roots.ancestry_nodes, Kind::CommitAncestryNodes)
         .into_iter()
         .collect::<BTreeMap<_, _>>();
-    nodes.remove(old.hash.as_slice());
-    nodes.insert(reference.hash.to_vec(), fake);
+    change(&mut ancestry_roots, &mut nodes);
     let mut writer = Writer::default();
     let pages = CommitGraphLayerPages {
         records: writer.tree(Kind::CommitRecords, records).unwrap(),
@@ -582,6 +703,37 @@ async fn full_validation_rejects_a_resigned_set_that_grants_a_non_ancestor() {
     descriptor.layers[0] = object.reference.clone();
     write.descriptor_bytes = encode_commit_graph_descriptor(&descriptor).unwrap();
     write.descriptor_hash = blake3::hash(&write.descriptor_bytes).to_hex().to_string();
+}
+
+#[tokio::test]
+async fn full_validation_rejects_a_resigned_set_that_grants_a_non_ancestor() {
+    use super::super::ancestry::Reference;
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = StoreLayout::new(store.clone(), "forged-ancestry".to_owned());
+    let mut additions = inputs(0, 4);
+    additions[2].parents = vec![oid(0)];
+    let mut write = append_paged_commit_graph(
+        None,
+        1,
+        "a".repeat(64),
+        "b".repeat(64),
+        &[oid(3)],
+        additions,
+    )
+    .unwrap()
+    .unwrap();
+    resign_ancestry(&mut write, |roots, nodes| {
+        let old = Reference::decode(&roots[3].1, "old").unwrap();
+        let fake = vec![0, 2, 0, 0, 0, 0];
+        let reference = Reference {
+            hash: *blake3::hash(&fake).as_bytes(),
+            start: 0,
+            height: 2,
+        };
+        roots[3].1 = reference.encode();
+        nodes.remove(old.hash.as_slice());
+        nodes.insert(reference.hash.to_vec(), fake);
+    });
     upload_split_commit_graph(&store, &layout, &write)
         .await
         .unwrap();

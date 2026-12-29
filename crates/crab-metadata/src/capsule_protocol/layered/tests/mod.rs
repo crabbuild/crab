@@ -767,6 +767,48 @@ fn control_footer_preserves_recent_visibility_transitions() {
 }
 
 #[test]
+fn a_checkpoint_without_hints_keeps_its_history_in_visibility_pages() {
+    let name = "refs/heads/main";
+    let [first, second] = ["a", "b"].map(|digit| digit.repeat(40));
+    let refs = BTreeMap::from([(name.to_owned(), vec![first.clone()])]);
+    let mut index = GitVisibilityIndex::new(1, "1".repeat(64), "2".repeat(64), refs).unwrap();
+    let step = crate::git_visibility::GitVisibilityEdit::from_delta_objects(
+        Some(first),
+        second.clone(),
+        vec![second],
+        Vec::new(),
+    );
+    index.apply_ref_edit(name.to_owned(), &step).unwrap();
+    let source = PackLayer::build(&pack()).unwrap();
+    let source = source.source_descriptor().unwrap();
+    let digest = source_catalog_digest(std::slice::from_ref(&source)).unwrap();
+    let snapshot = LayeredVisibilitySnapshot::from_index(&index, &digest).unwrap();
+    let build = |has_hints| {
+        let checkpoint = LayeredCheckpoint::build_with_catalog(
+            1,
+            &"3".repeat(64),
+            vec![source.clone()],
+            CatalogInput::New(PointerCatalog::new()),
+            Some(snapshot.clone()),
+            has_hints,
+            None,
+            MAX_CHECKPOINT_BYTES,
+        );
+        LayeredCheckpoint::decode(checkpoint.unwrap().bytes().clone()).unwrap()
+    };
+    for has_hints in [true, false] {
+        let checkpoint = build(has_hints);
+        assert_eq!(
+            (
+                checkpoint.visibility_transitions().is_empty(),
+                checkpoint.visibility_ordinal_snapshot().unwrap(),
+            ),
+            (!has_hints, Some(&snapshot)),
+        );
+    }
+}
+
+#[test]
 fn ordinal_visibility_member_admission_follows_dictionary_remap() {
     let object_b = "b".repeat(40);
     let object_a = "a".repeat(40);

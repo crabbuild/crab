@@ -372,14 +372,13 @@ pub async fn verify_retained_browse_indexes(
             ));
         }
         if let Some(hash) = record.indexes().path_state_hash() {
-            crate::path_state::load_path_state(
+            let (store, maximum) = (
                 layout.store(),
-                layout,
-                hash,
-                &graph,
                 maximum_bytes.min(crate::path_state::DEFAULT_MAX_PATH_STATE_BYTES),
-            )
-            .await?;
+            );
+            let paths =
+                crate::path_state::open_path_state(store, layout, hash, &graph, maximum).await?;
+            crate::path_state::verify_path_state(store, layout, &paths, &graph, maximum).await?;
         }
         if let Some(hash) = record.indexes().object_index_hash() {
             crate::git_object_locator::PagedGitObjectIndex::verify_retained(

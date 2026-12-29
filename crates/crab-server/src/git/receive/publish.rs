@@ -9,6 +9,7 @@ use std::{
 use crab_coordination::LFS_LOCKS_RESOURCE;
 use crab_git::receive_wire;
 use crab_lfs::LfsLockManager;
+use crab_metadata::capsule_protocol::VisibilityReconciliation;
 use crab_read::{dependency_proof::DependencyProofLimits, pointer_proof::PointerProofLimits};
 use crab_remote::publication::{GcWriters, LeaseOptions};
 use crab_remote_git::RepositoryOptions;
@@ -99,7 +100,7 @@ const MAX_LOGGED_NAME: usize = (255 - ".json".len()) / 2;
 /// The origin must be able to take whatever the log accepts. The direct path tells
 /// the client if it cannot.
 fn fits_push_log(updates: &[crab_git::receive_plan::RefUpdate]) -> bool {
-    (1..=crate::cells::repository::git_log::MAX_REFS).contains(&updates.len())
+    !updates.is_empty()
         && updates.iter().all(|update| {
             webhooks::is_public_ref(&update.name)
                 && update.name.len() <= MAX_LOGGED_NAME
@@ -1352,13 +1353,17 @@ pub(super) async fn writer(
 ///
 /// Take the publication turn first. Another push could otherwise commit between this view
 /// and the publication, and no kept view would have all refs that such a client saw.
-async fn keep_replaced(entry: &Repository, mutation: &RefMutation<'_>) -> Result<()> {
+async fn keep_replaced(
+    server: &Server,
+    entry: &Repository,
+    mutation: &RefMutation<'_>,
+) -> Result<()> {
     let replaced = mutation.replaced();
     if !replaced.is_empty() {
         // The origin shows the update before this process learns that it committed.
         entry
             .push_log
-            .replace(replaced, entry.open_git_view().await?);
+            .replace(replaced, entry.open_git_view(server).await?);
     }
     Ok(())
 }
@@ -1385,9 +1390,9 @@ async fn publish_attempt(
     let mut view = if let Some(turn) = &mut attempt.log {
         turn.git_view().await?
     } else if attempt.batch.is_some() {
-        entry.push_view().await?
+        entry.push_view(server).await?
     } else {
-        entry.open_git_view().await?
+        entry.open_git_view(server).await?
     };
     view.root().root().require_current_format()?;
     let logged = attempt.log.is_some();
@@ -1399,6 +1404,7 @@ async fn publish_attempt(
         && request.updates.iter().any(|update| {
             view.refs().get(&update.name).cloned() != update.old.map(|oid| oid.to_string())
         })
+        && may_have_committed(&view, &request.updates).await?
         && committed_request(server, entry, &request.updates, plan).await?
     {
         let trigger = maintenance_after(entry, &request.updates, logged);
@@ -1423,7 +1429,7 @@ async fn publish_attempt(
             break;
         }
         entry.checkpoint_now(server, &view, cancel).await?;
-        view = entry.open_git_view().await?;
+        view = entry.open_git_view(server).await?;
     }
     if is_full(&view) {
         return Err(crab_write::WriteError::Internal(
@@ -1706,6 +1712,7 @@ async fn publish_attempt(
         .map(|(reference, root)| (root.name.clone(), reference.clone()))
         .collect();
     options.borrow_closures = borrows;
+    options.history = server.histories.of(&entry.identity);
     let closing_issues = Arc::new(Mutex::new((BTreeMap::new(), BTreeMap::new())));
     let observe_qualified = entry.organization.is_some()
         && current
@@ -1773,12 +1780,13 @@ async fn publish_attempt(
     };
     // Prepared Crab content uploads with this capsule, before the pointers
     // that depend on it become visible.
-    let prepared = match input.content {
+    let mut prepared = match input.content {
         Some(content) => prepared
             .attach_content(content)
             .map_err(validate::map_error)?,
         None => prepared,
     };
+    let history = prepared.take_history();
     (mutation.closing_issues, mutation.qualified_closing_issues) =
         std::mem::take(&mut *closing_issues.lock().map_err(|_| ReceiveError::Cancelled)?);
     let events = mutation
@@ -1890,7 +1898,7 @@ async fn publish_attempt(
             candidate.run(server, entry, cancel, move |ticket, locks, scoped| {
                 Box::pin(async move {
                     check_locks(principal, &changed_path_hashes, &locks)?;
-                    keep_replaced(entry, &mutation).await?;
+                    keep_replaced(server, entry, &mutation).await?;
                     if let Some(fence) = &mut mutation.fence {
                         fence.ticket = Some(ticket);
                     }
@@ -1902,7 +1910,7 @@ async fn publish_attempt(
         .await
     } else {
         let _turn = publication_turn(entry, cancel).await?;
-        keep_replaced(entry, &mutation).await?;
+        keep_replaced(server, entry, &mutation).await?;
         if changed_path_hashes.is_empty() {
             commit_prepared(server, principal, entry, artifacts, mutation, plan, cancel).await
         } else {
@@ -1968,6 +1976,9 @@ async fn publish_attempt(
         // The deterministic native plan can recover a committed receipt after
         // transport loss, but an absent receipt is not proof of rejection.
         return Err(ReceiveError::Write(source));
+    }
+    if let Some(history) = history {
+        server.histories.keep(&entry.identity, history);
     }
     let urgent = logged
         && (view.capsule_count()? + 1 >= LOGGED_CHECKPOINTS
@@ -2213,6 +2224,25 @@ async fn committed_transaction(
     Ok(Some(receipt.transaction().id()?))
 }
 
+/// Whether the repository can know every new tip of these updates.
+///
+/// Most pushes that find other refs than they expect lost a race, and their commits
+/// are unknown here. None of them has to search for an earlier attempt.
+async fn may_have_committed(
+    view: &crab_read::capsule_protocol::CapsuleRepositoryView,
+    updates: &[crab_git::receive_plan::RefUpdate],
+) -> Result<bool> {
+    let tips = updates.iter().filter_map(|update| update.new);
+    let tips = tips.map(|tip| <[u8; 20]>::try_from(tip.as_bytes()));
+    let tips = tips.collect::<std::result::Result<Vec<_>, _>>();
+    match (tips, view.git_visibility().await?) {
+        (Ok(tips), VisibilityReconciliation::Paged(closures)) => {
+            Ok(!closures.may_hold(&tips).await?.contains(&false))
+        }
+        _ => Ok(true),
+    }
+}
+
 /// Whether an earlier attempt at this wire request committed, in the log or directly.
 async fn committed_request(
     server: &Server,
@@ -2220,10 +2250,8 @@ async fn committed_request(
     updates: &[crab_git::receive_plan::RefUpdate],
     original: &str,
 ) -> Result<bool> {
-    match push_log::find_request(server, entry, original).await? {
-        Some(transaction) => matches_transaction(updates, transaction.edits().iter()),
-        None => committed_plan(entry, updates, original).await,
-    }
+    let logged = push_log::find_request(server, entry, original).await?;
+    Ok(logged.is_some() || committed_plan(entry, updates, original).await?)
 }
 
 fn matches_transaction<'a>(

@@ -35,11 +35,13 @@ use tokio_util::sync::CancellationToken;
 
 mod capsule;
 mod evidence;
+mod history;
 mod native;
 
 use evidence::{Described, Known, Tip};
 
 pub use crab_write::capsule_protocol::PublicationDecision;
+pub use history::BranchHistory;
 #[cfg(feature = "local")]
 pub use native::StagedSource;
 pub use native::{HydratedSource, NativeSource, prepare_native_content};
@@ -113,6 +115,9 @@ pub struct Options<P> {
     /// names those refs. Refs of one push build on each other in any case, because
     /// they move together.
     pub borrow_closures: bool,
+    /// What [`Prepared::take_history`] returned for the first push of this repository,
+    /// if no checkpoint has recorded it yet.
+    pub history: Option<Arc<BranchHistory>>,
 }
 
 /// Validated ref edits and immutable pack/visibility preparation.
@@ -122,6 +127,7 @@ pub struct Prepared {
     plan: ValidatedRefUpdates,
     visibility: BTreeMap<String, GitVisibilityEdit>,
     lenders: BTreeMap<String, String>,
+    history: Option<BranchHistory>,
     pack: Option<PreparedPack>,
     content: Option<PreparedContent>,
     updates: Vec<RefUpdate>,
@@ -657,6 +663,11 @@ impl Prepared {
         &self.plan
     }
 
+    /// Take the older tips of a repository's first push. They hold once it commits.
+    pub fn take_history(&mut self) -> Option<BranchHistory> {
+        self.history.take()
+    }
+
     /// Return the normalized pack identity, when this mutation introduces objects.
     #[must_use]
     pub fn pack_binding(&self) -> Option<PackBinding> {
@@ -1053,6 +1064,7 @@ struct Source<'a> {
     visible: HashMap<ObjectId, bool>,
     /// Where the current walk ends. None of them reaches another one.
     priors: Vec<Known>,
+    history: Option<Arc<BranchHistory>>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
     watched_directory: Option<receive_plan::WatchedDirectory>,
@@ -1291,6 +1303,7 @@ pub async fn prepare_capsule_with_commit_observer(
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
+            source.history = options.history;
             let incoming = match input {
                 None => IncomingPack::empty(&space),
                 Some(mut input) => {
@@ -1309,7 +1322,7 @@ pub async fn prepare_capsule_with_commit_observer(
                     }
                 }
             };
-            let (plan, visibility, lenders) = plan_refs(
+            let (plan, visibility, lenders, history) = plan_refs(
                 &incoming,
                 base,
                 &mut updates,
@@ -1390,6 +1403,7 @@ pub async fn prepare_capsule_with_commit_observer(
                 plan,
                 visibility,
                 lenders,
+                history,
                 pack,
                 content: None,
                 captured_literals: source.literals.clone(),
@@ -1407,7 +1421,8 @@ pub async fn prepare_capsule_with_commit_observer(
 ///
 /// Applies the graph, policy, and exact visibility rules of [`prepare_capsule`]
 /// without a quarantine or a prepared pack; the caller publishes the fetched
-/// pack itself. Run it against the view the publication will commit to.
+/// pack itself. Run it against the view the publication will commit to. The last
+/// value is what [`Prepared::take_history`] would return.
 pub async fn plan_verified(
     repository: RemoteGitRepository,
     visibility: impl Into<VisibilityReconciliation>,
@@ -1415,7 +1430,11 @@ pub async fn plan_verified(
     mut updates: Vec<RefUpdate>,
     cancel: &CancellationToken,
     options: Options<impl Fn(&str) -> RefPolicy + Send + 'static>,
-) -> Result<(ValidatedRefUpdates, BTreeMap<String, GitVisibilityEdit>)> {
+) -> Result<(
+    ValidatedRefUpdates,
+    BTreeMap<String, GitVisibilityEdit>,
+    Option<BranchHistory>,
+)> {
     let store = options.layout.store().clone();
     with_source(
         &repository,
@@ -1427,7 +1446,8 @@ pub async fn plan_verified(
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
-            let (plan, visibility, _) = plan_refs(
+            source.history = options.history;
+            let (plan, visibility, _, history) = plan_refs(
                 &received,
                 base,
                 &mut updates,
@@ -1440,7 +1460,7 @@ pub async fn plan_verified(
                 false,
                 cancel,
             )?;
-            Ok((plan, visibility))
+            Ok((plan, visibility, history))
         },
     )
     .await
@@ -1540,6 +1560,7 @@ async fn with_source<T: Send + 'static>(
             likely: likely.iter().map(String::as_str).collect(),
             visible: HashMap::new(),
             priors: Vec::new(),
+            history: None,
             inspect_visible_tip,
             subtree: None,
             watched_directory: None,
@@ -1571,12 +1592,13 @@ async fn with_source<T: Send + 'static>(
     work?
 }
 
-/// The validated updates, the evidence for every new tip, and the ref that each
-/// borrowed closure comes from.
+/// The validated updates, the evidence for every new tip, the ref that each borrowed
+/// closure comes from, and the older tips of a first push.
 type RefPlan = (
     ValidatedRefUpdates,
     BTreeMap<String, GitVisibilityEdit>,
     BTreeMap<String, String>,
+    Option<BranchHistory>,
 );
 
 /// Validate one ref batch and plan exact visibility evidence for every new tip.
@@ -1704,5 +1726,18 @@ fn plan_refs<R: receive_plan::Received>(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git receive phase completed"
     );
-    Ok((plan, visibility, lenders))
+    // Every object is at hand now. A later walk would have to read them from storage.
+    let history = if base.is_empty() {
+        let started = Instant::now();
+        let history = BranchHistory::plan(&mut received, &tips, source, limits)?;
+        tracing::info!(
+            phase = "history",
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Git receive phase completed"
+        );
+        history
+    } else {
+        None
+    };
+    Ok((plan, visibility, lenders, history))
 }

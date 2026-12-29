@@ -143,20 +143,24 @@ Index-size producers publish their cache entry before retiring the shared task.
 Object checksum/size checks and operation budgets still apply to late cache hits;
 parsed indexes are reused only within the caller's source-byte limit.
 
-Every retained-object hit still verifies its checksum. Hashes of at least
-64 KiB, Myers comparisons, packed decoding and index parsing use the runtime's
-same bounded CPU admission and tracked blocking work. The actual worker owns
-its permit and input buffers until it exits, even if the awaiting caller drops.
-Cancellation stops pending admission; runtime shutdown drains admitted workers.
+Every retained-object hit still verifies its checksum. It leaves out the search
+for SHA-1 collisions, which each object passed before it entered the cache.
+
+Hashes and response pack writes of at least 64 KiB, Myers comparisons, packed
+decoding and index parsing use the runtime's same bounded CPU admission and
+tracked blocking work. The actual worker owns its permit and input buffers until
+it exits, even if the awaiting caller drops. Cancellation stops pending
+admission; runtime shutdown drains admitted workers.
 The job count bounds concurrent work, not total RSS or caller-retained memory.
 
 Point-read delta traversal uses an explicit bounded stack rather than recursively
 polling child futures. Physical base selection, alternate-representation search,
 depth limits, each encoded CRC and every reconstructed Git hash remain checked.
 
-Batch scheduling is lazy and its concurrency is the minimum of origin,
-blocking-decode, object-flight, logical-object, storage-request, fetched-byte,
-and inflated-byte limits. Batched object reads fetch selected entries and their
+Batch scheduling is lazy. A batch reads as many ranges at once as the origin,
+object-flight, logical-object, storage-request, fetched-byte and inflated-byte
+limits all allow. The number of processors does not limit it, because these reads
+wait for the origin and decoding has its own permits. Batched object reads fetch selected entries and their
 delta dependencies together, then retain verified bases in the bounded object
 cache so later history waves do not repeat the same locator and range reads.
 Archive traversal produces one entry at a time; its pending tree work is bounded
@@ -190,6 +194,12 @@ packs or materializing the whole object dictionary. Each selected member must
 match the pinned inventory; a missing admitted object is corruption. Page reads
 retain operation cancellation and storage-byte admission, and selected indexes,
 entry CRCs and reconstructed OIDs retain their normal verification.
+
+A lookup asks for admission only about objects that no pack index in memory
+settles. It searches the indexes of the 32 packs with the most objects first,
+because one search of the checkpoint's pages costs as much as hundreds there. Only
+the checkpoint can tell which copies never need each other, so an entry with a base
+in another pack still goes through its pages.
 
 ### Generated response packs
 

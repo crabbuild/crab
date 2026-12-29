@@ -81,13 +81,9 @@ impl PageCache {
             }
             for (page, positions) in pages {
                 match page.as_ref() {
-                    Page::Leaf(rows) => {
+                    Page::Leaf(leaf) => {
                         for position in positions {
-                            if let Ok(index) =
-                                rows.binary_search_by(|row| row.0.cmp(&keys[position]))
-                            {
-                                results[position] = Some(rows[index].1.clone());
-                            }
+                            results[position] = leaf.find(&keys[position]).map(<[u8]>::to_vec);
                         }
                     }
                     Page::Branch(children) => {

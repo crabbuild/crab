@@ -6,6 +6,10 @@ use crab_storage::{Store, StoreLayout};
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex;
 
+/// Section bytes of a complete index that stays in memory with its reader, with one bit
+/// more for each object and ref. The index takes about three times as much.
+const KEPT_BYTES: u64 = 512 * 1024;
+
 /// Captured checkpoint dictionary and ref-closure pages; retention never grants visibility.
 #[derive(Debug)]
 pub struct LayeredVisibilityReader {
@@ -17,9 +21,10 @@ pub struct LayeredVisibilityReader {
     cache: PageCache,
     /// Neighboring steps and their small sets share one read.
     history: PageCache,
-    complete: OnceLock<Arc<LayeredVisibilitySnapshot>>,
     /// The complete index, as long as somebody uses it.
     index: Mutex<Weak<GitVisibilityIndex>>,
+    /// The same one, if it is small.
+    kept: OnceLock<Arc<GitVisibilityIndex>>,
 }
 
 /// One recorded move of a ref. `to` reaches all that `from` reaches, and `objects`.
@@ -63,8 +68,8 @@ impl LayeredVisibilityReader {
             sources,
             maximum,
             cache: PageCache::default(),
-            complete: OnceLock::new(),
             index: Mutex::default(),
+            kept: OnceLock::new(),
         })
     }
 
@@ -446,12 +451,6 @@ impl LayeredVisibilityReader {
             .collect()
     }
 
-    /// Authenticate the whole captured section for explicit bulk inspection.
-    pub async fn materialize(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
-        let snapshot = self.snapshot(store).await?;
-        Ok(self.complete.get_or_init(|| snapshot).clone())
-    }
-
     /// List one ref closure in ascending order. The complete section serves it
     /// in a single read and is not retained.
     pub(crate) async fn objects_in_ref(
@@ -462,11 +461,11 @@ impl LayeredVisibilityReader {
         Ok(self.snapshot(store).await?.objects_in_ref(name))
     }
 
-    /// Build the complete editable index, or share the one that others still use.
+    /// Build the complete index for bulk inspection, or share the one of other callers.
     ///
-    /// It takes much more memory than the pages of a few closures, so nothing is
-    /// retained here.
-    pub(crate) async fn index(&self, store: &Store) -> Result<Arc<GitVisibilityIndex>> {
+    /// A large one takes much more memory than the pages of a few closures, and a view
+    /// can stay in memory for long. So only a small one stays here once nobody uses it.
+    pub async fn index(&self, store: &Store) -> Result<Arc<GitVisibilityIndex>> {
         // Whoever comes while it is built waits here for the same one.
         let mut shared = self.index.lock().await;
         if let Some(index) = shared.upgrade() {
@@ -476,18 +475,20 @@ impl LayeredVisibilityReader {
         let index = decode::run(move || {
             let digest = snapshot.catalog_digest().to_owned();
             let none = "0".repeat(64);
-            Arc::unwrap_or_clone(snapshot).into_index(0, &none, &none, &digest)
+            snapshot.into_index(0, &none, &none, &digest)
         });
         let index = Arc::new(index.await?);
         *shared = Arc::downgrade(&index);
+        let refs = self.descriptor.refs.as_ref();
+        let refs = refs.map_or(0, |refs| u64::from(refs.count));
+        if self.range.length() + refs * self.object_count() / 8 <= KEPT_BYTES {
+            self.kept.get_or_init(|| Arc::clone(&index));
+        }
         Ok(index)
     }
 
-    /// Read the complete section, unless [`Self::materialize`] retained it.
-    async fn snapshot(&self, store: &Store) -> Result<Arc<LayeredVisibilitySnapshot>> {
-        if let Some(snapshot) = self.complete.get() {
-            return Ok(snapshot.clone());
-        }
+    /// Read and authenticate the complete section.
+    pub(super) async fn snapshot(&self, store: &Store) -> Result<LayeredVisibilitySnapshot> {
         if self.range.length() > self.maximum {
             return Err(corrupt(
                 "complete checkpoint visibility exceeds its byte budget",
@@ -511,6 +512,6 @@ impl LayeredVisibilityReader {
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }
-        Ok(Arc::new(snapshot))
+        Ok(snapshot)
     }
 }

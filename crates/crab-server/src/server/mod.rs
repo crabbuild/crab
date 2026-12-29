@@ -10,6 +10,8 @@ use crate::{
     repository::{
         LISTED_REFS, Repository,
         catalog::{RepositoryIndex, RepositorySet},
+        history::Histories,
+        views::LastViews,
     },
     transfer_admission::{
         GIT_WAIT, INTERACTIVE_WAIT, PUSHES_PER_SLOT, ProjectionAdmission, SPOOLED_PER_SLOT,
@@ -127,6 +129,8 @@ pub(crate) struct Server {
     /// Bounds those that prepare a pack, and the publications of other requests.
     pub(crate) receive_admission: TransferAdmission,
     pub(crate) leaf_memory: LeafMemory,
+    pub(crate) last_views: Arc<LastViews>,
+    pub(crate) histories: Arc<Histories>,
     pub(crate) dataset_projections: ProjectionAdmission,
     /// Memory budget for buffered Hub writes and package registry uploads.
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
@@ -224,6 +228,8 @@ impl Server {
             spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
             receive_admission: TransferAdmission::new(transfers),
             leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
+            last_views: Arc::new(LastViews::new(capacity::for_test().view_memory_bytes())),
+            histories: Default::default(),
             local_staging,
             clones,
             replies: Replies::new(capacity::for_test().reply_memory_bytes()),
@@ -942,6 +948,8 @@ async fn run(config: Config, role: Role) -> Result<()> {
         spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
         receive_admission: TransferAdmission::new(transfers),
         leaf_memory: LeafMemory::new(capacity.leaf_memory_bytes()),
+        last_views: Arc::new(LastViews::new(capacity.view_memory_bytes())),
+        histories: Default::default(),
         dataset_projections,
         hub_writes: crate::huggingface::WriteAdmission::new(capacity.hub_write_budget_mib()),
         local_staging,

@@ -122,6 +122,33 @@ fn content_that_the_repository_knows_needs_no_proof_when_it_is_sent_again() {
 }
 
 #[test]
+fn branches_at_old_commits_share_one_question() {
+    let mut objects = Objects::default();
+    let files = objects.tree(&[]);
+    let mut updates = Vec::new();
+    let mut last = None;
+    for number in 0..20 {
+        let commit = objects.commit(files, last.as_slice(), &number.to_string());
+        updates.push(update(&format!("refs/heads/{number}"), None, Some(commit)));
+        last = Some(commit);
+    }
+    let mut source = objects.committed();
+    let refs = BTreeMap::new();
+    let (nothing, limits) = (incoming(&[]), graph_limits());
+    validate(
+        &nothing,
+        &refs,
+        &updates,
+        policy,
+        &mut source,
+        limits,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(source.asked.len(), 1, "{:?}", source.asked);
+}
+
+#[test]
 fn missing_objects_are_found_whatever_another_commit_compares_them_with() {
     let missing = ObjectId::from([7; 20]);
     let mut objects = Objects::default();

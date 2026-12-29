@@ -23,6 +23,7 @@ pub(super) fn options(
         watched_directory: None,
         retained_tips: Default::default(),
         borrow_closures: false,
+        history: None,
         layout,
         graph: GraphLimits {
             max_ref_updates,

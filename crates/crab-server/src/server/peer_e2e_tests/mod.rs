@@ -123,7 +123,7 @@ impl Host {
         durability: crate::CellDurabilityMode,
         root: Option<(
             crate::storage_root::StorageRoot,
-            Option<(&crate::tests::http::Harness, u64)>,
+            Option<(&crate::tests::http::Harness, Option<u64>)>,
         )>,
         options: HostOptions,
     ) -> Self {
@@ -203,16 +203,19 @@ impl Host {
         let owner_requests = Arc::new(AtomicUsize::new(0));
         let lose_partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (server, public, reserved) = if let Some((root, fixture)) = root {
+            let auth = fixture.map(|(h, _)| h.replica_auth_at(&origin, &root));
+            // A worker with a given memory serves the repositories of its harness. Any
+            // other host only has the same accounts.
             let catalog = match fixture {
-                Some((h, _)) => h.server.catalog.clone().unwrap(),
-                None => crate::catalog::CatalogStore::with_cells(root, cells.client.clone()),
+                Some((h, Some(_))) => h.server.catalog.clone().unwrap(),
+                _ => crate::catalog::CatalogStore::with_cells(root, cells.client.clone()),
             };
             let repositories = super::load_repositories(&catalog).await.unwrap();
             let mut server =
                 super::Server::for_test(repositories.into(), catalog.root().store.clone(), 4);
-            if let Some((h, memory_bytes)) = fixture {
+            server.auth = auth;
+            if let Some((h, Some(memory_bytes))) = fixture {
                 server.query_memory(memory_bytes);
-                server.auth = Some(h.replica_auth());
                 server.s3 = h.server.s3.clone();
             }
             server.catalog = Some(catalog);
@@ -699,7 +702,7 @@ pub(crate) async fn query_cluster_on(
                 mode,
                 Some((
                     harness.server.catalog.as_ref().unwrap().root().clone(),
-                    Some((&harness, memory)),
+                    Some((&harness, Some(memory))),
                 )),
                 HostOptions::default(),
             )
