@@ -49,15 +49,16 @@ async fn a_visit_reads_each_level_of_a_tree_at_once_unless_it_is_too_large() {
 
 #[tokio::test]
 async fn a_visit_follows_the_keys_through_pages_that_two_trees_share() {
-    let f = fixture_after(1_000, 1_500, 0).await;
-    let keys = visited(&f, &f.store, &PageCache::default()).await.unwrap();
-    // One read for the root. Below it, each level has pages beside those of the earlier
-    // tree and new ones behind its root.
-    let reads = 1 + 2 * u64::from(f.root.height);
-    assert_eq!(
-        (keys == f.keys, f.reads.load(Ordering::SeqCst)),
-        (true, reads)
-    );
+    // Below the root, each level has pages beside those of the earlier tree and new ones
+    // behind its root. They share a read unless too much lies between them.
+    for (earlier, rows, reads) in [(1_000, 1_500, 1), (20_000, 30_000, 2)] {
+        let f = fixture_after(earlier, rows, 0).await;
+        let keys = visited(&f, &f.store, &PageCache::default()).await.unwrap();
+        assert_eq!(
+            (keys == f.keys, f.reads.load(Ordering::SeqCst)),
+            (true, 1 + reads * u64::from(f.root.height))
+        );
+    }
 }
 
 #[tokio::test]

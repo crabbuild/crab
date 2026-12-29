@@ -995,7 +995,7 @@ fn assert_order(listed: &str, sent: usize, step: &str) {
     let entries = entries.take_while(|entry| entry[0].len() == 40);
     let entries = entries.collect::<Vec<_>>();
     let places = entries.iter().enumerate().map(|(at, entry)| (entry[0], at));
-    let places = places.collect::<HashMap<_, _>>();
+    let places = places.collect::<BTreeMap<_, _>>();
     let bases = entries.iter().map(|entry| Some(places[*entry.get(6)?]));
     let bases = bases.collect::<Vec<_>>();
     for (at, base) in bases.iter().enumerate() {
