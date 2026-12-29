@@ -1,5 +1,7 @@
 # Crab Server implementation plan for LanceDB Enterprise workloads
 
+Follow the [managed serving plan](lance-managed-serving-plan.md) for the ten PRs after the initial merge.
+
 **First release decision.** Can a private search team catch a relevance
 regression in review, publish a large append once and undo a bad release
 without rebuilding? Ship those capabilities in that order. Use the
