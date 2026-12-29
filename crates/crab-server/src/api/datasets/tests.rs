@@ -2747,7 +2747,7 @@ async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit
                 let id = if head { 10002 - i } else { i };
                 format!(
                     "{}\n",
-                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1}})
+                    json!({"id":9007199254740992_u64+id,"value":if head&&id==1{2}else{1},"sample":[{"note":"private"}]})
                 )
             })
             .collect::<String>();
@@ -2810,6 +2810,33 @@ async fn server_review_counts_reordered_rows_and_duplicates_beyond_browser_limit
     assert_eq!(
         duplicates["result"]["examples"].as_array().unwrap().len(),
         20
+    );
+    counter.reset();
+    let detailed = h
+        .json(&format!("{query}&keys=%5B%5D&detailed=true"), &cookie)
+        .await;
+    assert_eq!(detailed["rows"], 10002);
+    assert_eq!(detailed["commit"], commits[1]);
+    assert_eq!(
+        detailed["result"],
+        json!({
+            "counts":{},
+            "shapes":[["sample",null,"note","text"],["sample",null,"object"]]
+        })
+    );
+    let reads = counter
+        .requests()
+        .iter()
+        .filter(|r| r.location.contains("dataset-index-v2/"))
+        .count();
+    assert!(
+        reads <= 2,
+        "At most one profile and one index per monitoring scan"
+    );
+    eprintln!(
+        "Detailed monitoring: {reads} index reads, {:?}, {} response bytes",
+        counter.counts(),
+        counter.response_bytes()
     );
     for key in ["value", "missing"] {
         let response = h

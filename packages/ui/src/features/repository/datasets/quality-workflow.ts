@@ -97,6 +97,41 @@ export function workflow(
       evidence.shift > 100)
   )
     throw new Error("Choose a class share change between 0 and 100 pp.");
+  if (evidence) {
+    const { counts, shapes } = evidence;
+    if (
+      !counts ||
+      Array.isArray(counts) ||
+      Object.keys(counts).length !== Object.keys(report.class_names).length ||
+      Object.entries(report.class_names).some(([name, labels]) => {
+        const bins = counts[name];
+        const field = report.fields.find((f) => f.name === name);
+        return (
+          !field ||
+          !Array.isArray(bins) ||
+          bins.length !== labels.length ||
+          bins.some((n) => !Number.isSafeInteger(n) || n < 0) ||
+          bins.reduce((a, b) => a + b, 0) !== rows - field.missing
+        );
+      }) ||
+      !Array.isArray(shapes) ||
+      shapes.length > 256 ||
+      shapes.some(
+        (path) =>
+          !Array.isArray(path) ||
+          path.length < 3 ||
+          path.length > 17 ||
+          !report.fields.some((f) => f.name === path[0]) ||
+          path.some((p) => p !== null && typeof p !== "string") ||
+          !["text", "number", "boolean", "null", "object", "array"].includes(
+            path.at(-1) ?? "",
+          ),
+      )
+    )
+      throw new Error("Incomplete detailed checks. Clear the scan and retry.");
+    // Only put verified aggregates into the runner contract.
+    evidence = { counts, shapes, shift: evidence.shift };
+  }
   const policy = {
     evidence,
     definition,

@@ -2,7 +2,7 @@
 use super::*;
 use crate::cells::repository::dataset_jobs::{Receipt, Status};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MAX_ROWS: u64 = 250_000;
 const MAX_BYTES: usize = 256 << 20;
@@ -16,10 +16,91 @@ pub(super) struct Request {
     config: String,
     split: String,
     keys: String,
+    #[serde(default)]
+    detailed: bool,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Details {
+    counts: BTreeMap<String, Vec<u64>>,
+    shapes: BTreeSet<Vec<Option<String>>>,
+    #[serde(skip)]
+    bytes: usize,
+}
+
+impl Details {
+    fn observe(&mut self, row: &Value) -> Result<(), Problem> {
+        for (name, value) in row.as_object().ok_or(index::Error::Invalid)? {
+            if !value.is_null()
+                && let Some(counts) = self.counts.get_mut(name)
+            {
+                let count = value
+                    .as_u64()
+                    .and_then(|id| usize::try_from(id).ok())
+                    .and_then(|i| counts.get_mut(i))
+                    .ok_or_else(|| {
+                        Problem::Conversion(
+                            "Class distribution requires valid numeric class IDs".into(),
+                        )
+                    })?;
+                *count += 1;
+            }
+            if value.is_array() || value.is_object() {
+                self.visit(value, &mut vec![Some(name.clone())])?;
+            }
+        }
+        Ok(())
+    }
+
+    // Match the runner's schema paths. None means an array element and
+    // cannot collide with a literal object key, including "*" or "0".
+    fn visit(&mut self, value: &Value, path: &mut Vec<Option<String>>) -> Result<(), Problem> {
+        if path.len() > 16 {
+            return Err(Problem::Budget);
+        }
+        if path.len() > 1 {
+            let kind = match value {
+                Value::String(_) => "text",
+                Value::Bool(_) => "boolean",
+                Value::Number(_) => "number",
+                Value::Object(_) => "object",
+                Value::Array(_) => "array",
+                Value::Null => "null",
+            };
+            path.push(Some(kind.into()));
+            if !self.shapes.contains(path.as_slice()) {
+                self.bytes += serde_json::to_vec(&path).map_err(index::Error::from)?.len();
+                if self.bytes > 6000 || self.shapes.len() >= 256 {
+                    return Err(Problem::Budget);
+                }
+                self.shapes.insert(path.clone());
+            }
+            path.pop();
+        }
+        match value {
+            Value::Array(items) => {
+                path.push(None);
+                for item in items {
+                    self.visit(item, path)?;
+                }
+                path.pop();
+            }
+            Value::Object(items) => {
+                for (key, item) in items {
+                    path.push(Some(key.clone()));
+                    self.visit(item, path)?;
+                    path.pop();
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
 struct Scan {
+    details: Option<Details>,
     rows: u64,
     bytes: usize,
     records: HashMap<[u8; 32], (u64, [u8; 32])>,
@@ -59,11 +140,18 @@ impl Scan {
         if item.row_idx != self.rows || !item.row.is_object() {
             return Err(index::Error::Invalid.into());
         }
-        normalize(&mut item.row);
+        if self.details.is_none() {
+            normalize(&mut item.row);
+        }
         let raw = serde_json::to_vec(&item.row).map_err(index::Error::from)?;
         self.bytes += raw.len();
         if self.bytes > MAX_BYTES || self.rows >= MAX_ROWS {
             return Err(Problem::Budget);
+        }
+        if let Some(details) = &mut self.details {
+            details.observe(&item.row)?;
+            self.rows += 1;
+            return Ok(());
         }
         let digest = *blake3::hash(&raw).as_bytes();
         let key = if keys.is_empty() {
@@ -107,17 +195,21 @@ async fn scan(
     principal: &Principal,
     selector: &index::Selector,
     keys: Arc<[String]>,
+    detailed: bool,
     cancel: &CancellationToken,
 ) -> Result<Scan, Problem> {
     let (key, data) = index::resolve_open(server, repo, selector, cancel).await?;
     let result = async {
-        let Some(Status::Complete(
+        let Some(Status::Complete(receipt)) = index::observe(server, repo, &key).await? else {
+            return Err(input("Prepare the selected split before reviewing it"));
+        };
+        let rows = match &receipt {
             Receipt::Ready { rows, .. }
             | Receipt::Columnar { rows, .. }
-            | Receipt::Sharded { rows, .. },
-        )) = index::observe(server, repo, &key).await?
-        else {
-            return Err(input("Prepare the selected split before reviewing it"));
+            | Receipt::Sharded { rows, .. } => *rows,
+            Receipt::Failed { .. } => {
+                return Err(input("Prepare the selected split before reviewing it"));
+            }
         };
         if rows > MAX_ROWS {
             return Err(Problem::Budget);
@@ -132,6 +224,12 @@ async fn scan(
             None,
         );
         let mut state = Scan::default();
+        if detailed {
+            state.details = Some(Details {
+                counts: index::monitor_classes(server, repo, &key, &receipt).await?,
+                ..Details::default()
+            });
+        }
         let mut cursor = None;
         for _ in 0..512 {
             if cancel.is_cancelled() {
@@ -241,6 +339,11 @@ pub(super) async fn read(
     let repo = app::repository(&server, &principal, &address)?;
     let keys: Vec<String> =
         serde_json::from_str(&req.keys).map_err(|_| input("Pass a JSON array of key fields"))?;
+    if req.detailed && (req.base.is_some() || !keys.is_empty()) {
+        return Err(input(
+            "Detailed monitoring requires one split without comparison keys",
+        ));
+    }
     if req.keys.len() > 4096
         || keys.len() > 16
         || keys.iter().collect::<HashSet<_>>().len() != keys.len()
@@ -265,11 +368,31 @@ pub(super) async fn read(
             config: req.config,
             split: req.split,
         };
-        let head = scan(&server, &repo, &principal, &selector, keys.clone(), &cancel).await?;
+        let head = scan(
+            &server,
+            &repo,
+            &principal,
+            &selector,
+            keys.clone(),
+            req.detailed,
+            &cancel,
+        )
+        .await?;
         let rows = head.rows;
-        let result = if let Some(base) = &req.base {
+        let result = if let Some(details) = &head.details {
+            serde_json::to_value(details).map_err(index::Error::from)?
+        } else if let Some(base) = &req.base {
             selector.rev = base.clone();
-            let left = scan(&server, &repo, &principal, &selector, keys.clone(), &cancel).await?;
+            let left = scan(
+                &server,
+                &repo,
+                &principal,
+                &selector,
+                keys.clone(),
+                req.detailed,
+                &cancel,
+            )
+            .await?;
             tokio::task::spawn_blocking(move || compare(left, head))
                 .await
                 .map_err(index::Error::from)??
@@ -284,4 +407,19 @@ pub(super) async fn read(
     tokio::time::timeout(DEADLINE, work)
         .await
         .map_err(|_| Problem::Timeout)?
+}
+
+#[test]
+fn monitoring_counts_nulls_outside_class_totals_and_rejects_invalid_ids() {
+    let mut detail = Details {
+        counts: BTreeMap::from([("label".into(), vec![0; 2])]),
+        ..Default::default()
+    };
+    for id in [json!(0), json!(1), Value::Null, json!(1)] {
+        detail.observe(&json!({"label":id})).unwrap();
+    }
+    assert_eq!(detail.counts["label"], [1, 2]);
+    for id in [json!(-1), json!(2), json!("1"), json!(1.5)] {
+        assert!(detail.observe(&json!({"label":id})).is_err());
+    }
 }
