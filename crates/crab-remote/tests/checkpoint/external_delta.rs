@@ -726,6 +726,8 @@ async fn split_merges_keep_deltas_of_each_branch_readable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn split_merges_keep_deltas_between_branches_readable() {
     let (layout, _) = empty_fixture().await;
+    publish_blob(&layout, "checkpointed").await;
+    checkpoint(&layout).await;
     let older = noise(0, 700 * 1024);
     let mut newer = older.clone();
     newer[0] ^= 0xa5;

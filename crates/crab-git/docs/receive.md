@@ -141,10 +141,12 @@ and reconstruct every object with Git.
 
 Native thin-pack installation uses one private repair workspace and an explicit
 destination object directory for base lookup.
-`install_thin_pack_with_content_identity`
-also checks the repaired index against the caller's exact source-plus-base OID
-set, names the result by its new Blake3 hash, and verifies existing artifacts on
-repeat installation.
+
+`install_thin_pack_with_content_identity` takes bases only from the installed packs
+that its caller names. Git adds a copy of each base that it finds, so objects of
+earlier installations would change the result. The function also checks the repaired
+index against the caller's exact source-plus-base OID set, names the result by its new
+Blake3 hash, and verifies existing artifacts on repeat installation.
 
 Source hashes must not name repaired bytes. Neither this
 repair nor temporary base availability changes the remote selected pack set.

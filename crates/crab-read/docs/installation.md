@@ -159,8 +159,9 @@ joins all thin source packs and lets one `git index-pack --fix-thin` add the bas
 2. Choose one entry for each object that no self-contained pack holds. Reject the
    installation if a base is missing or if some objects are only deltas of each other.
 3. Install the self-contained packs with their original bytes.
-4. Complete the joined pack. It must hold exactly the chosen objects and their bases
-   before it is installed under its own content hash.
+4. Complete the joined pack with bases from the packs of step 3. It must hold exactly
+   the chosen objects and their bases before it is installed under its own content hash.
+   Installing the same view again gives the same pack.
 
 No pack appears in the repository before the second step has succeeded.
 

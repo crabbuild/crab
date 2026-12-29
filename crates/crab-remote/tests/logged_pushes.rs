@@ -901,7 +901,10 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
             wants.push(tag.target);
         }
     }
-    let wanted = missing(directory, &wants, &[], filter);
+    // Git drops an object that a request names if its filter first meets that object
+    // below another one. A plan holds whatever the client asks for.
+    let mut wanted = missing(directory, &wants, &[], filter);
+    wanted.extend(&wants);
     let lacked = &(&wanted - &held) - &sent;
     assert!(lacked.is_empty(), "{step}: it lacks {lacked:?}");
     let hidden = &sent - &wanted;
@@ -1581,11 +1584,15 @@ async fn clones_right_after_small_pushes_get_what_git_sends() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn versions_of_many_pushes_build_on_each_other_in_a_fetch() {
+/// Push many versions of a file one by one, from a client that sends deltas of up to
+/// `depth`. Then fetch all but the first one as new deltas, and as they are stored.
+/// Returns the sizes of these packs, and how many objects of the client they build on.
+async fn fetch_many_pushes(depth: usize) -> Vec<[(u64, usize); 2]> {
     const PUSHES: usize = 40;
     let directory = tempfile::tempdir().unwrap();
     let commits = edit_history(directory.path(), 300, 0..=PUSHES);
+    let args = ["config", "pack.depth", &depth.to_string()];
+    git(directory.path(), &args, b"");
     let mut session =
         Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
     let mut old = None;
@@ -1602,6 +1609,7 @@ async fn versions_of_many_pushes_build_on_each_other_in_a_fetch() {
         haves: vec![client],
         ..UploadPackRequest::default()
     };
+    let mut fetched = Vec::new();
     for is_merged in [false, true] {
         if is_merged {
             session.checkpoint().await;
@@ -1614,17 +1622,30 @@ async fn versions_of_many_pushes_build_on_each_other_in_a_fetch() {
         let related = generate(&repository, &plan).await;
         let versions = Vec::new();
         let stored = generate(&repository, &PackPlan { versions, ..plan }).await;
-        let [related, stored] = [related, stored].map(|pack| {
+        fetched.push([related, stored].map(|pack| {
             let step = "a client that lacks many pushes";
             let bases = receive(directory.path(), None, &[client], &pack, &wanted, step);
             (pack.size(), bases)
-        });
-        println!("(bytes, bases): {related:?} related, {stored:?} as stored");
-        // As stored, one version of the directory and one of the file need the client's.
-        assert_eq!((related.1, stored.1), (0, 2));
-        assert!(2 * related.0 < stored.0);
+        }));
     }
     session.runtime.shutdown().await;
+    println!("bytes and bases of related and stored entries: {fetched:?}");
+    fetched
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_builds_whole_versions_on_each_other() {
+    for [related, stored] in fetch_many_pushes(0).await {
+        assert!(20 * related.0 < stored.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_of_many_pushes_builds_on_no_object_of_its_client() {
+    for [related, stored] in fetch_many_pushes(50).await {
+        // As stored, one version of the directory and one of the file need the client's.
+        assert_eq!((related.1, stored.1), (0, 2));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2035,7 +2056,7 @@ async fn a_client_that_has_a_deleted_branch_costs_a_fetch_no_more_than_others() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clone_of_one_branch_reads_no_closure_of_the_others() {
-    const BRANCHES: usize = 100;
+    const BRANCHES: usize = 400;
     let directory = tempfile::tempdir().unwrap();
     let (base, mut commits) = history(directory.path(), 1_000, BRANCHES, 5 * BRANCHES);
     let tips = commits.split_off(4 * BRANCHES);
@@ -2047,10 +2068,13 @@ async fn a_clone_of_one_branch_reads_no_closure_of_the_others() {
         objects,
         missing(directory.path(), [&tips[1]], &[], None).len()
     );
-    let all = missing(directory.path(), &tips, &[], None).len();
-    println!("{objects} of {all} objects: {requests} requests, {bytes} bytes");
-    // The dictionary names all objects, and the branch has some on each page of it.
-    assert!(requests <= 8 && bytes < 40 * all as u64);
+    let view = session.open().await;
+    reads.0.lock().unwrap().clear();
+    view.git_visibility_index().await.unwrap();
+    let complete = std::mem::take(&mut *reads.0.lock().unwrap());
+    let complete = complete.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    println!("{objects} objects: {requests} requests, {bytes} of {complete} bytes");
+    assert!(requests <= 8 && 2 * bytes < complete);
     session.runtime.shutdown().await;
 }
 

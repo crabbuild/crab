@@ -346,12 +346,14 @@ pub fn install_thin_pack_file_from_path_with_indexer(
 
 /// Repair a thin pack and install it under its repaired Blake3 content identity.
 ///
-/// External bases must already be readable from `pack_dir`'s object database.
+/// Only the installed packs `complete` supply external bases. Git adds a copy of every
+/// base that it finds, so what else `pack_dir` holds would change the repaired bytes.
 /// `expected_objects` includes the source objects and the declared external bases.
 /// Existing repaired artifacts are verified before an idempotent return.
 pub fn install_thin_pack_with_content_identity(
     pack_dir: &Path,
     pack_tmp_path: &Path,
+    complete: &[PathBuf],
     max_input_size: u64,
     expected_objects: &std::collections::BTreeSet<gix_hash::ObjectId>,
 ) -> Result<InstalledPack> {
@@ -360,7 +362,7 @@ pub fn install_thin_pack_with_content_identity(
         pack_tmp_path,
         None,
         max_input_size,
-        Some(expected_objects),
+        Some((complete, expected_objects)),
         &mut native_index_pack,
     )
 }
@@ -370,7 +372,7 @@ fn install_thin_pack(
     pack_tmp_path: &Path,
     canonical_name: Option<&str>,
     max_input_size: u64,
-    expected_objects: Option<&std::collections::BTreeSet<gix_hash::ObjectId>>,
+    exact: Option<(&[PathBuf], &std::collections::BTreeSet<gix_hash::ObjectId>)>,
     indexer: &mut impl FnMut(Command, Option<std::fs::File>) -> Result<std::process::Output>,
 ) -> Result<InstalledPack> {
     let size = std::fs::metadata(pack_tmp_path)
@@ -408,6 +410,16 @@ fn install_thin_pack(
         .tempdir_in(pack_dir)
         .map_err(|source| io_error("create repaired thin-pack workspace", source))?;
     initialize_bare_git_dir(workspace.path())?;
+    let private_objects = workspace.path().join("objects");
+    for path in exact.into_iter().flat_map(|(complete, _)| complete) {
+        let linked = private_objects
+            .join("pack")
+            .join(path.file_name().unwrap_or_default());
+        for kind in ["idx", "rev", "pack"] {
+            install_artifact(&path.with_extension(kind), &linked.with_extension(kind))?;
+        }
+    }
+    let objects_dir = exact.map_or(objects_dir, |_| &private_objects);
     // Native Git must receive a Win32-compatible path rather than an
     // unnecessary verbatim prefix that can hide external delta bases.
     let objects_dir = dunce::canonicalize(objects_dir)
@@ -455,7 +467,7 @@ fn install_thin_pack(
     }
     let locations =
         crate::pack_locator::PackLocationIter::open(&repaired_idx, &repaired_rev, repaired_size)?;
-    if let Some(expected) = expected_objects {
+    if let Some((_, expected)) = exact {
         let actual = locations
             .map(|entry| entry.map(|entry| entry.oid))
             .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;

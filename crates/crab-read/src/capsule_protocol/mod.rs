@@ -2623,7 +2623,7 @@ async fn install_git_pack_payloads(
         if let Some(objects) = completed {
             // The batch was admitted above, and longer names of bases can add a few bytes.
             let completed = crab_git::pack::install_thin_pack_with_content_identity(
-                &pack_dir, &joined, 0, &objects,
+                &pack_dir, &joined, &installed, 0, &objects,
             )?;
             installed.push(completed.pack_path);
         }
