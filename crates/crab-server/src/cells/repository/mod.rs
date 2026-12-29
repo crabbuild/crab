@@ -46,6 +46,7 @@ pub(crate) mod iceberg_results;
 pub(crate) mod iceberg_wakes;
 pub(crate) mod integrations;
 pub(crate) mod lance;
+pub(crate) mod lance_releases;
 pub(crate) mod webhooks;
 pub(crate) use issues::{ListComments, UpdateComment, UpdateIssue};
 #[cfg(test)]

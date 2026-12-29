@@ -1,4 +1,4 @@
-//! Explicit, repository-scoped attachments and one append over a Git pin.
+//! Repository-scoped attachments and verified append chains over a Git pin.
 use axum::{
     extract::{DefaultBodyLimit, Request},
     routing::{post, put},
@@ -12,12 +12,19 @@ use crate::{
     api::contents,
     cells::{
         directory::IdentityKey,
-        repository::lance::{Action, Change, Entry, Inspect, PART_BYTES, Plan, State as Stage},
+        repository::lance::{
+            Action, Ancestors, Change, Entry, Inspect, PART_BYTES, Plan, State as Stage,
+        },
     },
 };
 
 mod overlay;
+mod recovery;
 pub(super) use overlay::Overlay;
+pub(in crate::api::datasets) use recovery::current_placement;
+#[cfg(test)]
+pub(in crate::api::datasets) use recovery::reconcile;
+pub(crate) use recovery::recover_lance_publications;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
@@ -39,6 +46,12 @@ pub(super) fn routes() -> Router<Arc<Server>> {
             "/api/repos/{owner}/{name}/datasets/lance/managed/{id}/rows",
             post(rows).layer(DefaultBodyLimit::max(1024)),
         )
+}
+
+enum View<'a> {
+    Parent,
+    Append(&'a Entry),
+    Page(&'a Entry, &'a Page),
 }
 
 struct Access {
@@ -65,6 +78,7 @@ impl Access {
 
     async fn actor(&self, reading: Option<&Entry>) -> Result<IdentityKey, Problem> {
         let current = app::membership(&self.server, &self.principal, &self.repo).await?;
+        current_placement(&self.server, &self.repo).await?;
         let identity = app::actor(&current.principal)?;
         let key = IdentityKey {
             issuer: identity.issuer,
@@ -108,7 +122,10 @@ impl Access {
     async fn owned(&self) -> Result<(Entry, bool), Problem> {
         let actor = self.actor(None).await?;
         let (entry, ready) = self.inspect().await?;
-        if actor != entry.actor || index::scope(&self.repo) != entry.plan.scope {
+        if actor != entry.actor
+            || entry.scope != entry.plan.scope
+            || index::scope(&self.repo) != entry.scope
+        {
             return Err(app::Error::RepositoryChanged.into());
         }
         Ok((entry, ready))
@@ -116,8 +133,15 @@ impl Access {
 
     async fn readable(&self, commit: &str) -> Result<Entry, Problem> {
         let (entry, _) = self.inspect().await?;
+        let entry = if matches!(entry.state, Stage::Publishing | Stage::Published)
+            && (entry.scope != index::scope(&self.repo) || entry.state == Stage::Publishing)
+        {
+            recovery::one(self).await?
+        } else {
+            entry
+        };
         self.actor(Some(&entry)).await?;
-        if index::scope(&self.repo) != entry.plan.scope
+        if index::scope(&self.repo) != entry.scope
             || entry.commit.as_deref() != Some(commit)
             || !matches!(entry.state, Stage::Attached | Stage::Published)
         {
@@ -126,7 +150,7 @@ impl Access {
         Ok(entry)
     }
 
-    async fn scan(&self, plan: &Plan, scan: Scan<'_>) -> Result<(u64, Vec<u8>), Problem> {
+    async fn scan(&self, plan: &Plan, view: View<'_>) -> Result<(u64, Vec<u8>), Problem> {
         let cancel = self.server.cancellation.child_token();
         let _guard = cancel.clone().drop_guard();
         let selector = index::Selector {
@@ -140,11 +164,22 @@ impl Access {
             .try_acquire()
             .map_err(|_| Problem::Capacity("request"))?;
         tokio::time::timeout(DEADLINE, async {
+            let cell = app::repository_cell(&self.server, &self.repo)?;
+            let mut chain = cell
+                .client
+                .query::<Ancestors>(cell.target, None, (index::scope(&self.repo), plan.clone()))
+                .await
+                .map_err(app::Error::Cell)?
+                .output
+                .ok_or(Problem::LanceConflict)?;
+            let root_version = chain
+                .last()
+                .map_or(plan.version, |entry| entry.plan.version);
             let (key, data) =
                 index::resolve_open(&self.server, &self.repo, &selector, &cancel).await?;
             let result = async {
                 let mut table = data.lance(&key).cloned().ok_or(Problem::Capability)?;
-                if table.table_version != plan.version.to_string() {
+                if table.table_version != root_version.to_string() {
                     return Err(Problem::LanceConflict);
                 }
                 let timing = ReadTiming::default();
@@ -160,12 +195,33 @@ impl Access {
                     &projection,
                     Some(&admission),
                 );
-                if matches!(scan, Scan::Schema) {
-                    check_pin(&reader, &table, plan).await?;
-                }
-                if matches!(scan, Scan::Append(_) | Scan::Snapshot(..)) {
-                    table.table_version = (plan.version + 1).to_string();
-                }
+                let scan = match view {
+                    View::Parent if chain.is_empty() => {
+                        if manifest_hash(&reader, &table, plan.version).await?
+                            != plan.manifest_sha256
+                        {
+                            return Err(Problem::LanceConflict);
+                        }
+                        Scan::Schema
+                    }
+                    View::Parent => {
+                        table.table_version = plan.version.to_string();
+                        Scan::Snapshot(&chain, 0, 1)
+                    }
+                    View::Page(entry, page) if entry.state == Stage::Attached => {
+                        Scan::Page(page.offset, page.length, &[])
+                    }
+                    View::Append(entry) => {
+                        chain.push(entry.clone());
+                        table.table_version = (plan.version + 1).to_string();
+                        Scan::Append(&chain)
+                    }
+                    View::Page(entry, page) => {
+                        chain.push(entry.clone());
+                        table.table_version = (plan.version + 1).to_string();
+                        Scan::Snapshot(&chain, page.offset, page.length)
+                    }
+                };
                 worker::scan(&reader, Some(&table), scan).await
             }
             .await;
@@ -177,15 +233,15 @@ impl Access {
     }
 }
 
-async fn check_pin(
+pub(super) async fn manifest_hash(
     reader: &sharded::Reader<'_>,
     table: &Declaration,
-    plan: &Plan,
-) -> Result<(), Problem> {
-    let mut found = false;
+    version: u64,
+) -> Result<String, Problem> {
+    let mut found = None;
     for name in [
-        format!("{}.manifest", plan.version),
-        format!("{:020}.manifest", u64::MAX - plan.version),
+        format!("{version}.manifest"),
+        format!("{:020}.manifest", u64::MAX - version),
     ] {
         let path = format!("{}/_versions/{name}", table.path);
         if reader
@@ -198,19 +254,13 @@ async fn check_pin(
             continue;
         }
         let mut file = sharded::Source::open(reader.data, &path).await?;
-        if found || file.size > 1 << 20 {
+        if found.is_some() || file.size > 1 << 20 {
             return Err(Problem::LanceConflict);
         }
         let bytes = file.read(reader, 0..file.size).await?;
-        if format!("{:x}", Sha256::digest(bytes)) != plan.manifest_sha256 {
-            return Err(Problem::LanceConflict);
-        }
-        found = true;
+        found = Some(format!("{:x}", Sha256::digest(bytes)));
     }
-    if !found {
-        return Err(Problem::LanceConflict);
-    }
-    Ok(())
+    found.ok_or(Problem::LanceConflict)
 }
 
 async fn reserve(
@@ -242,7 +292,7 @@ async fn reserve(
             return Err(input("Unexpected append dependency"));
         }
     }
-    access.scan(&plan, Scan::Schema).await?;
+    access.scan(&plan, View::Parent).await?;
     let entry = access.change(Action::Reserve(Box::new(plan))).await?;
     Ok(no_store(Json(entry)))
 }
@@ -303,6 +353,7 @@ async fn upload(
 enum Control {
     Seal,
     Publish,
+    Recover,
     Abort,
     Readers { readers: Vec<IdentityKey> },
     Reclaim { digest: String },
@@ -315,16 +366,18 @@ async fn control(
     Json(action): Json<Control>,
 ) -> Result<Response, Problem> {
     let access = Access::new(server, principal, address)?;
-    let (entry, ready) = access.owned().await?;
     let next = match action {
+        Control::Recover => return Ok(no_store(Json(recovery::one(&access).await?))),
+        Control::Readers { readers } => Action::Readers(readers),
         Control::Seal => {
+            let (entry, _) = access.owned().await?;
             if entry.state == Stage::Sealed {
                 return Ok(no_store(Json(entry)));
             }
             if entry.state != Stage::Uploading || !entry.complete() {
                 return Err(Problem::LanceConflict);
             }
-            let (_, bytes) = access.scan(&entry.plan, Scan::Append(&entry)).await?;
+            let (_, bytes) = access.scan(&entry.plan, View::Append(&entry)).await?;
             let required: Vec<String> = serde_json::from_slice(&bytes).map_err(Error::from)?;
             if !required.iter().eq(entry.plan.files.keys()) {
                 return Err(input("Expected exactly the dependencies of one append"));
@@ -332,10 +385,13 @@ async fn control(
             Action::Seal
         }
         Control::Publish => {
+            let (entry, _) = access.owned().await?;
             if entry.state == Stage::Published {
                 return Ok(no_store(Json(entry)));
             }
-            let entry = access.change(Action::Publish).await?;
+            if !matches!(entry.state, Stage::Sealed | Stage::Publishing) {
+                return Err(Problem::LanceConflict);
+            }
             let result = contents::publish_snapshot(
                 access.server.clone(),
                 access.principal.clone(),
@@ -349,8 +405,8 @@ async fn control(
             }
         }
         Control::Abort => Action::Abort,
-        Control::Readers { readers } => Action::Readers(readers),
         Control::Reclaim { digest } => {
+            let (entry, ready) = access.owned().await?;
             // Only unreachable, pre-publication parts can pass this test.
             // Replays after interruption repeat the same bounded set of deletes.
             if !ready || digest != entry.digest {
@@ -389,12 +445,7 @@ async fn rows(
         return Err(input("Expected 1–100 rows and a valid offset"));
     }
     let entry = access.readable(&page.commit).await?;
-    let scan = if entry.state == Stage::Attached {
-        Scan::Page(page.offset, page.length, &[])
-    } else {
-        Scan::Snapshot(&entry, page.offset, page.length)
-    };
-    let (total, body) = access.scan(&entry.plan, scan).await?;
+    let (total, body) = access.scan(&entry.plan, View::Page(&entry, &page)).await?;
     let rows = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, Error> {
         let batch = decode(&body, page.length)?;
         if batch.num_rows() as u64 != total.saturating_sub(page.offset).min(page.length as u64) {

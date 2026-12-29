@@ -221,6 +221,8 @@ pub(crate) struct Connection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub policies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval: Option<policies::Pin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub organization: Option<Uuid>,
@@ -315,6 +317,7 @@ impl Mutation for Edit {
                         pipeline,
                         managed_label: None,
                         policies: vec![],
+                        retrieval: None,
                         organization: None,
                     },
                     None,
@@ -381,6 +384,16 @@ fn connect(
     use MutationResult::{Rejected, Success};
     let id = row.id;
     checks::validate_name(&row.name)?;
+    if row
+        .policies
+        .iter()
+        .filter(|p| policies::requires_comparison(p))
+        .count()
+        != usize::from(row.retrieval.is_some())
+        || row.retrieval.as_ref().is_some_and(|pin| !pin.valid())
+    {
+        return Ok(Rejected(Changed::Conflict));
+    }
     if let Some(current) = rows.iter().find(|current| current.id == id) {
         return Ok(if *current == row {
             Success(Changed::Saved(row))

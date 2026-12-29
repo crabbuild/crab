@@ -56,7 +56,7 @@ impl Source<'_> {
         spec: &SearchSpec,
     ) -> Result<blake3::Hash, Problem> {
         let mut hash =
-            blake3::Hasher::new_derive_key("Crab exact search partition v1 Lance 11 file 2.0");
+            blake3::Hasher::new_derive_key("Crab IVF search partition v3 routed Lance 11 file 2.0");
         hash.update(&serde_json::to_vec(&(index::scope(reader.repo), spec)).map_err(Error::from)?);
         let (path, kind) = match self {
             Self::Converted(artifact, _) => {
@@ -142,7 +142,14 @@ impl Source<'_> {
     }
 }
 
-fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<u8>, Error> {
+pub(super) struct Group {
+    pub center: Vec<f32>,
+    pub rows: Vec<u16>,
+    pub tuples: Option<Vec<Value>>,
+    pub body: Vec<u8>,
+}
+
+pub(super) fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<Group>, Error> {
     let invalid = Error::Input(
         "Expected a complete fixed-size float32 vector column of the specified dimension",
     );
@@ -196,39 +203,108 @@ fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<u8>, Error> {
         fields.push((name, field.clone()));
     }
     let batch = RecordBatch::try_from_iter(fields)?;
-    let mut body = Vec::new();
-    {
-        let mut writer = StreamWriter::try_new(&mut body, &batch.schema())?;
-        writer.write(&batch)?;
-        writer.finish()?;
+    let mut groups = std::collections::BTreeMap::<u32, Vec<u16>>::new();
+    for (i, center) in ivf::train(floats.values(), spec).into_iter().enumerate() {
+        groups.entry(center).or_default().push(i as u16);
     }
-    Ok(body)
+    let dimension = spec.dimension as usize;
+    let mut blocks = Vec::new();
+    for (label, rows) in groups {
+        let start = label as usize * dimension;
+        let center = floats.values()[start..start + dimension].to_vec();
+        let indices = arrow_array::UInt16Array::from(rows.clone());
+        let group = arrow_select::take::take_record_batch(&batch, &indices)?;
+        let tuples = if rows.len() <= 8 && !spec.columns.is_empty() {
+            let bytes = project(&group, spec)?;
+            if bytes.len() <= 1024 {
+                Some(serde_json::from_slice(&bytes)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut body = Vec::new();
+        let mut writer = StreamWriter::try_new(&mut body, &group.schema())?;
+        writer.write(&group)?;
+        writer.finish()?;
+        drop(writer);
+        blocks.push(Group {
+            center,
+            rows,
+            tuples,
+            body,
+        });
+    }
+    Ok(blocks)
+}
+
+// The checkpoint and reuse record still name one immutable object per source.
+// Rebuild its routing metadata from a verified copy after a lease handoff.
+async fn restore(
+    reader: &sharded::Reader<'_>,
+    file: Artifact,
+    spec: &SearchSpec,
+) -> Result<ivf::Partition, Problem> {
+    let body = reader
+        .server
+        .dataset_indexes
+        .sharded
+        .read(reader.repo, &file, MAX_FILE)
+        .await?;
+    let spec = spec.clone();
+    tokio::task::spawn_blocking(move || ivf::restore(&body, file, &spec))
+        .await
+        .map_err(Error::from)?
 }
 
 async fn partition(
     reader: &sharded::Reader<'_>,
     source: &Source<'_>,
     spec: &SearchSpec,
-) -> Result<(Artifact, u64), Problem> {
+) -> Result<ivf::Partition, Problem> {
     let cache = &reader.server.dataset_indexes.sharded;
     let identity = source.identity(reader, spec).await?;
     if let Some(file) = store::lookup(cache, reader.repo, identity).await? {
-        let batch = load(reader, &file).await?;
-        return Ok((file, batch.num_rows() as u64));
+        return restore(reader, file, spec).await;
     }
     let batch = source.batch(reader, spec).await?;
-    let rows = batch.num_rows() as u64;
     let spec = spec.clone();
-    let body = tokio::task::spawn_blocking(move || canonical(batch, &spec))
+    let groups = tokio::task::spawn_blocking(move || canonical(batch, &spec))
         .await
         .map_err(Error::from)??;
-    let (count, bytes) = scan(reader, None, Scan::Seal(&body)).await?;
-    if rows != count {
-        return Err(Error::Invalid.into());
+    let mut packed = Vec::new();
+    let mut lists = Vec::new();
+    for Group {
+        center,
+        rows,
+        tuples,
+        body,
+    } in groups
+    {
+        let (count, bytes) = scan(reader, None, Scan::Seal(&body)).await?;
+        if rows.len() as u64 != count || bytes.is_empty() {
+            return Err(Error::Invalid.into());
+        }
+        if packed.len() + bytes.len() > MAX_FILE as usize {
+            return Err(Problem::Budget);
+        }
+        let block = Artifact {
+            bytes: bytes.len() as u64,
+            digest: *blake3::hash(&bytes).as_bytes(),
+        };
+        packed.extend_from_slice(&bytes);
+        lists.push(ivf::Posting {
+            center,
+            rows,
+            block,
+            tuples,
+        });
     }
-    let file = store::publish(cache, reader.repo, Bytes::from(bytes), MAX_FILE).await?;
+    ivf::finish(&mut packed, &lists)?;
+    let file = store::publish(cache, reader.repo, Bytes::from(packed), MAX_FILE).await?;
     store::record(cache, reader.repo, identity, &file).await?;
-    Ok((file, count))
+    Ok(ivf::Partition { file, lists })
 }
 
 async fn check_writer(reader: &sharded::Reader<'_>) -> Result<(), Problem> {
@@ -262,37 +338,38 @@ pub(in crate::api::datasets) async fn build(
     let mut pages = Vec::new();
     if let Some(previous) = lease.progress() {
         for page in lease.checkpoints(0).await? {
-            let batch = load(&reader, &page.artifact).await?;
-            if page.end != progress.rows + batch.num_rows() as u64 {
+            let part = restore(&reader, page.artifact.clone(), spec).await?;
+            if page.end != progress.rows + part.rows() as u64 {
                 return Err(Error::Invalid.into());
             }
             progress.append(&page).map_err(app::Error::Cell)?;
-            pages.push(page);
+            pages.push(part);
         }
         if previous != progress {
             return Err(Error::Invalid.into());
         }
     }
-    let mut bytes: u64 = pages.iter().map(|p| p.artifact.bytes).sum();
+    let mut bytes: u64 = pages.iter().map(|p| p.file.bytes).sum();
     for source in &sources[progress.shards as usize..] {
-        let (artifact, rows) = partition(&reader, source, spec).await?;
-        bytes += artifact.bytes;
-        let end = progress.rows + rows;
+        let part = partition(&reader, source, spec).await?;
+        bytes += part.file.bytes;
+        let end = progress.rows + part.rows() as u64;
         if bytes > MAX_TOTAL || end > MAX_ROWS as u64 {
             return Err(Problem::Budget);
         }
         let page = CheckpointPage {
-            artifact,
+            artifact: part.file.clone(),
             shards: 1,
             end,
         };
         lease.checkpoint(progress, page.clone()).await?;
         progress.append(&page).map_err(app::Error::Cell)?;
-        pages.push(page);
+        pages.push(part);
         if lease.should_yield(progress) {
             return Ok(Update::Yield(progress));
         }
     }
+    ivf::routes(&pages, spec, progress.rows)?;
     let root = store::publish_json(&server.dataset_indexes.sharded, repo, &pages, MAX_ROOT).await?;
     check_writer(&reader).await?;
     Ok(Update::PublishSearch { progress, root })

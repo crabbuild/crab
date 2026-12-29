@@ -2178,6 +2178,16 @@ pub(crate) async fn file_command_committed(
     intended: &crate::cells::repository::file_commands::Intended,
 ) -> Result<bool> {
     authorize_file_command(server, principal, entry, binding).await?;
+    frozen_file_committed(entry, binding, intended).await
+}
+
+// Recovery matches the historical command against the installed placement.
+// Checking a receipt must never grant the caller the actor's publication rights.
+pub(crate) async fn frozen_file_committed(
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> Result<bool> {
     if binding.plan().map_err(crate::app::Error::Cell)? != intended.plan_id {
         return Err(ReceiveError::Request(
             "File-command plan differs from its original binding",

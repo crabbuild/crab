@@ -84,6 +84,82 @@ async fn private_lance_qualification() {
                     .evict_for_qualification()
                     .await
             }
+            command if command.starts_with("relocate ") => {
+                use super::super::{index, lance};
+                use crate::cells::repository::lance::Inspect;
+                let request = command[9..].parse::<uuid::Uuid>().unwrap();
+                let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
+                let scope = index::scope(&repo);
+                let inspect = || {
+                    cell.client
+                        .query::<Inspect>(&cell.target, None, (scope, request))
+                };
+                let original = inspect().await.unwrap().output.unwrap().0;
+                assert!(!original.readers.is_empty());
+                let missing = repo.layout.repo_path(&original.object(0));
+                let catalog = h.server.catalog().unwrap();
+                let (mut doc, tag) = catalog.load().await.unwrap();
+                let record = doc
+                    .repositories
+                    .iter_mut()
+                    .find(|r| r.id == repo.id)
+                    .unwrap();
+                record.prefix = "relocated".into();
+                record.placement_generation += 1;
+                let destination = catalog.root().repository_prefix(&record.prefix).unwrap();
+                let prefix = repo.layout.repo_prefix().trim_matches('/');
+                // Simulate the storage mover, withholding one published part.
+                // Only this fixture lists objects. The reconciler uses exact keys.
+                for item in repo
+                    .store
+                    .list_prefix(&object_store::path::Path::from(prefix))
+                    .await
+                    .unwrap()
+                {
+                    if item.location != missing {
+                        let relative = item.location.as_ref().strip_prefix(prefix).unwrap();
+                        let path = object_store::path::Path::from(format!(
+                            "{}{relative}",
+                            destination.trim_end_matches('/')
+                        ));
+                        repo.store.copy(&item.location, &path).await.unwrap();
+                    }
+                }
+                doc.version += 1;
+                assert!(catalog.write_fixture(&doc, tag).await.unwrap());
+                h.server.install_catalog(doc).await.unwrap();
+                let moved = h.server.repositories.by_id(repo.id).unwrap();
+                assert!(lance::reconcile(&h.server, &moved).await.is_err());
+                assert_eq!(inspect().await.unwrap().output.unwrap().0.scope, scope);
+                let path = moved.layout.repo_path(&original.object(0));
+                moved.store.copy(&missing, &path).await.unwrap();
+                // Start the production loop without a reader or a manual recover request.
+                let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                    lance::recover_lance_publications(h.server.clone()),
+                ));
+                let saved = tokio::time::timeout(Duration::from_secs(35), async {
+                    loop {
+                        let entry = inspect().await.unwrap().output.unwrap().0;
+                        if entry.scope != scope {
+                            break entry;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                drop(worker);
+                assert_eq!(saved.scope, index::scope(&moved));
+                assert!(saved.readers.is_empty() && saved.plan == original.plan);
+                origin.take_operations();
+                lance::reconcile(&h.server, &moved).await.unwrap();
+                assert!(
+                    !origin
+                        .take_operations()
+                        .keys()
+                        .any(|k| k.starts_with("managed_"))
+                );
+            }
             "measure" => {}
             _ => panic!("invalid qualification command"),
         }

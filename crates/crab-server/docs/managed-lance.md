@@ -1,7 +1,7 @@
 # Managed Lance snapshots
 
-This preview attaches one exact Git-backed Lance revision and can publish
-one private append over that parent. Use a disposable private repository.
+This preview attaches one exact Git-backed Lance revision and publishes
+private appends over that parent. Use a disposable private repository.
 Keep production rollout blocked on the [qualification gates](../../../crab/docs/architecture/lancedb-enterprise-plan.md#phase-1-prove-review-and-safe-publication).
 Existing Git, LFS and Crab files remain available to repository readers.
 An attachment cannot restrict access to their history.
@@ -75,6 +75,13 @@ for the authorization boundary.
    and `rows`. Decode large integers losslessly. Compare the parent
    attachment and the child after branch motion. To roll back, direct
    consumers back to the retained parent attachment and remove child grants.
+7. For another append, keep the same table UUID, branch, scope and split.
+   Use the prior receipt's commit as `parent`, the published Lance version
+   as `version` and that manifest's SHA-256. Supply only new files. Crab
+   resolves the chain through retained receipts in one ledger read.
+   Intermediate manifests must fit in a single part of at most 1 MiB.
+   A grant on a child permits its full logical contents, including inherited
+   rows. It does not grant direct access to an earlier snapshot.
 
 | Plan field | Contract |
 | --- | --- |
@@ -93,11 +100,24 @@ for the authorization boundary.
   An empty list revokes all explicit readers. The preview exposes up to
   eight grants and 100 rows per request. It offers no raw object, export,
   compute or maintenance grant.
-- For a lost publish response inspect the same ID. Retry `publish` with
-  that ID to reconcile the frozen file command. Treat a 409 as a conflict.
-  Never start a second publication while the first result is uncertain.
-  After an ownership change, only current administrators may inspect
-  receipts. Writes and row access from the old scope fail closed.
+- On startup and each new ownership epoch or placement generation, the
+  publication worker reconciles published and uncertain appends in parent
+  order even when dataset preparation is disabled.
+  The storage mover must first preserve the repository UUID, Cell, Git
+  capsule receipts and private part keys. Install the destination in the
+  catalog with a higher generation. Crab verifies the frozen command and
+  exact ref transaction there. On a placement change it also checks the
+  length and SHA-256 of every part before activating the receipt.
+- Inspect `entry.scope` for the verified destination. `entry.plan.scope`
+  and the intent digest remain unchanged. A scope change clears reader
+  grants. A current admin can grant access again. Reattach Git-only pins
+  with a new request ID. Start new uploads in the destination scope.
+- A missing receipt or part leaves the original intent pinned. Restore
+  the missing evidence and wait for a retry, or send `{"action":"recover"}`
+  as a current administrator. An admin row request can also settle the
+  chain before reading. Recovery never updates a Git ref. Only the
+  original writer in the original scope can retry an uncertain publish.
+  A same-parent contender still sealed after a 409 can be aborted.
 - `{"action":"abort"}` is safe to repeat before publication starts.
   Uploads and seals expire after 24 hours. Wait another 24 hours after
   abort or expiry. Check `reclaimable` in the status response and verify
@@ -108,8 +128,7 @@ for the authorization boundary.
   ledger metadata and 256 MiB of reserved or retained parts per repository.
   Each plan admits at most 32 parts. These are preview ceilings. There
   is no automatic retention policy for receipts or abandoned publication
-  attempts. Repeated appends over a private child and automatic transfer
-  reconciliation remain unqualified.
+  attempts.
 
 ## Storage budget
 
@@ -120,5 +139,11 @@ need 18 parts. A 100 MiB file and two small files need 27. Each scan
 charges the entire part on a cache miss against the shared 16 MiB read
 limit. It never lists the bucket. Parent reads and ordinary Git
 publication add their existing costs. Reclaim uses at most one DELETE
-per planned part per attempt. There is no idle polling. Measure actual
-counts on the target provider before release.
+per planned part per attempt.
+
+Reconciliation adds one bounded ledger query per installed scope per server
+startup or scope change. Each receipt needs a Git proof lookup. At a new
+placement add one GET per retained part, up to 256 MiB per repository.
+A 64 MiB file with two small dependencies adds 18 GETs. A failed pass is
+eligible again after five minutes. Verified entries skip further part GETs.
+An idle reconciled scope issues no further recovery requests.

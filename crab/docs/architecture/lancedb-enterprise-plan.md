@@ -39,9 +39,27 @@ and the production rollout gates below remain open.
 These entries describe the local implementation and remaining gates.
 Keep enforcement and managed uploads out of production until the required
 drills pass. The preview requires a separate writer for preparation. It
-supports admin-controlled snapshots and named readers, one append over a
-Git-backed parent, and manual pre-publication cleanup. It does not yet
-provide automatic failover reconciliation or a general table grant service.
+supports admin-controlled snapshots, named readers, chained appends and
+manual pre-publication cleanup. The publication worker reconciles copied appends
+on placement changes. Storage replication and general table grants remain
+separate work.
+
+### Follow-up stack in dependency order
+
+| Change | Depends on | Required proof |
+| --- | --- | --- |
+| [Managed recovery](../../../crates/crab-server/docs/managed-lance.md) | 09–13 | Race two writers, abort the loser, restore both appends at a new prefix, withhold one part, then restore it. Verify the chain and grant reset. |
+| [Retrieval enforcement](../../../crates/crab-server/docs/checks.md#require-retrieval-evidence) | 05–08 | Reject altered runner or policy, omitted judgments and wrong verdicts. Block a regression and merge a freshly tested repair. |
+| [Remote QueryTable](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog) | Pinned retrieval | Read via the Python namespace client using a repository read token alone. Validate Arrow keys and revocation. |
+| [IVF-flat search](../../../crates/crab-server/docs/repository-apis.md#indexed-retrieval) | QueryTable | Count cold range reads for one probe and compare full probes to exact after a shard change. Measure recall and cost before selecting a default. |
+| [Release manifests](../../../crates/crab-server/docs/repository-apis.md#protected-lance-releases) | All four | Promote two compatible releases. Reject stale generation and failed checks. Restore the original manifest and reject a stale reader. |
+
+Use the ignored `private_lance_qualification` and
+`private_lance_retrieval_release_cycle` tests with the isolated reader and
+the [release fixture](../../scripts/e2e/qualify_lance_releases.py).
+The latter drives the real trusted runner against two Git revisions
+and an external CI protocol fixture. These gates require a fresh server
+test binary. Earlier qualification results do not cover this stack.
 
 ## Qualification record for the local stack
 
@@ -240,8 +258,8 @@ The preview puts the authoritative binding in the repository Cell. A
 file-command receipt is the only way to activate an append. Git contains
 a review marker. Receive, ordinary uploads, PR merges, resets, imports
 and S3 can copy the marker but cannot mint a binding. Reads require the
-original repository, placement, request ID, committed SHA and a current
-grant. Existing Git-backed splits continue to use repository permissions.
+original repository, a verified placement, request ID, committed SHA and
+a current grant. Existing Git-backed splits continue to use repository permissions.
 
 - **Accept** Git receive, browser file commands, PR merge, ref reset, import
   and account S3 cannot introduce or modify a managed binding without a

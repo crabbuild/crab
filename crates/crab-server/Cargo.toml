@@ -17,6 +17,7 @@ apache-avro = "0.21"
 arrow-array = "59.3.1"
 arrow-ipc = "59.3.1"
 arrow-schema = "59.3.1"
+arrow-select = "59.3.1"
 arrow-json = "59.3.1"
 async-trait = { workspace = true }
 crab-auth-store = { workspace = true, optional = true }

@@ -245,6 +245,16 @@ def qualify(config):
             json={
                 "id": connection,
                 "name": "Release quality",
+                "retrieval": json.loads(
+                    subprocess.check_output(
+                        [
+                            sys.executable,
+                            CI / "retrieval_checks.py",
+                            "--print-pin",
+                            CI / "native_retrieval.json",
+                        ]
+                    )
+                ),
                 "configuration": {
                     "job": {
                         "provider": "external",

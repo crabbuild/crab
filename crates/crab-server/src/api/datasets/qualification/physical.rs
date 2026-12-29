@@ -92,7 +92,9 @@ impl ObjectStore for FixtureStore {
         location: &Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        if location.as_ref().contains("/managed/lance/") {
+        if location.as_ref().contains("/managed/lance/")
+            || location.as_ref().contains("/derived/dataset-shards-v1/")
+        {
             let kind = if options.head {
                 "head"
             } else if options.range.is_some() {

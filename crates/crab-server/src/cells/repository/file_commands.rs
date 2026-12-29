@@ -42,6 +42,7 @@ pub(crate) enum Kind {
     Delete,
     Upload,
     Iceberg,
+    Lance,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -242,6 +243,29 @@ impl Mutation for Prepare {
             LifecycleStatus::Ready,
         )))
     }
+}
+
+// The original prefix is part of the plan hash. It is evidence only,
+// never a storage address for the new placement.
+pub(super) fn lance_command(
+    context: &Transaction<'_>,
+    entry: &lance::Entry,
+) -> crate::cells::Result<Option<(Binding, Intended)>> {
+    let Some(record) = context.document::<Record>(&key(entry.plan.request_id))? else {
+        return Ok(None);
+    };
+    record.validate(context)?;
+    let Some(intent) = record.intended else {
+        return Ok(None);
+    };
+    let binding = record.binding;
+    if binding != entry.binding(binding.target.prefix.clone())
+        || intent.old.as_ref() != Some(&entry.plan.parent)
+        || entry.commit.as_ref().is_some_and(|oid| oid != &intent.new)
+    {
+        return Ok(None);
+    }
+    Ok(Some((binding, intent)))
 }
 
 pub(crate) struct Get;

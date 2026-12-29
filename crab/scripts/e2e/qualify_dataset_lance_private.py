@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 import aiohttp
 import fsspec
+import lance_namespace as namespace
 import managed_lance
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -305,6 +306,58 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
     vector = {"vector": [3.0, 1.0], "model": "survey", "revision": "r1"}
     results = post("retrieve", {**query, "query": vector}, 200)["rows"]
     assert [hit["row_idx"] for hit in results] == [1, 3]
+    full = post("retrieve", {**query, "query": vector, "nprobes": 16}, 200)
+    assert full["mode"] == "ivf_flat" and full["rows"] == results
+    measure("cold")
+    approximate = post("retrieve", {**query, "query": vector, "nprobes": 1}, 200)
+    assert approximate["indexed_rows"] == 5 and approximate["lists_read"] == 1
+    assert approximate["candidates"] < 5
+    assert measure()["operations"]["dataset_range"] == 1
+    post("retrieve", {**query, "nprobes": 0}, 400)
+    # This namespace client receives only a repository token, never S3 credentials.
+    uri = endpoint + f"lance/{repo_id}/{params['rev']}"
+    auth = base64.b64encode(f"crab:{reader}".encode()).decode()
+    client = namespace.connect(
+        "rest",
+        {
+            "uri": uri,
+            "header.Authorization": "Basic " + auth,
+            "header.x-crab-search-spec": identifier,
+        },
+    )
+    for options in [{"bypass_vector_index": True}, {"nprobes": 16}]:
+        remote = namespace.QueryTableRequest.from_dict(
+            {
+                "id": [params["config"], params["split"]],
+                "k": 2,
+                "version": 3,
+                "vector": {"single_vector": vector["vector"]},
+                "vector_column": "vector",
+                "distance_type": "l2",
+                "columns": {"column_names": ["id"]},
+                "filter": "id >= 2",
+                **options,
+            }
+        )
+        data = pa.ipc.open_file(pa.BufferReader(client.query_table(remote))).read_all()
+        assert data.to_pylist() == [
+            {"id": hit["row"]["id"], "_distance": hit["distance"]} for hit in results
+        ]
+    page = namespace.QueryTableRequest.from_dict(
+        {
+            "id": [params["config"], params["split"]],
+            "vector": {"single_vector": vector["vector"]},
+            "k": 1,
+            "offset": 1,
+            "version": 3,
+            "columns": {"column_names": ["id"]},
+            "nprobes": 16,
+        }
+    )
+    second = pa.ipc.open_file(pa.BufferReader(client.query_table(page))).read_all()
+    assert second.to_pylist() == [
+        {"id": results[1]["row"]["id"], "_distance": results[1]["distance"]}
+    ]
     filtered = post(
         "retrieve",
         {**query, "conditions": [{"column": "id", "op": "gt", "value": 4}]},
@@ -318,6 +371,24 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
     assert post("retrieve", query, 200)["rows"] == matches
     params["split"] = "parquet"
     initial, original = prepare()
+    measure("cold")
+    selected = post(
+        "retrieve",
+        {**params, "spec": initial, "query": vector, "k": 1, "nprobes": 1},
+        200,
+    )
+    assert selected["lists_read"] == 1 and selected["indexed_rows"] == 3
+    cold = measure()["operations"]
+    assert cold["dataset_range"] == 1 and cold["dataset_get"] == 1
+    measure("cold")
+    full = post(
+        "retrieve",
+        {**params, "spec": initial, "query": vector, "k": 1, "nprobes": 16},
+        200,
+    )
+    assert full["rows"] == selected["rows"]
+    exhaustive = measure()["operations"]
+    assert exhaustive["dataset_get"] == 4 and exhaustive.get("dataset_range", 0) == 0
     Path("README.md").write_text("Documentation change\n")
     params["rev"] = push(headers["Origin"], writer)
     updated, reuse = prepare()
@@ -503,7 +574,7 @@ def publish_large_row(page, browser, api, origin, writer, parent):
     return usage
 
 
-def verify_native(browser, api, rev, writer, reader, headers, cookie, repo_id):
+def verify_native(browser, api, rev, writer, reader, headers, cookie, repo_id, managed):
     origin = headers["Origin"]
     endpoint = api + "/datasets/"
     selector = {"rev": rev, "config": "default", "split": "train"}
@@ -638,6 +709,22 @@ def verify_native(browser, api, rev, writer, reader, headers, cookie, repo_id):
         )
         client.close()
     read("rows")
+    measure("relocate " + managed["request"])
+    child = endpoint + "lance/managed/" + managed["request"]
+    receipt = browser.get(child, timeout=35).json()["entry"]
+    assert (
+        receipt["scope"]["placement_generation"]
+        == receipt["plan"]["scope"]["placement_generation"] + 1
+    )
+    assert receipt["readers"] == [] and receipt["commit"] == managed["commit"]
+    restored = browser.post(
+        child + "/rows",
+        headers={**headers, "x-crab-repository-id": repo_id},
+        json={"commit": managed["commit"], "offset": 9_000_002, "length": 1},
+        timeout=35,
+    )
+    restored.raise_for_status()
+    assert restored.json()["rows"] == [{"id": 42}]
     assert browser.delete(origin + "/api/git-token", headers=headers).status_code == 204
     measure("audit")
     denied = requests.post(
@@ -773,14 +860,16 @@ def run():
         )
         evidence["managed"]["origin"] = measure()
         operations = evidence["managed"]["origin"]["operations"]
-        assert operations["managed_put"] == 2 * evidence["managed"]["parts"] + 1
+        assert (
+            operations["managed_put"]
+            == 2 * evidence["managed"]["parts"] + 1 + evidence["managed"]["extra_parts"]
+        )
         assert (
             operations.get("managed_list", 0)
             == operations.get("managed_delete", 0)
             == 0
         )
-        # Inspect the actual branch after replay. Neither private parts nor a
-        # second publication may appear in the cloneable history.
+        # Replay must leave exactly one marker per append and no private data.
         managed = evidence["managed"]
         git(
             "fetch",
@@ -790,12 +879,25 @@ def run():
             token=writer,
         )
         assert git("rev-parse", "FETCH_HEAD") == managed["commit"]
-        assert git("rev-parse", "FETCH_HEAD^") == rev
-        assert git("diff", "--name-only", rev, "FETCH_HEAD") == managed["marker"]
+        assert git("rev-parse", "FETCH_HEAD^") == managed["parent"]
+        assert git("rev-parse", "FETCH_HEAD^^") == rev
+        assert git("diff", "--name-only", rev, "FETCH_HEAD^") == managed["marker"]
+        assert (
+            git("diff", "--name-only", "FETCH_HEAD^", "FETCH_HEAD")
+            == managed["child_marker"]
+        )
         marker = json.loads(git("show", "FETCH_HEAD:" + managed["marker"]))
         assert marker["intent"] == managed["intent"]
         evidence["native"] = verify_native(
-            browser, api, rev, writer, issue("read"), headers, cookie, config["id"]
+            browser,
+            api,
+            rev,
+            writer,
+            issue("read"),
+            headers,
+            cookie,
+            config["id"],
+            managed,
         )
     # The macOS counter reports bytes. Linux reports KiB. This is the
     # qualification client, not the server or its isolated subprocesses.

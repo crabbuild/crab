@@ -155,15 +155,22 @@ to verify a known regression and repair.
 ### Require retrieval evidence
 
 1. Use a dedicated [trusted pipeline](#require-policy-results-from-a-trusted-job).
-   Configure `"policies":["retrieval"]`. Require this connection's ID on
+   Set `configuration.policies` to `["retrieval"]`. Generate a pin from a
+   trusted checkout with `python3 crates/crab-server/examples/ci/retrieval_checks.py --print-pin policy.json`.
+   Paste it into **Retrieval policy pin** in the repository integration
+   form or send it as top-level `retrieval` alongside `configuration`
+   on the repository's configure request. Require the connection ID on
    the destination branch. Restrict the job to a control checkout. Keep
    the read token separate from the pipeline confirmation token. Prepare
    both commits in an independent writer step before dispatch.
 2. Pin `CRAB_ORIGIN` and `CRAB_RETRIEVAL_POLICY_SHA256` in the control job.
    The latter is the lowercase SHA-256 of the exact policy file bytes.
-   Change the authorized job revision whenever the runner, policy or
-   prepared specification changes. The connection trusts the job to select
-   these inputs. Reusing a revision can leave an old success eligible.
+   The server checks the runner and policy digests and the ordered query
+   IDs, slices, split and k. It recomputes the overall and per-slice verdicts
+   from integer millionths of nDCG. Use at most six decimal places for
+   thresholds. Scores and judgments still depend on the trusted runner.
+   Rotate the connection and required ID when changing a pin. Shared
+   organization connections cannot carry this repository-local policy.
 3. Use the dispatch's `CRAB_RUN_URL`, `CRAB_HEAD_SHA` and `CRAB_BASE_SHA`
    with `CRAB_CI_TOKEN`. For a synthetic merge candidate the base input
    is empty. Set `CRAB_RETRIEVAL_QUEUE_BASE` independently to the prospective
@@ -175,7 +182,8 @@ to verify a known regression and repair.
    Use opaque query and slice labels. Every repository reader can see them.
    Keep the full report private.
 
-The confirmation includes both preparation IDs and digests of the policy,
+The confirmation requires distinct base and candidate commits and preparation IDs.
+It includes digests of the policy,
 runner and report. It shares the 4096-byte confirmation limit. Shorten
 labels or reduce the number of judgments if it does not fit. Missing or
 invalid evidence cannot satisfy the connection. A failed score confirms

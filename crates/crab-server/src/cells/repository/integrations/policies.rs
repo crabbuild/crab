@@ -1,5 +1,68 @@
 //! A policy names a decision attested by the trusted pipeline, never a new issuer.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Pin {
+    policy_sha256: String,
+    runner_sha256: String,
+    roster_sha256: String,
+    min_score_ppm: u32,
+    max_drop_ppm: u32,
+}
+
+impl Pin {
+    pub(super) fn valid(&self) -> bool {
+        (1..=1_000_000).contains(&self.min_score_ppm)
+            && self.max_drop_ppm <= 1_000_000
+            && [
+                &self.policy_sha256,
+                &self.runner_sha256,
+                &self.roster_sha256,
+            ]
+            .iter()
+            .all(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+    }
+
+    fn accepts(&self, report: &Retrieval) -> bool {
+        let roster = report
+            .queries
+            .iter()
+            .map(|q| (&q.id, &q.slice))
+            .collect::<Vec<_>>();
+        let Ok(bytes) = serde_json::to_vec(&(&report.config, &report.split, report.k, roster))
+        else {
+            return false;
+        };
+        if self.policy_sha256 != report.policy_sha256
+            || self.runner_sha256 != report.runner_sha256
+            || self.roster_sha256 != format!("{:x}", Sha256::digest(bytes))
+        {
+            return false;
+        }
+        // At most 32 million per sum. Compare integer totals so the runner
+        // and merge check agree even on a threshold boundary.
+        let passes = |slice: Option<&str>| {
+            let mut count = 0;
+            let mut base = 0;
+            let mut candidate = 0;
+            for q in &report.queries {
+                if slice.is_none_or(|name| q.slice == name) {
+                    count += 1;
+                    base += q.scores[0];
+                    candidate += q.scores[1];
+                }
+            }
+            candidate >= self.min_score_ppm * count && base <= candidate + self.max_drop_ppm * count
+        };
+        report.passed == (passes(None) && report.queries.iter().all(|q| passes(Some(&q.slice))))
+    }
+}
 
 #[derive(Serialize)]
 pub(crate) struct Policy {
@@ -109,13 +172,13 @@ pub(crate) struct Retrieval {
     pub repository: uuid::Uuid,
     pub base: String,
     candidate: String,
-    base_spec: String,
-    candidate_spec: String,
-    policy_sha256: String,
-    runner_sha256: String,
-    report_sha256: String,
-    config: String,
-    split: String,
+    pub(crate) base_spec: String,
+    pub(crate) candidate_spec: String,
+    pub(crate) policy_sha256: String,
+    pub(crate) runner_sha256: String,
+    pub(crate) report_sha256: String,
+    pub(crate) config: String,
+    pub(crate) split: String,
     k: u16,
     passed: bool,
     queries: Vec<Judgment>,
@@ -141,12 +204,24 @@ struct Judgment {
     hits: [Option<(u16, u16)>; 2],
 }
 
-pub(super) fn requires_comparison(provider: &str) -> bool {
+pub(crate) fn requires_comparison(provider: &str) -> bool {
     matches!(provider, "retrieval" | "retrieval_release")
 }
 
+impl Retrieval {
+    pub(in crate::cells::repository) fn fits(&self, base: u64, candidate: u64) -> bool {
+        self.queries.iter().all(|query| {
+            query
+                .hits
+                .iter()
+                .zip([base, candidate])
+                .all(|(hit, rows)| hit.is_none_or(|(_, row)| u64::from(row) < rows))
+        })
+    }
+}
+
 impl Decision {
-    pub(super) fn applies_to(&self, head: &str, base: Option<&str>) -> bool {
+    pub(super) fn applies_to(&self, head: &str, base: Option<&str>, pin: Option<&Pin>) -> bool {
         let Some(report) = &self.retrieval else {
             return !requires_comparison(&self.provider);
         };
@@ -176,6 +251,8 @@ impl Decision {
                 (State::Success, true) | (State::Failure, false)
             )
             && report.candidate == head
+            && report.base != head
+            && report.base_spec != report.candidate_spec
             && hex(&report.base, 40)
             && base.is_none_or(|oid| oid == report.base)
             && [
@@ -195,13 +272,18 @@ impl Decision {
                 label(&query.id)
                     && label(&query.slice)
                     && !report.queries[..i].iter().any(|old| old.id == query.id)
-                    && query.scores.iter().all(|score| *score <= 1_000_000)
+                    && query.scores.iter().zip(query.hits).all(|(&score, hit)| {
+                        score <= 1_000_000
+                            && (score > 0) == hit.is_some()
+                            && (report.k != 1 || matches!(score, 0 | 1_000_000))
+                    })
                     && query
                         .hits
                         .iter()
                         .flatten()
                         .all(|(rank, row)| (1..=report.k).contains(rank) && *row < 16_384)
             })
+            && pin.is_some_and(|pin| pin.accepts(report))
     }
 }
 
@@ -218,6 +300,38 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn passing_average_cannot_hide_a_failing_slice_or_an_omitted_judgment() {
+        let hash = "a".repeat(64);
+        let pin = Pin {
+            policy_sha256: hash.clone(),
+            runner_sha256: hash.clone(),
+            roster_sha256: format!(
+                "{:x}",
+                Sha256::digest(br#"["default","train",1,[["q1","en"],["q2","zh"]]]"#)
+            ),
+            min_score_ppm: 500000,
+            max_drop_ppm: 500000,
+        };
+        let mut report: Retrieval = serde_json::from_value(json!({
+            "repository":uuid::Uuid::now_v7(),"base":"a".repeat(40),"candidate":"b".repeat(40),
+            "base_spec":"d".repeat(64),"candidate_spec":hash,"policy_sha256":hash,
+            "runner_sha256":hash,"report_sha256":hash,"config":"default",
+            "split":"train","k":1,"passed":true,
+            "queries":[
+                {"id":"q1","slice":"en","scores":[1000000,1000000],"hits":[[1,2],[1,2]]},
+                {"id":"q2","slice":"zh","scores":[1000000,0],"hits":[[1,4],null]}
+            ]
+        }))
+        .unwrap();
+        assert!(!pin.accepts(&report));
+        report.passed = false;
+        assert!(pin.accepts(&report));
+        report.queries.pop();
+        report.passed = true;
+        assert!(!pin.accepts(&report));
+    }
+
+    #[test]
     fn retrieval_attestation_is_bound_to_the_comparison_and_outcome() {
         let base = "a".repeat(40);
         let head = "b".repeat(40);
@@ -225,31 +339,48 @@ mod tests {
         let mut decision: Decision = serde_json::from_value(json!({
             "provider":"retrieval", "state":"success", "retrieval":{
                 "repository":uuid::Uuid::now_v7(),"base":base,"candidate":head,
-                "base_spec":hash,"candidate_spec":hash,"policy_sha256":hash,
+                "base_spec":"d".repeat(64),"candidate_spec":hash,"policy_sha256":hash,
                 "runner_sha256":hash,"report_sha256":hash,"config":"default",
                 "split":"train","k":1,"passed":true,
                 "queries":[{"id":"sample","slice":"all","scores":[0,1000000],"hits":[null,[1,2]]}]
             }
         }))
         .unwrap();
-        assert!(decision.applies_to(&head, Some(&base)));
-        assert!(!decision.applies_to(&base, Some(&base)));
-        assert!(!decision.applies_to(&head, Some(&head)));
+        let pin = Pin {
+            policy_sha256: hash.clone(),
+            runner_sha256: hash,
+            roster_sha256: format!(
+                "{:x}",
+                Sha256::digest(br#"["default","train",1,[["sample","all"]]]"#)
+            ),
+            min_score_ppm: 900000,
+            max_drop_ppm: 20000,
+        };
+        assert!(!decision.applies_to(&head, Some(&base), None));
+        assert!(decision.applies_to(&head, Some(&base), Some(&pin)));
+        assert!(!decision.applies_to(&base, Some(&base), Some(&pin)));
+        assert!(!decision.applies_to(&head, Some(&head), Some(&pin)));
+        let report = decision.retrieval.as_mut().unwrap();
+        assert!(report.fits(1, 3));
+        assert!(!report.fits(1, 2));
+        report.base_spec.clone_from(&report.candidate_spec);
+        assert!(!decision.applies_to(&head, Some(&base), Some(&pin)));
+        decision.retrieval.as_mut().unwrap().base_spec = "d".repeat(64);
         decision.provider = "retrieval_release".into();
-        assert!(!decision.applies_to(&head, Some(&base)));
+        assert!(!decision.applies_to(&head, Some(&base), Some(&pin)));
         decision.retrieval.as_mut().unwrap().release = Some(Release {
             action: "promote".into(),
             source: "d".repeat(40),
             tree: "e".repeat(40),
         });
-        assert!(decision.applies_to(&head, Some(&base)));
-        assert!(!decision.applies_to(&head, Some(&head)));
+        assert!(decision.applies_to(&head, Some(&base), Some(&pin)));
+        assert!(!decision.applies_to(&head, Some(&head), Some(&pin)));
         decision.state = State::Failure;
-        assert!(!decision.applies_to(&head, Some(&base)));
+        assert!(!decision.applies_to(&head, Some(&base), Some(&pin)));
         decision.state = State::Success;
         decision.retrieval.as_mut().unwrap().queries[0].hits[1] = Some((2, 2));
-        assert!(!decision.applies_to(&head, Some(&base)));
+        assert!(!decision.applies_to(&head, Some(&base), Some(&pin)));
         decision.retrieval = None;
-        assert!(!decision.applies_to(&head, Some(&base)));
+        assert!(!decision.applies_to(&head, Some(&base), Some(&pin)));
     }
 }
