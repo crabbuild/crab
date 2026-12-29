@@ -182,6 +182,30 @@ lookups returned three rows at version 1 and four at version 2. A mismatched
 version returned 404, disabled S3 access returned 403 and token revocation
 returned 401.
 
+### Private transaction results
+
+The [transaction qualification](../../scripts/e2e/qualify_lance_commit.py)
+pushed a three-row table over Git and raced two appends from the same
+parent. Only the winner appeared in history. For each accepted operation,
+the test fetched the branch, compared the sole parent and exact changed
+paths, and reopened both the advancing split and a split pinned at version 1
+through the private catalog and account S3.
+
+| Operation | New Lance files | Decoded delta bytes in one run | Visible Git commits |
+| --- | ---: | ---: | ---: |
+| Winning append | 3 | 884 | 1 |
+| Update | 4 | 1,879 | 1 |
+| Delete | 3 | 1,389 | 1 |
+| Replay after discarding the update response body | 0 | 1,879 resubmitted | 0 |
+
+The byte counts exclude base64, headers, Git metadata and the server-generated
+declaration. Replay after a later branch advance returned the original append
+commit. A stale parent, a changed request under the same UUID, a mismatched
+repository or epoch, invalid files, protected branch and revoked credential
+produced no additional commits. Read-only Git credentials failed on both
+coordinator methods. These tests use a disposable local server. They do
+not simulate a replica crash or measure billed object-store requests.
+
 ## Initial qualification
 
 Tested on macOS arm64 with Python 3.14.7 and Rust 1.100.1. The Python
