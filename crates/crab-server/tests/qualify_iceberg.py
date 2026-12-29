@@ -1946,6 +1946,26 @@ def durable_append_gate(tables, path):
         committed = stale.append(rows(11), reconnect=lambda: tables.load_table(name))
     assert len(proposals) == 3 and proposals[0] == proposals[1] and proposals[1][0] != proposals[2][0]
     assert reopen().last_confirmed == committed
+    turns, attempts = [], []
+
+    def recovering(url, **kwargs):
+        if url.endswith("/append-turns"):
+            turns.append(url)
+        else:
+            attempts.append((kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+            if len(attempts) <= 2:
+                busy = requests.Response()
+                busy.status_code = 503
+                busy.headers["Retry-After"] = "1"
+                return busy
+        return send(url, **kwargs)
+
+    coordinated = TableAppender(tables.load_table(name), journal=path, server_coordinated=True)
+    with (patch.object(tables._session, "post", side_effect=recovering),
+          patch("iceberg_journal.time.sleep") as sleep):
+        committed = coordinated.append(rows(12))
+    assert len(turns) == 1 and len(attempts) == 3 and len(set(attempts)) == 1
+    assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
     crash(reopen(), 10, True)
     tables.load_table(name).manage_snapshots().rollback_to_snapshot(committed).commit()
     try:
@@ -1954,7 +1974,7 @@ def durable_append_gate(tables, path):
         assert reopen().pending_id
     else:
         raise AssertionError("stored response confirmed a rolled-back row")
-    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11])
+    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12])
     print("Verified producer restart before and after commit, exact replay and durable rejection", flush=True)
 
 

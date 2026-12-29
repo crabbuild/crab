@@ -188,7 +188,10 @@ class TableAppender:
         transaction.append(batch, snapshot_properties={"crab.append-id": batch_id})
         self._pending = batch_id
         try:
-            with self._journal.capture(self._table, batch_id) if self._journal else nullcontext():
+            capture = self._journal.capture(
+                self._table, batch_id, holding_turn=self._server_coordinated,
+            ) if self._journal else nullcontext()
+            with capture:
                 transaction.commit_transaction()
         except (CommitFailedException, ValidationException):
             # PyIceberg guarantees that these rejections did not publish.

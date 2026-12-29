@@ -899,6 +899,32 @@ original snapshot. A separate local run killed the Python producer
 process before transmission and after publication. Both restarts
 recovered the expected receipt with two rows in two snapshots.
 
+### Shorter keyed publication leases
+
+An instrumented three-rewrite run with 30-second leases saw the catalog
+return after 9.8 seconds. Commit requests continued to return 503 before
+the first success at 33.7 seconds. One proposal lost a conflict and the
+first complete wave on the returning owner finished at 44.1 seconds.
+
+The next local debug build used 15-second keyed publication leases
+and held the append turn for up to two retries on a 503 with
+`Retry-After: 1`. The two-table transaction recovery test passed. The
+mixed test ran for 1,389 seconds through four replacements. All 114 waves
+completed, including 71 during the scheduled phase. The branch had 232
+unique rows, including all 228 acknowledged appends. The tag retained
+four rows. The client trace counted 228 successful commit POSTs, one
+409 and two 503s. Neither writer ended with an unresolved submission.
+
+| First complete wave | Scans (s) | First append (s) | Both appends and scans (s) |
+| --- | ---: | ---: | ---: |
+| Peer takes over | 19.4 | 22.0 | 25.2 |
+| Original owner returns | 9.9 | 18.2 | 22.2 |
+
+Failback finished sooner than in the preceding extended trial. Initial
+takeover took longer. Host load, kill timing and the fraction of a lease
+remaining at interruption vary. Repeat on the target deployment before
+setting a recovery objective.
+
 ## Evidence required before promotion
 
 - Run release builds on the target object store. Record versions, hardware,

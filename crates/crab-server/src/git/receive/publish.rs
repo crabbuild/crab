@@ -38,7 +38,10 @@ use crate::{
 };
 
 pub(super) const TTL: Duration = Duration::from_secs(300);
-const ICEBERG_LEASE_TTL: Duration = Duration::from_secs(30);
+// Keyed Iceberg writes can resume the frozen plan on another owner. Renew
+// every five seconds so a dead publisher blocks the branch for at most
+// one short lease after its last renewal.
+const ICEBERG_LEASE_TTL: Duration = Duration::from_secs(15);
 const MAX_ACTIVE_LFS_LOCKS: usize = 10_000;
 const MAX_IMPORT_REF_UPDATES: usize = 100_000;
 const MAX_IMPORT_COMMAND_BYTES: usize = 32 * 1024 * 1024;
@@ -150,8 +153,6 @@ pub(super) enum Publication {
 impl Publication {
     fn lease_ttl(&self) -> Duration {
         match self {
-            // Keyed catalog clients replay after owner loss. Live publishers
-            // renew these leases, so recovery can use a shorter expiry.
             Self::FileCommand(file)
                 if file.binding.kind == crate::cells::repository::file_commands::Kind::Iceberg =>
             {

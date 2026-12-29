@@ -107,7 +107,7 @@ class AppendJournal:
             raise CommitStateUnknownException("Unexpected append replay response")
 
     @contextmanager
-    def capture(self, table: Table, batch: str):
+    def capture(self, table: Table, batch: str, *, holding_turn: bool):
         # PyIceberg 0.12 serializes each proposal inside commit_table. Intercept
         # only this handle's POST so other users of the catalog never inherit
         # the key. Persist the exact bytes before the signed session sends them.
@@ -122,7 +122,17 @@ class AppendJournal:
                 db.execute("DELETE FROM proposal WHERE snapshot IS NOT NULL")
                 db.execute("INSERT INTO proposal VALUES (1, ?, ?, ?, ?, ?, ?, NULL)", (*self.binding, batch, key, data))
             # Sign with the original session. Never persist authentication headers.
-            return self._send(original._session, url, batch, key, data)
+            response = self._send(original._session, url, batch, key, data)
+            # During handoff, the new owner may grant a turn before the old
+            # publication lease expires. Keep our place briefly so the next
+            # producer cannot make this proposal stale while admission recovers.
+            for delay in (1, 2):
+                if (not holding_turn or response.status_code != 503
+                        or response.headers.get("Retry-After") != "1"):
+                    break
+                time.sleep(delay)
+                response = self._send(original._session, url, batch, key, data)
+            return response
 
         local = copy(original)
         local._session = copy(original._session)

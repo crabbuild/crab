@@ -53,8 +53,11 @@ What runs:
   fails answers 409. A commit without an idempotency key can rebuild on a new
   head, up to four times. With an `Idempotency-Key`, a Repository Cell records
   the exact attempt and the native publication receipt settles its outcome
-  across replica restarts. Keyed catalog publications renew 30-second leases
-  so another replica can recover when an owner stops renewing.
+  across replica restarts. Keyed catalog publication leases expire after
+  15 seconds without renewal. A live publisher renews every five seconds.
+  Long publications can therefore require up to 12 renewals per minute
+  per continuously held lease, up from six. A short publication that
+  finishes before the first renewal incurs no renewal requests.
 - **Publication validation.** Git pushes, pull request merges, and catalog
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
   manifest lists, manifests, live data and delete files, and statistics belong
@@ -772,6 +775,11 @@ Arrow batch to rebuild once on the new parent, with a fresh key. This
 shares the extra staging attempt with opaque upload failures and may
 repeat file PUTs. After a restart, `recover()` reports the conflict to
 the producer because the original batch is no longer in memory.
+
+On a coordinated submission, a 503 with `Retry-After: 1` gives the
+publisher up to two more attempts while it holds its turn. It waits
+one second and then two seconds. Each attempt uses the original request
+and key. A persistent outage returns to the normal handoff policy.
 
 Replay stops after 29 minutes from key generation, allowing a minute
 inside the advertised 30-minute window. A backward clock step can also
