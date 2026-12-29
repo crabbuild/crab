@@ -192,7 +192,8 @@ class Browser:
 
 
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
-                      benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1):
+                      benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1,
+                      disk_gib=32):
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
             runner = run_client if args[0] == "crab" else subprocess.run
@@ -304,7 +305,7 @@ url = "s3://crab-test/repositories"
 [cells]
 durability = "{"fleet" if nodes > 1 else "object"}"
 data_dir = "{data}"
-local_disk_limit_bytes = 34359738368
+local_disk_limit_bytes = {disk_gib * 1024**3}
 peer_advertise = "https://127.0.0.1:{management}"
 peer_certificate = "{root}/peer.crt"
 peer_private_key = "{root}/peer.key"
@@ -657,8 +658,27 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
     assert [row["nameWithOwner"] for row in private["items"]] == ["alice/demo"]
     clone_url = f"https://{browser.host}/alice/demo.git"
     assert cli("repo", "view", "alice/demo")["cloneUrl"] == clone_url
+    key = f"credential.https://{browser.host}.helper"
+    cli("auth", "setup-git")
+    installed = run("git", "config", "--global", "--null", "--get-all", key)
+    reset, helper, end = installed.split(b"\0")
+    assert not reset and not end and helper
+    # Recreate the v2.0.0-alpha.4 helper. current_exe can name the test
+    # symlink on macOS and its target on Linux. Keep the installed reset.
+    binary = root / "crab"
+    paths = (path.as_posix().replace("'", "'\"'\"'") for path in (binary, binary.resolve()))
+    quoted = next(path for path in paths if f"'{path}'".encode() in helper)
+    old = f"!'{quoted}' auth git-credential --hostname '{browser.host}'"
+    assert helper != old.encode()
+    run("git", "config", "--global", "--fixed-value", "--replace-all", key, old, helper.decode())
+    run("git", "config", "--global", "--add", key, "cache")
+    cli("auth", "setup-git", fail=True)
+    entries = run("git", "config", "--global", "--null", "--get-all", key)
+    assert entries == b"\0" + old.encode() + b"\0cache\0"
+    run("git", "config", "--global", "--fixed-value", "--unset-all", key, "cache")
     for _ in range(2):
         cli("auth", "setup-git")
+        assert run("git", "config", "--global", "--null", "--get-all", key) == installed
     mismatch = b"protocol=https\nhost=other.invalid\n\n"
     assert not run("crab", "auth", "git-credential", "--hostname", browser.host,
                    "get", data=mismatch)
@@ -697,6 +717,7 @@ def exercise(root, env, browser, credential, *, scenario, run_client, failover=N
         assert (reader / "model.bin").read_bytes() == model
     assert run("git", "rev-parse", "HEAD", cwd=reader).strip() == head
     cli("auth", "logout")
+    run("git", "config", "--global", "--get-all", key, fail=True)
     git("ls-remote", "origin", fail=True)
     cli("repo", "list", fail=True)
     login(token)

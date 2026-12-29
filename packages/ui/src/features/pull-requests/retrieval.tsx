@@ -11,6 +11,8 @@ type Evidence = {
   base: string;
   candidate: string;
   k: number;
+  policy_sha256: string;
+  release?: { action: "promote" | "rollback"; source: string; tree: string };
   queries: {
     id: string;
     slice: string;
@@ -31,6 +33,11 @@ function parse(log: string, repository: string, head: string) {
       report.candidate !== head ||
       typeof report.base !== "string" ||
       !/^[a-f0-9]{40}$/.test(report.base) ||
+      !/^[a-f0-9]{64}$/.test(report.policy_sha256) ||
+      (report.release !== undefined &&
+        (!["promote", "rollback"].includes(report.release.action) ||
+          !/^[a-f0-9]{40}$/.test(report.release.source) ||
+          !/^[a-f0-9]{40}$/.test(report.release.tree))) ||
       typeof report.config !== "string" ||
       typeof report.split !== "string" ||
       !bounded(report.k, 100) ||
@@ -104,6 +111,26 @@ export function RetrievalComparison({
   }
   return (
     <div className="overflow-x-auto p-3">
+      <div className="mb-2 flex flex-wrap gap-2 text-xs">
+        {report.release && (
+          <strong>
+            {report.release.action === "rollback" ? "Restore" : "Promote"}{" "}
+            <code title={report.release.source}>
+              {short(report.release.source)}
+            </code>
+            {" · "}tree{" "}
+            <code title={report.release.tree}>
+              {short(report.release.tree)}
+            </code>
+          </strong>
+        )}
+        <span>
+          Suite SHA-256{" "}
+          <code title={report.policy_sha256}>
+            {report.policy_sha256.slice(0, 12)}
+          </code>
+        </span>
+      </div>
       <table className="w-full text-left text-sm [&_td]:p-2 [&_th]:p-2">
         <caption className="pb-2 text-left font-medium">
           First relevant result · {config} / {split}

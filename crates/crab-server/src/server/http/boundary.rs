@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::json;
-use std::{fmt::Write as _, net::IpAddr, sync::Arc, task::Poll, time::Instant};
+use std::{fmt::Write as _, net::IpAddr, sync::Arc, time::Instant};
 use tracing::Instrument;
 use uuid::Uuid;
 
@@ -120,26 +120,15 @@ pub(crate) struct HandlerTiming {
 
 /// Wait for a check, and run `ahead` meanwhile unless the answer is known at once.
 ///
-/// A refusal is final, so it waits for nothing else. Its time would tell otherwise that
-/// there is a repository to read `ahead` for.
-async fn beside<T>(
-    check: impl Future<Output = T>,
-    is_refusal: impl FnOnce(&T) -> bool,
-    ahead: impl Future<Output = ()>,
-) -> T {
+/// The answer never waits for `ahead`, because this or a later check can still refuse
+/// the request.
+async fn beside<T>(check: impl Future<Output = T>, ahead: impl Future<Output = ()>) -> T {
     let mut check = std::pin::pin!(check);
-    if let Poll::Ready(output) = futures_util::poll!(check.as_mut()) {
-        return output;
-    }
-    let mut ahead = std::pin::pin!(ahead);
-    let output = tokio::select! {
+    tokio::select! {
+        biased;
         output = check.as_mut() => output,
-        () = ahead.as_mut() => return check.await,
-    };
-    if !is_refusal(&output) {
-        ahead.await;
+        () = ahead => check.await,
     }
-    output
 }
 
 async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next) -> Response {
@@ -217,9 +206,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             || crate::auth::device::machine_path(request.method(), request.uri().path());
     // Catalog metadata and ranked retrieval accept repository read tokens.
     // Browser POSTs still pass the ordinary CSRF and repository ID checks.
-    let dataset_token_read = repository_tail(request.uri().path()).is_some_and(|tail| {
+    let dataset_read = repository_tail(request.uri().path()).is_some_and(|tail| {
         crate::api::datasets::catalog_read(request.method(), tail)
-            || (request.method() == axum::http::Method::POST && tail == "datasets/retrieve")
+            || (request.method() == axum::http::Method::POST
+                && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
     });
     // Only the explicit coordinator accepts a repository Git write token.
     // It remains a mutation and takes the normal archive and publication checks.
@@ -230,7 +220,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             Some("datasets/lance/commit")
         )
     );
-    let dataset_request = dataset_token_read
+    let dataset_request = dataset_read
         || lance_commit
         || matches!(
             *request.method(),
@@ -310,10 +300,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         match &server.auth {
             Some(auth) if git_request || token_request => {
                 let principal = auth.git_principal(&server, request.headers(), git_request);
-                let is_refusal = |principal: &Result<Principal, _>| {
-                    !principal.as_ref().is_ok_and(Principal::authenticated)
-                };
-                match beside(principal, is_refusal, ahead.as_mut()).await {
+                match beside(principal, ahead.as_mut()).await {
                     Ok(principal) => principal,
                     Err(error) => {
                         authentication_refusal = Some(error.into_response());
@@ -488,16 +475,19 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 } else {
                     let current = if git_push {
                         let access = app::push_membership(&server, &principal, &repository);
-                        let access = beside(access, Result::is_err, ahead.as_mut()).await;
+                        let access = beside(access, ahead.as_mut()).await;
                         access.map(|(current, _)| current)
                     } else if git_fetch {
                         let access = app::fetch_membership(&server, &principal, &repository);
-                        beside(access, Result::is_err, ahead.as_mut()).await
+                        beside(access, ahead.as_mut()).await
                     } else {
                         app::membership(&server, &principal, &repository).await
                     };
                     match current {
                         Ok(current) => {
+                            // Never wait for this earlier. The time would tell a client
+                            // without access that the repository exists.
+                            ahead.as_mut().await;
                             principal = current.principal;
                             true
                         }
@@ -624,11 +614,6 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
-    // Native nearest queries are browser reads. They retain the CSRF and
-    // repository ID checks without opting in to Git token authentication.
-    let dataset_read = dataset_token_read
-        || (request.method() == axum::http::Method::POST
-            && repository_tail(request.uri().path()) == Some("datasets/lance/nearest"));
     let writes_repository = unsafe_method
         && !dataset_read
         && !git_read

@@ -17,6 +17,8 @@ type Snapshot = {
   table_version: string;
   ranking: {
     metric: string;
+    probes: number;
+    partitions: number;
     indexed_fragments: number;
     fragments: number;
     hits: Hit[];
@@ -143,8 +145,8 @@ export function Retrieval({ repo, rev, base, split, csrf }: Props) {
         {base ? "Compare retrieval" : "Search native vector index"}
       </summary>
       <p className="my-2 text-xs text-muted-foreground">
-        IVF_FLAT probes up to four partitions and scans unindexed rows.
-        Approximate search can miss matches.{" "}
+        IVF_FLAT adjusts the number of partitions searched for each query and
+        scans unindexed rows. Approximate search can miss matches.{" "}
         {base
           ? "Replay one vector from the same embedding model on both revisions. Keys must be unique across each split (up to 16,384 rows)."
           : "Select a revision above to compare rankings."}
@@ -335,7 +337,9 @@ function Rankings({
                 {i ? "Selected" : "Base"} <code>{short(snapshot.commit)}</code>{" "}
                 · Lance v{snapshot.table_version} ·{" "}
                 {snapshot.ranking.indexed_fragments}/
-                {snapshot.ranking.fragments} fragments indexed
+                {snapshot.ranking.fragments} fragments indexed ·{" "}
+                {snapshot.ranking.probes}/{snapshot.ranking.partitions}{" "}
+                partitions probed
               </span>
             ),
         )}

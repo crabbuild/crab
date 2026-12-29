@@ -1854,6 +1854,24 @@ async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
     let is_name = |target: &Address| matches!(target, Address::Catalog(Partition::Names(_)));
     assert_eq!(operations(0, is_name), [NAMES; 2]);
     assert_eq!(operations(1, is_name), [NAMES; 2]);
+
+    // Hold the next push until its grant expires. The owner should refresh
+    // it locally and send just the append that can commit.
+    let tip = commit(&path, "fourth").await;
+    let remote = url(&ingress);
+    let queued = async {
+        tokio::join!(
+            biased;
+            repo.push_log.gather(1, git_log::Authority::settled()),
+            async { success(&path, &["push", &remote, "main"]).await }
+        );
+    };
+    tokio::time::timeout(Duration::from_secs(20), queued)
+        .await
+        .expect("queued push failed to refresh its grant");
+    let appends = operations(0, is_repository);
+    assert_eq!(appends.iter().filter(|&&op| op == APPEND).count(), 2);
+    assert_eq!(remote_tip(&path, &ingress, "refs/heads/main").await, tip);
     drop(maintenance);
     ingress.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;
@@ -1997,6 +2015,36 @@ async fn a_push_without_access_ends_like_one_to_an_absent_repository() {
     );
     ingress.stop(ShutdownMode::Preserve).await;
     owner.stop(ShutdownMode::Preserve).await;
+    fleet.accounts.unwrap().close().await;
+}
+
+/// The time would tell such a client which private repositories there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_access_never_waits_for_the_owner() {
+    let requests = Arc::new(Requests::default());
+    let mut fleet = Fleet::with_accounts(&requests).await;
+    // Every request needs a proof of its own.
+    fleet.options.limits.lease = Duration::ZERO;
+    let host = fleet.start("owner", &requests).await;
+    let token = fleet.token(&host).await;
+    host.create_repository("secret").await;
+    let host_url = host
+        .origin
+        .replacen("//", &format!("//crab:{}@", token.secret), 1);
+    let list = async |name: &str| {
+        let remote = format!("{host_url}/git/team/{name}.git");
+        let refs = post(&remote, "git-upload-pack", LIST);
+        let refs = tokio::time::timeout(Duration::from_secs(20), refs).await;
+        refs.expect("a refusal waits for the owner").status()
+    };
+    let cells = &host.cells.client;
+    cells.hold(Some(REPOSITORY_OWNER));
+    // This is the token's first request. Later ones find its check in memory.
+    let secret = list("secret").await;
+    let absent = list("absent").await;
+    cells.hold(None);
+    assert_eq!(secret, absent);
+    host.stop(ShutdownMode::Preserve).await;
     fleet.accounts.unwrap().close().await;
 }
 

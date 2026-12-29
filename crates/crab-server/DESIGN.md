@@ -1187,6 +1187,11 @@ Pushes that find all four taken go together in the next one, up to 32 pushes and
 2 MiB. Each ref counts as 2 KiB beside the leaves, so an append changes at most
 1,024 refs, which is what one push can name.
 
+The owner refreshes grants with 100 ms or less left before queueing. If every
+grant in a waiting group has 100 ms or less left, the pushes retry without
+sending a command. For mixed groups the Cell checks each grant, then checks
+the earliest accepted expiry before commit.
+
 | In one append | What happens |
 | --- | --- |
 | Policy changed, or another session took over | It refuses all pushes, as it would refuse each |

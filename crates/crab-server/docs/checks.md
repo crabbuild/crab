@@ -182,6 +182,103 @@ invalid evidence cannot satisfy the connection. A failed score confirms
 a failure and exits 2. Replaying a different verdict on that run fails.
 Re-evaluate after either revision changes.
 
+### Evaluate a version-controlled native suite
+
+Use the [native suite example](../examples/ci/native_retrieval.json) for one
+Git-backed Lance split with a local [IVF_FLAT index](repository-apis.md#native-indexed-vector-retrieval).
+Commit it as the regular file `.crab/retrieval.json` on the protected default
+branch before enabling the requirement. Give reviewers access only to suitable
+test vectors and labels. Anyone with repository read access can read this file.
+Keep private judgments in a separate trusted evaluation job.
+
+| Input | Version 1 contract |
+| --- | --- |
+| `config`, `split`, `field`, `key`, `metric` | Same split and unique key on both revisions. Metric must match both indexes. Use signed integer or text judgments. |
+| `model`, `revision` | Reviewed embedding identity. The native index cannot independently prove the model that produced the vectors. |
+| `queries` | 1–32 unique query IDs, each with a slice, one vector for both sides and distinct relevant keys. |
+| `k`, `min_score`, `max_drop` | Same binary nDCG gates as prepared search. Each slice and the overall mean must pass. |
+| Git inputs | Full SHA-1 commit IDs. The runner reads the base blob, checks the candidate has the identical entry, and checks the operator-pinned digest before confirmation. |
+
+Run the trusted scripts from this checkout. Set `OBJECTS` to an
+operator-managed Git repository containing the base and candidate objects,
+including their trees and suite blob. A bare mirror works. Fetch with trusted
+credentials before evaluation. Never check out a PR or execute candidate
+code in the control job. Use the repository read token, trusted origin and
+run variables from [required retrieval evidence](#require-retrieval-evidence).
+
+```sh
+python3 crates/crab-server/examples/ci/retrieval_checks.py \
+  --native-git "$OBJECTS" --server "$CRAB_ORIGIN" --repository team/private \
+  --base "$CRAB_BASE_SHA" --candidate "$CRAB_HEAD_SHA" --confirm
+```
+
+Use `retrieval` for ordinary PRs. No prepared specifications are needed.
+The two specification digests identify the native Git commit, split, table
+version, key, field and metric. Each query sends one POST with two bounded
+scans. A missing index, partial top-k, duplicate key, changed metric or
+incomplete response cannot confirm success. Budget up to 64 worker scans
+and 1 GiB of worker input for 32 queries. Start small and set a job deadline.
+The 4 KiB confirmation limit also applies. For a suite change, review and
+install a new baseline under separate administrator control, rotate the
+trusted job revision and policy digest, and rerun affected checks. A PR
+cannot relax the suite used to judge itself.
+
+### Promote and roll back a protected Lance release
+
+This pilot uses the protected default branch of a dedicated repository as
+the active release. **Promotion replaces the entire Git tree**, including
+code, models and other tables. Only the suite's declared split receives
+a retrieval check. Require separate review for the rest of the tree.
+Do not use a repository with independent changes on its release branch.
+
+1. Configure a dedicated trusted pipeline with
+   `"policies":["retrieval_release"]`. Require its connection ID on
+   the default branch and require review of the proposed tree. Enable
+   **fast-forward only**. Use direct PR merges without a merge queue.
+   Run the native command above with **`--release --confirm`**. Ordinary
+   retrieval evidence cannot satisfy this policy.
+2. Fetch the active and source commits into a trusted local clone.
+   Set `BASE` to the current default tip and `SOURCE` to the full SHA of
+   the reviewed development snapshot. Retain the development ref in
+   the remote and the runner mirror until the release is complete.
+   Run one of the following from the Crab checkout, with Git author
+   identity configured in the target clone.
+
+```sh
+python3 crates/crab-server/examples/ci/lance_release.py \
+  --repo "$CLONE" --base "$BASE" --promote "$SOURCE"
+```
+
+For rollback, refresh `BASE` to the current release. This restores its
+first parent's tree in a new commit and leaves existing history intact.
+The predecessor must still have the same approved suite and readable data.
+
+```sh
+python3 crates/crab-server/examples/ci/lance_release.py \
+  --repo "$CLONE" --base "$BASE" --rollback
+```
+
+3. Push only the returned `crab-release/<candidate>` branch to the target
+   repository. Open a PR against the protected default branch. The
+   [proposal tool](../examples/ci/lance_release.py) never moves the active
+   ref. The runner verifies the sole parent, action, source tree and suite.
+   Review **Checks → Retrieval release** for the action, source, tree,
+   suite digest and ranked results. If the base moved, regenerate the
+   proposal and collect fresh evidence.
+4. Merge the checked commit by fast-forward. Crab rechecks the comparison
+   and required connection before publishing one ref edit. Verify the
+   default tip equals the returned candidate SHA. After a lost reply,
+   reconcile that SHA with the branch and the PR receipt before retrying.
+   Read the release SHA once and use it for all split reads in one request.
+
+Atomicity covers one Git ref. It does not switch external services or
+replica caches. No index build runs during activation. The source tree and
+LFS content must already be durable and retained. A rollback also needs a
+fresh passing check. It cannot override a policy or repair missing objects.
+
+See the [private qualification](../../../crab/scripts/e2e/qualify_lance_release.py)
+for an indexed regression, protected promotion and forward rollback.
+
 ## Require a Crab Tables quality check
 
 For scheduled checks and in-app alerts, use [native table monitoring](browser.md#monitor-a-table).

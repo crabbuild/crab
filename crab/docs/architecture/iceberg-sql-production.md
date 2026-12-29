@@ -73,10 +73,13 @@ single-table scalar queries. Grouped averages exchange the input rows.
 Single-table [ordered limits](iceberg-query.md#native-distributed-execution)
 merge bounded candidates from independent scans. Eligible background
 [external sorts](iceberg-query.md#distributed-external-sorting) merge
-checkpointed Arrow runs from local disk. Placement splits a dominant
-file into row groups and considers remaining row capacity. Hot hash
-keys, more logical tasks than slots, multi-pass sorting beyond the run
-limits and sustained mixed-fleet qualification remain open.
+checkpointed Arrow runs from local disk in passes of up to four inputs.
+The 1 GiB checkpoint budget is divided among active sort slots.
+Placement splits a dominant file into row groups and considers remaining
+row capacity. Eligible ungrouped joins can
+[share one dominant bucket](iceberg-query.md#sharing-a-hot-join-bucket)
+between two reducers. Grouped join skew, multiple hot buckets, more
+logical tasks than slots and sustained mixed-fleet qualification remain open.
 All release gates below remain open.
 
 ### Constraints at the baseline

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // Both ends are built from this module. Reject a different wire version
 // before sending SQL, schemas or data to a child.
-pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x05";
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x06";
 
 // Only these fixed codes cross the process boundary. DataFusion errors
 // can contain SQL literals, file names and row values.
@@ -157,6 +157,14 @@ pub(crate) fn run_name(slot: usize) -> String {
 // number of streams and never multiplies the mapper's working set.
 pub(crate) const MAP_BYTES: usize = 32 << 20;
 
+pub(crate) const MERGE_FAN_IN: usize = 4;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) struct JoinSplit {
+    pub hot: usize,
+    pub side: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Operation {
     Explain,
@@ -168,12 +176,14 @@ pub(crate) enum Operation {
         directory: std::path::PathBuf,
     },
     Reduce {
+        split: Option<JoinSplit>,
         stream: bool,
         partitions: usize,
         bucket: usize,
     },
     MergeSorted {
         partitions: usize,
+        intermediate_bytes: usize,
     },
     Merge {
         partitions: usize,

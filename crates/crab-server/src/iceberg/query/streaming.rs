@@ -2,8 +2,8 @@
 //! can turn the private upload intents into a readable result.
 use super::*;
 use crate::cells::repository::iceberg_outputs::{Chunk, Index, Manifest, OVERHEAD, PART_BYTES};
-use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES, REDUCE_CHUNKS};
-use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS};
+use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES};
+use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, MERGE_FAN_IN, PAGE, PAGE_ROWS};
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -254,7 +254,7 @@ impl Worker {
         &mut self,
         catalog: &Catalog,
         request: Uuid,
-        inline: usize,
+        job: &Job,
         inputs: &mut [InputScan],
     ) -> Result<Partition, CatalogError> {
         let mut state = Frames::default();
@@ -262,16 +262,23 @@ impl Worker {
         let mut chunks = Vec::new();
         while let Some((rows, frame)) = self.next_page(catalog, inputs, &mut state).await? {
             if buffer.len() + 8 + frame.len() > REDUCE_BYTES {
-                spill(catalog, request, &mut chunks, std::mem::take(&mut buffer)).await?;
+                spill(
+                    catalog,
+                    request,
+                    job.chunk_limit(),
+                    &mut chunks,
+                    std::mem::take(&mut buffer),
+                )
+                .await?;
             }
             buffer.extend((rows as u32).to_le_bytes());
             buffer.extend((frame.len() as u32).to_le_bytes());
             buffer.extend(frame);
         }
-        if chunks.is_empty() && buffer.len() <= inline {
+        if chunks.is_empty() && buffer.len() <= job.part_limit() {
             return Ok(Partition::Inline(buffer));
         }
-        spill(catalog, request, &mut chunks, buffer).await?;
+        spill(catalog, request, job.chunk_limit(), &mut chunks, buffer).await?;
         Ok(Partition::Reduced(chunks))
     }
 }
@@ -284,10 +291,11 @@ pub(in crate::iceberg) enum Partition {
 async fn spill(
     catalog: &Catalog,
     request: Uuid,
+    limit: usize,
     chunks: &mut Vec<(Uuid, Block)>,
     bytes: Vec<u8>,
 ) -> Result<(), CatalogError> {
-    if chunks.len() >= REDUCE_CHUNKS {
+    if chunks.len() >= limit {
         return Err(CatalogError::Worker(WorkerFailure::ResultLimit));
     }
     authorize(catalog).await?;
@@ -367,11 +375,15 @@ pub(in crate::iceberg) async fn merge_sorted(
 ) -> Result<Payload, CatalogError> {
     use crate::iceberg::scan_plan::run_name;
     let partitions = parts.len();
-    let bytes = parts.iter().map(|part| part.bytes as u64).sum();
+    let bytes = parts.iter().map(|part| part.bytes).sum::<usize>();
+    // Keep the original verified files through child exit. An intermediate
+    // pass has a separate, enforced byte budget and never writes to storage.
+    let intermediate_bytes = if partitions > MERGE_FAN_IN { bytes } else { 0 };
+    let reservation = (bytes + intermediate_bytes) as u64;
     let scratch = catalog
         .server
         .local_staging
-        .create(bytes, &catalog.server.cancellation)
+        .create(reservation, &catalog.server.cancellation)
         .await
         .map_err(|_| busy())?;
     let mut frames = Frames::default();
@@ -413,6 +425,7 @@ pub(in crate::iceberg) async fn merge_sorted(
     worker
         .send(&super::super::tree::canonical(&Operation::MergeSorted {
             partitions,
+            intermediate_bytes,
         })?)
         .await?;
     worker

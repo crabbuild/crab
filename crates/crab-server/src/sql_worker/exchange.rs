@@ -1,8 +1,8 @@
 //! Repartition projected live rows by key before evaluating SQL.
-//! No two reducers can see the same key, including the NULL group.
+//! Groups stay together. Ungrouped joins can share a hot bucket by row ordinal.
 use super::{
-    Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query, Result,
-    ScanPlan, execute, logical, partial, scan_plan::MAP_BYTES,
+    Budgeted, Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query,
+    Result, ScanPlan, execute, logical, partial, scan_plan::MAP_BYTES,
 };
 use datafusion::{
     arrow::datatypes::SchemaRef,
@@ -22,31 +22,9 @@ use datafusion::{
 use futures_util::{StreamExt, TryStreamExt};
 use std::{
     cell::Cell,
-    io::{self, Cursor, Read, Seek, Write},
+    io::{self, Cursor, Read, Seek},
     sync::Arc,
 };
-
-// Include schema, padding and terminators in the shared scratch limit.
-struct Budgeted<'a, W> {
-    file: W,
-    remaining: &'a Cell<usize>,
-}
-
-impl<W: Write> Write for Budgeted<'_, W> {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let remaining = self.remaining.get();
-        if data.len() > remaining {
-            return Err(io::Error::other(super::WorkerFailure::SpillLimit));
-        }
-        let written = self.file.write(data)?;
-        self.remaining.set(remaining - written);
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
 
 // The server starts the worker inside its private staging directory.
 // Reopen a verified stream per cursor so joins cannot share a file offset.
@@ -127,6 +105,21 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
     }
 }
 
+// Only plain inner joins and additive scalar projections can be split.
+// A grouped join needs all pairs for a key on one reducer.
+fn splittable(query: &Query) -> bool {
+    if query.plans.len() != 2 {
+        return false;
+    }
+    let LogicalPlan::Projection(project) = &query.plan else {
+        return false;
+    };
+    matches!(
+        project.input.as_ref(),
+        LogicalPlan::Join(_) | LogicalPlan::Filter(_)
+    ) || query.plans.iter().all(ScanPlan::scalar)
+}
+
 pub(super) async fn run(
     mut query: Query,
     sql: &str,
@@ -144,6 +137,7 @@ pub(super) async fn run(
             partitions,
             bucket,
             stream,
+            ..
         } if exchange && bucket < partitions && (!stream || !scalar) => partitions,
         _ => return Err("invalid exchange".into()),
     };
@@ -167,7 +161,18 @@ pub(super) async fn run(
         return concatenate(parts, next);
     }
     let grouped = query.plans.first().and_then(|scan| scan.grouped_key);
-    if let Operation::Reduce { stream: paged, .. } = operation {
+    if let Operation::Reduce {
+        stream: paged,
+        bucket,
+        split,
+        ..
+    } = operation
+    {
+        if let Some(split) = split
+            && (!splittable(&query) || split.hot >= parts || split.side > 1)
+        {
+            return Err("invalid join split".into());
+        }
         // Never materialize all mapper outputs in a MemTable. Even if every
         // mapper sends almost its whole allowance to us, expand one at a time.
         let remaining = Cell::new(parts * MAP_BYTES);
@@ -193,15 +198,30 @@ pub(super) async fn run(
             };
             writers.push((schema.clone(), StreamWriter::try_new(output, &schema)?));
         }
-        for _ in 0..parts {
+        // The helper reads its own disjoint keys first. Both reducers
+        // then see the hot maps in slot order and keep opposite rows on
+        // one side. The other side stays complete, preserving every pair.
+        let helper = split.is_some_and(|s| s.hot != bucket);
+        let mut ordinal = 0;
+        for index in 0..if helper { 2 * parts } else { parts } {
             let mut map = Cursor::new(unpack(next()?)?);
-            for (schema, writer) in &mut writers {
+            for (side, (schema, writer)) in writers.iter_mut().enumerate() {
                 let stream = StreamReader::try_new(&mut map, None)?;
                 if &stream.schema() != schema {
                     return Err("exchange schema".into());
                 }
                 for batch in stream {
-                    writer.write(&batch?)?;
+                    let mut batch = batch?;
+                    if split.is_some_and(|s| s.side == side) && (!helper || index >= parts) {
+                        let take = BooleanArray::from_iter(
+                            (0..batch.num_rows()).map(|i| (ordinal + i) % 2 == usize::from(helper)),
+                        );
+                        ordinal += batch.num_rows();
+                        batch = filter_record_batch(&batch, &take)?;
+                    }
+                    if batch.num_rows() > 0 {
+                        writer.write(&batch)?;
+                    }
                 }
             }
             if map.position() != map.get_ref().len() as u64 {
@@ -275,7 +295,10 @@ pub(super) async fn run(
             })
         })
         .collect::<io::Result<Vec<_>>>()?;
+    let mut counts = Vec::new();
+    let split = splittable(&query);
     for (name, plan) in aliases.iter().zip(&query.plans) {
+        let mut rows = vec![0u32; parts];
         let frame = if grouped.is_some() {
             query
                 .ctx
@@ -325,9 +348,17 @@ pub(super) async fn run(
                 let mask = BooleanArray::from_iter(keys.iter().map(|k| *k == i));
                 let selected = filter_record_batch(&batch, &mask)?;
                 if selected.num_rows() != 0 {
+                    if split {
+                        rows[i] = rows[i]
+                            .checked_add(u32::try_from(selected.num_rows())?)
+                            .ok_or("join bucket row limit")?;
+                    }
                     w.write(&selected)?;
                 }
             }
+        }
+        if split {
+            counts.extend(rows);
         }
         for mut writer in writers {
             writer.finish()?;
@@ -349,6 +380,9 @@ pub(super) async fn run(
         output.extend_from_slice(&((4 + data.len()) as u32).to_le_bytes());
         output.extend_from_slice(&(raw.len() as u32).to_le_bytes());
         output.extend_from_slice(data);
+    }
+    for count in counts {
+        output.extend_from_slice(&count.to_le_bytes());
     }
     Ok(output)
 }
@@ -403,6 +437,7 @@ fn concatenate(parts: usize, mut next: impl FnMut() -> Result<Bytes>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn buckets_share_scratch_and_reject_overflow_before_writing() {

@@ -84,7 +84,8 @@ Opening the comparison adds no search requests until the reviewer runs it.
 
 | [Sandbox qualification](../../scripts/e2e/test_lance_ranges.py) | Worker range reads | Bytes in one macOS run | Test ceiling |
 | --- | ---: | ---: | --- |
-| 32,768 rows × 128 float32, 32 partitions, top two by vector | 22 | 2,041,118 | 64 ranges, below 4 MiB |
+| 32,768 rows × 128 float32, 32 partitions, top two by vector | 24 | 2,705,982 | 64 ranges, below 4 MiB |
+| Same index, held-out top ten | 75 | 15,368,750 | 96 ranges, below 16 MiB |
 | 512 live rows after a delete and append, key verification on one side | 25 | 30,533 | 32 ranges, below 256 KiB |
 
 These counts precede broker reuse. The first fixture recovered the queried
@@ -97,19 +98,29 @@ GETs, HEADs, metadata traffic, retries and latency separately for each store.
 
 Run `python -B crab/scripts/e2e/qualify_lance_retrieval.py` from the root with
 the debug worker on PATH. The [recall probe](../../scripts/e2e/qualify_lance_retrieval.py)
-compares four-probe results with exhaustive float64 squared L2 over 32,768
-float32 vectors of dimension 128. Each workload uses 32 held-out queries.
+compares local LanceDB at four probes with the sandboxed adaptive reader on
+the **same trained index**. The reference is exhaustive float64 squared L2
+over 32,768 float32 vectors of dimension 128 with 32 held-out queries per
+distribution. Range counts and bytes cover the adaptive worker only.
 
-| Synthetic distribution | Mean recall@10 | Max worker ranges | Max worker bytes |
-| --- | ---: | ---: | ---: |
-| Uniform random | 24.1% | 26 | 2,288,222 |
-| 32 separated clusters | 100% | 26 | 5,864,936 |
+| Synthetic distribution | Four-probe recall@10 | Adaptive recall@10 | Probes | Max ranges | Max bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform random | 35.0% | 97.2% | 29 | 76 | 15,469,693 |
+| 32 separated clusters | 100% | 100% | 2–29 | 75 | 15,437,210 |
 
-Index training varies between builds. The uniform run missed the proposed
-95% recall gate by a wide margin. Do not require this comparison for release
-approval. Validate representative queries against an exact reference before
-choosing a probe budget. A changed rank can reflect an index rebuild even
-when the underlying row is unchanged.
+The worker estimates each partition as rows times vector width plus eight
+bytes per row ID. It budgets floor(1.5 × k) MiB clamped to 3–15 MiB and
+visits at most 32 partitions. It attempts at least one. For L2, after two
+probes with at least k candidates, it stops when the next squared centroid
+distance exceeds four times the nearest. The broker still enforces hard
+limits including key checks, metadata and uncovered rows. Reusing immutable
+index sizes within one scan avoids a second handshake for each range.
+
+Higher recall costs more reads. The uniform run approached the 16 MiB cap.
+Training varies across builds. These synthetic results do not establish
+production recall. Gate real workloads with [versioned judgments](../../../crates/crab-server/docs/checks.md#evaluate-a-version-controlled-native-suite)
+and compare against exact results before rollout. A rank change can reflect
+index training even when the underlying row is unchanged.
 
 ### Bounded search cost
 

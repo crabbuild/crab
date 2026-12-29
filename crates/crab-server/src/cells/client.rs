@@ -41,6 +41,9 @@ pub(crate) struct CellClient {
     registry_reads: Arc<RegistryReads>,
     #[cfg(test)]
     sent: Arc<std::sync::Mutex<Vec<Sent>>>,
+    /// Operation whose requests wait.
+    #[cfg(test)]
+    held: tokio::sync::watch::Sender<Option<u32>>,
 }
 
 // Serialize reads for one Cell, without making unrelated registries wait
@@ -154,6 +157,8 @@ impl CellClient {
             registry_reads: Arc::default(),
             #[cfg(test)]
             sent: Arc::default(),
+            #[cfg(test)]
+            held: Default::default(),
         }
     }
 
@@ -273,6 +278,12 @@ impl CellClient {
     #[cfg(test)]
     pub(crate) fn sent(&self) -> Vec<Sent> {
         self.sent.lock().unwrap().clone()
+    }
+
+    /// Stop requests for `operation` before they reach a Cell, or let all of them go on.
+    #[cfg(test)]
+    pub(crate) fn hold(&self, operation: Option<u32>) {
+        self.held.send_replace(operation);
     }
 
     pub(crate) async fn command<C: Mutation>(
@@ -398,6 +409,11 @@ impl CellClient {
                     operation,
                     is_mutation,
                 });
+                #[cfg(test)]
+                {
+                    let is_free = |held: &Option<u32>| *held != Some(operation);
+                    client.held.subscribe().wait_for(is_free).await.unwrap();
+                }
                 let started = std::time::Instant::now();
                 let result = client
                     .send(target, bytes, is_mutation, snapshot, operation, budget)

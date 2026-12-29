@@ -142,7 +142,7 @@ class ReaderProtocol(unittest.TestCase):
     shutil.which("crab-lance-reader"), "build the isolated reader first"
 )
 class SandboxedReader(unittest.TestCase):
-    def nearest(self, root, version, vector, review):
+    def nearest(self, root, version, vector, review, k=2):
         files = {
             "table/" + str(p.relative_to(root)): p.read_bytes()
             for p in root.rglob("*")
@@ -156,7 +156,7 @@ class SandboxedReader(unittest.TestCase):
                 "field": "vector",
                 "key": "id",
                 "vector": vector,
-                "k": 2,
+                "k": k,
                 "review": review,
             },
         )
@@ -187,6 +187,21 @@ class SandboxedReader(unittest.TestCase):
             )
             self.assertLessEqual(len(trace), 64)
             self.assertLess(sum(end - start for _, start, end in trace), 4 << 20)
+
+            # Compare against exact neighbors on the same trained index. Keep
+            # the cheap two-result request above under its original budget.
+            query = np.random.default_rng(31).random(128, dtype=np.float32)
+            exact = set(np.argsort(((vectors - query) ** 2).sum(axis=1))[:10])
+            wide, reads = self.nearest(
+                Path(tmp) / "test.lance", table.version, query.tolist(), False, k=10
+            )
+            self.assertGreater(wide["probes"], result["probes"])
+            self.assertEqual(wide["partitions"], 32)
+            self.assertGreaterEqual(
+                len(exact.intersection(int(hit["key"]) for hit in wide["hits"])), 7
+            )
+            self.assertLessEqual(len(reads), 96)
+            self.assertLess(sum(end - start for _, start, end in reads), 16 << 20)
 
     def test_nearest_reads_index_and_includes_unindexed_live_rows(self):
         import lancedb

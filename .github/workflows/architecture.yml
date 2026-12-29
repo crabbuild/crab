@@ -387,6 +387,9 @@ jobs:
             -- --ignored --exact --nocapture
           run_test cargo test -p crab-server --locked --lib
           run_test cargo test -p crab-server --locked --bin crab-server
+          run_test cargo test -p crab-server --locked --bin crab-server \
+            sql_worker::tests::ordered_scan_spills_and_reclaims_disk_after_streaming_all_rows \
+            -- --ignored --exact
           cargo build -p crab-server --locked --bin crab-server
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
@@ -394,6 +397,8 @@ jobs:
             iceberg::query::quota::tests::fleet_weight_follows_the_account_across_coordinators_and_refunds_a_fence \
             iceberg::tests::preview::query::distributed_skew_splits_the_dominant_file_beside_an_intact_neighbor \
             iceberg::tests::preview::query::distributed_external_sort_interleaves_runs_across_chunks_and_keeps_duplicates \
+            iceberg::tests::preview::query::distributed_external_sort_merges_five_runs_and_expands_narrow_slots \
+            iceberg::tests::preview::query::distributed_hot_join_exceeds_one_reducer_and_preserves_cold_pairs \
             iceberg::tests::preview::query::distributed_ordered_limits_merge_once_and_offset_stays_local \
             iceberg::tests::preview::query::distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
             iceberg::tests::preview::query::distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \
