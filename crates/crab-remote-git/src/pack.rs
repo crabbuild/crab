@@ -3809,4 +3809,4 @@ fn io_error(error: io::Error) -> Error {
 
 #[cfg(test)]
 #[path = "pack_tests.rs"]
-mod tests;
+pub(crate) mod tests;

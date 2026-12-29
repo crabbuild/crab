@@ -1,9 +1,11 @@
+use std::ops::Range;
 use std::sync::Arc;
 
 use crab_metadata::error::MetadataError;
-use crab_metadata::path_state::PathStateReader;
+use crab_metadata::path_state::{PathChange, PathStateReader};
 use crab_storage::{StorageError, Store, StoreLayout};
 use gix_hash::ObjectId;
+use object_store::path::Path;
 use tokio_util::sync::CancellationToken;
 
 use crate::commit_graph::CommitGraphIndex;
@@ -19,36 +21,37 @@ pub(crate) struct PathStateIndex {
 }
 
 impl PathStateIndex {
-    pub(crate) async fn last_change(
+    /// Follow the changes of `path` from `start` on, newest first. The caller charges the
+    /// ones that it uses.
+    pub(crate) async fn changes(
         &self,
-        commit: ObjectId,
+        start: ObjectId,
         path: &GitPath,
+        limit: usize,
         operation: &OperationContext,
-    ) -> Result<Option<ObjectId>> {
-        operation.ensure_active()?;
-        let ObjectId::Sha1(commit) = commit else {
+    ) -> Result<Vec<PathChange>> {
+        let ObjectId::Sha1(start) = start else {
             return Err(Error::UnsupportedObjectFormat);
         };
-        operation.charge(BudgetDimension::LogicalObjects, 1).await?;
-        operation.charge(BudgetDimension::Entries, 1).await?;
-        operation
-            .charge(BudgetDimension::Depth, path.components().count() as u64)
-            .await?;
         let store = operation.metadata_store();
-        let summary = operation
-            .read_metadata(self.index.last_change(
-                &store,
-                self.commit_graph.view(),
-                &commit,
-                &[path.as_bytes()],
-            ))
-            .await
-            .map_err(|error| match error {
-                Error::Metadata(source) => metadata_error(source),
-                error => error,
-            })?;
-        operation.ensure_active()?;
-        Ok(summary.into_iter().next().flatten().map(ObjectId::Sha1))
+        let graph = self.commit_graph.view();
+        let changes = self
+            .index
+            .changes(&store, graph, &start, path.as_bytes(), limit);
+        let changes = operation.read_metadata(changes).await;
+        changes.map_err(|error| match error {
+            Error::Metadata(source) => metadata_error(source),
+            error => error,
+        })
+    }
+
+    /// Name the files that hold this index.
+    pub(crate) fn files(&self) -> Vec<(Path, Range<u64>)> {
+        let graph = self.commit_graph.view();
+        let files = graph.files().chain(self.index.files());
+        files
+            .map(|(path, bytes)| (path.clone(), 0..bytes))
+            .collect()
     }
 
     pub(crate) async fn load(

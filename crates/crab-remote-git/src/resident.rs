@@ -11,8 +11,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{Error, Result};
 
 pub(crate) const OWNER_BYTES: usize = 128;
-/// Share of the memory that one [`Room`] gives to all of its holders. Packed parts
-/// and their expanded objects have one each, and other reads the rest.
+/// Share of the memory that one [`Room`] gives to all of its holders. Packed parts,
+/// their expanded objects and reads ahead have one each, and other reads the rest.
 const ROOM_SHARE: usize = 4;
 /// Share up to which a part goes ahead, so that small fetches pass large clones.
 const SMALL_SHARE: usize = 256;
@@ -33,7 +33,7 @@ pub(crate) struct ResidentBudget {
     disposable: OnceLock<Weak<dyn Reclaim>>,
 }
 
-/// A share of the read memory for the parts of generated packs.
+/// A share of the read memory for the parts of generated packs, or for reads ahead.
 ///
 /// A read that finds no memory fails at once. So a large part waits here for its
 /// turn before it reads. The holder of a room never waits for the same room.
@@ -54,6 +54,11 @@ impl Room {
             capacity,
             small: (maximum / SMALL_SHARE) as u64,
         }
+    }
+
+    /// What all of its holders have together.
+    pub(crate) fn capacity(&self) -> u64 {
+        u64::from(self.capacity)
     }
 
     /// Wait for `bytes`, or for the whole room if they need more.

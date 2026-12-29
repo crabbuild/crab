@@ -218,8 +218,19 @@ impl SharedBudget {
     }
 
     pub(crate) async fn remaining(&self, dimension: BudgetDimension) -> u64 {
+        let remaining = self.live_remaining(dimension).await;
+        remaining.into_iter().max().unwrap_or(0)
+    }
+
+    /// What is left to the live participant that has the least.
+    pub(crate) async fn remaining_for_all(&self, dimension: BudgetDimension) -> u64 {
+        let remaining = self.live_remaining(dimension).await;
+        remaining.into_iter().min().unwrap_or(0)
+    }
+
+    async fn live_remaining(&self, dimension: BudgetDimension) -> Vec<u64> {
         let state = self.state.lock().await;
-        let mut remaining = 0;
+        let mut remaining = Vec::with_capacity(state.participants.len());
         for participant in state.participants.values() {
             if participant.cancellation.is_cancelled()
                 || participant.rejection.is_closed()
@@ -227,7 +238,7 @@ impl SharedBudget {
             {
                 continue;
             }
-            remaining = remaining.max(participant.budget.remaining(dimension).await);
+            remaining.push(participant.budget.remaining(dimension).await);
         }
         remaining
     }

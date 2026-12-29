@@ -1325,6 +1325,11 @@ amplification remains visible in these measurements and needs further tuning;
 these are local debug/RustFS observations, not representative-provider targets.
 CLI link build passes before publication.
 
+Both walks later began to read [several changes
+ahead](../../../crates/crab-remote-git/REFERENCE.md#trees-and-history), and a server
+keeps [local copies of these
+indexes](../../../crates/crab-server/docs/browse-projection.md#what-does-a-server-keep-of-the-index).
+
 This is not complete stage-5
 proof: comparison caching and the complete parity matrix remain outstanding,
 alongside stage-4 opening/lifecycle/provider gaps and later stages. First-parent

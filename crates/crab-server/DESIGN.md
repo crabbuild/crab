@@ -499,7 +499,9 @@ The process also keeps [copies of immutable objects](../crab-storage/docs/transp
 in one file. A push looks up the objects that it builds on: a dictionary page, a
 closure page, an index page, then the object itself. The result of each read names the
 next one, so without copies a push would wait for object storage about seven times.
-The owner uploads most checkpoints and packs itself and keeps a copy at once.
+The owner uploads most checkpoints and packs itself and keeps a copy at once. The
+[browse indexes](docs/browse-projection.md#what-does-a-server-keep-of-the-index) and the
+versions of a file that somebody blames are in the same file.
 
 [Identical fetches](src/git/clones.rs) of one process share a pack. Its key names
 the wants, depth and filter, not the refs, so a push to another branch doesn't

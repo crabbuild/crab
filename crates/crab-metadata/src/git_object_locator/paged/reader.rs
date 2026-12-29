@@ -127,6 +127,12 @@ impl PagedGitObjectIndex {
         &self.path
     }
 
+    /// Return the length of that body.
+    #[must_use]
+    pub fn body_bytes(&self) -> u64 {
+        self.descriptor.body_bytes
+    }
+
     /// Resolve OIDs against the captured physical inventory, preserving duplicates and misses.
     ///
     /// The caller admits request/output counts and supplies an admitted store for the captured origin.

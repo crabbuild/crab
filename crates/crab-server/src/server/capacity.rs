@@ -82,7 +82,8 @@ impl CellRuntimeBudget {
         (spare / 16).min(512 * MIB)
     }
 
-    /// Copies of repository data that pushes and fetches read in small pieces.
+    /// Copies of repository data that pushes, fetches and pages with file history read in
+    /// small pieces.
     pub(super) fn block_cache_bytes(self) -> u64 {
         let spare = self.local_disk_bytes - MIN_LOCAL_DISK_BYTES;
         // Its index takes less than a hundredth of the memory that way.
