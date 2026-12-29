@@ -24,7 +24,7 @@ fn operation(method: &Method, path: &str) -> bool {
                 | (
                     &Method::POST,
                     "table",
-                    "describe" | "version/describe" | "version/list"
+                    "describe" | "version/describe" | "version/list" | "query"
                 )
         )
 }
@@ -70,8 +70,39 @@ async fn describe(
     Extension(principal): Extension<Principal>,
     Path(address): Path<Address>,
     Query(options): Query<Options>,
+    headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, Problem> {
+    if let Some(table) = address
+        .4
+        .strip_prefix("table/")
+        .and_then(|s| s.strip_suffix("/query"))
+    {
+        let (config, split) = table.split_once('$').ok_or(app::Error::NotFound)?;
+        if !supported(config)
+            || !supported(split)
+            || config.is_empty()
+            || split.is_empty()
+            || options.delimiter.as_deref().is_some_and(|d| d != "$")
+            || options.page_token.is_some()
+            || options.limit.is_some()
+        {
+            return Err(Problem::Capability);
+        }
+        let repo = app::repository(&server, &principal, &(address.0, address.1))?;
+        if repo.id != address.2 {
+            return Err(app::Error::NotFound.into());
+        }
+        exact_revision(&address.3)?;
+        let selector = index::Selector {
+            rev: address.3,
+            config: config.into(),
+            split: split.into(),
+        };
+        // Query results use repository read rights. Only the metadata path
+        // below discloses a storage location and requires account S3 access.
+        return search::query_table(server, principal, repo, selector, headers, body).await;
+    }
     read(&server, &principal, address, options, Method::POST, body).await
 }
 

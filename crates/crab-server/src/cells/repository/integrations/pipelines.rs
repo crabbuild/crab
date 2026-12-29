@@ -442,10 +442,13 @@ impl Mutation for Confirm {
         };
         if run.target.oid != input.oid
             || !policies::complete(&connection.policies, &input.results)
-            || !input
-                .results
-                .iter()
-                .all(|result| result.applies_to(&input.oid, run.target.base.as_deref()))
+            || !input.results.iter().all(|result| {
+                result.applies_to(
+                    &input.oid,
+                    run.target.base.as_deref(),
+                    connection.retrieval.as_ref(),
+                )
+            })
         {
             return Ok(Rejected(false));
         }
@@ -563,6 +566,40 @@ fn save_check(
     ))
 }
 
+// Promotion and rollback use the same active, immutable comparison as
+// required checks. A retry or credential rotation invalidates the old run.
+pub(in crate::cells::repository) fn release_approval(
+    context: &mut Transaction<'_>,
+    id: Uuid,
+    commit: &str,
+) -> crate::cells::Result<Option<(Uuid, policies::Retrieval)>> {
+    let Some((run, connection)) = Get::execute(context, id)? else {
+        return Ok(None);
+    };
+    let current = context.document::<ResultIndex>(&run.target.check_key(run.credential))?;
+    let Some(base) = run.target.base.as_deref() else {
+        return Ok(None);
+    };
+    if !run.confirmed
+        || run.target.oid != commit
+        || current.is_none_or(|record| {
+            record.dispatch != id || record.check.status != 2 || record.check.conclusion != Some(5)
+        })
+        || !policies::complete(&connection.policies, &run.results)
+        || !run.results.iter().all(|decision| {
+            decision.state == policies::State::Success
+                && decision.applies_to(commit, Some(base), connection.retrieval.as_ref())
+        })
+    {
+        return Ok(None);
+    }
+    Ok(run
+        .results
+        .into_iter()
+        .find_map(|decision| decision.retrieval)
+        .map(|report| (connection.id, report)))
+}
+
 pub(super) fn required_result(
     context: &Transaction<'_>,
     connection: &Connection,
@@ -607,7 +644,7 @@ pub(super) fn required_result(
             || !run
                 .results
                 .iter()
-                .all(|item| item.applies_to(oid, Some(base)))
+                .all(|item| item.applies_to(oid, Some(base), connection.retrieval.as_ref()))
         {
             return Ok(None);
         }

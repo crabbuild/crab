@@ -23,6 +23,7 @@ pub(in crate::api::integrations) struct Setup<T = String> {
     name: String,
     reviewer: Option<Reviewer>,
     configuration: Configuration<T>,
+    retrieval: Option<stored::policies::Pin>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -206,6 +207,7 @@ pub(in crate::api::integrations) async fn configure(
             reviewer: input.reviewer,
         },
         managed_label: Some(adapter.label(&policies)),
+        retrieval: input.retrieval,
         policies,
         organization: None,
     };

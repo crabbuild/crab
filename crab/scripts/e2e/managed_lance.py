@@ -1,4 +1,4 @@
-"""One immutable, resumable append against a disposable private branch."""
+"""Two immutable, resumable appends against a disposable private branch."""
 
 import hashlib
 import shutil
@@ -28,10 +28,27 @@ def append(source, scratch):
         pa.table({"id": ids}), dest, mode="append", max_rows_per_file=len(ids)
     )
     assert table.version == 2
+
+    def names():
+        return {p.relative_to(dest).as_posix() for p in dest.glob("*/*")}
+
+    files, parts = delta(
+        dest, {p.relative_to(source).as_posix() for p in source.glob("*/*")}
+    )
+    assert sum(map(len, parts)) >= 64 << 20
+    client = lance.dataset(dest, version=2)
+    assert client.count_rows() == 2 + len(ids)
+    before = names()
+    third = lance.write_dataset(pa.table({"id": [42]}), dest, mode="append")
+    assert third.version == 3
+    return files, parts, client.take([0, 1, 2]).to_pylist(), delta(dest, before)
+
+
+def delta(dest, previous):
     files, parts = {}, []
     for path in sorted(dest.glob("*/*")):
         name = path.relative_to(dest).as_posix()
-        if not path.is_file() or (source / name).exists() or name.endswith(".json"):
+        if not path.is_file() or name in previous or name.endswith(".json"):
             continue
         files[name] = []
         with path.open("rb") as stream:
@@ -40,10 +57,7 @@ def append(source, scratch):
                     {"bytes": len(block), "sha256": hashlib.sha256(block).hexdigest()}
                 )
                 parts.append(block)
-    assert sum(map(len, parts)) >= 64 << 20
-    client = lance.dataset(dest, version=2)
-    assert client.count_rows() == 2 + len(ids)
-    return files, parts, client.take([0, 1, 2]).to_pylist()
+    return files, parts
 
 
 def verify(browser, endpoint, headers, rev):
@@ -95,7 +109,7 @@ def verify(browser, endpoint, headers, rev):
         assert changed["readers"] == grants
         assert browser.get(attached, timeout=35).json()["entry"]["readers"] == grants
     with tempfile.TemporaryDirectory() as scratch:
-        files, parts, sample = append(root, scratch)
+        files, parts, sample, (extra, new_parts) = append(root, scratch)
     assert read(attached, rev)["rows"] == sample[:2]
     aborted = reserve(files)
     assert put(aborted, 0, parts[0]).ok
@@ -129,6 +143,9 @@ def verify(browser, endpoint, headers, rev):
     assert receipt["state"] == "published"
     assert browser.get(url, timeout=35).json()["entry"] == receipt
     assert publish(url) == winner
+    assert post(url, {"action": "recover"}) == receipt
+    post(loser[1], {"action": "recover"}, 409)
+    assert post(loser[1], {"action": "abort"})["state"] == "aborted"
     post(url, {"action": "abort"}, 409)
     post(url + "/rows", {"commit": rev, "offset": 0, "length": 1}, 404)
     post(
@@ -140,9 +157,31 @@ def verify(browser, endpoint, headers, rev):
         "rows": sample,
     }
     assert read(attached, rev)["rows"] == sample[:2]
+    plan.update(
+        parent=receipt["commit"],
+        version=2,
+        manifest_sha256=files["_versions/2.manifest"][0]["sha256"],
+    )
+    child = reserve(extra)
+    for index, part in enumerate(new_parts):
+        put(child, index, part).raise_for_status()
+    post(child, {"action": "seal"})
+    _, _, second = publish(child)
+    assert (
+        second["state"] == "published" and post(child, {"action": "recover"}) == second
+    )
+    assert post(
+        child + "/rows", {"commit": second["commit"], "offset": 9_000_002, "length": 1}
+    )["rows"] == [{"id": 42}]
+    assert read(child, second["commit"])["rows"] == sample
+    assert read(url, receipt["commit"])["total"] == 9_000_002
+    post(child, {"action": "readers", "readers": readers})
     return {
-        "commit": receipt["commit"],
-        "parent": rev,
+        "request": second["plan"]["request_id"],
+        "commit": second["commit"],
+        "parent": receipt["commit"],
+        "child_marker": f".crab/lance/{plan['table']}/{second['plan']['request_id']}.json",
+        "extra_parts": len(new_parts),
         "marker": f".crab/lance/{plan['table']}/{receipt['plan']['request_id']}.json",
         "intent": receipt["digest"],
         "parts": len(parts),

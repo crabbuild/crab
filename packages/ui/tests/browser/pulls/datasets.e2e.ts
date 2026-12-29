@@ -541,6 +541,8 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
     calls++;
     return route.fulfill({
       json: {
+        config,
+        split,
         base: snapshot(base_oid, ["A17", "B09"]),
         head: snapshot(calls === 1 ? head_oid : base_oid, ["B09", "C31"]),
       },
@@ -568,11 +570,11 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   await expect(results).toContainText("New to top 2");
   await expect(results.getByRole("link", { name: /Open A17/ })).toHaveAttribute(
     "href",
-    new RegExp(base_oid + ".*row=2"),
+    new RegExp(base_oid + ".*split=articles.*row=2"),
   );
   await expect(results.getByRole("link", { name: /Open C31/ })).toHaveAttribute(
     "href",
-    new RegExp(head_oid + ".*row=3"),
+    new RegExp(head_oid + ".*split=articles.*row=3"),
   );
   await page.setViewportSize({ width: 390, height: 830 });
   await results.scrollIntoViewIfNeeded();

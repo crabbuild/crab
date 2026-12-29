@@ -208,6 +208,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     // Browser POSTs still pass the ordinary CSRF and repository ID checks.
     let dataset_read = repository_tail(request.uri().path()).is_some_and(|tail| {
         crate::api::datasets::catalog_read(request.method(), tail)
+            || (request.method() == axum::http::Method::GET && tail == "datasets/lance/releases")
             || (request.method() == axum::http::Method::POST
                 && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
     });

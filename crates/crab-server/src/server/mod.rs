@@ -1139,6 +1139,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
                       )))
                   });
                   background.spawn(background::sweep_git_publications(server.clone()));
+                  background.spawn(crate::api::datasets::recover_lance_publications(server.clone()));
                   let projection = server.clone();
                   background.spawn(async move { background::sweep_projections(projection).await });
                   background.spawn(crate::repository::code_index::run(server.clone()));
