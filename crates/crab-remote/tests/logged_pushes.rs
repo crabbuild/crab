@@ -68,7 +68,7 @@ const PACK: ReceiveLimits = ReceiveLimits {
     max_delta_depth: 128,
 };
 const GRAPH: GraphLimits = GraphLimits {
-    max_ref_updates: 256,
+    max_ref_updates: 1024,
     max_graph_steps: 100_000_000,
     max_object_bytes: 64 * 1024 * 1024,
     max_read_bytes: LIMIT,
