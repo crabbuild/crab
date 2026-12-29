@@ -1,6 +1,57 @@
 import checker from "./check-split.py?raw";
 import type { qualityReport } from "./quality";
 import { qualityGate } from "./quality-gate";
+import type { DatasetRow } from "./chart-data";
+
+type Path = (string | null)[];
+export function capture(rows: DatasetRow[], labels: Record<string, string[]>) {
+  const shapes = new Map<string, Path>();
+  const counts = Object.fromEntries(
+    Object.entries(labels).map(([k, names]) => [k, names.map(() => 0)]),
+  );
+  // null denotes an array element. Object keys (including "*" and "0")
+  // remain literal strings, even when they contain a slash.
+  function visit(value: unknown, path: Path) {
+    if (path.length > 16) throw new Error("Nested schema exceeds 16 levels.");
+    if (path.length > 1) {
+      const kind =
+        value === null
+          ? "null"
+          : Array.isArray(value)
+            ? "array"
+            : typeof value === "string"
+              ? "text"
+              : typeof value === "bigint"
+                ? "number"
+                : typeof value;
+      const entry = [...path, kind];
+      shapes.set(JSON.stringify(entry), entry);
+      if (shapes.size > 256)
+        throw new Error("Nested schema exceeds 256 observed types.");
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, [...path, null]);
+    } else if (value && typeof value === "object") {
+      for (const [key, item] of Object.entries(value))
+        visit(item, [...path, key]);
+    }
+  }
+  for (const { row } of rows) {
+    for (const [name, value] of Object.entries(row)) {
+      visit(value, [name]);
+      if (!Object.hasOwn(counts, name) || value === null) continue;
+      if (
+        typeof value !== "number" ||
+        !Number.isInteger(value) ||
+        value < 0 ||
+        value >= counts[name].length
+      )
+        throw new Error("Class distribution requires valid numeric class IDs.");
+      counts[name][value]++;
+    }
+  }
+  return { shapes: [...shapes.values()], counts };
+}
 
 export function workflow(
   report: ReturnType<typeof qualityReport>,
@@ -9,6 +60,7 @@ export function workflow(
   tolerance: number,
   definition: import("./model").DatasetManifest["definition"],
   shrink: number,
+  evidence?: ReturnType<typeof capture> & { shift: number },
 ) {
   if (
     !files.length ||
@@ -38,7 +90,15 @@ export function workflow(
   );
   if (!Number.isInteger(shrink) || shrink < 0 || shrink > 100)
     throw new Error("Choose a row decrease between 0 and 100%.");
+  if (
+    evidence &&
+    (!Number.isInteger(evidence.shift) ||
+      evidence.shift < 0 ||
+      evidence.shift > 100)
+  )
+    throw new Error("Choose a class share change between 0 and 100 pp.");
   const policy = {
+    evidence,
     definition,
     shrink,
     labels: report.class_names,

@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
-import { workflow } from "./quality-workflow";
+import { capture, workflow } from "./quality-workflow";
 import { expect, it } from "vitest";
 import type { Ready, Column } from "./profile";
 import { qualityGate } from "./quality-gate";
@@ -100,11 +100,19 @@ const baseline = qualityReport(data, "repo", 0);
 it("reads list and mapped class names in ID order and rejects ambiguous IDs", () => {
   const script = `
 import runpy
-labels = runpy.run_path("src/features/repository/datasets/check-split.py")["labels"]
+check = runpy.run_path("src/features/repository/datasets/check-split.py")
+labels = check["labels"]
 def read(names):
     return labels([{"name": "x", "dtype": {"class_label": {"names": names}}}])
 for names in [["cat", "dog"], {1: "dog", 0: "cat"}, {"1": "dog", "0": "cat"}]:
     assert read(names) == {"x": ["cat", "dog"]}
+encode = check["encoder"]([{"name": "items", "list": [
+    {"name": "label", "dtype": {"class_label": {"names": ["cat", "dog"]}}},
+    {"name": "detail", "struct": [{"name": "note", "dtype": "string"}]}
+]}])
+assert encode({"items": [{"label": "cat"}, {"label": "1", "detail": {}}]}) == {
+    "items": [{"label": 0, "detail": None}, {"label": 1, "detail": {"note": None}}]}
+assert encode({"items": [{"extra": 3}]})["items"][0]["extra"] == 3
 for invalid in [{0: "cat", "0": "dog"}, {"1": "dog"}, {True: "cat"}, "cat"]:
     try:
         read(invalid)
@@ -285,6 +293,76 @@ it("runs the exact approved step against candidate files and blocks drift", () =
     ]);
     manifest([file, "extra.jsonl"]);
     expect(run([item, item]).stderr).toContain("Split membership");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("enforces nested types and exact class share boundaries in the downloaded check", () => {
+  const dir = mkdtempSync(join(tmpdir(), "quality-drift-"));
+  try {
+    const file = "train.jsonl";
+    const labels = { label: ["cat", "dog"] };
+    const report = qualityReport(
+      {
+        ...data,
+        rows: 4,
+        class_names: labels,
+        columns: [
+          { ...field, types: { ...field.types, text: 0, array: 4 } },
+          {
+            ...field,
+            name: "label",
+            types: { ...field.types, text: 0, number: 4 },
+          },
+        ],
+      },
+      "repo",
+      0,
+    );
+    const baseline = [0, 0, 1, 1].map((label, row_idx) => ({
+      row_idx,
+      row: { label, x: [{ "a/b": "private" }] },
+    }));
+    const evidence = capture(baseline, labels);
+    expect(JSON.stringify(evidence)).not.toContain("private");
+    const source = workflow(report, [file], "daily", 0, "manifest", 0, {
+      ...evidence,
+      shift: 25,
+    });
+    const script = source.split("run: |\n")[1].replace(/^ {10}/gm, "");
+    writeFileSync(
+      join(dir, "crab-datasets.json"),
+      JSON.stringify({
+        version: 1,
+        configurations: [
+          { name: "default", splits: [{ name: "train", files: [file] }] },
+        ],
+      }),
+    );
+    const run = (ids: number[], x: unknown = [{ "a/b": "other" }]) => {
+      writeFileSync(
+        join(dir, file),
+        ids.map((label) => JSON.stringify({ label, x })).join("\n"),
+      );
+      return spawnSync("sh", ["-e", "-c", script], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, GITHUB_SHA: data.commit },
+      });
+    };
+    const ok = run([0, 0, 0, 1]);
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(JSON.parse(run([0, 0, 0, 0]).stdout).drift).toContainEqual([
+      "label",
+      "class share",
+      1,
+    ]);
+    expect(run([0, 0, 0, 1], [{ "a/b": 2 }]).stderr).toContain(
+      "nested field or type",
+    );
+    expect(run([0, 0, 0, 1], []).status).toBe(1);
+    expect(run([0, 0, 0, 3]).stderr).toContain("Invalid class ID");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
