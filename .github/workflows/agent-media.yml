@@ -1,0 +1,65 @@
+name: Crab Agent staging media
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          persist-credentials: false
+      - name: Build the locked Linux ARM64 worker twice
+        run: |
+          set -euo pipefail
+          work=$(mktemp -d)
+          node=$(python3 -B -c 'from crab.scripts.release.agent_worker import NODE; print(NODE)')
+          digest=$(python3 -B -c 'from crab.scripts.release.agent_worker import NODE_SHA256; print(NODE_SHA256)')
+          version=${node#node-}
+          curl -fsSL --retry 3 "https://nodejs.org/dist/${version%%-*}/$node.tar.xz" -o "$work/node.tar.xz"
+          echo "$digest  $work/node.tar.xz" | sha256sum --strict -c -
+          tar --no-same-owner -xJf "$work/node.tar.xz" -C "$work"
+          export PATH="$work/$node/bin:$PATH"
+          npm ci --prefix packages/agent-worker --ignore-scripts --no-audit --no-fund
+          npm run typecheck --prefix packages/agent-worker
+          npm test --prefix packages/agent-worker
+          for output in candidate "$work/rebuild"; do
+            python3 -IB crab/scripts/release/agent_worker.py prepare \
+              --source "$GITHUB_SHA" --node "$work/node.tar.xz" --output "$output"
+          done
+          cmp candidate/worker.json "$work/rebuild/worker.json"
+          cmp candidate/worker.tar "$work/rebuild/worker.tar"
+      - name: Rehearse signing and offline installation with a disposable key
+        run: |
+          set -euo pipefail
+          umask 077
+          work=$(mktemp -d)
+          openssl genpkey -algorithm ED25519 -out "$work/test.pem"
+          trap 'rm -- "$work/test.pem"' EXIT
+          openssl pkey -in "$work/test.pem" -pubout -out "$work/test.pub"
+          digest=$(sha256sum candidate/worker.json | cut -d' ' -f1)
+          python3 -IB crab/scripts/release/agent_worker.py sign \
+            --media candidate --source "$GITHUB_SHA" --sha256 "$digest" \
+            --release-key "$work/test.pem" --key "$work/test.pub" --output "$work/dist"
+          python3 -IB crab/scripts/release/agent_worker.py install \
+            --media "$work/dist" --source "$GITHUB_SHA" --key "$work/test.pub" --output "$work/installed"
+          cmp packages/agent-worker/worker.ts "$work/installed/worker.ts"
+          cmp packages/agent-worker/package.json "$work/installed/package.json"
+          cmp packages/agent-worker/package-lock.json "$work/installed/package-lock.json"
+          cmp crates/crab-server/src/api/agents/gateway.rs "$work/installed/gateway.rs"
+          "$work/installed/node" --version
+          printf 'Source %s · linux/arm64 · unsigned worker manifest SHA-256 %s\n' \
+            "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agent-candidate-${{ github.sha }}-arm64
+          path: |
+            candidate/worker.json
+            candidate/worker.tar
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

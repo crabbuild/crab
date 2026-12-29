@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare locked Pi media, install it offline and check the Linux ARM64 worker."""
+"""Prepare, sign, install and check offline Linux ARM64 Pi worker media."""
 
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ import sys
 import tarfile
 import tempfile
 
+ROOT = (Path(__file__).resolve().parent / "../../..").resolve()
 NODE = "node-v24.15.0-linux-arm64"
 NODE_SHA256 = "f3d5a797b5d210ce8e2cb265544c8e482eaedcb8aa409a8b46da7e8595d0dda0"
 LIMIT = 256 << 20
@@ -94,26 +95,29 @@ def archive_tree(tree, dest, *, installed=False):
                 archive.addfile(entry, stream)
 
 
-def pack(tree, media, source):
+def manifest_bytes(tree, source, digest):
     manifest = identity(source)
+    manifest["inputs"] = {name: sha(tree / name) for name in INPUTS}
+    manifest["worker_sha256"] = digest
+    return (json.dumps(manifest, sort_keys=True) + "\n").encode("ascii")
+
+
+def pack(tree, media, source):
     bundle = media / "worker.tar"
     with bundle.open("xb") as dest:
         archive_tree(tree, dest)
     require(bundle.stat().st_size <= LIMIT, "oversized worker bundle")
-    manifest["inputs"] = {name: sha(tree / name) for name in INPUTS}
-    manifest["worker_sha256"] = sha(bundle)
-    (media / "worker.json").write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="ascii")
+    (media / "worker.json").write_bytes(manifest_bytes(tree, source, sha(bundle)))
 
 
 def prepare(node, output, source):
     require(not output.exists() and not output.is_symlink(), "use a new versioned directory")
-    root = Path(__file__).resolve().parents[3]
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         tree = Path(temp) / "worker"
         media = Path(temp) / "media"
         tree.mkdir()
         media.mkdir()
-        stage_inputs(root, source, tree)
+        stage_inputs(ROOT, source, tree)
         require(sha(node) == NODE_SHA256, "unexpected Node archive")
         with tarfile.open(node, "r:xz") as archive:
             member = archive.getmember(f"{NODE}/bin/node")
@@ -130,15 +134,71 @@ def prepare(node, output, source):
         media.rename(output)
 
 
-def verify(media, key, source):
-    with (media / "worker.json").open("rb") as manifest:
+def read_manifest(media):
+    path = media / "worker.json"
+    require(path.is_file() and not path.is_symlink(), "expected regular worker.json")
+    with path.open("rb") as manifest:
         raw = manifest.read(4097)
-    signature = media / "worker.sig"
-    require(len(raw) <= 4096 and signature.stat().st_size == 64, "invalid signed manifest")
+    require(len(raw) <= 4096, "oversized worker manifest")
+    return raw
+
+
+def copy_bundle(media, bundle):
+    path = media / "worker.tar"
+    require(path.is_file() and not path.is_symlink(), "expected regular worker.tar")
+    with path.open("rb") as src, bundle.open("xb") as dest:
+        total = 0
+        while block := src.read(1 << 20):
+            total += len(block)
+            require(total <= LIMIT, "oversized worker bundle")
+            dest.write(block)
+    require(total, "empty worker bundle")
+    # Authenticate the staged copy that will be unpacked or distributed.
+    return sha(bundle)
+
+
+def release_public_key(key):
     public = subprocess.run(["openssl", "pkey", "-pubin", "-in", key, "-outform", "DER"],
                             capture_output=True, check=True).stdout
     require(len(public) == 44 and public.startswith(bytes.fromhex("302a300506032b6570032100")),
             "expected an independent Ed25519 release public key")
+    return public
+
+
+def sign(media, output, source, sha256, release_key, key):
+    require(not output.exists() and not output.is_symlink(), "use a new versioned directory")
+    raw = read_manifest(media)
+    require(hashlib.sha256(raw).hexdigest() == sha256, "expected the reviewed manifest SHA-256")
+    with tempfile.TemporaryDirectory(dir=output.parent) as temp:
+        stage = Path(temp) / "dist"
+        stage.mkdir()
+        # Rebuild the manifest from trusted Git blobs and the actual distribution
+        # bytes. The signer never extracts candidate files or runs package scripts.
+        stage_inputs(ROOT, source, Path(temp))
+        digest = copy_bundle(media, stage / "worker.tar")
+        require(raw == manifest_bytes(Path(temp), source, digest),
+                "candidate differs from reviewed source or archive")
+        public = release_public_key(key)
+        signer = subprocess.run(["openssl", "pkey", "-in", release_key, "-pubout", "-outform", "DER"],
+                                capture_output=True, check=True).stdout
+        require(public == signer, "signing key does not match release public key")
+        manifest = stage / "worker.json"
+        manifest.write_bytes(raw)
+        subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", release_key, "-rawin",
+                        "-in", manifest, "-out", stage / "worker.sig"], check=True, capture_output=True)
+        record = verify(stage, key, source)
+        stage.rename(output)
+    print(json.dumps({"source": source, "platform": record["platform"], "protocol": record["protocol"],
+                      "manifest_sha256": sha256, "worker_sha256": digest,
+                      "public_key_sha256": hashlib.sha256(public).hexdigest()}, sort_keys=True))
+
+
+def verify(media, key, source):
+    raw = read_manifest(media)
+    signature = media / "worker.sig"
+    require(signature.is_file() and not signature.is_symlink() and signature.stat().st_size == 64,
+            "invalid signed manifest")
+    release_public_key(key)
     # Parse only the exact bytes OpenSSL verified, even for removable media.
     with tempfile.NamedTemporaryFile() as data:
         data.write(raw)
@@ -160,13 +220,7 @@ def install(media, output, source, key):
         tree = Path(temp) / "worker"
         tree.mkdir()
         bundle = Path(temp) / "worker.tar"
-        with (media / "worker.tar").open("rb") as src, bundle.open("xb") as dest:
-            total = 0
-            while block := src.read(1 << 20):
-                total += len(block)
-                require(total <= LIMIT, "oversized worker bundle")
-                dest.write(block)
-        require(sha(bundle) == manifest["worker_sha256"], "worker digest mismatch")
+        require(copy_bundle(media, bundle) == manifest["worker_sha256"], "worker digest mismatch")
         with tarfile.open(bundle, "r:") as archive:
             for entry in archive:
                 name = PurePosixPath(entry.name)
@@ -271,7 +325,7 @@ def check(media, worker, source, key):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(required=True)
-    for action in (prepare, install, check):
+    for action in (prepare, sign, install, check):
         cmd = commands.add_parser(action.__name__)
         cmd.add_argument("--source", required=True)
         cmd.add_argument("--worker" if action == check else "--output", type=Path, required=True)
@@ -280,7 +334,10 @@ if __name__ == "__main__":
             cmd.add_argument("--node", type=Path, required=True)
         else:
             cmd.add_argument("--media", type=Path, required=True)
-            cmd.add_argument("--key", type=Path, required=True)
+            cmd.add_argument("--key", type=Path, required=True, help="trusted release public key")
+        if action == sign:
+            cmd.add_argument("--release-key", type=Path, required=True, help="offline Ed25519 private key")
+            cmd.add_argument("--sha256", required=True, help="independently reviewed worker.json SHA-256")
     args = vars(parser.parse_args())
     try:
         args.pop("action")(**args)

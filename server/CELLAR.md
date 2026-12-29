@@ -1044,10 +1044,10 @@ Keep Agent execution disabled on hosts without the required isolation.
    Preparation reads the four input blobs directly from the named Git
    commit. It ignores uncommitted changes. A missing file or a tree ID
    in place of a commit stops preparation.
-2. Review `worker.json` against the release source, protocol, schema owner,
-   lock and bundle digests. Sign those exact JSON bytes with the release
-   process. Put the detached 64-byte Ed25519 signature in `worker.sig`
-   beside `worker.json` and `worker.tar`. Distribute all three files.
+2. Compare this build with the candidate and follow the
+   [offline signing procedure](../../RELEASING.md#crab-agent-staging-media).
+   Set `MEDIA` on the destination to the signed distribution directory
+   containing `worker.json`, `worker.tar` and the detached `worker.sig`.
 3. On each Linux ARM64 host set `SOURCE` to the independently approved
    40-character server revision, `PUBLIC_KEY` to its trusted PEM public
    key and `WORKER` to a new path in an operator-owned directory.

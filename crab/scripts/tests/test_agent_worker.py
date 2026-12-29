@@ -1,5 +1,6 @@
 """Exercise the offline installer with ephemeral signatures and synthetic files."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,21 +13,26 @@ from unittest.mock import patch
 from crab.scripts.release import agent_worker as worker
 
 
+def commit_inputs(repo):
+    git = ["git", "-C", repo]
+    subprocess.run([*git, "init", "-q"], check=True)
+    for name, relative in worker.INPUTS.items():
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    subprocess.run([*git, "add", "-f", "--", *worker.INPUTS.values()], check=True)
+    tree = subprocess.check_output([*git, "write-tree"], text=True).strip()
+    source = subprocess.check_output(
+        [*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit-tree", tree, "-m", "Test inputs"], text=True).strip()
+    return source, tree
+
+
 class BuildInputs(unittest.TestCase):
     def test_release_uses_the_named_commit_instead_of_local_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
-            git = ["git", "-C", repo]
-            subprocess.run([*git, "init", "-q"], check=True)
-            for name, relative in worker.INPUTS.items():
-                path = repo / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(name)
-            subprocess.run([*git, "add", "-f", "--", *worker.INPUTS.values()], check=True)
-            tree = subprocess.check_output([*git, "write-tree"], text=True).strip()
-            source = subprocess.check_output(
-                [*git, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                 "commit-tree", tree, "-m", "Test inputs"], text=True).strip()
+            source, tree = commit_inputs(repo)
             (repo / worker.INPUTS["worker.ts"]).write_text("local changes")
             dest = repo / "staged"
             dest.mkdir()
@@ -38,14 +44,16 @@ class BuildInputs(unittest.TestCase):
 
 
 class AgentMedia(unittest.TestCase):
-    source = "a" * 40
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        self.source, _ = commit_inputs(self.repo)
         self.tree = root / "input"
         self.media = root / "media"
+        self.dist = root / "dist"
         self.output = root / "installed"
         self.key, self.public = root / "private", root / "public"
         self.media.mkdir()
@@ -65,6 +73,61 @@ class AgentMedia(unittest.TestCase):
     def install(self, source=None):
         with patch.object(worker.sys, "platform", "linux"), patch.object(worker.platform, "machine", return_value="aarch64"):
             worker.install(self.media, self.output, source or self.source, self.public)
+
+    def distribute(self, digest=None):
+        with patch.object(worker, "ROOT", self.repo), patch("builtins.print") as report:
+            worker.sign(self.media, self.dist, self.source, digest or worker.sha(self.media / "worker.json"),
+                        self.key, self.public)
+        return json.loads(report.call_args.args[0])
+
+    def test_offline_signer_delivers_only_the_reviewed_media_and_installer_accepts_it(self):
+        (self.media / "worker.sig").unlink()
+        (self.media / "unrelated").write_bytes(b"ignore")
+        (self.repo / worker.INPUTS["gateway.rs"]).write_text("uncommitted change")
+        receipt = self.distribute()
+        self.assertEqual({p.name for p in self.dist.iterdir()}, {"worker.json", "worker.tar", "worker.sig"})
+        for name in ("worker.json", "worker.tar"):
+            self.assertEqual((self.media / name).read_bytes(), (self.dist / name).read_bytes())
+        self.assertEqual(receipt["source"], self.source)
+        self.assertEqual((receipt["platform"], receipt["protocol"]), ("linux/arm64", 1))
+        self.assertEqual(receipt["public_key_sha256"],
+                         hashlib.sha256(worker.release_public_key(self.public)).hexdigest())
+        self.assertEqual(receipt["manifest_sha256"], worker.sha(self.dist / "worker.json"))
+        self.assertEqual(receipt["worker_sha256"], worker.sha(self.dist / "worker.tar"))
+        with self.assertRaisesRegex(ValueError, "new versioned directory"):
+            self.distribute()
+        self.media = self.dist
+        self.install()
+        self.assertEqual((self.output / "gateway.rs").read_text(), "gateway.rs")
+
+    def test_signer_rejects_changes_before_using_the_key(self):
+        path = self.media / "worker.json"
+        original = path.read_bytes()
+        reviewed = worker.sha(path)
+        with patch.object(worker, "release_public_key") as key:
+            path.write_bytes(original + b" ")
+            with self.assertRaisesRegex(ValueError, "reviewed manifest"):
+                self.distribute(reviewed)
+            record = json.loads(original)
+            record["inputs"]["worker.ts"] = "0" * 64
+            path.write_text(json.dumps(record, sort_keys=True) + "\n")
+            with self.assertRaisesRegex(ValueError, "reviewed source"):
+                self.distribute()
+            path.write_bytes(original)
+            with (self.media / "worker.tar").open("ab") as bundle:
+                bundle.write(b"changed")
+            with self.assertRaisesRegex(ValueError, "archive"):
+                self.distribute(reviewed)
+            key.assert_not_called()
+        self.assertFalse(self.dist.exists())
+
+    def test_signer_refuses_a_different_release_key(self):
+        other = self.repo / "other"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ed25519", "-out", other], check=True)
+        self.key = other
+        with self.assertRaisesRegex(ValueError, "does not match release public key"):
+            self.distribute()
+        self.assertFalse(self.dist.exists())
 
     def test_verified_media_installs_once_with_only_node_executable(self):
         self.install()

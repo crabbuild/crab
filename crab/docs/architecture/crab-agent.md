@@ -1982,6 +1982,26 @@ The checkpoint budget is 128 reads including ranges and HEADs. GET
 excludes ranges. Counts include concurrent maintenance. No checkpoint
 issued a POST or DELETE. All four trials used local failure domains.
 
+**2026-12-28, worker staging.** The [release procedure](../../../RELEASING.md#crab-agent-staging-media)
+used the four inputs from `814ea219b`, Node 24.15.0 and a disposable
+Ed25519 key. Two local macOS ARM64 builds and two Debian 12 ARM64
+container builds produced identical manifests and 201,666,560-byte
+archives. The manifest SHA-256 was
+`51353fccccd055b8e701952e7d3b1f79611d4a44eaf3ad51a490f9bf8d569cb7`.
+The archive SHA-256 was
+`b5e60a97373842ae0da718941a4c77168c2f0a71c8012a762820a216d9fe8637`.
+
+The Linux rehearsal ran as an unprivileged user with no network.
+It used verified local Node and npm archives. The worker typecheck,
+11 Pi tests, byte comparisons, signing, offline installation and the
+installed Node version check passed. One CPU and 768 MiB of memory
+were available. The container consumed 91.6 CPU seconds and reached
+the memory limit. It was removed after the trial. No provider or Crab
+storage requests were needed. The manual CI job retains one unsigned
+candidate for seven days, about 1.32 GiB-days before compression at
+this size. The rehearsal did not dispatch GitHub Actions, use a release
+key or repeat the serving-account namespace check.
+
 **2026-12-27, worker upgrade rehearsal.** The [offline installer](../../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
 used two commits in a disposable Git repository and a temporary Ed25519
 release key. The first build included the current worker and gateway files
@@ -2610,6 +2630,15 @@ when the hidden ref API changes.
 ## 11. Dependency and release gates
 
 ### Installation and upgrades
+
+The [staging workflow](../../../.github/workflows/agent-media.yml) compares
+two builds and rehearses offline installation with a disposable key.
+It retains only the unsigned manifest and worker archive for seven days.
+The [offline signer](../../../RELEASING.md#crab-agent-staging-media) checks
+the independently approved manifest digest, reconstructs the manifest
+from four Git inputs and the staged archive, and verifies the detached
+signature before exposing the distribution. It needs no npm installation
+or provider credentials.
 
 The [offline installer](../../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
 checks a detached release signature, source revision, platform and bundle
