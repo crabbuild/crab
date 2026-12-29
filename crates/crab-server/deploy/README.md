@@ -396,8 +396,9 @@ admission ceiling even when the host filesystem is larger. Record it beside
 live RSS, file-descriptor, latency and RustFS measurements when qualifying a
 node profile.
 
-The local-disk limit bounds Crab staging. Native Cellar cache needs an
-appropriate filesystem quota; it does not share the staging budget.
+The local-disk limit bounds Crab staging and Crab's copies of repository data.
+Native Cellar cache needs an appropriate filesystem quota; it does not share this
+budget.
 
 ### Remove local data
 

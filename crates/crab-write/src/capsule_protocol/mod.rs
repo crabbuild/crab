@@ -2632,6 +2632,11 @@ async fn publish_checkpoint_inner(
             .put_if_absent_verified(&path, checkpoint.bytes().clone())
             .await?;
     }
+    // Every later push and fetch reads pages of it.
+    router
+        .store()
+        .retain_local_blocks(&path, checkpoint.bytes())
+        .await;
     let root_path = router.capsule_root_path();
     if let Some(observer) = observer {
         observer.prepare(&base, &candidate).await?;

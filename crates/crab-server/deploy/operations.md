@@ -23,7 +23,7 @@ complete root as one recovery unit. A different prefix creates another
 deployment; it does not migrate application data.
 
 Local staging and Cellar cache have separate owners. `local_disk_limit_bytes`
-bounds Crab staging admission. Put the Cellar cache on a filesystem with an
+bounds Crab staging admission and Crab's copies of repository data. Put the Cellar cache on a filesystem with an
 appropriate quota; the SDK does not share Crab's staging reservation budget.
 Keep recovery files until the native node has completed shutdown.
 

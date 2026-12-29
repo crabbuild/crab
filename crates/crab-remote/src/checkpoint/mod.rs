@@ -1401,13 +1401,11 @@ async fn merge_group(
         }
         let layer = PackLayer::build(&pack)?;
         let layer_hash = layer.hash().to_owned();
-        layout
-            .store()
-            .put_if_absent_verified(
-                &layout.capsule_pack_layer_path(&layer_hash),
-                layer.bytes().clone(),
-            )
+        let (store, path) = (layout.store(), layout.capsule_pack_layer_path(&layer_hash));
+        store
+            .put_if_absent_verified(&path, layer.bytes().clone())
             .await?;
+        store.retain_local_blocks(&path, layer.bytes()).await;
         pack_bytes_written = pack_bytes_written
             .checked_add(pack.pack_size())
             .ok_or(CheckpointError::AccountingOverflow)?;

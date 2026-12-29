@@ -82,6 +82,14 @@ dependency source before asserting provider behavior.
   `verify_and_retain`. Source and sibling tests in
   `crates/crab-storage/src/store/verified_cache.rs` and `verified_cache_tests.rs`.
 
+- `LocalBlocks` hold unverified copies of immutable origin bytes. Read through them with
+  `range_get_immutable` only where the caller checks the content, and call
+  `drop_local_blocks` when that check fails. They skip what verified retention skips,
+  and pending objects. Wrap the origin that fills them together with `inner`, or a load
+  escapes its observers. Each reader pays for its own range, never for the neighbours
+  that a load brings along.
+  Source: `crates/crab-storage/src/store/local_blocks.rs`.
+
 - Explicit CDN diagnostics use only admitted immutable read forms. They
   prove both edge reads against a bounded, verified native object before
   checking mutable-root denial with the same viewer. Only the diagnostic
