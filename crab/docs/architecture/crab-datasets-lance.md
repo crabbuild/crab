@@ -52,12 +52,12 @@ catalog routes. The following choices narrow the initial implementation.
 | Area | Development implementation | Production gate |
 | --- | --- | --- |
 | Account S3 | [Client matrix](../../../crab/scripts/e2e/qualify_lancedb_s3.py) counts requests and commits per operation | Keep tables read-only for other clients until the write and recovery cases pass |
-| Native tables | [Parent broker](../../../crates/crab-server/src/api/datasets/lance/worker.rs) mediates reads, Arrow IPC crosses the process boundary | Package the worker beside the server, test Linux isolation and enforce resident memory, scratch and CPU limits |
+| Native tables | [Parent broker](../../../crates/crab-server/src/api/datasets/lance/worker.rs) mediates reads, Arrow IPC crosses the process boundary | The server image packages the worker. Check seccomp support and aggregate quotas on each host |
 | SQL and profiles | One process per bounded request, common SQL policy and a complete small-table profile | Limit logical scan and allocation amplification under hostile input, measure admission under concurrency |
 | Exact retrieval | [Preparation](../../../crates/crab-server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../crates/crab-server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
 | Review and reuse | Compare schema, table versions, model, metric and indexed row counts. Reuse verified partitions within one ownership and placement scope | Require a declared, verified unique key for per-record comparison and a judged evaluation set for relevance metrics |
 | REST catalog | [Read routes](../../../crates/crab-server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
-| Coordinated writes | [Inline coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) and [native writer](../../../crates/crab-server/lance-reader/src/edit.rs) for mixed row edits | Qualify replica loss, transfer, storage faults and large-file staging before production |
+| Coordinated writes | [Transaction coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) and [native writer](../../../crates/crab-server/lance-reader/src/edit.rs) for mixed row edits | Existing local indexes and staged LFS fragments share the file publisher. Qualify failure recovery on each deployment |
 
 ### Bounded search cost
 
@@ -207,7 +207,8 @@ The same [mobile review](lance/mobile.png) works on a narrow display.
 
 ![Row-level preview on a pinned branch before publication](lance/review.png)
 
-**Publish one commit** submits the exact previewed files. The receipt
+**Publish one commit** uploads fragments over 900 KiB to repository Git LFS,
+then submits the reviewed files and their content identities. The receipt
 links to the original and published rows. **Review update** accepts a
 downloaded recovery file or an external writer's proposal.
 
@@ -259,6 +260,40 @@ Including metadata, the window recorded 4,974 read bytes, seven full GETs,
 four ranges, eleven HEADs and no LIST, PUT or DELETE. The test caps cold
 payload reads at eight ranges and 256 KiB.
 
+### Indexed tables and large fragments
+
+On Linux ARM64 the release worker ran as UID 10001 on the server's Debian Bookworm
+Slim base with a read-only root, no capabilities or network, 8 MiB of
+temporary storage and a 1 GiB container memory limit. Missing sandbox
+handshakes failed before the first request. The [protocol tests](../../scripts/e2e/test_lance_ranges.py)
+cover an indexed edit and bound validation of a fragment larger than
+900 KiB to 24 ranges and less than 128 KiB of worker traffic.
+
+A separate 512-row table carried a B-tree and an IVF_FLAT vector index.
+Mixed changes, an append and a deletion advanced versions 3 through 6.
+After each edit a fresh Lance reader found the replacement by ID and vector,
+excluded both old IDs and reported both indexes. Validating a 6,293,651-byte
+data fragment in another indexed table requested 15,902 bytes in ten ranges.
+These counts cover worker reads only. Uploading or hydrating a new fragment
+still transfers the entire object.
+
+In a separate [private Chromium run](../../scripts/e2e/qualify_dataset_lance_private.py)
+an append to a B-tree indexed split generated a 1,124,943-byte fragment.
+Preview left the branch unchanged. Git fetch confirmed the sole parent and
+the rows API returned the complete text from the receipt commit.
+
+| Window | Full GET | Range GET | HEAD | LIST | PUT | Multipart uploads | DELETE | Bytes read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preview | 4 | 0 | 3 | 0 | 0 | 0 | 0 | 1,557 |
+| Stage and publish | 48 | 32 | 22 | 6 | 27 | 1 | 4 | 1,279,272 |
+
+The upload retained one fragment plus metadata. LFS accounted for one
+full GET, one 4 KiB range and two HEADs. The test caps payload reads at one
+full GET, eight ranges, four HEADs and the fragment size plus 128 KiB.
+Totals include concurrent metadata work. A multipart upload counts as one
+store operation here. Count its parts and completion separately when
+estimating provider bills.
+
 ### Private transaction results
 
 The [transaction qualification](../../scripts/e2e/qualify_lance_commit.py)
@@ -283,8 +318,24 @@ Git metadata and the server-generated declaration. Replay after a later branch a
 commit. A stale parent, a changed request under the same UUID, a mismatched
 repository or epoch, invalid files, protected branch and revoked credential
 produced no additional commits. Read-only Git credentials failed on both
-coordinator methods. These tests use a disposable local server. They do
-not simulate a replica crash or measure billed object-store requests.
+coordinator methods.
+
+The indexed split retained its B-tree and IVF_FLAT files across a mixed
+transaction. An external append staged a 6,293,651-byte fragment. Missing,
+wrong-size and over-budget references left the branch unchanged. Fetching
+the accepted commit confirmed the pointer and attributes. Reading through
+the private catalog reproduced the full value. Another append hydrated
+that LFS-backed parent and reopened the table at 514 rows.
+
+The [ownership test](../../../crates/crab-server/src/api/repository_transfer/tests.rs)
+interrupted receipt reads after publication. Once reads recovered, the same
+request returned the original commit. After ownership changed, the new
+owner could read both versions. Publishing the other draft from the prior
+ownership epoch failed with HTTP 409 even though the Git parent still
+matched. Separate [publication](../../../crates/crab-server/src/server/peer_e2e_tests/git_publication.rs)
+and [push-log tests](../../../crates/crab-server/src/server/peer_e2e_tests/push_log.rs)
+cover handoff and crash recovery in shared Git infrastructure. They do not
+simulate killing a replica during a Lance commit or measure billed requests.
 
 ## Initial qualification
 
@@ -349,13 +400,26 @@ reuse its own last 128 KiB of a manifest or 64 KiB of a data file. This
 combines adjacent reads without carrying authority into another request.
 
 The macOS launcher denies access by default and allows loader support,
-the executable, randomness and private scratch. Each reader verifies that it
-cannot open the system hosts file or bind a loopback socket. CPU time is
-limited to 15 seconds and wall time to 30 seconds. The
+the executable, randomness and private scratch. The [Linux worker](../../../crates/crab-server/lance-reader/src/linux.rs)
+sets a 1 GiB address-space ceiling. It initializes the
 [default spill store](https://docs.rs/crate/lance-io/11.0.0/source/src/spill.rs)
-requires writable scratch at startup. The qualification uses generated
-inputs. Production still needs memory and aggregate scratch quotas, hostile
-input testing and a supported isolation boundary on each deployment platform.
+in private scratch, then applies a [seccomp](https://docs.rs/seccompiler/0.5.0/seccompiler/)
+allowlist to all threads. It cannot open files to spill after that point.
+The parent owns scratch cleanup. Both workers check that opening the hosts
+file and binding a loopback socket fail before reading private input.
+CPU time is limited to 15 seconds. The qualification broker allows 30 seconds
+of wall time. The server broker accepts up to 8 MiB of results or 16 MiB
+for a draft containing both the diff and base64 files.
+
+To exercise the worker from the repository root, build it as described in
+the [server guide](../../../crates/crab-server/docs/repository-apis.md#native-lance-splits).
+Use a Python environment with PyArrow and LanceDB 0.38.0. Confirm that
+the sandbox test runs without a skip.
+
+```sh
+export PATH="$PWD/crates/crab-server/lance-reader/target/debug:$PATH"
+python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py -v
+```
 
 ### Reproduce the measurements
 
@@ -853,11 +917,19 @@ catalog continues to serve reads.
    the target. The worker exits without changing Git. The browser keeps
    this proposal in memory and can save it for recovery. The optional
    Python path uses a private local checkout and writes a recovery file.
-3. On POST, hold the delta in request memory. Reject both forms of a
-   pre-existing successor manifest. The isolated [validator](../../../crates/crab-server/lance-reader/src/transaction.rs)
+3. Before the commit POST, upload large data files to the repository LFS
+   endpoint. Keep small files inline. Replace each uploaded file in the
+   request with its SHA-256 and length. Require repository-local verified
+   ranges for every such reference. Reject both forms of a pre-existing
+   successor manifest. The isolated [validator](../../../crates/crab-server/lance-reader/src/transaction.rs)
    replays the transaction against its predecessor and checks the proposed
    manifest and fragments. Only the exact new dependency set can pass.
    The range broker serves staged bytes and authorized parent reads.
+   Replay includes the parent's index metadata. Reject unsupported coverage,
+   external bases, staged index files or changes to data files of retained
+   indexed fragments. Deletions mask old addresses. New fragments stay
+   outside the old index coverage until maintenance. Standard Lance queries
+   scan these rows alongside index results. Index-only queries can miss them.
 4. Submit create-only files and the declaration with its expected blob to
    the [file publisher](../../../crates/crab-server/src/api/contents/mod.rs).
    The server changes only the selected split's version. The existing command
@@ -866,8 +938,9 @@ catalog continues to serve reads.
    apply. The single ref update makes every file visible together.
 5. Replaying the saved request checks publication evidence before mutable
    head predicates. A confirmed stale writer must replan. Leave uncertain
-   results for reconciliation. The coordinator has no durable staging area,
-   orphan sweeper or extra GC path. Keep prior versions reachable through Git.
+   results for reconciliation. Unpublished uploads can consume LFS storage
+   even when the branch is unchanged. They follow repository LFS retention.
+   Keep prior versions reachable through Git.
 
 **Cost budget.** Data Studio adds one single-row GET per opened update or
 deletion, one preview POST per review and one publication POST. A receipt
@@ -876,11 +949,14 @@ their own read budget. The Python path uses one metadata GET, one POST
 and local Git reads plus any explicit fetches.
 A small append introduces a data file, transaction, manifest and declaration.
 The largest request has 64 additions plus the declaration, at most 4 MiB
-decoded. Each retry repeats validation. The server checks two possible
+decoded inline, and up to 1 GiB of verified LFS data. Account for one LFS
+PUT per staged fragment per upload attempt and one GET per LFS file
+hydrated by the optional Python writer. Git records pointers and attributes.
+Each retry repeats validation. The server checks two possible
 successor names and caps decoder traffic at 128 messages and 16 MiB.
 These are application bounds. Measure origin GET, HEAD, LIST, PUT, DELETE,
 retries and retained bytes separately on each deployment before rollout.
-No extra idle polling or remote staging requests are needed.
+No idle polling is needed.
 
 Start with one table per transaction. Concurrent changes to the same table
 require an explicit rebase or new table build. Git file merges cannot establish
@@ -1000,10 +1076,12 @@ snapshot after compaction and cleanup.
   and prove it sees the declared version even when later manifests exist.
 - **6b.** Exercise the [bounded writer](../../scripts/e2e/qualify_lance_commit.py)
   with competing writers, replay, protected branches and private reads.
-  Review mixed changes against the same Git parent in Data Studio.
-  Before production, interrupt a replica on both sides of the ref update,
-  inject storage failures, transfer a repository during publication and
-  verify retained versions after cleanup.
+  Review mixed changes against the same Git parent in Data Studio. Reopen
+  scalar and vector indexes and verify the next edit after an LFS upload.
+  Test receipt read failures and ownership changes between preview and
+  publication. Before rollout, interrupt a live replica on both sides of
+  the ref update, race the transfer with the ref write and verify retained
+  versions after deployment-specific cleanup.
 
 **Exit evidence.** One accepted update yields one visible Git commit and
 one recoverable receipt. A racing stale writer cannot publish. A reader can

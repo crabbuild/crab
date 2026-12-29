@@ -1652,8 +1652,10 @@ Git files up to 1 MiB each and verified LFS or Crab pointers.
 
 Build the separate decoder from the repository root. Install the resulting
 `crab-lance-reader` beside the server binary. Development tests use the
-decoder's debug build. macOS needs sandbox-exec. Linux needs bubblewrap
-at `/usr/bin/bwrap` and permission to create the isolated namespaces.
+decoder's debug build. macOS uses sandbox-exec. Linux requires seccomp
+with thread synchronization. The server image includes the decoder.
+The worker initializes Lance in private scratch, applies its resource
+limits and verifies file and network denial before reading table bytes.
 
 ```sh
 cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
@@ -1780,17 +1782,24 @@ newer manifest is present. Compare the row count with Data Studio.
 
 ### Publish one LanceDB transaction
 
-Start with a viewer-enabled, unindexed Lance split in a version 3
-declaration. The server needs the matching isolated Lance reader.
+Start with a viewer-enabled Lance split in a version 3 declaration. The server needs the matching isolated Lance reader.
 [Data Studio](browser.md#review-a-lancedb-update) supports a mixed draft
 directly on a writable branch.
+
+Existing local scalar and vector indexes can stay in place. The validator
+checks the index metadata against the pinned parent and the replayed
+transaction. Existing indexed fragments retain their files. Deleted rows
+are masked and new or updated rows are in new fragments. Standard Lance
+queries can scan uncovered rows. Index-only queries can omit those rows.
+Do not submit index files, remote index bases or legacy segments without
+explicit fragment coverage.
 
 #### Preview rows from a browser session
 
 Send `POST /datasets/lance/preview` under the repository API with the
 session CSRF token and `X-Crab-Repository-Id`. Use the full parent Git
 commit and a full branch ref. This endpoint requires write access.
-The request body allows 1–100 changes and at most 1 MiB.
+The request body allows 1–100 changes and at most 4 MiB.
 
 ```json
 {
@@ -1822,16 +1831,18 @@ The private response contains an ordered `diff` and a `proposal`. Each
 diff entry includes the original `row_idx` and `before` for existing
 rows, and `after` for written rows. Both images are JSON strings.
 Preview builds one Lance version in isolation and leaves Git unchanged.
-POST the exact `proposal` to `/datasets/lance/commit` for validation
-and publication. Reuse it unchanged for retries. Preview does not reserve
+Data Studio stages large fragments as described below and POSTs the
+proposal to `/datasets/lance/commit`. Preserve the same file contents,
+target and UUID on every retry. Preview does not reserve
 a branch or waive publication checks.
 
 #### Stage an update in Python
 
 The optional [Python coordinator](../../../crab/scripts/lance_commit.py)
 requires Git, LanceDB 0.38.0, requests, a repository Git **write** token
-and a table in regular Git blobs. Fetch its branch into a trusted local
-checkout. The helper reads the exact commit from Git and ignores working-tree changes.
+and a table in regular Git blobs or Git LFS. Fetch its branch into a trusted
+local checkout. The helper reads the exact commit, ignores working-tree
+changes and verifies the size and SHA-256 of each downloaded LFS object.
 
 Run Python with `crab/scripts` on `PYTHONPATH`. Substitute the API address,
 checkout, existing branch, fetched commit and a private recovery path outside
@@ -1873,16 +1884,32 @@ the original parent. On a confirmed head conflict, fetch and replan.
 | Operation under the repository API | Contract |
 | --- | --- |
 | `GET /datasets/lance/commit?rev=<full-sha>&config=default&split=train` | Returns `scope` with repository UUID, ownership epoch and placement generation, plus `table` with path and version |
-| `POST /datasets/lance/commit` | Send `scope`, `request_id` UUID, `branch` as a full heads ref, `parent` with the three GET parameters, parent `table_version` as a decimal string and `files` mapping table-relative paths to base64 bytes |
+| `POST /datasets/lance/commit` | Send `scope`, `request_id` UUID, `branch` as a full heads ref, `parent` with the three GET parameters, parent `table_version` as a decimal string and `files` mapping table-relative paths to base64 bytes or staged references |
 | `201` | Receipt includes `request_id`, `repository_id`, `branch` and `commit`. A verified replay returns the original commit |
 | Conflict or rejection | A moved branch, changed scope, conflicting UUID, protected branch or invalid delta cannot publish a replacement |
 
-The Python helper materializes up to 64 MiB of local table files. Submit exactly
-the new immutable files, including the transaction and successor manifest.
-The server supplies the updated declaration. Limits are 2–64 submitted
-files, 900 KiB each, 4 MiB decoded including the declaration, and 6 MiB
-of JSON. Native reader budgets also apply. Creating tables, editing indexes,
-changing schemas and staging through account S3 are outside this protocol.
+Submit exactly the new immutable files, including the transaction and
+successor manifest. The server updates the declaration. Native reader
+budgets apply throughout.
+
+| Limit | Budget |
+| --- | --- |
+| Submitted files | 2–64 per commit, 6 MiB of JSON |
+| Inline bytes | 900 KiB per file, 4 MiB decoded including the declaration |
+| Staged data fragments | 1 GiB total per commit, subject to repository upload limits |
+| Native preview | Up to 4 MiB of generated files before staging |
+| Python helper | Up to 1 GiB of materialized parent files |
+
+Only `data/*.lance` may use a staged reference. Data Studio uploads each
+fragment over 900 KiB to `PUT /uploads/lfs?sha256=<digest>&size=<bytes>`
+on the same repository with the session CSRF token and repository ID.
+Replace the base64 value with `{"sha256":"<64 lowercase hex digits>","size":1234}`.
+The Python helper uses the repository Git LFS endpoint. The validator
+requires a verified upload and reads bounded ranges from it. Publication
+adds the pointer, Git attributes, transaction, manifest and declaration in
+one commit. An interrupted upload may leave unreferenced LFS bytes.
+Creating tables, building indexes, changing schemas and staging through
+account S3 are outside this protocol.
 
 ### Load a split with an external client
 

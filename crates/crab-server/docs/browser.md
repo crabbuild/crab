@@ -1127,8 +1127,11 @@ The native editor needs no Python, checkout or Git token.
    The branch has not moved. **Back to draft** lets you revise the batch.
 4. For recovery across reloads, choose **Save private recovery file** before
    publishing. Keep the file outside Git. Choose **Publish one commit**.
-   Crab checks the branch and publishes the table files and split version
-   together. Updated rows move to the end alongside appended rows.
+   Data Studio stages data fragments over 900 KiB in Git LFS. If staging
+   fails, retry the same update. The branch stays unchanged until Crab
+   publishes the file pointers, table files and split version together.
+   Existing indexes remain in place. Updated rows move to the end alongside
+   appended rows.
 5. Check the receipt and use **View parent** or **Open published rows** to
    inspect the exact commits. If the response is lost, choose **Retry same
    update**. After a conflict, check the original outcome before replanning.
