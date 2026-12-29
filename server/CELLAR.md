@@ -1232,6 +1232,83 @@ of logs and release media. Remove it after the trial.
    expect the guest to verify the Git bytes and modes, run the Agent
    session qualification unit tests and leave no trial containers.
 
+#### Build the committed UI and check Crab Server offline
+
+Use the [private export](#check-the-committed-crab-tree) above on a
+disposable Linux daemon with a [16 GiB root overlay](#disk-space-for-jobs).
+The build gets two CPUs, 4 GiB of memory, no swap and no network. Both
+passes share a 480-second command limit. The checkout probe runs first
+in its own guest. This measures the image and command budget independently
+of signed enrollment, model calls and the live session deadline.
+
+1. On a trusted staging host, use a reviewed checkout at the exported
+   revision. Set `BASE` to a locally approved Rust Bookworm image with
+   rustup, Git, Python 3 and prlimit. Set `NODE` to the verified Node
+   24.15.0 Linux archive for the runner architecture. Use fresh caches.
+   **Never copy a developer home, npm settings, Cargo credentials or
+   workspace sources into the image context.** Use only locked public
+   registry dependencies and the approved public Cellar Git revision.
+   Fetch anonymously in a fresh account without URL rewrites or secrets.
+2. From the repository root, prepare separate dependency inputs. Use the
+   runner OS and architecture for npm. These commands require registry
+   access on the staging host.
+
+   ```sh
+   stage=$(mktemp -d)
+   mkdir -p "$stage/node" "$stage/npm" "$stage/cargo/registry" "$stage/cargo/git" "$stage/input"
+   tar -xJf "$NODE" -C "$stage/node" --strip-components=1
+   cp packages/ui/{package.json,package-lock.json,.npmrc} "$stage/input/"
+   PATH="$stage/node/bin:$PATH" npm ci --prefix "$stage/input" --ignore-scripts \
+     --cache "$stage/npm-cache" --no-audit --no-fund
+   CARGO_HOME="$stage/cargo-home" cargo fetch --locked
+   mv "$stage/npm-cache/_cacache" "$stage/npm/"
+   mv "$stage/cargo-home/registry/"{cache,index} "$stage/cargo/registry/"
+   mv "$stage/cargo-home/git/db" "$stage/cargo/git/"
+   ```
+
+3. Send only the three selected directories to the isolated builder.
+   The [recipe](tests/AgentBuild.Dockerfile) exposes native tools on
+   the guest path. Each container writes to a disposable copy of the
+   image caches.
+
+   ```sh
+   cp crates/crab-server/tests/AgentBuild.Dockerfile "$stage/Dockerfile"
+   tar -C "$stage" -cf - Dockerfile node npm cargo | docker build --network=none \
+     --pull=false --build-arg BASE="$BASE" -t crab-agent-build -
+   image=$(docker image inspect --format '{{.Id}}' crab-agent-build)
+   python3 crates/crab-server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build ui
+   python3 crates/crab-server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   ```
+
+4. For a prepared server image, run the [dependency build](tests/prepare_agent_build.py)
+   from the same reviewed checkout. This step requires Python 3.11+
+   and the local runsc daemon. Allow up to 90 minutes and 5 GiB of
+   additional swap **only on the disposable image builder**. The builder
+   substitutes empty local Rust targets, runs a locked offline check
+   and removes local packages before exporting the dependency layer.
+   Rebuild it for a new toolchain, architecture or dependency graph.
+
+   ```sh
+   mkdir "$stage/check"
+   python3 crates/crab-server/tests/prepare_agent_build.py "$image" "$stage/check/target.tar"
+   cp crates/crab-server/tests/AgentCheck.Dockerfile "$stage/check/Dockerfile"
+   docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
+     -t crab-agent-check "$stage/check"
+   prepared=$(docker image inspect --format '{{.Id}}' crab-agent-check)
+   python3 crates/crab-server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   ```
+
+5. Check the reported tree ID, exit and stage timings in seconds.
+   `ui` performs an offline install and two builds, validating every
+   emitted asset against the new manifest each time. `server` starts
+   from a new checkout, builds the UI once and runs
+   `cargo check --offline --locked -j1 -p crab-server` twice with debug
+   information and incremental compilation disabled. Both checks require
+   the server build script's digest of this run's UI manifest. Only the
+   second check can reuse local crate outputs. A timeout, missing step,
+   failed process or incomplete receipt fails the trial. Verify zero
+   remaining containers before removing the private export and staging area.
+
 #### Exercise the signed command path
 
 For the full signed trial on a disposable Linux host, build the embedded

@@ -43,15 +43,86 @@ print("verified", files, "files and", links, "links")
 """
 
 
+# A prepared image may contain registry dependencies. Require a fresh
+# server build script receipt bound to the UI produced by this command.
+BUILD = r"""
+import hashlib, json, os, subprocess, sys, time
+from pathlib import Path
+os.chdir("packages/ui")
+os.environ.update(RAYON_NUM_THREADS="2", GOMAXPROCS="2", npm_config_offline="true",
+                  CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
+def run(stage, *args):
+    start = time.monotonic()
+    result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print(stage, round(time.monotonic() - start, 3), result.returncode, flush=True)
+    if result.returncode:
+        raise SystemExit(1)
+assert not Path("node_modules").exists() and not Path("dist").exists()
+run("install", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+manifest = Path("dist/.crab-ui-build.json")
+for stage in (("cold", "warm") if sys.argv[1] == "ui" else ("cold",)):
+    manifest.unlink(missing_ok=True)
+    run(stage, "npm", "run", "build")
+    data = json.loads(manifest.read_bytes())
+    assert data["schema"] == 1 and "index.html" in data["assets"]
+    assets = {p.relative_to("dist").as_posix(): p for p in Path("dist").rglob("*")
+              if p.is_file() and p != manifest}
+    assert {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in assets.items()} == data["assets"]
+    print("assets", len(assets), sum(p.stat().st_size for p in assets.values()), flush=True)
+if sys.argv[1] == "server":
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    os.chdir("../..")
+    target = Path.home() / "target"
+    os.environ["CARGO_TARGET_DIR"] = str(target)
+    receipt = "debug/build/crab-server-*/output"
+    assert not any(target.glob(receipt))
+    for stage in ("check", "recheck"):
+        run(stage, "cargo", "check", "--offline", "--locked", "-j1", "-p", "crab-server")
+        path, = target.glob(receipt)
+        assert "cargo:rustc-env=CRAB_UI_MANIFEST_SHA256=" + digest in path.read_text().splitlines()
+"""
+
+
+def build_command(target):
+    program = shlex.quote(f"exec({BUILD!r})")
+    command = f"python3 -I -S -c {program} {shlex.quote(target)}"
+    if not command.isprintable() or len(command.encode()) > 2048:
+        raise SystemExit("build command exceeds the command tool limit")
+    return command
+
+
+def build_report(target, status, output):
+    # Never echo toolchain output or repository text, even on failure.
+    lines = output["log"].splitlines()
+    repeat = ("warm", "assets") if target == "ui" else ("check", "recheck")
+    stages = ("install", "cold", "assets", *repeat)
+    verified = []
+    for stage, line in zip(stages, lines):
+        fields = r"[1-9][0-9]* [1-9][0-9]*" if stage == "assets" else r"[0-9]+\.[0-9]+ 0"
+        if not re.fullmatch(f"{stage} {fields}", line):
+            break
+        verified.append(line)
+    if (status or output["timeout"] or output["truncated"]
+            or len(verified) != len(stages) or len(lines) != len(stages)):
+        raise SystemExit(f"build failed (exit {status}), completed steps {verified}")
+    return "\n".join(verified)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Local image ID (sha256:...) with Python 3, git and prlimit")
     parser.add_argument("--long-command", action="store_true", help="Verify execution beyond the default 30 seconds")
     parser.add_argument("--checkout", type=Path, help="Crab Server's exported checkout directory")
+    parser.add_argument("--build", choices=("ui", "server"),
+                        help="Build the exported UI, then repeat it or check crab-server twice")
     parser.add_argument("--docker", nargs=argparse.REMAINDER, default=["docker"])
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("qualification requires Python assertions")
     if not re.fullmatch("sha256:[0-9a-f]{64}", args.image):
         parser.error("expected a local image ID")
+    if args.build and not args.checkout:
+        parser.error("--build requires --checkout")
     guest = (Path(__file__).resolve().parents[1] / "src/cells/agents/guest.py").read_text()
     label = f"crab.agent.trial={uuid.uuid4()}"
     info = json.loads(subprocess.check_output([*args.docker, "info", "--format",
@@ -59,7 +130,10 @@ def main():
     overlays = [arg for arg in info if arg.startswith("--overlay")]
     assert len(overlays) == 1 and overlays[0].startswith("--overlay2=root:self,size=")
     capacity = int(overlays[0].split("=")[-1])
-    assert capacity in (128 << 20, 512 << 20), "requires a 128 or 512 MiB runsc overlay"
+    if args.build:
+        assert capacity == 16 << 30, "build trial requires a 16 GiB runsc overlay"
+    else:
+        assert capacity in (128 << 20, 512 << 20), "requires a 128 or 512 MiB runsc overlay"
     with tempfile.TemporaryDirectory() as tmp:
         repo = Path(tmp)
 
@@ -93,27 +167,35 @@ def main():
                  "old": edit("old", None), "new/item": edit(None, "new\n")}
 
         def run(command, edits, expected, seconds=5, outputs=(), refused="checkout_refused",
-                separate_job=False):
+                separate_job=False, build=False):
             spec = json.dumps(dict(command=command, files=edits, commit=commit, seconds=seconds,
                                    outputs=outputs))
             start = time.monotonic()
             name = f"agent-guest-{uuid.uuid4()}"
+            cpus, memory = (2, "4g") if build else (1, "512m")
             cmd = [*args.docker, "run", "--name", name, "--label", label,
                    "--rm", "-i", "--pull=never", "--runtime=runsc", "--network=none",
                    "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534",
-                   "--pids-limit=128", "--cpus=1", "--memory=512m", "--memory-swap=512m",
+                   "--pids-limit=128", f"--cpus={cpus}", f"--memory={memory}", f"--memory-swap={memory}",
                    *(["--tmpfs", "/tmp/job:rw,mode=1777"] if separate_job else []),
                    "--entrypoint=/usr/bin/env", args.image, "-i", "PATH=/usr/bin:/bin",
                    "/usr/bin/prlimit", "--nproc=100:100", "--", "/bin/sh", "-ec",
                    'cd /tmp/job; cat >source.pack; exec python3 -I -S -c "$1" "$2"',
                    "guest", guest, spec]
             try:
-                result = subprocess.run(cmd, input=pack, stdout=subprocess.PIPE, timeout=seconds+20)
+                # The command timer starts only after checkout. Use the same
+                # extra minute as the session alarm for the full build.
+                window = seconds + (60 if build else 20)
+                result = subprocess.run(cmd, input=pack, stdout=subprocess.PIPE, timeout=window)
             except subprocess.TimeoutExpired:
                 subprocess.run([*args.docker, "rm", "-f", name], check=False)
                 raise
-            assert result.returncode == expected, (result.returncode, expected, len(result.stdout))
+            if not result.stdout:
+                raise SystemExit(f"no guest receipt (exit {result.returncode})")
             output = json.loads(result.stdout)
+            if build:
+                print(build_report(args.build, result.returncode, output))
+            assert result.returncode == expected, (result.returncode, expected, len(result.stdout))
             assert output.get("omitted") == (refused if expected == 125 else None)
             print(f"exit {expected:3} in {time.monotonic()-start:.2f}s, {len(output['log'])} chars")
             return output
@@ -164,7 +246,7 @@ def main():
                          "commit-tree", tree, "-m", "expanded").strip().decode()
             pack = git("pack-objects", "--stdout", "--revs", data=f"{commit}\n".encode())
             assert len(pack) < 64 * 1024
-            expected = 0 if capacity == 512 << 20 and copies == 130 else 125
+            expected = 0 if capacity >= 512 << 20 and copies == 130 else 125
             run('test "$(wc -c <copy-129)" = 1048576', {}, expected, refused="checkout_space")
         print(f"base={base_bytes} bytes, repeated blob pack={len(pack)} bytes")
         if args.checkout:
@@ -179,12 +261,14 @@ def main():
             command = (f"python3 -I -S -c {program} {tree} && "
                        "python3 -B -S crates/crab-server/tests/test_qualify_agent_session.py")
             assert command.isprintable() and len(command.encode()) <= 2048
-            expected = 0 if capacity == 512 << 20 else 125
+            expected = 0 if capacity >= 512 << 20 else 125
             output = run(command, {}, expected, seconds=30, refused="checkout_space")
             if expected == 0:
                 assert output["log"].startswith("verified ") and output["log"].rstrip().endswith("OK")
                 print(output["log"].splitlines()[0])
             print(f"Crab tree {tree}, pack={len(pack)} bytes")
+            if args.build:
+                run(build_command(args.build), {}, 0, seconds=480, build=True)
         left = subprocess.check_output([*args.docker, "ps", "-aq", "--filter", f"label={label}"])
         assert not left, "the trial left containers"
         print("remaining containers=0")
