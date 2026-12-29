@@ -1676,6 +1676,41 @@ six guests, lifetimes were 1.14–5.76 seconds, sampled CPU was
 110,055,424 bytes. The first advisory guest recorded 49,152 block
 write bytes. The other five recorded zero.
 
+**2026-12-29, stale publication recovery.** At `d4f1c75dd`, the
+[publication test](../../../crates/crab-server/src/api/agents/publication_tests.rs)
+moved `release/next` or created the proposed destination before approval.
+Both submissions returned 409 without recording an approval. Chromium
+opened a fresh conversation on the current source tip and obtained a
+new diff with approval unchecked. Neither trial changed the refs during
+recovery or created a PR. From sign-in through the new review, the two cases
+used 802 and 810 requests and read 527,779 and 526,739 bytes. The
+limits are 4,096 requests and 16 MiB per flow.
+
+The [restore drill](../../../crates/crab-server/CELLAR.md#restore-an-unconfirmed-publication)
+used `--fleet --interrupt-after branch --validation`. Git had created
+the branch before the acknowledgement was lost. After cold restore,
+**Check publication** recovered the commit. **Retry draft PR** used
+the original approval. Git verified one child with the reviewed Rust,
+React and test files. The draft survived private cleanup and disablement.
+A failing required check blocked merge. A passing check made the same
+revision eligible. Neither trial merged.
+
+| Extra folders | Base → reviewed commit | Action | Full GET / range / HEAD | LIST / PUT / POST / DELETE | Bytes sent / received |
+| ---: | --- | --- | --- | --- | --- |
+| 0 | `7435e653a5e7` → `09074fa22152` | Check | 523 / 0 / 9 | 32 / 25 / 0 / 1 | 62,274 / 501,766 |
+| 0 | Same | Retry draft | 492 / 0 / 9 | 29 / 30 / 2 / 2 | 67,380 / 510,413 |
+| 1,200 | `fa7492004be8` → `b446e748ffe4` | Check | 434 / 0 / 3 | 23 / 9 / 0 / 1 | 3,064 / 431,523 |
+| 1,200 | Same | Retry draft | 561 / 0 / 14 | 40 / 53 / 2 / 2 | 104,659 / 1,372,423 |
+
+Counts include browser sign-in and concurrent maintenance. The three
+local peers used fleet durability on one macOS ARM64 host with RustFS.
+The peer SHA-256 was
+`54a2c0b5e57d0f15fd7a6ad8526c414d7fda53a47c644154a7174fec19499301`.
+The setup server, Cellar and worker match the Phase 5 profile change
+trial below. Each restore used seven loopback decisions, 14 fixture
+microdollars and no paid provider or sandbox. No source pins, private
+histories, occupied slots or open reservations remained.
+
 1. Add the immutable proposal and approval transition. Reuse the existing
    file-command owner for one multi-file branch creation. Keep every HTTP
    caller on the same validation, lease and receipt paths.
