@@ -9,7 +9,11 @@ type Detail =
   | { session_id: string; status: "starting"; model_execution: false };
 const unavailable =
   "Conversation status is temporarily unavailable. Reconnect before sending another request.";
-const expired = "This conversation expired or access was revoked.";
+const historyUnavailable =
+  "Private history is unavailable. Reconnect to verify the saved conversation.";
+const inaccessible =
+  "Check whether the conversation expired or access was revoked. A change to the agent profile can also prevent access.";
+const expired = "This conversation expired.";
 const changed = "Conversation changed. Reconnect to reload.";
 
 class Busy extends Error {
@@ -28,8 +32,12 @@ export function retrySeconds(response: Response) {
   return seconds <= 60 ? seconds : 0;
 }
 
-function checkCapacity(response: Response) {
-  if (response.status !== 429) return;
+function checkRead(response: Response, failure = unavailable) {
+  if (response.ok) return;
+  // The private API deliberately conceals the reason for denied reads.
+  if ([401, 403, 404, 410].includes(response.status))
+    throw new Error(inaccessible);
+  if (response.status !== 429) throw new Error(failure);
   // A missing or excessive delay requires explicit recovery instead
   // of a loop against a saturated owner.
   const seconds = retrySeconds(response);
@@ -97,9 +105,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
         signal,
         headers: { "X-Crab-Repository-Id": repo.id },
       });
-      checkCapacity(response);
-      if (response.status === 503) throw new Error(unavailable);
-      if (!response.ok) throw new Error(expired);
+      checkRead(response);
       const value: Detail = await lifetime.read(() => response.json());
       if (value.session_id !== id) throw new Error(changed);
       if (!value.model_execution) {
@@ -151,7 +157,10 @@ export function useConversation(repo: Repository, id: string | undefined) {
                 headers: { "X-Crab-Repository-Id": repo.id, Accept: accept },
               },
             );
-            checkCapacity(response);
+            checkRead(
+              response,
+              accept === "application/json" ? historyUnavailable : unavailable,
+            );
             return response;
           };
           // Replay saved history in bounded pages. Live events need a fresh
@@ -159,11 +168,6 @@ export function useConversation(repo: Repository, id: string | undefined) {
           while (journal.events.length < snapshot.last_seq) {
             const cursor = journal.events.length;
             const page = await fetchEvents("application/json");
-            if (page.status === 503)
-              throw new Error(
-                "Private history is unavailable. Reconnect to verify the saved conversation.",
-              );
-            if (!page.ok) throw new Error(expired);
             const { events, next }: { events: AgentEvent[]; next: number } =
               await lifetime.read(() => page.json());
             if (
@@ -181,8 +185,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
             return;
           streaming = true;
           const response = await fetchEvents("text/event-stream");
-          if (response.status === 503) throw new Error(unavailable);
-          if (!response.ok || !response.body) throw new Error(expired);
+          if (!response.body) throw new Error(unavailable);
           await readEvents(response.body, journal.events.length, (event) =>
             append([event]),
           );

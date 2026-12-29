@@ -1923,17 +1923,21 @@ test("returning to an idle conversation rechecks access before showing the saved
   fixture.revoke();
   await activate();
   await expect(page.getByRole("alert")).toContainText("access was revoked");
+  await expect(page.getByRole("alert")).toContainText("agent profile");
   await expect(answer).toHaveCount(0);
   await expect(page.getByText("Project filters")).toHaveCount(0);
   expect(history).toEqual([]);
 });
 
-for (const failure of [
+const liveFailures = [
   "gap",
   "truncated frame",
   "capacity delay",
   "capacity limit",
-] as const) {
+  "service interruption",
+] as const;
+
+for (const failure of liveFailures) {
   test(`conversation recovery handles a live ${failure} without repeating writes`, async ({
     page,
   }) => {
@@ -1943,7 +1947,7 @@ for (const failure of [
 
 async function recoverLiveEvents(
   page: Page,
-  failure: "gap" | "truncated frame" | "capacity delay" | "capacity limit",
+  failure: (typeof liveFailures)[number],
 ) {
   const { root, session, lifecycle } = await setup(page);
   const usage = { input: 10, output: 2, microusd: 3 };
@@ -1978,6 +1982,7 @@ async function recoverLiveEvents(
   let writes = 0;
   const reads: string[] = [];
   const busyAt: number[] = [];
+  let stage = failure === "service interruption" ? "detail" : "restored";
   await page.route(
     (u) => u.pathname.startsWith(root),
     (route) => {
@@ -1989,6 +1994,7 @@ async function recoverLiveEvents(
       if (path === "/sessions") return json([detail]);
       if (path === "/sessions/" + session) {
         reads.push("authorize");
+        if (stage === "detail") return route.fulfill({ status: 502 });
         return writes ? route.fulfill({ status: 404 }) : json(detail);
       }
       if (path.endsWith("/turns")) {
@@ -2006,6 +2012,7 @@ async function recoverLiveEvents(
         }
         if (req.headers().accept === "application/json") {
           reads.push("page " + after);
+          if (stage === "history") return route.fulfill({ status: 500 });
           return json({
             events: events.slice(after, detail.last_seq),
             next: detail.last_seq,
@@ -2013,6 +2020,7 @@ async function recoverLiveEvents(
           });
         }
         reads.push("stream " + after);
+        if (stage === "stream") return route.fulfill({ status: 504 });
         Object.assign(detail, {
           revision: 4,
           last_seq: 4,
@@ -2040,6 +2048,28 @@ async function recoverLiveEvents(
     },
   );
   await page.goto("/team/project/agents/" + session);
+  if (failure === "service interruption") {
+    for (const next of ["history", "stream", "restored"]) {
+      await expect(page.getByRole("alert")).toContainText(
+        stage === "history"
+          ? "Private history is unavailable"
+          : "Conversation status is temporarily unavailable",
+      );
+      await expect(page.getByText("Private title")).toHaveCount(0);
+      await expect(page.getByText(/Private question/)).toHaveCount(0);
+      stage = next;
+      if (stage === "restored")
+        Object.assign(detail, {
+          last_seq: 4,
+          revision: 4,
+          status: "completed",
+        });
+      await page.getByRole("button", { name: "Reconnect" }).click();
+    }
+    await expect(page.getByText("Saved answer.")).toBeVisible();
+    expect(writes).toBe(0);
+    return;
+  }
   if (failure === "capacity limit") {
     await expect(page.getByRole("alert")).toContainText("server is busy");
     expect(busyAt).toHaveLength(3);
@@ -2663,17 +2693,55 @@ test("a stylesheet review opens an existing page only in the offline browser", a
   expect(fixture.external).toEqual([]);
 });
 
-test("offline preview sends numbered coordinates and discards revoked pixels", async ({
+test("a shorter server deadline clears the offline screenshot before another poll", async ({
   page,
 }) => {
   await page.clock.install();
   await previewSession(page, true);
-  const jpeg = await page.evaluate(() => {
+  const jpeg = await previewJpeg(page);
+  await page.getByRole("button", { name: "Preview app" }).click();
+  const open = page.getByRole("button", { name: "Run in offline browser" });
+  await expect(open).toBeVisible();
+  const now = await page.evaluate(() => Date.now() + 1000);
+  await page.clock.pauseAt(now);
+  const actions: string[] = [];
+  let reads = 0;
+  await page.route("**/agents/sessions/*/previews/**", (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      actions.push(request.postDataJSON().action.type);
+      return route.fulfill({ status: 202, body: "" });
+    }
+    reads++;
+    return route.fulfill({
+      json: { step: 0, jpeg, expires_ms: now + 2500 },
+    });
+  });
+  await open.click();
+  const frame = page.getByAltText("Remote browser view");
+  await expect(frame).toBeVisible();
+  await page.clock.fastForward(2600);
+  await expect(page.getByText(/Live preview closed/)).toBeVisible();
+  await expect(frame).toHaveCount(0);
+  await expect.poll(() => actions).toEqual(["open", "close"]);
+  expect(reads).toBe(1);
+});
+
+async function previewJpeg(page: Page) {
+  return page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 768;
     canvas.height = 480;
     return canvas.toDataURL("image/jpeg").split(",")[1];
   });
+}
+
+test("offline preview sends numbered coordinates and discards revoked pixels", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await previewSession(page, true);
+  const jpeg = await previewJpeg(page);
   const controls: unknown[] = [];
   const urls = new Set<string>();
   let revoked = false;

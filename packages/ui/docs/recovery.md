@@ -68,6 +68,12 @@ event. If the server is busy, the same two retries respect the delay
 it requests, up to a minute. **Reconnect** loads the saved history
 again. Neither action resends a prompt or an answer.
 
+If status or history is temporarily unavailable, choose **Reconnect**
+when service resumes. Crab hides the private content until it can verify
+the conversation again. If access stays unavailable after an upgrade,
+ask an operator whether the agent profile changed. Even with the same
+profile name, Crab cannot continue a turn with different tools.
+
 **Starting conversation** means Crab accepted the request and is delivering
 it to the session. **Queued for a worker** means the session has saved
 the turn. You can choose **Stop** in either state. Stopping ends access

@@ -186,7 +186,9 @@ page and its local assets without a build or a backend. It can read files in
 the captured checkout. Use only the approved synthetic repository. Avoid
 entering secrets. Only pixels cross back to the review pane. The preview
 shares the pane's minute, allows 12 clicks and uses one of three starts per
-session. A follow-up or publication closes the live view. After losing
+session. If the server gives an earlier deadline, the screenshot disappears
+at that deadline even while waiting for another frame.
+A follow-up or publication closes the live view. After losing
 access, leave the preview and check the session before trying again.
 
 In a conversation, expand **Limits** for usage and provider details.

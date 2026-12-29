@@ -40,8 +40,8 @@ export function LivePreview({
     let step = 0;
     let after: number | undefined;
     let next: number;
-    const deadline = Math.min(expires_ms, Date.now() + 60000);
-    const timeout = window.setTimeout(expire, deadline - Date.now());
+    let deadline = Math.min(expires_ms, Date.now() + 60_000);
+    let timeout = window.setTimeout(expire, deadline - Date.now());
     function close() {
       if (controller.signal.aborted) return;
       clearTimeout(next);
@@ -104,15 +104,21 @@ export function LivePreview({
         );
         // A click can overtake an idle status read. Never redisplay that frame.
         if (page.step < step && !input) return;
-        if (
-          page.step !== step ||
-          Date.now() >= Math.min(deadline, page.expires_ms)
-        )
+        if (page.step !== step || !Number.isSafeInteger(page.expires_ms))
           throw new Error();
+        // A server deadline can precede the local timer. Hide the last
+        // screenshot even if the next status read stalls.
+        if (page.expires_ms < deadline) {
+          deadline = page.expires_ms;
+          clearTimeout(timeout);
+          timeout = window.setTimeout(expire, deadline - Date.now());
+        }
+        if (Date.now() >= deadline) return expire();
         if (page.jpeg) {
           after = page.step;
           show(page);
           send.current = (x, y) => {
+            if (Date.now() >= deadline) return expire();
             if (step >= 12) return;
             send.current = undefined;
             clearTimeout(next);
