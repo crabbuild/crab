@@ -838,8 +838,20 @@ Reconnection can repeat an interrupted upload before submission. After
 submission, a missing receipt permits only the exact keyed REST request.
 The reader can restart a scan when its endpoint disappears.
 
+The client stages two one-part uploads before the first kill. It leaves
+one incomplete and drops the other completion reply after HTTP 200.
+After the first complete wave on each survivor, it repeats both completion
+requests with the original upload and part IDs. Check for matching ETags
+and byte-identical downloads on both endpoints. The extra gateway traffic
+per run is two initiations, two part PUTs, five completion requests and
+four object GETs before retries. The two objects total 15 KiB.
+
+Require three complete waves on each survivor. Do not pause between
+these first samples. If maintenance finishes sooner, keep sampling the
+returning owner before counting work for the next compaction.
+
 After recovery, producers and readers continue through two more compactions.
-Before each rewrite the test waits for three complete waves, then disables
+Before each rewrite the test waits for three additional waves, then disables
 and re-enables compaction in the isolated repository to advance the schedule.
 Each rewrite must consume at least two files. The final branch must contain
 exactly three replacement snapshots and each published row once. The
@@ -854,7 +866,25 @@ complete waves in this additional phase. Use a disposable repository.
 Each wave adds two attempted appends plus a full tag and branch scan.
 The growing branch makes later scans more expensive.
 
-The first complete wave started after each kill measures time from the
+Use `CRAB_ICEBERG_MIXED_ENDURANCE=1h` or `24h` for longer local RustFS
+runs. Allow ten additional minutes for final checks. Both modes require
+a complete wave at least every five minutes, a gap under 30 minutes
+between rewrites after the first, and evidence that replay cleanup ran
+without falling five minutes behind. The 24-hour fixture issues its own
+two-day test credential. Discard this repository after testing.
+
+The first successful maintenance GET after each kill measures recovery
+of the status endpoint separately from data access. Check for the recovery
+flag on both owners and a single completed history record for the same job.
+
+The client prints HTTP status counts for keyed commit attempts, including
+replays. For 5xx responses, use the request ID to find the server trace.
+Transport failures before a response have no HTTP status. An append can be
+confirmed from the snapshot history even if its original reply was lost.
+
+The first acknowledged write includes producers already in flight at the
+kill. It may confirm a previously committed snapshot. The first complete
+wave started after each kill measures time from the
 endpoint switch through both writes and scans, including any pause between
 waves. In that same wave, `scan_ms` measures when both scans finished and
 `first_append_ms` measures when the first append returned. These elapsed
@@ -985,6 +1015,78 @@ Failback finished sooner than in the preceding extended trial. Initial
 takeover took longer. Host load, kill timing and the fraction of a lease
 remaining at interruption vary. Repeat on the target deployment before
 setting a recovery objective.
+
+### Six-second lease trial
+
+A local debug build on the shared Mac used six-second serving and keyed
+publication leases. The isolated RustFS run lasted 3,662.8 seconds.
+All 99 waves completed through two owner kills and eight replacements.
+PyIceberg verified all 198 distinct append receipts, 202 branch rows
+and the original four tagged rows. The maintenance endpoint reported
+completed cleanup and the oldest remaining deadline was less than five
+minutes overdue. Transaction recovery and the data review gate passed
+in separate repositories.
+
+| After kill, seconds | Maintenance GET | Table GET | Commit POST | Full wave |
+| --- | ---: | ---: | ---: | ---: |
+| Peer | 5.77 | 5.78 | 11.51 | 23.45 |
+| Return | 6.77 | 6.94 | 14.11 | 29.40 |
+
+GET and POST columns use the first successful responses, including any
+requests already in flight. The same client instrumentation recorded first
+table GETs at 9.65 and 9.18 seconds and commit POSTs at 12.83 and 18.16
+seconds in the preceding 15-second publication lease trial. In this run
+both interruptions required a producer to restage an upload. The first
+full wave after return finished later. Neither trial proves a latency bound.
+
+The trace recorded 198 successful commit POSTs, seven 409s, one 503 and
+one read timeout. No producer finished with an unresolved submission.
+The 81 waves under normal scheduling took 34.73, 64.00 and 82.63 seconds
+at p50, p95 and p99. The host had other active compiler jobs and over
+40 GiB of swap in use. Rerun on isolated capacity for throughput comparisons.
+
+### Repeat with client acknowledgement timing
+
+One extended trial finished the recovering job after only two complete
+waves on the returning owner. The test failed its three-wave minimum.
+The fixture now waits for those samples before counting the next batch.
+
+The repeat ran for 1,382.9 seconds on the same debug binaries. All 46
+waves completed, including four on each survivor and 29 under normal
+scheduling. PyIceberg matched 92 unique receipts to the published
+snapshots, verified four replacements and read exactly 96 branch rows
+and four original tagged rows.
+
+| After kill, seconds | Maintenance GET | Table GET | Commit POST | Writer acknowledgement | Full wave |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Peer | 6.01 | 6.04 | 12.58 | 12.61 | 20.54 |
+| Return | 6.94 | 6.98 | 14.57 | 14.61 | 22.94 |
+
+The client recorded 92 successful commit POSTs, three 409s and four
+HTTP 500 responses during scheduled traffic. PyIceberg treats a commit
+500 as an unknown outcome. Both producers recovered their receipts.
+The timing trace cannot identify the server-side cause. Correlate these
+responses with publication and lease logs before setting a latency target.
+Scheduled waves took 31.72, 47.72 and 70.00 seconds at p50, p95 and p99.
+
+### Multipart replay during mixed traffic
+
+On a shared Mac, a short RustFS trial with two debug replicas completed
+only two full peer waves before failback. Both object checks succeeded,
+but the run failed the three-wave minimum. A repeat with the same limits
+completed all 16 waves in 424.8 seconds. Each survivor completed three.
+Both returned identical ETags and bytes for the staged and replayed uploads.
+
+| After kill, seconds | Maintenance GET | First write acknowledgement | First full wave |
+| --- | ---: | ---: | ---: |
+| Peer | 7.97 | 19.18 | 47.36 |
+| Return | 7.26 | 22.23 | 57.55 |
+
+The client observed 32 successful commit requests and three conflicts.
+All 32 acknowledged writes had unique receipts. After three replacements
+the branch held the expected 36 rows and the tag retained four. The short
+trial does not establish a tail latency target or cover loss during
+multipart assembly.
 
 ## Evidence required before promotion
 

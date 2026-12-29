@@ -656,12 +656,12 @@ per-phase percentiles would mix unrelated requests.
 
 The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
 times retained Git view capture and query ledger commands on each node.
-If an operation is pending after a quarter of the 10-second serving lease,
+If an operation is pending after a quarter of the six-second serving lease,
 fresh plans stay local for one lease interval. After half a lease, the
 node also declines peer work and defers recovery admission. Public SQL
 requests with an account queue ticket wait through brief stalls without
 holding a worker or Git read permit. Foreground execution can proceed
-3.5 seconds after the last stall observation. A background submission waits
+2.5 seconds after the last stall observation. A background submission waits
 for distributed execution to reopen so it does not lose its scan allowance
 to local fallback. The monitor refreshes these windows every quarter lease
 while the operation is outstanding. No timer runs when the node is idle.
@@ -1434,6 +1434,16 @@ Each first retry reused two scan partitions at the original commit and
 returned either the count of six or all six groups. The two gates matter
 because killing an HTTP forwarder disconnects the request while leaving
 the actual coordinator alive.
+
+The expanded four-failure test remains unqualified on the shared Mac.
+Three debug runs against local RustFS hit the 90-second wait for a
+background result before the first crash. In the instrumented run,
+the small query completed and the larger query produced intermediate
+shuffle objects. Its final export never became available within the
+deadline. A separate two-host grouping check using local storage was
+stopped after six minutes without a verdict. Repeat both on an idle
+host and record time spent reading partitions, reducing and publishing
+the export before assessing failover.
 
 Run the fixture on an idle volume. Concurrent builds and storage tests
 on the same disk caused node lease expiry during setup.

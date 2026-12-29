@@ -86,6 +86,8 @@ pub(in crate::cells) fn ensure_ready(
             | (file_commands::GetState::ID, false)
             | (file_commands::Get::ID, false)
             | (file_commands::Prepare::ID, true)
+            | (iceberg_replay::Reserve::ID, true)
+            | (iceberg_replay::Reclaim::ID, true)
             | (file_commands::Reserve::ID, true)
             | (file_commands::Freeze::ID, true)
             | (file_commands::FreezeIceberg::ID, true)

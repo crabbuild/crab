@@ -25,7 +25,7 @@ const MAX_GROUPS: usize = 4;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_FILES: usize = 128;
-const MAX_ENTRIES: usize = 4096;
+pub(super) const MAX_ENTRIES: usize = 4096;
 
 const MANIFEST_LIST: &str = r#"{"type":"record","name":"manifest_file","fields":[
   {"name":"manifest_path","type":"string","field-id":500},
@@ -58,14 +58,14 @@ const MANIFEST: &str = r#"{"type":"record","name":"manifest_entry","fields":[
   ]}}
 ]}"#;
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct File {
-    path: String,
-    size: i64,
-    rows: i64,
-    sequence: i64,
-    file_sequence: i64,
-    snapshot: Option<i64>,
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) struct File {
+    pub(super) path: String,
+    pub(super) size: i64,
+    pub(super) rows: i64,
+    pub(super) sequence: i64,
+    pub(super) file_sequence: i64,
+    pub(super) snapshot: Option<i64>,
 }
 
 fn field<'a>(record: &'a [(String, Value)], name: &str) -> Option<&'a Value> {
@@ -258,11 +258,12 @@ fn select(files: BTreeMap<String, File>) -> Option<Plan> {
     })
 }
 
-async fn files(
+pub(super) async fn files(
     index: &Index,
     repository: &Repository,
     table: &TableMetadata,
     snapshot: &Snapshot,
+    manifest_limit: usize,
 ) -> Result<Option<BTreeMap<String, File>>, CatalogError> {
     let key = |location: &str| {
         dependencies::key(repository.id, &repository.layout, &table.location, location)
@@ -281,6 +282,9 @@ async fn files(
     let Some(manifests) = lists else {
         return Ok(None);
     };
+    if manifests.len() > manifest_limit {
+        return Ok(None);
+    }
     let mut files = BTreeMap::new();
     for Manifest {
         path,
@@ -508,7 +512,7 @@ fn list(
     parent: i64,
     path: String,
     length: i64,
-    rows: i64,
+    (added, rows): (usize, i64),
     plan: &Plan,
 ) -> ParseResult<Vec<u8>> {
     let min_sequence = plan
@@ -534,7 +538,7 @@ fn list(
         ("sequence_number", Value::Long(sequence)),
         ("min_sequence_number", Value::Long(min_sequence)),
         ("added_snapshot_id", Value::Long(snapshot)),
-        ("added_files_count", Value::Int(plan.groups.len() as i32)),
+        ("added_files_count", Value::Int(added as i32)),
         (
             "existing_files_count",
             Value::Int(plan.retained.len() as i32),
@@ -542,7 +546,10 @@ fn list(
         ("deleted_files_count", Value::Int(plan.input_count() as i32)),
         ("added_rows_count", Value::Long(rows)),
         ("existing_rows_count", Value::Long(existing_rows)),
-        ("deleted_rows_count", Value::Long(rows)),
+        (
+            "deleted_rows_count",
+            Value::Long(if plan.groups.is_empty() { 0 } else { rows }),
+        ),
     ]))?;
     Ok(writer.into_inner()?)
 }
@@ -576,7 +583,7 @@ pub(in crate::iceberg) struct Rewrite {
     pub backlog: bool,
 }
 
-fn eligible(table: &TableMetadata) -> Option<&Snapshot> {
+pub(super) fn eligible(table: &TableMetadata) -> Option<&Snapshot> {
     if table.format_version != 2
         || table.default_sort_order_id != 0
         || !table.partition_specs.iter().any(|spec| {
@@ -636,7 +643,14 @@ pub(super) async fn inspect(
     let Some(current) = eligible(table) else {
         return Ok(None);
     };
-    let files = files(&Index::default(), repository, table, snapshot).await?;
+    let files = files(
+        &Index::default(),
+        repository,
+        table,
+        snapshot,
+        MAX_ENTRIES + MAX_FILES,
+    )
+    .await?;
     Ok(files.map(|files| summarize(files, current.snapshot_id == snapshot.snapshot_id)))
 }
 
@@ -649,27 +663,13 @@ pub(in crate::iceberg) async fn updates(
     let Some(parent) = eligible(table) else {
         return Ok(None);
     };
-    let schema = table
-        .schemas
-        .iter()
-        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(table.current_schema_id)))
-        .ok_or_else(|| invalid("Missing current schema"))?;
-    let Some(mut plan) = files(index, repository, table, parent)
+    let Some(mut plan) = files(index, repository, table, parent, MAX_ENTRIES + MAX_FILES)
         .await?
         .and_then(select)
     else {
         return Ok(None);
     };
-    let attempt = Uuid::now_v7();
-    let snapshot = i64::try_from(attempt.as_u128() & i64::MAX as u128)
-        .map_err(invalid)?
-        .max(1);
-    let sequence = table
-        .last_sequence_number
-        .checked_add(1)
-        .ok_or_else(|| invalid("Sequence number overflow"))?;
     let mut outputs = Vec::new();
-    let mut rows = 0i64;
     for group in std::mem::take(&mut plan.groups) {
         let Some(replacement) = rewrite_group(repository, table, &group).await? else {
             // Incompatible Parquet metadata in one group must not drop its
@@ -680,9 +680,6 @@ pub(in crate::iceberg) async fn updates(
             plan.retained.extend(group);
             continue;
         };
-        rows = rows
-            .checked_add(replacement.rows)
-            .ok_or_else(|| invalid("Row count overflow"))?;
         if outputs.is_empty() {
             repository
                 .mark_iceberg_write(&table.table_uuid.to_string())
@@ -695,15 +692,68 @@ pub(in crate::iceberg) async fn updates(
             path,
             size,
             rows: replacement.rows,
-            sequence,
-            file_sequence: sequence,
-            snapshot: Some(snapshot),
+            sequence: 0,
+            file_sequence: 0,
+            snapshot: None,
         });
         plan.groups.push(group);
     }
     if outputs.is_empty() {
         return Ok(None);
     }
+    write_snapshot(repository, table, parent, now, plan, outputs)
+        .await
+        .map(Some)
+}
+
+pub(super) async fn append_files(
+    repository: &Repository,
+    table: &TableMetadata,
+    now: i64,
+    retained: Vec<File>,
+    added: Vec<File>,
+) -> Result<Vec<Update>, CatalogError> {
+    let parent = eligible(table).ok_or_else(|| invalid("Missing append parent"))?;
+    let plan = Plan {
+        groups: vec![],
+        retained,
+    };
+    repository
+        .mark_iceberg_write(&table.table_uuid.to_string())
+        .await
+        .map_err(storage_failure)?;
+    Ok(write_snapshot(repository, table, parent, now, plan, added)
+        .await?
+        .updates)
+}
+
+// Both paths inherit sequence numbers for added files from the new
+// manifest, preserving the original two sequences for every retained file.
+async fn write_snapshot(
+    repository: &Repository,
+    table: &TableMetadata,
+    parent: &Snapshot,
+    now: i64,
+    plan: Plan,
+    outputs: Vec<File>,
+) -> Result<Rewrite, CatalogError> {
+    let schema = table
+        .schemas
+        .iter()
+        .find(|schema| schema["schema-id"].as_i64() == Some(i64::from(table.current_schema_id)))
+        .ok_or_else(|| invalid("Missing current schema"))?;
+    let attempt = Uuid::now_v7();
+    let snapshot = i64::try_from(attempt.as_u128() & i64::MAX as u128)
+        .map_err(invalid)?
+        .max(1);
+    let sequence = table
+        .last_sequence_number
+        .checked_add(1)
+        .ok_or_else(|| invalid("Sequence number overflow"))?;
+    let rows = outputs
+        .iter()
+        .try_fold(0i64, |n, f| n.checked_add(f.rows))
+        .ok_or_else(|| invalid("Row count overflow"))?;
     let mut total_rows = 0i64;
     let mut total_size = 0i64;
     for file in outputs.iter().chain(&plan.retained) {
@@ -730,7 +780,7 @@ pub(in crate::iceberg) async fn updates(
         parent.snapshot_id,
         path,
         length,
-        rows,
+        (outputs.len(), rows),
         &plan,
     )
     .map_err(invalid)?;
@@ -749,19 +799,19 @@ pub(in crate::iceberg) async fn updates(
         "manifest-list": manifest_list,
         "schema-id": table.current_schema_id,
         "summary": {
-            "operation": "replace",
+            "operation": if plan.groups.is_empty() { "append" } else { "replace" },
             "added-data-files": outputs.len().to_string(),
             "deleted-data-files": plan.input_count().to_string(),
             "total-data-files": (outputs.len() + plan.retained.len()).to_string(),
             "added-records": rows.to_string(),
-            "deleted-records": rows.to_string(),
+            "deleted-records": if plan.groups.is_empty() { 0 } else { rows }.to_string(),
             "total-records": total_rows.to_string(),
             "total-files-size": total_size.to_string(),
         },
     }))
     .map_err(invalid)?;
     let main = table.refs.get("main");
-    Ok(Some(Rewrite {
+    Ok(Rewrite {
         updates: vec![
             Update::AddSnapshot {
                 snapshot: snapshot.clone(),
@@ -777,7 +827,7 @@ pub(in crate::iceberg) async fn updates(
         ],
         inputs: plan.input_count() as u64,
         backlog: plan.has_backlog(),
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -838,7 +888,17 @@ mod tests {
         let plan = select(files(count + 1, 1)).unwrap();
         assert_eq!(plan.input_count(), count);
         assert_eq!(plan.retained[0].path, format!("data/{count:04}"));
-        let bytes = list(0, 6, 5, 4, "manifest".into(), 123, count as i64, &plan).unwrap();
+        let bytes = list(
+            0,
+            6,
+            5,
+            4,
+            "manifest".into(),
+            123,
+            (MAX_GROUPS, count as i64),
+            &plan,
+        )
+        .unwrap();
         assert!(
             records(&bytes, |record| {
                 assert_eq!(
@@ -916,8 +976,19 @@ mod tests {
 
     #[test]
     fn compaction_preflights_manifest_size_and_partition_spec_before_file_reads() {
-        let plan =
-            |length| list(7, 2, 2, 1, "manifest".into(), length, 8, &Plan::default()).unwrap();
+        let plan = |length| {
+            list(
+                7,
+                2,
+                2,
+                1,
+                "manifest".into(),
+                length,
+                (1, 8),
+                &Plan::default(),
+            )
+            .unwrap()
+        };
         let large = plan(MANIFEST_LIMIT as i64 + 1);
         assert!(descriptors(&large, 7).unwrap().is_none());
         let small = plan(100);

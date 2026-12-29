@@ -835,3 +835,42 @@ fn registration_rejects_ambiguous_layout_ids() {
     imported.last_partition_id = 1000;
     imported.validate_managed_storage(table.repository).unwrap();
 }
+
+#[test]
+fn browser_edits_preserve_nested_ids_and_reject_incompatible_updates() {
+    let mut table = table();
+    table.metadata.schemas[0]["fields"][2]["type"]["element"] = json!({
+        "type":"struct", "fields":[{"id":5,"name":"count","required":false,"type":"int"}]
+    });
+    table.metadata.last_column_id = 5;
+    let edit = |patches: Value| -> Result<TableMetadata, CatalogError> {
+        let input: Vec<evolution::Patch> = serde_json::from_value(patches).unwrap();
+        let mut builder = Builder::new(table.metadata.clone(), table.repository, 9_000);
+        for update in evolution::updates(&table.metadata, &input)? {
+            builder.apply(update)?;
+        }
+        Ok(builder.finish()?.unwrap().metadata)
+    };
+    let next = edit(json!([
+        {"op":"rename","id":5,"name":"visits"},
+        {"op":"promote","id":5,"data_type":"long"},
+        {"op":"add","parent":4,"name":"region","data_type":"string","required":false}
+    ]))
+    .unwrap();
+    assert_eq!(
+        next.schemas[1]["fields"][2]["type"]["element"]["fields"],
+        json!([
+            {"id":5,"name":"visits","required":false,"type":"long"},
+            {"id":6,"name":"region","required":false,"type":"string"}
+        ])
+    );
+    for change in [
+        json!({"op":"add","parent":5,"name":"region","data_type":"string","required":false}),
+        json!({"op":"add","name":"id","data_type":"string","required":false}),
+        json!({"op":"promote","id":5,"data_type":"string"}),
+        json!({"op":"drop","id":4}),
+        json!({"op":"add","name":"missing","data_type":"long","required":true}),
+    ] {
+        assert!(edit(json!([change])).is_err(), "{change}");
+    }
+}

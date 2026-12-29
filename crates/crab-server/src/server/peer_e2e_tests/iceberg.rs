@@ -445,6 +445,12 @@ async fn rustfs_iceberg_apache_compatibility() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a built Crab Server and isolated RustFS"]
+async fn rustfs_iceberg_data_review() {
+    iceberg_gate(Gate::Catalog("data-review")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires a built Crab Server and isolated RustFS"]
 async fn rustfs_iceberg_transaction_recovery() {
     iceberg_gate(Gate::Recovery).await;
 }
@@ -833,6 +839,13 @@ async fn iceberg_gate(scenario: Gate) {
     let first = fixture.start(&fixture.first).await;
     let (cookie, session, token) = prepare_writer(&fixture, &["alice-id", "bob-id"]).await;
     let token = token["token"].as_str().unwrap();
+    let days = if matches!(scenario, Gate::Mixed)
+        && std::env::var("CRAB_ICEBERG_MIXED_ENDURANCE").as_deref() == Ok("24h")
+    {
+        2
+    } else {
+        1
+    };
     let credential: Value = request(
         &fixture.client,
         a,
@@ -842,7 +855,7 @@ async fn iceberg_gate(scenario: Gate) {
         "/api/s3-access-keys",
     )
     .json(
-        &json!({"name":"Iceberg qualification","scope":"write","expires_in_days":1,
+        &json!({"name":"Iceberg qualification","scope":"write","expires_in_days":days,
             "request_id":Uuid::now_v7(),"expected_sign_in_id":session["sign_in_id"]}),
     )
     .send()
@@ -982,7 +995,13 @@ async fn iceberg_gate(scenario: Gate) {
                     .expect("missing compaction output PUT");
                 owner.kill().await.unwrap();
                 std::fs::write(marker("mixed-peer"), []).unwrap();
+                let takeover = std::time::Instant::now();
                 let pending = wait_for_maintenance(&fixture, &cookie, repository, b, 0, 90).await;
+                eprintln!(
+                    "Mixed peer first maintenance read after kill {:?}",
+                    takeover.elapsed()
+                );
+                assert_eq!(pending["recovering"], true, "{pending}");
                 assert!(pending["running_since_ms"].is_i64(), "{pending}");
                 eprintln!("Interrupted compaction output, peer owns the repository");
 
@@ -995,7 +1014,14 @@ async fn iceberg_gate(scenario: Gate) {
                     .expect("missing recovered compaction publication");
                 peer.kill().await.unwrap();
                 std::fs::write(marker("mixed-return"), []).unwrap();
+                let failback = std::time::Instant::now();
                 eprintln!("Interrupted compaction after durable publication");
+                let resuming = wait_for_maintenance(&fixture, &cookie, repository, a, 0, 90).await;
+                eprintln!(
+                    "Mixed return first maintenance read after kill {:?}",
+                    failback.elapsed()
+                );
+                assert_eq!(resuming["recovering"], true, "{resuming}");
                 let finished = wait_for_maintenance(&fixture, &cookie, repository, a, 1, 330).await;
                 let recovered = &finished["history"][0];
                 assert_eq!(recovered["started_ms"], pending["running_since_ms"]);
@@ -1030,7 +1056,12 @@ async fn iceberg_gate(scenario: Gate) {
                 std::fs::write(marker("mixed-finished"), []).unwrap();
             };
             let traffic = engine_phase(&fixture, &key, a, &s3_a, &s3_b, "mixed");
-            tokio::time::timeout(Duration::from_secs(1500), async {
+            let limit = match std::env::var("CRAB_ICEBERG_MIXED_ENDURANCE").as_deref() {
+                Ok("24h") => 24 * 3600 + 600,
+                Ok("1h") => 4200,
+                _ => 1500,
+            };
+            tokio::time::timeout(Duration::from_secs(limit), async {
                 tokio::join!(traffic, failover)
             })
             .await

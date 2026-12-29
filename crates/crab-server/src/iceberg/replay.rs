@@ -16,7 +16,13 @@ use super::{
 use crate::{
     app,
     auth::Identity,
-    cells::{directory::IdentityKey, repository::file_commands as commands},
+    cells::{
+        directory::IdentityKey,
+        repository::{
+            file_commands as commands,
+            iceberg_replay::{self as expiry, Bucket, Source},
+        },
+    },
     git::receive,
 };
 
@@ -27,6 +33,7 @@ pub(super) const LIFETIME: &str = "PT30M";
 pub(super) struct Key {
     id: Uuid,
     digest: [u8; 32],
+    source: Source,
 }
 
 impl Key {
@@ -36,18 +43,18 @@ impl Key {
         let mut key = [0; 16];
         key.copy_from_slice(&namespace.finalize().as_bytes()[..16]);
         Self {
+            source: Source::Browser,
             id: Uuid::from_bytes(key),
             digest: blake3::derive_key("Crab Iceberg browser request v1", bytes),
         }
     }
 
     pub(super) fn maintenance(id: Uuid) -> Self {
-        let digest = blake3::derive_key("Crab Iceberg snapshot expiration job v1", id.as_bytes());
-        let mut key = [0; 16];
-        key.copy_from_slice(&digest[..16]);
+        let (id, digest) = expiry::job_id(id);
         Self {
-            id: Uuid::from_bytes(key),
+            id,
             digest,
+            source: Source::Maintenance,
         }
     }
 
@@ -81,6 +88,12 @@ impl Key {
         let mut namespaced = [0; 16];
         namespaced.copy_from_slice(&namespace.finalize().as_bytes()[..16]);
         Ok(Some(Self {
+            source: Source::Rest(
+                id.get_timestamp()
+                    .ok_or_else(|| CatalogError::BadRequest("Missing request timestamp".into()))?
+                    .to_unix()
+                    .0,
+            ),
             id: Uuid::from_bytes(namespaced),
             digest: hasher.finalize().into(),
         }))
@@ -182,20 +195,22 @@ impl Catalog {
         };
         let (name, email) = crate::git::objects::commit_identity(actor);
         let cell = app::repository_cell(&self.server, &self.repository).map_err(app_failure)?;
-        let saved = record(
-            cell.client
-                .command::<commands::Reserve>(
-                    &cell.target,
-                    app::mutation_identity().map_err(app_failure)?,
-                    commands::Reservation {
-                        binding,
-                        author: commands::Author { name, email },
-                    },
-                )
-                .await
-                .map_err(ledger_error)?
-                .output,
-        )?;
+        let reservation = commands::Reservation {
+            binding,
+            author: commands::Author { name, email },
+        };
+        let receipt = cell
+            .client
+            .command::<expiry::Reserve>(
+                &cell.target,
+                app::mutation_identity().map_err(app_failure)?,
+                (reservation, key.source),
+            )
+            .await
+            .map_err(ledger_error)?;
+        let saved = record(receipt.output.ok_or_else(|| CatalogError::StateUnknown(
+            "Replay window expired or request clock invalid. Check the branch before submitting a new write".into(),
+        ))?)?;
         let mut candidate = None;
         let saved = if saved.iceberg_artifact.is_some() {
             saved
@@ -216,7 +231,7 @@ impl Catalog {
                 }),
                 _ => None,
             };
-            let local = save_artifact(&self.repository.layout, built).await?;
+            let local = save_artifact(&self.repository.layout, saved.replay_bucket, built).await?;
             let artifact = local.hash.clone();
             candidate = Some(local);
             // Freeze the exact pack and result before the first publish attempt. Another
@@ -258,7 +273,14 @@ impl Catalog {
             .iceberg_artifact
             .as_deref()
             .ok_or_else(invalid_artifact)?;
-        let artifact = match load_artifact(&self.repository.layout, hash, candidate).await {
+        let artifact = match load_artifact(
+            &self.repository.layout,
+            record.replay_bucket,
+            hash,
+            candidate,
+        )
+        .await
+        {
             Err(_) if record.intended.is_some() => return Err(unknown_result()),
             result => result?,
         };
@@ -291,7 +313,14 @@ impl Catalog {
             return Ok(outcome);
         }
         if let Some(rejection) = record.iceberg_rejection.as_deref() {
-            return match load_artifact(&self.repository.layout, rejection, None).await? {
+            return match load_artifact(
+                &self.repository.layout,
+                record.replay_bucket,
+                rejection,
+                None,
+            )
+            .await?
+            {
                 Artifact::Rejected(error) => Err(error),
                 _ => Err(invalid_artifact()),
             };
@@ -349,7 +378,9 @@ impl Catalog {
                 if !error.replayable() {
                     return Err(error);
                 }
-                let candidate = save_artifact(&self.repository.layout, Err(error)).await?;
+                let candidate =
+                    save_artifact(&self.repository.layout, record.replay_bucket, Err(error))
+                        .await?;
                 let artifact = candidate.hash.clone();
                 let saved = self::record(
                     cell.client
@@ -371,7 +402,14 @@ impl Catalog {
                     .iceberg_rejection
                     .as_deref()
                     .ok_or_else(invalid_artifact)?;
-                match load_artifact(&self.repository.layout, rejection, Some(candidate)).await? {
+                match load_artifact(
+                    &self.repository.layout,
+                    record.replay_bucket,
+                    rejection,
+                    Some(candidate),
+                )
+                .await?
+                {
                     Artifact::Rejected(error) => Err(error),
                     _ => Err(invalid_artifact()),
                 }
@@ -380,8 +418,22 @@ impl Catalog {
     }
 }
 
+fn artifact_path(
+    layout: &StoreLayout<Store>,
+    bucket: Option<Bucket>,
+    hash: &str,
+) -> object_store::path::Path {
+    match bucket {
+        Some(bucket) => layout.table_replay_path(&format!("{}/{hash}", bucket.path())),
+        // Reservations frozen before expiry tracking have shared digests.
+        // They must remain readable and outside every sweep prefix.
+        None => layout.table_replay_path(hash),
+    }
+}
+
 async fn save_artifact(
     layout: &StoreLayout<Store>,
+    bucket: Option<Bucket>,
     built: Result<Built, CatalogError>,
 ) -> Result<Candidate, CatalogError> {
     let (hash, bytes, artifact) = tokio::task::spawn_blocking(move || {
@@ -408,7 +460,7 @@ async fn save_artifact(
     .map_err(artifact_error)??;
     layout
         .store()
-        .put_if_absent_verified(&layout.table_replay_path(&hash), bytes)
+        .put_if_absent_verified(&artifact_path(layout, bucket, &hash), bytes)
         .await
         .map_err(storage_failure)?;
     Ok(Candidate { hash, artifact })
@@ -416,6 +468,7 @@ async fn save_artifact(
 
 async fn load_artifact(
     layout: &StoreLayout<Store>,
+    bucket: Option<Bucket>,
     hash: &str,
     candidate: Option<Candidate>,
 ) -> Result<Artifact, CatalogError> {
@@ -429,7 +482,7 @@ async fn load_artifact(
     let expected = blake3::Hash::from_hex(hash).map_err(artifact_error)?;
     let bytes = layout
         .store()
-        .get_immutable_bounded(&layout.table_replay_path(hash), MAX_ARTIFACT_BYTES)
+        .get_immutable_bounded(&artifact_path(layout, bucket, hash), MAX_ARTIFACT_BYTES)
         .await
         .map_err(storage_failure)?;
     tokio::task::spawn_blocking(move || {
@@ -469,6 +522,58 @@ fn invalid_artifact() -> CatalogError {
 fn artifact_error(error: impl std::fmt::Debug) -> CatalogError {
     tracing::error!(?error, "Iceberg replay artifact failed validation");
     invalid_artifact()
+}
+
+pub(super) async fn reclaim(
+    cell: &crate::cells::RepositoryCell,
+    layout: &StoreLayout<Store>,
+    scope: crate::cells::repository::iceberg_maintenance::Scope,
+    sweep: expiry::Sweep,
+) -> Result<(), CatalogError> {
+    let now = crate::cells::unix_now_ms().map_err(ledger_error)?;
+    if now < sweep.due_ms {
+        return Ok(());
+    }
+    if !sweep.objects_removed && !drain(layout, sweep.bucket).await? {
+        return Ok(());
+    }
+    // A crash after DELETE leaves the same sealed prefix due. A new
+    // owner repeats the bounded listing before forgetting reservations.
+    app::command_output(
+        cell.client
+            .command::<expiry::Reclaim>(
+                &cell.target,
+                app::mutation_identity().map_err(app_failure)?,
+                (scope, sweep),
+            )
+            .await,
+    )
+    .map_err(app_failure)
+}
+
+async fn drain(layout: &StoreLayout<Store>, bucket: Bucket) -> Result<bool, CatalogError> {
+    use futures_util::{StreamExt as _, TryStreamExt as _};
+    const LIMIT: usize = 100;
+    let store = layout.store();
+    let prefix = layout.table_replay_path(&bucket.path());
+    let mut objects = store
+        .list_stream(&prefix)
+        .take(LIMIT + 1)
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(storage_failure)?;
+    let drained = objects.len() <= LIMIT;
+    objects.truncate(LIMIT);
+    futures_util::stream::iter(objects)
+        .map(Ok)
+        .try_for_each_concurrent(4, |object| async move {
+            match store.delete(&object.location).await {
+                Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => Ok(()),
+                Err(error) => Err(storage_failure(error)),
+            }
+        })
+        .await?;
+    Ok(drained)
 }
 
 #[cfg(test)]

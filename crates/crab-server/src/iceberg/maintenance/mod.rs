@@ -1,3 +1,4 @@
+pub(crate) mod appends;
 pub(crate) mod compact;
 mod controls;
 
@@ -84,7 +85,7 @@ async fn status(
     let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
     super::admit(&server, &principal, &repository).await?;
     let cell = app::repository_cell(&server, &repository).map_err(super::app_failure)?;
-    let (view, _, _) = app::query_output(
+    let (view, _, _, _) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope(&repository))
             .await,
@@ -217,7 +218,7 @@ pub(super) async fn run_repository(
 ) -> app::Result<()> {
     let cell = app::repository_cell(server, repository)?;
     let scope = scope(repository);
-    let (state, recovery, monitor) = app::query_output(
+    let (state, recovery, monitor, sweep) = app::query_output(
         cell.client
             .query::<jobs::Status>(&cell.target, None, scope)
             .await,
@@ -231,7 +232,20 @@ pub(super) async fn run_repository(
         }
         Ok(())
     };
-    let (checks, maintenance) = tokio::join!(checks, maintain(server, repository, state));
+    let cleanup = async {
+        if let Some(sweep) = sweep {
+            let result = tokio::time::timeout(
+                POLL,
+                super::replay::reclaim(&cell, &repository.layout, scope, sweep),
+            )
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::warn!(repository = %repository.id, ?result, "Deferred Iceberg replay cleanup");
+            }
+        }
+    };
+    let (checks, maintenance, ()) =
+        tokio::join!(checks, maintain(server, repository, state), cleanup);
     checks.and(maintenance)
 }
 

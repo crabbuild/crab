@@ -410,7 +410,8 @@ numbered reads.
 Open **Tables** and choose a namespace. Filter the current catalog page by
 name or object type. **Connect** shows the REST catalog and S3 settings for
 the selected Git revision. Open **Table maintenance** in the catalog to see
-its schedule and latest runs. Closing it stops status polling.
+its schedule, interrupted runs and replay cleanup times. Closing it stops
+status polling.
 
 **Find tables** searches fully qualified names at a pinned commit. Each
 request returns up to 100 matches and indexes up to eight new catalog
@@ -434,8 +435,11 @@ panels keeps your SQL editor and loaded rows in memory for that table version.
 - **History** lists retained snapshots in pages of 50. Open an ID to pin the
   commit, inspect the recorded schema and compare totals. **Back to current
   table** stays at that Git commit. Use the revision picker to return to a
-  branch. Writers can rename, restore a recent snapshot or drop a table from
-  **Table actions** on a writable branch.
+  branch. **Table actions** lets writers rename or drop a table, preview a
+  retained snapshot for restore, edit the schema or prepare a data PR.
+  A restore changes the current snapshot and keeps the current schema.
+  [Review changes and recover lost replies](../../../packages/ui/docs/browsing.md#review-table-writes)
+  before making a second submission.
 - **SQL** opens the workbench. Choose **Run on server** to execute a query.
   See [native SQL limits](../../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
 - **Profile** measures a supported scalar column at the selected snapshot.

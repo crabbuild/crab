@@ -11,9 +11,11 @@ pub(in crate::api::pulls) const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub(in crate::api::pulls) struct File {
-    path: String,
-    path_hex: String,
+    pub(in crate::api::pulls) path: String,
+    pub(in crate::api::pulls) path_hex: String,
     text: String,
+    #[serde(skip)]
+    pub(in crate::api::pulls) pointers: Option<[Vec<u8>; 3]>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -72,7 +74,12 @@ impl Mode {
         Ok(Self::Apply(files))
     }
 
-    pub(super) fn resolve(&mut self, path: &[u8], marked: Vec<u8>) -> Result<Vec<u8>, Error> {
+    pub(super) fn resolve(
+        &mut self,
+        path: &[u8],
+        marked: Vec<u8>,
+        originals: [Vec<u8>; 3],
+    ) -> Result<Vec<u8>, Error> {
         if marked.len() > MAX_FILE_BYTES || path.len() > 1024 {
             return Err(Error::Conflict);
         }
@@ -90,6 +97,11 @@ impl Mode {
                     path: crate::api::display_path(path),
                     path_hex: crate::api::encode_hex(path),
                     text,
+                    pointers: (path.starts_with(b".iceberg/")
+                        && path.ends_with(b".json")
+                        && !path.ends_with(b"/.namespace.json")
+                        && originals.iter().all(|bytes| bytes.len() <= MAX_FILE_BYTES))
+                    .then_some(originals),
                 });
                 // Preview does not publish its temporary objects.
                 Ok(Vec::new())
