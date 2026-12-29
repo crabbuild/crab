@@ -689,7 +689,9 @@ export function ServerSql({
           Background queries scan the full split and resume after interruption.
           Use COUNT or integer SUM, MIN or MAX with optional filters. To group,
           select one text or integer key and include it in GROUP BY. Results are
-          limited to 256 groups and 64 KiB.
+          limited to 256 groups and 64 KiB. For ordered rows, select text or
+          integer columns including all ORDER BY keys and use LIMIT 1–256. Add a
+          unique final key to break ties.
         </p>
       )}
       {mutation.error && <p role="alert">{mutation.error}</p>}

@@ -208,3 +208,21 @@ fn takeover_and_cancellation_fence_late_completions() {
     ));
     assert!(job.view().rows.is_none());
 }
+
+#[test]
+fn ordered_merge_preserves_exact_keys_null_placement_and_duplicates() {
+    let ops = [(
+        "key".into(),
+        Reduction::Order {
+            limit: 4,
+            integer: true,
+            asc: false,
+            nulls_first: true,
+        },
+    )];
+    let row = |n: i64| vec![Some(n.to_string())];
+    let high = 9_007_199_254_740_993;
+    let mut rows = vec![row(high - 1), row(-2)];
+    merge(&ops, &mut rows, vec![row(high), row(high), vec![None]]).unwrap();
+    assert_eq!(rows, [vec![None], row(high), row(high), row(high - 1)]);
+}

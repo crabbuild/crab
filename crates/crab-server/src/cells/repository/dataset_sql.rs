@@ -142,15 +142,65 @@ pub(crate) fn result_bytes(ops: &[(String, Reduction)], rows: &[Row]) -> Result<
     Ok(serde_json::to_vec(rows)?.len() + rows.len() * serde_json::to_vec(&names)?.len())
 }
 
+fn compare(ops: &[(String, Reduction)], left: &Row, right: &Row) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for ((_, op), (a, b)) in ops.iter().zip(left.iter().zip(right)) {
+        let Reduction::Order {
+            integer,
+            asc,
+            nulls_first,
+            ..
+        } = *op
+        else {
+            break;
+        };
+        let order = match (a, b) {
+            (Some(a), Some(b)) => {
+                let cmp = if integer {
+                    a.parse::<i64>().ok().cmp(&b.parse::<i64>().ok())
+                } else {
+                    a.cmp(b)
+                };
+                if asc { cmp } else { cmp.reverse() }
+            }
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) if nulls_first => Ordering::Less,
+            (Some(_), None) if !nulls_first => Ordering::Less,
+            _ => Ordering::Greater,
+        };
+        if !order.is_eq() {
+            return order;
+        }
+    }
+    left.cmp(right)
+}
+
 fn merge(ops: &[(String, Reduction)], rows: &mut Vec<Row>, incoming: Vec<Row>) -> Result<()> {
+    if incoming.iter().any(|row| row.len() != ops.len()) {
+        return Err(Error::Invalid("Invalid SQL row"));
+    }
+    if let Some((_, Reduction::Order { limit, .. })) = ops.first() {
+        // Every omitted row already has at least N predecessors in its
+        // slice. Only the N best candidates survive each checkpoint.
+        for (i, (_, op)) in ops.iter().enumerate() {
+            if matches!(op, Reduction::Order { integer: true, .. })
+                && incoming
+                    .iter()
+                    .any(|row| row[i].as_ref().is_some_and(|n| n.parse::<i64>().is_err()))
+            {
+                return Err(Error::Invalid("Invalid integer order key"));
+            }
+        }
+        rows.extend(incoming);
+        rows.sort_by(|left, right| compare(ops, left, right));
+        rows.truncate(*limit);
+        return Ok(());
+    }
     let key = ops
         .iter()
         .position(|(_, op)| *op == Reduction::Group)
         .ok_or(Error::Invalid("Missing group key"))?;
     for row in incoming {
-        if row.len() != ops.len() {
-            return Err(Error::Invalid("Invalid SQL row"));
-        }
         match rows.binary_search_by(|old| old[key].cmp(&row[key])) {
             Ok(i) => fold(ops, &mut rows[i], row)?,
             Err(i) => rows.insert(i, row),
@@ -176,7 +226,9 @@ fn fold(ops: &[(String, Reduction)], totals: &mut Row, values: Row) -> Result<()
         let merged = match total.as_deref().map(parse).transpose()? {
             None => n,
             Some(old) => match op {
-                Reduction::Group => return Err(Error::Invalid("Invalid group key")),
+                Reduction::Group | Reduction::Order { .. } | Reduction::Project => {
+                    return Err(Error::Invalid("Invalid aggregate"));
+                }
                 Reduction::Add => old
                     .checked_add(n)
                     .ok_or(Error::Invalid("Aggregate overflow"))?,
@@ -407,7 +459,7 @@ impl Mutation for Change {
                     values: if plan
                         .reductions
                         .iter()
-                        .any(|(_, op)| *op == Reduction::Group)
+                        .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
                     {
                         Batch::Multiple { rows: Vec::new() }
                     } else {

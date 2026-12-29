@@ -2369,7 +2369,11 @@ version-2 split. Submit a `COUNT` or integer-column `SUM`,
 supported. For up to 256 groups and 64 KiB of results, project a single
 text or integer group key, as in `SELECT label, COUNT(*) AS n FROM data GROUP BY label`.
 Null keys form one group. Oversized results fail without publishing partial rows.
-Joins, DISTINCT, AVG, sorting and LIMIT require the
+For ordered rows, project only text and integer columns, include every
+ORDER BY key and set LIMIT from 1 to 256. Multiple keys and explicit null
+placement are supported. Include a unique final key for repeatable ties.
+Each partition and the merged result must fit 64 KiB.
+Joins, DISTINCT, AVG, OFFSET and sorting grouped results require the
 synchronous endpoint. The planner rejects expressions that cannot be
 merged exactly before a job is queued.
 
