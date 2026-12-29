@@ -136,8 +136,9 @@ pub(super) async fn run(
 ) -> Result<Vec<u8>> {
     let scalar = query.plans.iter().all(|scan| scan.scalar());
     let exchange = query.plans.iter().all(|scan| scan.exchange.is_some());
+    let independent = matches!(query.plans.as_slice(), [p] if p.independent());
     let parts = match operation {
-        Operation::Merge { partitions } if scalar || exchange => partitions,
+        Operation::Merge { partitions } if independent || exchange => partitions,
         Operation::Map { partitions, .. } if exchange => partitions,
         Operation::Reduce {
             partitions,
@@ -159,6 +160,9 @@ pub(super) async fn run(
                 return partial::finalize(query, &bytes).await;
             }
             return Ok(bytes);
+        }
+        if independent {
+            return super::top_n::merge(query, parts, next).await;
         }
         return concatenate(parts, next);
     }

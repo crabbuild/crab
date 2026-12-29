@@ -10,6 +10,7 @@ mod ranges;
 mod scan_plan;
 mod stream;
 mod sum;
+mod top_n;
 
 use bytes::Bytes;
 use datafusion::{
@@ -308,6 +309,7 @@ async fn prepare(
         && let [scan] = plans.as_mut_slice()
         && !scan.additive
     {
+        scan.top_n = top_n::order(&plan).map(|(limit, _)| limit);
         partial::averages(&plan, scan)?
     } else {
         None

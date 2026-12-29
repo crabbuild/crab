@@ -779,6 +779,77 @@ async fn arrow_encoding_preserves_the_byte_limit_reason_below_the_row_limit() {
 }
 
 #[tokio::test]
+async fn ordered_candidates_match_one_scan_including_nulls_deletes_and_ties() {
+    for sql in [
+        "select renamed from t order by renamed desc nulls last limit 3",
+        "select renamed as x, reused from t order by reused, x asc nulls first limit 3",
+        "select renamed from t where renamed > 1 order by renamed limit 3",
+    ] {
+        let rows = [
+            vec![None, Some(3), Some(9), Some(1), Some(8)],
+            vec![],
+            vec![Some(7), Some(9)],
+        ];
+        let mut parts = Vec::new();
+        for mut values in rows.clone() {
+            let deleted = values.len() as u32;
+            values.push(Some(101));
+            let query = prepared(input(sql, &values, &[deleted])).await.unwrap();
+            assert_eq!(
+                query.plans[0].top_n,
+                Some(3),
+                "{}",
+                query.plan.display_indent()
+            );
+            parts.push(Bytes::from(execute(query).await.unwrap()));
+        }
+        let expected = first(input(sql, &rows.concat(), &[])).await;
+        let bytes = exchange::run(
+            prepared(input(sql, &[], &[])).await.unwrap(),
+            sql,
+            &["t".into()],
+            Operation::Merge {
+                partitions: parts.len(),
+            },
+            || Ok(parts.pop().unwrap()),
+        )
+        .await
+        .unwrap();
+        let mut result = StreamReader::try_new(bytes.as_slice(), None).unwrap();
+        assert_eq!(result.next().unwrap().unwrap(), expected, "{sql}");
+        assert!(result.next().is_none());
+    }
+}
+
+#[tokio::test]
+async fn ordered_merge_rejects_excess_candidates_and_keeps_global_operators_local() {
+    for sql in [
+        "select renamed from t limit 1",
+        "select renamed from t order by renamed",
+        "select renamed from t order by renamed limit 1 offset 1",
+        "select renamed from t order by renamed limit 1001",
+        "select renamed from t order by reused limit 2",
+        "select renamed, count(*) from t group by renamed order by renamed limit 1",
+    ] {
+        let query = prepared(input(sql, &[], &[])).await.unwrap();
+        assert!(query.plans[0].top_n.is_none(), "{sql}");
+    }
+    let sql = "select renamed from t order by renamed limit 1";
+    let bytes = fixture(
+        input("select renamed from t", &[Some(1), Some(2)], &[]),
+        false,
+    )
+    .await
+    .unwrap();
+    let query = prepared(input(sql, &[], &[])).await.unwrap();
+    assert!(
+        top_n::merge(query, 2, || Ok(Bytes::copy_from_slice(&bytes)))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn uneven_partitions_merge_exact_average_states_with_counts_sums_and_lineage() {
     for sql in [
         "select avg(renamed) from t",

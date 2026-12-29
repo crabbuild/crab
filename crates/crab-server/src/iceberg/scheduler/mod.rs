@@ -359,7 +359,7 @@ async fn run_remote(
                 return Err(busy().into());
             };
             if task.slot >= job.partitions
-                || (hint.exchange.is_none() && !hint.scalar())
+                || (hint.exchange.is_none() && !hint.independent())
                 || hint.exchange.is_some() != job.exchange.is_some()
             {
                 return Err(busy().into());
@@ -568,7 +568,7 @@ pub(super) async fn execute(
             || work.files() < 2
             || (exchange && work.prefer_local_join())
             || !admitted
-            || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.scalar())))
+            || !(exchange || matches!(prepared.plan.plans.as_slice(),[p] if p.independent())))
     {
         return local(catalog, reader, prepared, stream).await;
     }

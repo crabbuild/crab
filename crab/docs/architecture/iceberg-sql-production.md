@@ -70,6 +70,9 @@ sharding remain open. SQL-D versions child startup. SQL-E
 reuses surviving peers across waves of pending slots and streams disjoint reducer checkpoints into private results. SQL-F adds integer
 column averages with mergeable sum and count checkpoints for eligible
 single-table scalar queries. Grouped averages exchange the input rows.
+Single-table [ordered limits](iceberg-query.md#native-distributed-execution)
+merge bounded candidates from independent scans. External ordering, skew
+handling and sustained mixed-fleet qualification remain open.
 All release gates below remain open.
 
 ### Constraints at the baseline

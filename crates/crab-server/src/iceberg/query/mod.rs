@@ -993,8 +993,7 @@ impl Prepared {
             right.scan.join_limit(&left.scan);
         }
         if let [input] = inputs.as_mut_slice()
-            && plan.plans[0].scalar()
-            && plan.plans[0].exchange.is_none()
+            && plan.plans[0].independent()
             && catalog.server.iceberg.fleet.is_some()
         {
             input
