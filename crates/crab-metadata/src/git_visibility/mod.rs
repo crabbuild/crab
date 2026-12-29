@@ -267,6 +267,17 @@ const MAX_VISIBILITY_HISTORY_TRANSITIONS_PER_REF: usize = 1_000_000;
 // from the small direct-transition cache used by the hot in-memory planner.
 pub(crate) const MAX_CHECKPOINT_FOOTER_TRANSITIONS_PER_REF: usize = 512;
 
+/// How one ref grew between two of its tips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitVisibilityStep {
+    /// The older tip.
+    pub from: GitVisibilityOid,
+    /// The newer tip, which reaches all that the older one does.
+    pub to: GitVisibilityOid,
+    /// Exactly what only the newer tip reaches.
+    pub added: Vec<GitVisibilityOid>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GitVisibilityTransition {
     from_oid: GitVisibilityOid,
@@ -1675,6 +1686,68 @@ impl GitVisibilityIndex {
     pub fn forget_history(&mut self) {
         self.transitions.clear();
         self.incremental_history.clear();
+    }
+
+    /// Record how a ref grew before its first recorded step. `tip` is where it points.
+    ///
+    /// `steps` run from the oldest to the newest, and the newest has to end where the
+    /// recorded ones start. Returns whether they fit. If not, nothing changes. The
+    /// caller vouches that each step lists all that it added.
+    pub fn record_earlier_steps(
+        &mut self,
+        name: &str,
+        tip: &GitVisibilityOid,
+        steps: &[GitVisibilityStep],
+    ) -> bool {
+        let earlier = self.earlier_transitions(name, tip, steps);
+        let fits = earlier.is_some();
+        if let Some(earlier) = earlier {
+            let history = self.incremental_history.entry(name.to_owned());
+            history.or_default().splice(..0, earlier);
+        }
+        fits
+    }
+
+    fn earlier_transitions(
+        &self,
+        name: &str,
+        tip: &GitVisibilityOid,
+        steps: &[GitVisibilityStep],
+    ) -> Option<Vec<GitVisibilityTransition>> {
+        let closure = self.refs.get(name)?;
+        let position = |oid| {
+            let position = self.positions.get(oid).copied();
+            position.filter(|position| closure.contains(*position))
+        };
+        let recorded = self.incremental_history.get(name);
+        let recorded = recorded.map_or(&[][..], Vec::as_slice);
+        if steps.is_empty()
+            || recorded.len() + steps.len() > MAX_VISIBILITY_HISTORY_TRANSITIONS_PER_REF
+        {
+            return None;
+        }
+        let mut next = recorded.first().map_or(tip, |step| &step.from_oid);
+        let mut earlier = Vec::with_capacity(steps.len());
+        for step in steps.iter().rev() {
+            if step.to != *next {
+                return None;
+            }
+            position(&step.from)?;
+            position(&step.to)?;
+            let added = step.added.iter().map(position);
+            let mut added = added.collect::<Option<Vec<_>>>()?;
+            // The dictionary appends what later pushes brought.
+            added.sort_unstable();
+            added.dedup();
+            earlier.push(GitVisibilityTransition {
+                from_oid: step.from,
+                to_oid: step.to,
+                objects: GitVisibilityClosure::from_positions(added, self.objects.len()).ok()?,
+            });
+            next = &step.from;
+        }
+        earlier.reverse();
+        Some(earlier)
     }
 
     /// Keep the closures of `tips` for evidence that borrows them, also after

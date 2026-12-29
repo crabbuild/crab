@@ -1771,7 +1771,6 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         visible_objects = visible_object_count,
         planned_objects = plan.object_ids.len(),
         omitted_objects = visible_object_count.saturating_sub(plan.object_ids.len()),
-        required_bases = plan.required_bases.len(),
         "protocol-v2 upload-pack plan selected"
     );
 
@@ -1804,7 +1803,6 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
         .thin_pack
         .then_some(plan.common_haves.as_slice())
         .unwrap_or_default();
-    let allow_external_bases = external_thin_pack_eligible(request, &plan);
     let shared = request.haves.is_empty()
         && RemoteGitRepository::shares_generated_pack(plan.object_ids.len());
     if shared && request.done {
@@ -1834,15 +1832,10 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
                 .await
         }
     } else {
-        if allow_external_bases {
-            repository
-                .generate_pack_with_external_bases(&plan.object_ids, thin_bases, cancellation)
-                .await
-        } else {
-            repository
-                .generate_pack_with_bases(&plan.object_ids, thin_bases, cancellation)
-                .await
-        }
+        let completed = plan.completed.as_ref();
+        repository
+            .generate_pack_with_bases(&plan.object_ids, thin_bases, completed, cancellation)
+            .await
     };
     let pack = match generated {
         Ok(pack) => pack,
@@ -1895,18 +1888,6 @@ fn request_pack_preplanning_cache_eligible(
         && request.deepen_since.is_none()
         && request.deepen_not.is_empty()
         && !request.deepen_relative
-}
-
-fn external_thin_pack_eligible(request: &FetchRequest, plan: &crab_read::PackPlan) -> bool {
-    request.thin_pack
-        && request.shallow.is_empty()
-        && request.deepen.is_none()
-        && request.deepen_since.is_none()
-        && request.deepen_not.is_empty()
-        && !request.deepen_relative
-        && matches!(request.filter, UploadPackFilter::None)
-        && !plan.common_haves.is_empty()
-        && plan.common_haves.len() == request.haves.len()
 }
 
 fn preplanned_pack_request_digest(request: &FetchRequest) -> [u8; 32] {

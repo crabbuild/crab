@@ -4,12 +4,13 @@ use object_store::{ObjectStore, path::Path};
 use std::sync::Arc;
 
 use super::{
-    PathStateBuild, PathStateCheckpoint, PathStateDescriptor, PathStateIndex, PathStateWrite,
-    Result, corrupt_at, corruption, decode_layer, path_state_checkpoint_path,
-    validate_descriptor_shape,
+    LayerState, PathStateBuild, PathStateCheckpoint, PathStateDescriptor, PathStateIndex,
+    PathStateLayer, PathStateWrite, Result, corrupt_at, corruption, decode_layer,
+    path_state_checkpoint_path, validate_descriptor_shape, validate_layer,
 };
 use crate::{
-    error::MetadataError, split_commit_graph::SplitCommitGraph, validation::validate_content_hash,
+    error::MetadataError, pages::PageAudit, split_commit_graph::SplitCommitGraph,
+    validation::validate_content_hash,
 };
 
 /// Load and verify only the path-state descriptor.
@@ -55,7 +56,7 @@ pub(super) async fn load_path_state_descriptor_with_size(
     Ok((descriptor, descriptor_bytes_len))
 }
 
-/// Load and verify a complete path-state index.
+/// Load and verify a complete path-state index with all of its layers.
 pub async fn load_path_state(
     store: &Store,
     layout: &StoreLayout<Store>,
@@ -63,64 +64,144 @@ pub async fn load_path_state(
     graph: &SplitCommitGraph,
     max_bytes: u64,
 ) -> Result<PathStateIndex> {
-    load_path_state_bound(store, layout, descriptor_hash, graph, max_bytes, true).await
+    let mut index = open_path_state(store, layout, descriptor_hash, graph, max_bytes).await?;
+    let mut audit = PageAudit::new(max_bytes);
+    for position in 0..index.layers.len() {
+        index
+            .read_layer(store, layout, position, graph, &mut audit)
+            .await?;
+    }
+    Ok(index)
 }
 
-async fn load_path_state_prefix(
+/// Open a complete path-state index by its descriptor, without reading a layer.
+///
+/// [`PathStateBuild::read_stored`] reads what an append to it needs.
+pub async fn open_path_state(
     store: &Store,
     layout: &StoreLayout<Store>,
     descriptor_hash: &str,
     graph: &SplitCommitGraph,
     max_bytes: u64,
 ) -> Result<PathStateIndex> {
-    load_path_state_bound(store, layout, descriptor_hash, graph, max_bytes, false).await
+    let index = open_path_state_prefix(store, layout, descriptor_hash, graph, max_bytes).await?;
+    if index.descriptor.commit_count != graph.descriptor.commit_count {
+        return corrupt_at(
+            layout
+                .bulk_manifest_path("path-state", descriptor_hash)
+                .as_ref(),
+            "path-state descriptor is not complete",
+        );
+    }
+    Ok(index)
 }
 
-async fn load_path_state_bound(
+async fn open_path_state_prefix(
     store: &Store,
     layout: &StoreLayout<Store>,
     descriptor_hash: &str,
     graph: &SplitCommitGraph,
     max_bytes: u64,
-    complete: bool,
 ) -> Result<PathStateIndex> {
-    let (descriptor, mut fetched) =
+    let (descriptor, descriptor_bytes) =
         load_path_state_descriptor_with_size(store, layout, descriptor_hash, max_bytes).await?;
-    let descriptor_path = layout.bulk_manifest_path("path-state", descriptor_hash);
-    let mut layers = Vec::new();
-    layers
-        .try_reserve_exact(descriptor.layers.len())
-        .map_err(|_| corruption("path-state layer allocation exceeds capacity"))?;
-    let mut audit = crate::pages::PageAudit::new(max_bytes.saturating_sub(fetched));
-    for reference in &descriptor.layers {
-        fetched = fetched
-            .checked_add(reference.decoded_bytes())
-            .ok_or_else(|| corruption("path-state byte count overflows"))?;
-        if fetched > max_bytes {
-            return corrupt_at(
-                descriptor_path.as_ref(),
-                "path-state index exceeds its byte limit",
+    if index_bytes(&descriptor, descriptor_bytes)? > max_bytes {
+        return corrupt_at(
+            layout
+                .bulk_manifest_path("path-state", descriptor_hash)
+                .as_ref(),
+            "path-state index exceeds its byte limit",
+        );
+    }
+    PathStateIndex::open(descriptor, graph)
+}
+
+/// Read and verify every stored layer of an index, one at a time.
+///
+/// An append only verifies the pages that it reads. A caller that must find
+/// damage anywhere in a stored index checks it with this first.
+pub async fn verify_path_state(
+    store: &Store,
+    layout: &StoreLayout<Store>,
+    index: &PathStateIndex,
+    graph: &SplitCommitGraph,
+    max_bytes: u64,
+) -> Result<()> {
+    let mut audit = PageAudit::new(max_bytes);
+    for position in 0..index.descriptor.layers.len() {
+        load_layer(
+            store,
+            layout,
+            &index.descriptor,
+            position,
+            graph,
+            &mut audit,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+impl PathStateIndex {
+    /// Read one stored layer whole, unless this index holds it already.
+    pub(super) async fn read_layer(
+        &mut self,
+        store: &Store,
+        layout: &StoreLayout<Store>,
+        position: usize,
+        graph: &SplitCommitGraph,
+        audit: &mut PageAudit,
+    ) -> Result<()> {
+        if let Some(layer @ LayerState::Stored(_)) = self.layers.get_mut(position) {
+            *layer = LayerState::Whole(
+                load_layer(store, layout, &self.descriptor, position, graph, audit).await?,
             );
         }
-        let path = layout.repo_path(&reference.path);
-        let expected = decode_hash(&reference.hash, path.as_ref())?;
-        let bytes = store
-            .verify_bounded(&path, &expected, reference.bytes)
-            .await?;
-        if bytes.len() as u64 != reference.bytes {
-            return corrupt_at(path.as_ref(), "path-state layer length mismatch");
-        }
-        layers.push(decode_layer(&bytes, reference, path.as_ref(), &mut audit)?);
-    }
-    if complete {
-        PathStateIndex::new(descriptor, layers, graph)
-    } else {
-        PathStateIndex::new_prefix(descriptor, layers, graph)
+        Ok(())
     }
 }
 
-/// Load a verified resumable prefix for the current commit graph.
-pub async fn load_path_state_checkpoint(
+async fn load_layer(
+    store: &Store,
+    layout: &StoreLayout<Store>,
+    descriptor: &PathStateDescriptor,
+    position: usize,
+    graph: &SplitCommitGraph,
+    audit: &mut PageAudit,
+) -> Result<PathStateLayer> {
+    let reference = descriptor
+        .layers
+        .get(position)
+        .ok_or_else(|| corruption("path-state layer is absent from its descriptor"))?;
+    let path = layout.repo_path(&reference.path);
+    let expected = decode_hash(&reference.hash, path.as_ref())?;
+    let bytes = store
+        .verify_bounded(&path, &expected, reference.bytes)
+        .await?;
+    if bytes.len() as u64 != reference.bytes {
+        return corrupt_at(path.as_ref(), "path-state layer length mismatch");
+    }
+    let layer = decode_layer(&bytes, reference, path.as_ref(), audit)?;
+    validate_layer(descriptor, position, &layer, graph)?;
+    Ok(layer)
+}
+
+/// Decoded size of a descriptor and every layer that it names.
+fn index_bytes(descriptor: &PathStateDescriptor, descriptor_bytes: u64) -> Result<u64> {
+    descriptor
+        .layers
+        .iter()
+        .try_fold(descriptor_bytes, |total, layer| {
+            total
+                .checked_add(layer.decoded_bytes())
+                .ok_or_else(|| corruption("path-state byte count overflows"))
+        })
+}
+
+/// Open the resumable prefix that the current commit graph's checkpoint names.
+///
+/// Like [`open_path_state`], this reads no layer.
+pub async fn open_path_state_checkpoint(
     store: &Store,
     layout: &StoreLayout<Store>,
     graph: &SplitCommitGraph,
@@ -136,7 +217,7 @@ pub async fn load_path_state_checkpoint(
         return Ok(None);
     }
     let index =
-        load_path_state_prefix(store, layout, &checkpoint.descriptor_hash, graph, max_bytes)
+        open_path_state_prefix(store, layout, &checkpoint.descriptor_hash, graph, max_bytes)
             .await?;
     if index.descriptor.commit_count != checkpoint.commit_count {
         let path = layout.repo_path(&path_state_checkpoint_path(
@@ -340,14 +421,7 @@ pub async fn upload_path_state(
 ) -> Result<()> {
     // Include retained layers, not only this checkpoint's suffix. A durable
     // pointer to an index its reader cannot load is never valid readiness.
-    let bytes = write.index.descriptor.layers.iter().try_fold(
-        write.descriptor_bytes.len() as u64,
-        |total, layer| {
-            total
-                .checked_add(layer.decoded_bytes())
-                .ok_or_else(|| corruption("path-state byte count overflows"))
-        },
-    )?;
+    let bytes = index_bytes(&write.index.descriptor, write.descriptor_bytes.len() as u64)?;
     if bytes > max_bytes {
         return Err(MetadataError::PathStateSize {
             bytes,

@@ -78,7 +78,7 @@ use representation::{asset_response, commit_json, decode_hex};
 pub(crate) use representation::{decode_cursor, display_path, encode_cursor, encode_hex};
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     Extension, Json,
@@ -308,7 +308,7 @@ pub(crate) async fn read(
     // The 202 holds this attempt's read admission, so waiting holds none.
     drop(response);
     tokio::select! {
-        () = server.cancellation.cancelled() => return indexing(),
+        () = server.cancellation.cancelled() => return indexing(None),
         _ = tokio::time::timeout(FIRST_PAGE_WAIT, building.changed()) => {}
     }
     read_once(&server, &principal, &entry, action, &params, &headers)
@@ -431,9 +431,15 @@ async fn read_once(
                 projection::validate_source(entry, &opened.source, &cancellation).await?;
             }
             if !repository.path_state_available() {
-                let schedule = entry
-                    .schedule_maintenance(server, MaintenanceTrigger::Repair)
-                    .await?;
+                // While a failed build rests, a pass would not bring what this needs.
+                let rest = entry.index_demand.failure_rest();
+                let schedule = match rest {
+                    Some(_) => MaintenanceSchedule::Deferred,
+                    None => {
+                        let repair = MaintenanceTrigger::Repair;
+                        entry.schedule_maintenance(server, repair).await?
+                    }
+                };
                 // While complete attribution builds, only the default root's first
                 // page can be answered early; every other request keeps the 202 contract.
                 let first_page_request = path.is_root()
@@ -453,7 +459,7 @@ async fn read_once(
                     {
                         building = probes;
                     }
-                    return Ok(indexing());
+                    return Ok(indexing(rest));
                 }
             }
         }
@@ -563,11 +569,14 @@ async fn read_once(
 }
 
 /// Attribution is still building for this request; the browser retries.
-fn indexing() -> Response {
+///
+/// `rest` is how long no build starts. A tab that asks more often keeps a server busy.
+fn indexing(rest: Option<Duration>) -> Response {
+    let rest = rest.map_or(2, |rest| (rest.as_secs() + 1).clamp(2, 5 * 60));
     (
         StatusCode::ACCEPTED,
-        [("retry-after", "2")],
-        Json(json!({"state":"indexing", "retry_after_ms": 2000})),
+        [("retry-after", rest.to_string())],
+        Json(json!({"state":"indexing", "retry_after_ms": rest * 1000})),
     )
         .into_response()
 }

@@ -1,6 +1,7 @@
 """Compare three Crab nodes with both Git and Enroute configurations in alternating order."""
 
 import argparse
+from functools import partial
 import hashlib
 import json
 import math
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from benchmark_forgemark import SESSION_CHANGES, successful_level
+from benchmark_forgemark import SESSION_CHANGES, node_options, successful_level
 
 
 CONTROLS = ("git", "git-fsync", "enroute", "enroute-fleet")
@@ -26,10 +27,13 @@ SEED_FILES = 256
 SEED_BYTES = 4096
 
 
-def measure(binary, target, writers, seconds, round_number, requests=None, *, strategy="branch"):
+def measure(binary, target, writers, seconds, round_number, requests=None, *, strategy="branch",
+            node_workers, cellar_disk_gib):
     command = [sys.executable, "-B", str(Path(__file__).with_name("benchmark_forgemark.py")),
                "--bin", str(binary), "--targets", target, "--nodes", "3",
-               "--writers", *map(str, writers)]
+               "--writers", *map(str, writers), "--cellar-disk-gib", str(cellar_disk_gib)]
+    if node_workers is not None:
+        command.extend(["--node-workers", str(node_workers)])
     run = dict(target=target, round=round_number, started=time.time(), load_at_start=os.getloadavg(),
                writers=writers, results=[])
     if seconds is None and strategy == "branch":
@@ -139,6 +143,7 @@ def main():
     parser.add_argument("--append-sweep", action="store_true",
                         help="Compare append limits using the handoff measuring build only")
     parser.add_argument("--strategy", choices=["branch", "clone", "fetch", "pull", "session"], default="branch")
+    node_options(parser)
     args = parser.parse_args()
     if args.append_sweep and args.strategy != "branch":
         parser.error("Only branch pushes exercise the append sweep")
@@ -151,13 +156,15 @@ def main():
     if experimental != args.append_sweep:
         parser.error("Use the CRAB_EXP_REQUESTS measuring build only with --append-sweep "
                      "and a release build for the comparison")
-    report = dict(platform=platform.platform(), server_sha256=digest, strategy=args.strategy)
+    nodes = dict(node_workers=args.node_workers, cellar_disk_gib=args.cellar_disk_gib)
+    trial = partial(measure, args.bin, **nodes)
+    report = dict(platform=platform.platform(), server_sha256=digest, strategy=args.strategy, **nodes)
     if args.append_sweep:
         # Keep experiments with unreleased Cellar out of release qualification.
         report.update(append_sweep=[], winning_limits=[])
         for number, limit in SWEEP:
             print(f"Round {number} append limit {limit}", flush=True)
-            run = measure(args.bin, "crab", SWEEP_WRITERS, 15, number, limit)
+            run = trial("crab", SWEEP_WRITERS, 15, number, limit)
             report["append_sweep"].append(run)
             args.out.write_text(json.dumps(report, indent=2) + "\n")
         winners, misses = evaluate_sweep(report["append_sweep"])
@@ -169,7 +176,7 @@ def main():
     report.update(comparison=[], failures=[], passed=False)
     bursts = writers if mac else writers + [64] * 6
     print(f"Checking concurrent Git pushes at {bursts}", flush=True)
-    check = measure(args.bin, "crab", bursts, None, 0)
+    check = trial("crab", bursts, None, 0)
     report["stock_check"] = check
     mirrors = [r["verified_branches"] for r in check["results"] if "verified_branches" in r]
     if check["status"] or mirrors != [1 + sum(bursts)]:
@@ -187,7 +194,7 @@ def main():
         report["session_checks"] = []
         for target in order:
             print(f"Checking session pushes and fetches on {target}", flush=True)
-            check = measure(args.bin, target, clients, None, 0, strategy="stock-session")
+            check = trial(target, clients, None, 0, strategy="stock-session")
             report["session_checks"].append(check)
             rows = check["results"]
             observed = [(r["clients"], r["verified_pushes"], r["deleted"]) for r in rows if "clients" in r]
@@ -205,7 +212,7 @@ def main():
             schedule.append(("crab", [64]))
         for target, levels in schedule:
             print(f"Round {number} {target} {levels}", flush=True)
-            run = measure(args.bin, target, levels, seconds, number, strategy=args.strategy)
+            run = trial(target, levels, seconds, number, strategy=args.strategy)
             runs.append(run)
             report["comparison"].append(run)
             args.out.write_text(json.dumps(report, indent=2) + "\n")

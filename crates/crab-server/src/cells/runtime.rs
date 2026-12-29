@@ -320,10 +320,9 @@ pub(crate) async fn start_with_buckets(
                 // VFS during shutdown. Keep on-demand paging until its
                 // background hydration lifetime is fixed and qualified.
                 hydrate_bytes_per_second: 0,
-                // Truncating a WAL captures the whole database and holds up every
-                // append meanwhile. A busy repository writes the default of 512
-                // pages about once a second. Passive checkpoints already reuse the
-                // WAL every 1,000 pages, so only truncate one that kept growing.
+                // Cellar schedules passive checkpoints after 512 pages. Leave
+                // room for a busy reader to release the WAL before a forced
+                // truncation stalls writers for a full database snapshot.
                 truncate_pages: 4_096,
                 ..Default::default()
             },

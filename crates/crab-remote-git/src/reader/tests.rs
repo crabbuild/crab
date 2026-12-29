@@ -162,6 +162,38 @@ async fn concurrent_scan_reads_share_one_admitted_block() {
 }
 
 #[tokio::test]
+async fn batches_of_a_scan_share_the_block_around_their_entries() {
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
+    let mut budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+    budget.read_ahead = Some(crate::budget::PackReadAhead::Scan(Arc::default()));
+    let mut read = Vec::new();
+    for offsets in [[12, 8200], [4100, 16400]] {
+        let entries = offsets.map(|offset| CoalescedRangeEntry {
+            oid: gix_hash::ObjectId::from([4; 20]),
+            locator: source_locator(pack_id, 0, offset, 8),
+            source_start: offset,
+        });
+        let range = CoalescedRange {
+            source: CoalescedRangeSource::Pack(pack_id),
+            start: offsets[0],
+            end: offsets[1] + 8,
+            extra_bytes: offsets[1] - offsets[0] - 8,
+            entries: entries.into(),
+        };
+        let cancel = CancellationToken::new();
+        let part = reader.read_coalesced_range(&range, &budget, &cancel);
+        read.push(part.await.unwrap());
+    }
+    let usage = budget.usage().await;
+    runtime.shutdown().await;
+    assert_eq!(
+        (read, usage.amount(BudgetDimension::StorageRequests)),
+        (vec![bytes.slice(12..8208), bytes.slice(4100..16408)], 1)
+    );
+}
+
+#[tokio::test]
 async fn exact_pack_reads_retain_only_their_complete_windows() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let (reader, pack_id, bytes) = stored_pack_reader(runtime.clone(), "repository").await;
@@ -1748,8 +1780,12 @@ async fn packed_batch_rejects_conflicting_offset_identities() {
     ));
 }
 
-#[tokio::test]
-async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
+/// Store a pack without its index: a blob, an OFS delta of it and another blob.
+async fn packed_batch_fixture() -> (
+    Arc<RemoteGitReader>,
+    [gix_hash::ObjectId; 3],
+    [GitObjectLocator; 3],
+) {
     use std::io::Write as _;
 
     use sha1::Digest as _;
@@ -1763,69 +1799,74 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
         bytes.extend(encoder.finish().unwrap());
         bytes
     };
-    let blob_oid = |data: &[u8]| {
-        gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, data).unwrap()
-    };
-    let base_oid = blob_oid(b"hello world");
-    let target_oid = blob_oid(b"hello world!");
     let base = encode(Header::Blob, b"hello world");
+    let base_distance = base.len() as u64;
     let delta = encode(
-        Header::OfsDelta {
-            base_distance: base.len() as u64,
-        },
+        Header::OfsDelta { base_distance },
         &[0x0b, 0x0c, 0x90, 0x0b, 0x01, b'!'],
     );
-    let mut pack = b"PACK\0\0\0\x02\0\0\0\x02".to_vec();
-    pack.extend_from_slice(&base);
-    pack.extend_from_slice(&delta);
+    let other = encode(Header::Blob, b"another blob");
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x03".to_vec();
+    let located = [base, delta, other].map(|bytes| {
+        let pack_offset = pack.len() as u64;
+        pack.extend_from_slice(&bytes);
+        GitObjectLocation {
+            pack_offset,
+            entry_len: bytes.len() as u64,
+            crc32: gix_features::hash::crc32(&bytes),
+        }
+    });
     let checksum = sha1::Sha1::digest(&pack);
     pack.extend_from_slice(&checksum);
     let pack_id = MerkleHash::from_hex(blake3::hash(&pack).to_hex().as_str()).unwrap();
-    let store = Store::new(Arc::new(InMemory::new()));
     let pack_size = pack.len() as u64;
+    let store = Store::new(Arc::new(InMemory::new()));
     store
         .put(&repo_pack_path("repository", &pack_id), Bytes::from(pack))
         .await
         .unwrap();
+    let reader = RemoteGitReader::from_pinned(
+        store,
+        "repository",
+        [GitPackInventoryEntry {
+            pack_id,
+            object_count: 3,
+            pack_size,
+        }],
+        ReaderLimits::default(),
+        Arc::new(RemoteGitRuntime::default()),
+        RepositoryIdentity::new("provider", "repository", 1).unwrap(),
+        1,
+    )
+    .unwrap();
+    let contents: [&[u8]; 3] = [b"hello world", b"hello world!", b"another blob"];
+    let oids = contents.map(|data| {
+        gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, data).unwrap()
+    });
+    let locators = located.map(|location| GitObjectLocator {
+        ordinal: 0,
+        pack_id,
+        location,
+        metadata: Default::default(),
+    });
+    (Arc::new(reader), oids, locators)
+}
+
+#[tokio::test]
+async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
     // The batch owns authenticated locations even when its source index
     // has been evicted. A selected OFS base needs no second index request.
-    let locators =
-        [(&base, 12), (&delta, 12 + base.len() as u64)].map(|(bytes, offset)| GitObjectLocator {
-            ordinal: 0,
-            pack_id,
-            location: GitObjectLocation {
-                pack_offset: offset,
-                entry_len: bytes.len() as u64,
-                crc32: gix_features::hash::crc32(bytes),
-            },
-            metadata: Default::default(),
-        });
-    let runtime = Arc::new(RemoteGitRuntime::default());
-    let reader = Arc::new(
-        RemoteGitReader::from_pinned(
-            store,
-            "repository",
-            [GitPackInventoryEntry {
-                pack_id,
-                object_count: 2,
-                pack_size,
-            }],
-            ReaderLimits::default(),
-            runtime.clone(),
-            RepositoryIdentity::new("provider", "repository", 1).unwrap(),
-            1,
-        )
-        .unwrap(),
-    );
     for order in [[1, 0], [0, 1]] {
+        let (reader, oids, locators) = packed_batch_fixture().await;
         let budget = OperationBudget::new(
             crate::OperationLimits {
                 max_storage_requests: 1,
                 ..Default::default()
             },
-            runtime.clone(),
+            reader.runtime.clone(),
         );
-        let oids = order.map(|i| [base_oid, target_oid][i]);
+        let [base_oid, target_oid, _] = oids;
+        let oids = order.map(|i| oids[i]);
         let (entries, _room) = reader
             .read_packed_part(
                 &oids,
@@ -1848,8 +1889,84 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
                 .base_oid,
             Some(base_oid)
         );
+        reader.runtime.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn packed_batches_read_each_shared_entry_once() {
+    let (reader, oids, locators) = packed_batch_fixture().await;
+    let mut usages = Vec::new();
+    for count in [2, 2, 3] {
+        let budget =
+            OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
+        let (entries, _room) = reader
+            .read_packed_part(
+                &oids[..count],
+                &locators[..count],
+                1,
+                &budget,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let read = entries.iter().map(|entry| (entry.oid, entry.base_oid));
+        let expected = [(oids[0], None), (oids[1], Some(oids[0])), (oids[2], None)];
+        assert_eq!(read.collect::<Vec<_>>(), expected[..count]);
+        let usage = budget.usage().await;
+        usages.push((
+            usage.amount(BudgetDimension::StorageRequests),
+            usage.amount(BudgetDimension::FetchedBytes),
+        ));
+    }
+    reader.runtime.shutdown().await;
+    let [shared, repeated, extended] = usages[..] else {
+        unreachable!("three batches ran")
+    };
+    // A hit costs its bytes but no request.
+    assert_eq!((repeated, extended.0), ((0, shared.1), 1));
+}
+
+#[tokio::test]
+async fn corrupt_cached_entry_is_discarded_before_retry() {
+    let (reader, oids, locators) = packed_batch_fixture().await;
+    let GitObjectLocation {
+        pack_offset,
+        entry_len,
+        ..
+    } = locators[1].location;
+    let corrupt = Bytes::from(vec![0; entry_len as usize]);
+    let entry = ((locators[1].pack_id, pack_offset), &corrupt);
+    let runtime = reader.runtime.clone();
+    runtime.cache_pack_entries(&reader.identity, std::iter::once(entry));
+    let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+    let cancellation = CancellationToken::new();
+    let rejected = reader
+        .read_packed_part(&oids, &locators, 1, &budget, &cancellation)
+        .await;
+    let retried = reader
+        .read_packed_part(&oids, &locators, 1, &budget, &cancellation)
+        .await;
     runtime.shutdown().await;
+    assert_eq!(
+        (
+            matches!(rejected, Err(Error::PackedEntryCrcMismatch { .. })),
+            retried.unwrap().0.len()
+        ),
+        (true, 3)
+    );
+}
+
+#[tokio::test]
+async fn batches_over_the_retention_bound_keep_no_entries() {
+    let runtime = RemoteGitRuntime::default();
+    let identity = RepositoryIdentity::new("provider", "repository", 1).unwrap();
+    let pack_id = MerkleHash::from_hex(&"11".repeat(32)).unwrap();
+    let half = runtime.pack_window_retention() / 2;
+    let locators = [0, half].map(|offset| source_locator(pack_id, 0, offset, half));
+    let cached = runtime.cached_pack_entries(&identity, &locators);
+    runtime.shutdown().await;
+    assert!(cached.is_none());
 }
 
 async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
@@ -2348,30 +2465,32 @@ async fn frontier_admission_limits_index_probe_to_admitted_sources() {
     runtime.shutdown().await;
 }
 
-#[tokio::test]
-async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
+/// A reader of two packs whose indexes are in memory: object 1 is whole in the second,
+/// but objects 1 and 3 are deltas against another pack in the first.
+async fn reader_with_external_deltas() -> (RemoteGitReader, OperationBudget, [MerkleHash; 2]) {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
-    let external_pack = MerkleHash::from_hex(&"11".repeat(32)).expect("pack hash");
-    let full_pack = MerkleHash::from_hex(&"22".repeat(32)).expect("pack hash");
-    let oid = gix_hash::ObjectId::from([1; 20]);
-    for (pack_id, external_delta_bases) in [
+    let packs = ["11", "22"].map(|id| MerkleHash::from_hex(&id.repeat(32)).expect("pack hash"));
+    let [whole, base, delta] = [1, 2, 3].map(|value| gix_hash::ObjectId::from([value; 20]));
+    for (pack_id, object_ids, external_delta_bases) in [
         (
-            external_pack,
-            vec![(oid, gix_hash::ObjectId::from([2; 20]))],
+            packs[0],
+            vec![whole, delta],
+            vec![(whole, base), (delta, base)],
         ),
-        (full_pack, Vec::new()),
+        (packs[1], vec![whole], Vec::new()),
     ] {
+        let count = object_ids.len() as u32;
         runtime
             .insert_pack_index(
                 crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
                 Arc::new(PackIndex {
                     _reservation: None,
-                    object_ids: vec![oid],
-                    pack_offsets: vec![100],
-                    crc32: vec![11],
-                    offset_order: vec![0],
-                    pack_data_end: 200,
+                    object_ids,
+                    pack_offsets: (1..=count).map(|entry| u64::from(entry) * 100).collect(),
+                    crc32: vec![11; count as usize],
+                    offset_order: (0..count).collect(),
+                    pack_data_end: u64::from(count + 1) * 100,
                     pack_checksum: [0; 20],
                     external_delta_bases,
                     kinds: Default::default(),
@@ -2383,10 +2502,10 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
     let reader = RemoteGitReader::from_pinned(
         Store::new(Arc::new(InMemory::new())),
         "repository",
-        [external_pack, full_pack].map(|pack_id| GitPackInventoryEntry {
+        packs.map(|pack_id| GitPackInventoryEntry {
             pack_id,
             object_count: 1,
-            pack_size: 220,
+            pack_size: 320,
         }),
         ReaderLimits::default(),
         Arc::clone(&runtime),
@@ -2395,6 +2514,12 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
     )
     .expect("reader");
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime);
+    (reader, budget, packs)
+}
+
+#[tokio::test]
+async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
+    let (reader, budget, [_, whole_pack]) = reader_with_external_deltas().await;
 
     let lookups = reader
         .lookup_batch_from_pack_indexes(&[[1; 20]], &budget, &CancellationToken::new())
@@ -2410,29 +2535,44 @@ async fn pack_index_lookup_prefers_a_self_contained_duplicate() {
                 ..
             },
             ..
-        })] if *pack_id == full_pack
+        })] if *pack_id == whole_pack
     ));
 }
 
 #[tokio::test]
-async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
+async fn resident_indexes_leave_entries_open_that_need_another_pack() {
+    let (reader, _, [_, whole_pack]) = reader_with_external_deltas().await;
+    let mut lookups = vec![GitObjectLookup::Miss; 2];
+
+    reader
+        .fill_from_resident_indexes(&mut lookups, &[[1; 20], [3; 20]], &CancellationToken::new())
+        .await
+        .expect("resident lookup");
+
+    assert!(matches!(
+        lookups.as_slice(),
+        [GitObjectLookup::Hit(found), GitObjectLookup::Miss] if found.pack_id == whole_pack
+    ));
+}
+
+#[tokio::test]
+async fn an_exact_pack_names_the_bases_that_it_lacks() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
     let pack_id = MerkleHash::from_hex(&"33".repeat(32)).expect("pack hash");
-    let object = gix_hash::ObjectId::from([1; 20]);
-    let base = gix_hash::ObjectId::from([2; 20]);
+    let [object, other, base] = [1, 2, 3].map(|byte| gix_hash::ObjectId::from([byte; 20]));
     runtime
         .insert_pack_index(
             crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
             Arc::new(PackIndex {
                 _reservation: None,
-                object_ids: vec![object],
-                pack_offsets: vec![100],
-                crc32: vec![11],
-                offset_order: vec![0],
+                object_ids: vec![object, other],
+                pack_offsets: vec![100, 150],
+                crc32: vec![11, 12],
+                offset_order: vec![0, 1],
                 pack_data_end: 200,
                 pack_checksum: [7; 20],
-                external_delta_bases: vec![(object, base)],
+                external_delta_bases: vec![(object, other), (other, base)],
                 kinds: Default::default(),
                 source_bytes: 1,
             }),
@@ -2443,7 +2583,7 @@ async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
         "repository",
         [GitPackInventoryEntry {
             pack_id,
-            object_count: 1,
+            object_count: 2,
             pack_size: 220,
         }],
         ReaderLimits::default(),
@@ -2455,20 +2595,14 @@ async fn exact_pack_reuse_rejects_unproven_external_delta_bases() {
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
     let cancellation = CancellationToken::new();
 
-    assert_eq!(
-        reader
-            .pack_checksum_for_exact_objects(pack_id, &[object], &[], &budget, &cancellation)
-            .await
-            .expect("unproven base check"),
-        None
-    );
-    assert_eq!(
-        reader
-            .pack_checksum_for_exact_objects(pack_id, &[object], &[base], &budget, &cancellation,)
-            .await
-            .expect("proven base check"),
-        Some([7; 20])
-    );
+    for (objects, expected) in [
+        (vec![object], None),
+        (vec![object, base], None),
+        (vec![other, object], Some(([7; 20], vec![base]))),
+    ] {
+        let pack = reader.pack_of_exact_objects(pack_id, &objects, &budget, &cancellation);
+        assert_eq!(pack.await.expect("pack index"), expected, "{objects:?}");
+    }
     runtime.shutdown().await;
 }
 

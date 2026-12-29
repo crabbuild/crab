@@ -98,10 +98,18 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         // Parents come first. Remember a boundary only along a single-parent
         // chain, since a merge has no unique introduction to compare with.
         let mut bases = HashMap::new();
-        for oid in self.new_commits(tips)? {
+        let commits = self.new_commits(tips)?;
+        let objects = self.graph.incoming.objects();
+        let trees = objects.filter(|(_, object)| object.kind == Kind::Tree);
+        self.graph.covers.reserve(trees.count());
+        for oid in commits {
             let commit = self.commit(oid)?;
             let tree = self.commit_tree(oid)?;
-            self.inspect_subtree(tree, inspected_trees)?;
+            let inspected = parents(&commit).find(|parent| bases.contains_key(parent));
+            let inspected = inspected
+                .map(|parent| self.commit_tree(parent))
+                .transpose()?;
+            self.inspect_subtree(inspected, tree, inspected_trees)?;
             let mut links = parents(&commit);
             let base = match (links.next(), links.next()) {
                 (None, _) => Some(BranchBase::Empty),
@@ -219,8 +227,12 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         Ok(old == new)
     }
 
+    /// Pass a subtree of `tree` to its observer, unless `seen` has it.
+    ///
+    /// `inspected` went through here before.
     pub(super) fn inspect_subtree(
         &mut self,
+        inspected: Option<ObjectId>,
         tree: ObjectId,
         seen: &mut HashSet<ObjectId>,
     ) -> Result<()> {
@@ -230,7 +242,13 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         let root = observer.root;
         let maximum = observer.max_file_bytes;
         let visit_directory = observer.visit_directory;
-        let tree = self.load(tree)?;
+        let incoming = self.graph.incoming;
+        // An entry that both have led to nothing new the first time.
+        let changed = inspected.and_then(|old| incoming.difference(&old, &tree));
+        let tree = match changed {
+            Some((_, changed)) => changed.0,
+            None => self.load(tree)?,
+        };
         let Some(root_entry) = tree.entries().find(|entry| entry.name == root) else {
             return Ok(());
         };
@@ -309,8 +327,17 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
             if old.is_some() && old.map(|old| old.tree) == new {
                 continue;
             }
-            let before = old.map(|old| self.tree(old.tree, old.proven)).transpose()?;
-            let after = new.map(|new| self.tree(new, false)).transpose()?;
+            // The entries that both versions have make no difference here.
+            let incoming = self.graph.incoming;
+            let both = old.zip(new);
+            let changed = both.and_then(|(old, new)| incoming.difference(&old.tree, &new));
+            let (before, after) = match changed {
+                Some((before, after)) => (Some(before.0), Some(after.0)),
+                None => (
+                    old.map(|old| self.tree(old.tree, old.proven)).transpose()?,
+                    new.map(|new| self.tree(new, false)).transpose()?,
+                ),
+            };
             let mut before = before.iter().flat_map(|tree| tree.entries()).peekable();
             let mut after = after.iter().flat_map(|tree| tree.entries()).peekable();
             let mut links = Vec::new();

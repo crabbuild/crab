@@ -3138,16 +3138,15 @@ async fn fetch_capsule_incremental_packs(
         let use_external_bases =
             !plan.common_haves.is_empty() && local_fetch_thin_pack_eligible(&git_dir);
         let pack_generation_started = std::time::Instant::now();
-        let pack = if use_external_bases {
-            repository
-                .generate_pack_with_external_bases(&plan.object_ids, &plan.common_haves, cancel)
-                .await
+        let (bases, completed) = if use_external_bases {
+            (plan.common_haves.as_slice(), plan.completed.as_ref())
         } else {
-            repository
-                .generate_pack_with_bases(&plan.object_ids, &[], cancel)
-                .await
-        }
-        .map_err(CrabError::from)?;
+            (&[][..], None)
+        };
+        let pack = repository
+            .generate_pack_with_bases(&plan.object_ids, bases, completed, cancel)
+            .await
+            .map_err(CrabError::from)?;
         pack_generation_ms = pack_generation_started.elapsed().as_millis() as u64;
         let pack_dir = git_dir.join("objects").join("pack");
         let lock_wait_started = std::time::Instant::now();

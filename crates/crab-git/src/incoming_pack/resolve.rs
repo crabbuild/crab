@@ -1,8 +1,10 @@
 //! Decodes the entries of a received pack, each delta soon after its base.
 
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, thread};
 
 use super::{
+    changes::Changes,
+    checks::{Checked, Checks, Unchecked},
     kept::{KeptEntry, Reader},
     *,
 };
@@ -10,6 +12,9 @@ use super::{
 /// Memory for decoded objects whose deltas wait for their turn. An object beyond it
 /// moves to the scratch volume, so that long chains of large files need no more.
 const MAX_HELD: usize = if cfg!(test) { 64 << 10 } else { 8 << 20 };
+
+/// A pack with this many bytes of full objects and deltas is worth a second thread.
+const MIN_SHARED: u64 = if cfg!(test) { 256 << 10 } else { 4 << 20 };
 
 /// One received entry, or an object that the repository supplied as a base.
 pub(super) struct Entry {
@@ -27,6 +32,8 @@ pub(super) struct Entry {
     child: Option<Link>,
     sibling: Option<Link>,
     pub(super) object: Option<Resolved>,
+    /// What this version of a directory changes in `base`.
+    changes: Option<Box<Changes>>,
     /// Where `decoded` has the object, if it has it.
     pub(super) decoded: Option<u64>,
 }
@@ -49,6 +56,7 @@ impl Entry {
             child: None,
             sibling: None,
             object: None,
+            changes: None,
             decoded: None,
         }
     }
@@ -83,20 +91,53 @@ pub(super) enum Base {
 
 /// A decoded object at the end of its delta chain.
 #[derive(Clone, Copy)]
+pub(super) struct Place {
+    entry: usize,
+    pub(super) kind: Kind,
+    size: usize,
+    depth: u32,
+    /// Size of all objects in the chain.
+    chain: u64,
+}
+
+impl Place {
+    /// The place of a full object.
+    fn full(entry: usize, kind: Kind, size: usize) -> Self {
+        Self {
+            entry,
+            kind,
+            size,
+            depth: 0,
+            chain: size as u64,
+        }
+    }
+
+    /// The place of an object that builds on this one.
+    fn next(&self, entry: usize, size: usize) -> Self {
+        Self {
+            entry,
+            kind: self.kind,
+            size,
+            depth: self.depth + 1,
+            chain: self.chain + size as u64,
+        }
+    }
+}
+
+/// A decoded object whose bytes were checked.
+#[derive(Clone, Copy)]
 pub(super) struct Resolved {
     pub(super) oid: ObjectId,
     pub(super) size: usize,
     pub(super) depth: u32,
-    /// Size of all objects in the chain.
     chain: u64,
-    /// No entry before this one has the same object.
+    /// The one entry that stands for all with the same object.
     is_first: bool,
 }
 
 /// A decoded object that further deltas build on.
 struct Held {
-    entry: usize,
-    kind: Kind,
+    place: Place,
     /// The next one of these deltas.
     delta: Link,
     /// Missing while only `decoded` has the bytes.
@@ -121,7 +162,7 @@ pub(super) struct Quarantine<C> {
     held: Vec<Held>,
     held_bytes: usize,
     moved: usize,
-    parser: Parser,
+    findings: Findings,
     limits: ReceiveLimits,
     pub(super) inflated_bytes: u64,
     pub(super) cancelled: C,
@@ -140,7 +181,7 @@ impl<C: Fn() -> bool> Quarantine<C> {
             held: Vec::new(),
             held_bytes: 0,
             moved: 0,
-            parser: Parser::new(),
+            findings: Findings::new(),
             limits,
             inflated_bytes: 0,
             cancelled,
@@ -185,13 +226,23 @@ impl<C: Fn() -> bool> Quarantine<C> {
 
     /// Decodes every full object with all that builds on it.
     pub(super) fn decode_all(&mut self) -> Result<()> {
+        // A delta that waits for its base by ID needs the ID of every object at once.
+        if self.inflated_bytes < MIN_SHARED || !self.waiting.is_empty() {
+            return self.decode_full(Checks::default());
+        }
+        thread::scope(|scope| self.decode_full(Checks::shared(scope)?))
+    }
+
+    fn decode_full(&mut self, mut checks: Checks) -> Result<()> {
         for index in 0..self.entries.len() {
-            if let Some(kind) = self.entries[index].kind {
-                let data = self.read(index)?;
-                self.decode(index, kind, data)?;
+            let Entry { kind, size, .. } = self.entries[index];
+            if let Some(kind) = kind {
+                let place = Place::full(index, kind, size);
+                let data = self.read(place)?;
+                self.decode(place, data, &mut checks)?;
             }
         }
-        Ok(())
+        self.record(checks.finish())
     }
 
     /// Decodes what builds on an object that the repository has.
@@ -205,11 +256,11 @@ impl<C: Fn() -> bool> Quarantine<C> {
                 "external base identity mismatch",
             ));
         }
-        let index = self.entries.len();
-        self.add(Entry::new(0, 0, 0, base.data.len(), Some(base.kind)), None)?;
+        let place = Place::full(self.entries.len(), base.kind, base.data.len());
+        self.add(Entry::new(0, 0, 0, place.size, Some(base.kind)), None)?;
         // The pack doesn't have these bytes.
-        self.spool(index, &base.data)?;
-        self.decode(index, base.kind, base.data.into())?;
+        self.spool(place.entry, &base.data)?;
+        self.decode(place, base.data.into(), &mut Checks::default())?;
         if let Some(object) = self.objects.get_mut(&oid) {
             object.base = true;
         }
@@ -260,6 +311,7 @@ impl<C: Fn() -> bool> Quarantine<C> {
                 inflated: entry.inflated,
                 inflated_size: entry.size,
                 base: entry.base,
+                changes: entry.changes,
             })
         });
         let entries = entries.collect::<Result<_>>()?;
@@ -268,7 +320,10 @@ impl<C: Fn() -> bool> Quarantine<C> {
 
     /// Writes every object in full.
     pub(super) fn spool_all(mut self) -> Result<(ScratchBody, Objects)> {
-        if self.decoded_bytes > self.max_decoded {
+        let is_left = |entry: &Entry| {
+            entry.decoded.is_none() && entry.object.is_some_and(|object| object.is_first)
+        };
+        if self.entries.iter().any(is_left) {
             // The same work once more needs no further allowance.
             self.inflated_bytes = 0;
             self.max_decoded = u64::MAX;
@@ -286,8 +341,8 @@ impl<C: Fn() -> bool> Quarantine<C> {
     }
 
     /// Decodes an object and all that builds on it.
-    fn decode(&mut self, root: usize, kind: Kind, data: Bytes) -> Result<()> {
-        self.finish(root, kind, data)?;
+    fn decode(&mut self, root: Place, data: Bytes, checks: &mut Checks) -> Result<()> {
+        self.finish(root, data, None, checks)?;
         while let Some(mut base) = self.held.pop() {
             self.check()?;
             self.moved = self.moved.min(self.held.len());
@@ -296,9 +351,9 @@ impl<C: Fn() -> bool> Quarantine<C> {
                     self.held_bytes -= data.len();
                     data
                 }
-                None => self.read(base.entry)?,
+                None => self.read(base.place)?,
             };
-            if self.entries[base.entry].resolved()?.depth >= self.limits.max_delta_depth {
+            if base.place.depth >= self.limits.max_delta_depth {
                 return Err(IncomingPackError::Limit("delta depth"));
             }
             let index = base.delta.position();
@@ -312,6 +367,10 @@ impl<C: Fn() -> bool> Quarantine<C> {
             let program = delta::parse(&program, self.limits.max_object_bytes)?;
             self.charge(program.result_size as u64)?;
             let object = delta::apply(&data, program, &self.cancelled)?;
+            let place = base.place.next(index, object.len());
+            // Only a pack that stays as it is keeps the changes.
+            let is_large = self.decoded_bytes > MAX_REWRITTEN;
+            let earlier = (place.kind == Kind::Tree && is_large).then(|| data.clone());
             if let Some(delta) = sibling {
                 self.hold(Held {
                     delta,
@@ -319,67 +378,87 @@ impl<C: Fn() -> bool> Quarantine<C> {
                     ..base
                 })?;
             }
-            self.finish(index, base.kind, object.into())?;
+            self.finish(place, object.into(), earlier, checks)?;
         }
         Ok(())
     }
 
-    /// Records a decoded object, and holds it if anything builds on it.
-    fn finish(&mut self, index: usize, kind: Kind, data: Bytes) -> Result<()> {
-        let object = match self.entries[index].object {
-            Some(object) => object,
-            None => self.identify(index, kind, &data)?,
-        };
-        if object.is_first && self.decoded_bytes <= self.max_decoded {
-            self.spool(index, &data)?;
+    /// Has a decoded object checked, and holds it if anything builds on it.
+    fn finish(
+        &mut self,
+        place: Place,
+        data: Bytes,
+        base: Option<Bytes>,
+        checks: &mut Checks,
+    ) -> Result<()> {
+        if self.entries[place.entry].object.is_none() {
+            let data = data.clone();
+            self.record(checks.add(Unchecked { place, data, base }))?;
         }
-        let Some(delta) = self.entries[index].child else {
+        let Entry { child, object, .. } = self.entries[place.entry];
+        let is_first = object.is_some_and(|object| object.is_first);
+        if is_first && self.decoded_bytes <= self.max_decoded {
+            self.spool(place.entry, &data)?;
+        }
+        let Some(delta) = child else {
             return Ok(());
         };
         self.hold(Held {
-            entry: index,
-            kind,
+            place,
             delta,
             data: Some(data),
         })
     }
 
-    fn identify(&mut self, index: usize, kind: Kind, data: &Bytes) -> Result<Resolved> {
-        let oid = object_id(kind, data);
-        let base = self.entries[index].base;
-        let base = base.and_then(|base| self.entries[base.position()].object);
-        let is_first = !self.objects.contains_key(&oid);
-        if is_first {
-            if self.objects.len() >= self.limits.max_objects as usize {
-                return Err(IncomingPackError::Limit(
-                    "object count including thin bases",
-                ));
-            }
-            let object = IncomingObject {
-                oid,
-                kind,
-                size: data.len(),
-                offset: index as u64,
-                prefix_delta_base: None,
-                verified_data: None,
-                base: false,
-                parsed: self.parser.parse(kind, data),
-            };
-            self.objects.insert(oid, object);
-            self.decoded_bytes += data.len() as u64;
-        }
-        let object = Resolved {
+    /// Records what the checks of decoded objects found.
+    fn record(&mut self, checked: Vec<Checked>) -> Result<()> {
+        for Checked {
+            place,
             oid,
-            size: data.len(),
-            depth: base.map_or(0, |base| base.depth + 1),
-            chain: base.map_or(0, |base| base.chain) + data.len() as u64,
-            is_first,
-        };
-        self.entries[index].object = Some(object);
-        if let Some(first) = self.waiting.remove(&oid) {
-            self.adopt(index, first)?;
+            node,
+            changes,
+        } in checked
+        {
+            let changes = changes.and_then(|changes| self.findings.admit_changes(changes));
+            let is_first = !self.objects.contains_key(&oid);
+            if is_first {
+                if self.objects.len() >= self.limits.max_objects as usize {
+                    return Err(IncomingPackError::Limit(
+                        "object count including thin bases",
+                    ));
+                }
+                let object = IncomingObject {
+                    oid,
+                    kind: place.kind,
+                    size: place.size,
+                    offset: place.entry as u64,
+                    prefix_delta_base: None,
+                    verified_data: None,
+                    base: false,
+                    parsed: match node {
+                        None => Parsed::Pending,
+                        // Validation compares the changes, and rarely needs the tree.
+                        Some(_) if changes.is_some() => Parsed::Dropped,
+                        Some(node) => self.findings.admit(node),
+                    },
+                };
+                self.objects.insert(oid, object);
+                self.decoded_bytes += place.size as u64;
+            }
+            let entry = &mut self.entries[place.entry];
+            entry.changes = changes;
+            entry.object = Some(Resolved {
+                oid,
+                size: place.size,
+                depth: place.depth,
+                chain: place.chain,
+                is_first,
+            });
+            if let Some(first) = self.waiting.remove(&oid) {
+                self.adopt(place.entry, first)?;
+            }
         }
-        Ok(object)
+        Ok(())
     }
 
     /// Adds the deltas that waited for an object to those of its entry.
@@ -404,7 +483,7 @@ impl<C: Fn() -> bool> Quarantine<C> {
         // The last one is needed next, and the first one after all others.
         while self.held_bytes > MAX_HELD && self.moved + 1 < self.held.len() {
             let first = &mut self.held[self.moved];
-            let entry = first.entry;
+            let entry = first.place.entry;
             if let Some(data) = first.data.take() {
                 self.spool(entry, &data)?;
                 self.held_bytes -= data.len();
@@ -425,13 +504,10 @@ impl<C: Fn() -> bool> Quarantine<C> {
     }
 
     /// Reads a full or a spooled object.
-    fn read(&mut self, index: usize) -> Result<Bytes> {
-        let entry = &self.entries[index];
+    fn read(&mut self, place: Place) -> Result<Bytes> {
+        let entry = &self.entries[place.entry];
         let data = match entry.decoded {
-            Some(offset) => {
-                let size = entry.object.map_or(entry.size, |object| object.size);
-                read_region(&mut self.decoded, offset, size)?
-            }
+            Some(offset) => read_region(&mut self.decoded, offset, place.size)?,
             None => read_region(self.inflated.get_mut(), entry.inflated, entry.size)?,
         };
         Ok(data.into())

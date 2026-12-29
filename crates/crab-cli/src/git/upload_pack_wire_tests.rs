@@ -273,41 +273,6 @@ fn only_fresh_depth_and_filtered_clones_share_a_request_plan() {
 }
 
 #[test]
-fn external_thin_pack_requires_a_complete_unfiltered_transition() {
-    let first = ObjectId::from_hex(b"1111111111111111111111111111111111111111").expect("object ID");
-    let second =
-        ObjectId::from_hex(b"2222222222222222222222222222222222222222").expect("object ID");
-    let plan = crab_read::PackPlan {
-        wants: vec![second],
-        common_haves: vec![first],
-        filter: UploadPackFilter::None,
-        include_tags: false,
-        object_ids: vec![second],
-        required_bases: Vec::new(),
-        shallow: Vec::new(),
-        unshallow: Vec::new(),
-    };
-    let request = FetchRequest {
-        wants: vec![second],
-        haves: vec![first],
-        thin_pack: true,
-        ..FetchRequest::default()
-    };
-
-    assert!(external_thin_pack_eligible(&request, &plan));
-
-    let mut changed = request.clone();
-    changed.filter = UploadPackFilter::BlobNone;
-    assert!(!external_thin_pack_eligible(&changed, &plan));
-    changed = request.clone();
-    changed.shallow = vec![first];
-    assert!(!external_thin_pack_eligible(&changed, &plan));
-    changed = request;
-    changed.thin_pack = false;
-    assert!(!external_thin_pack_eligible(&changed, &plan));
-}
-
-#[test]
 fn dense_selected_response_requires_a_catalog_filter_without_shallow_state() {
     let mut request = FetchRequest {
         filter: UploadPackFilter::BlobNone,

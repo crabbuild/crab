@@ -71,22 +71,22 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         nodes.filter(|node| node.kind == Kind::Tree).count()
     }
 
-    /// Commits and tags that `new` first reaches among the committed and `known` ones.
+    /// Commits and tags that `new` tips first reach among the committed and `known` ones.
     ///
     /// A tip in this set whose closure is proven is a candidate prior closure for
     /// [`plan_visibility`], which reuses it only after finding that tip in the
     /// new graph. Follows other received commits and tags, in at most `max_steps`.
     pub fn frontier(
         &self,
-        new: ObjectId,
+        new: impl IntoIterator<Item = ObjectId>,
         known: impl Fn(&ObjectId) -> bool,
         max_steps: usize,
         cancelled: impl Fn() -> bool,
     ) -> Result<BTreeSet<ObjectId>> {
         let mut left = max_steps;
         let mut frontier = BTreeSet::new();
-        let mut seen = HashSet::from([new]);
-        let mut pending = vec![new];
+        let mut seen = new.into_iter().collect::<HashSet<_>>();
+        let mut pending = seen.iter().copied().collect::<Vec<_>>();
         while let Some(oid) = pending.pop() {
             if cancelled() {
                 return Err(ReceivePlanError::Cancelled);
@@ -139,7 +139,7 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         }
     }
 
-    /// Commits and tags that the committed ones in `oids` link to.
+    /// Commits and tags that the committed ones in `oids` link to, read together.
     ///
     /// Continue a [`Self::frontier`] with it where no known tip is near.
     pub fn earlier_history<S: GraphSource>(
@@ -150,6 +150,10 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         cancelled: impl Fn() -> bool,
     ) -> Result<BTreeSet<ObjectId>> {
         let mut validator = Validator::new(self, source, limits, cancelled);
+        // A ref can name a file, which leads nowhere and can be large.
+        let may_lead = |oid: &ObjectId| validator.proven_kind(oid).is_none_or(is_history);
+        let oids = oids.into_iter().filter(may_lead).collect::<Vec<_>>();
+        validator.read_together(&oids)?;
         let mut earlier = BTreeSet::new();
         for oid in oids {
             let node = validator.load_linked(oid, true)?;

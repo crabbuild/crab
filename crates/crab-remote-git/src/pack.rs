@@ -1,7 +1,7 @@
 //! Git pack production from verified remote entries and negotiated thin bases.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crab_git::pack::VerifiedPackIdentity;
+use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_metadata::git_object_locator::{GitObjectLocator, GitPackInventoryEntry};
 use crab_metadata::git_visibility::GitCatalogVisibilityIndex;
 use crab_metadata::shared_collections::SharedMap;
@@ -24,6 +25,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 use crate::pack_space::ResponseSpace;
+use crate::runtime::INLINE_BYTES;
 use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRepository, Result};
 
 // Keep enough packed entries together for delta dependencies to cross the
@@ -66,6 +68,78 @@ const SOURCE_PACK_DOWNLOAD_CONCURRENCY: usize = 4;
 struct SelectedPackGroup {
     inventory: GitPackInventoryEntry,
     objects: Vec<ObjectId>,
+}
+
+/// Closures that a client has in full once it has a response.
+///
+/// A response can repeat what its client has, but it omits nothing that the client
+/// lacks. So the client has whatever these closures hold and the response leaves out.
+#[derive(Clone)]
+pub struct CompletedClosures {
+    visibility: CapturedVisibility,
+    closures: Vec<Closure>,
+}
+
+impl CompletedClosures {
+    /// Name closures that `visibility` knows.
+    #[must_use]
+    pub fn new(visibility: CapturedVisibility, closures: Vec<Closure>) -> Self {
+        Self {
+            visibility,
+            closures,
+        }
+    }
+}
+
+impl std::fmt::Debug for CompletedClosures {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("CompletedClosures");
+        debug
+            .field("closures", &self.closures)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Objects outside a response that its deltas can name as their bases.
+#[derive(Default)]
+struct ThinBases<'a> {
+    /// Objects that the client is known to have.
+    held: HashSet<ObjectId>,
+    completed: Option<&'a CompletedClosures>,
+}
+
+impl ThinBases<'_> {
+    /// Find out which of `bases` the client has. The response must hold none of them.
+    async fn learn(
+        &mut self,
+        bases: impl IntoIterator<Item = ObjectId>,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let Some(completed) = self.completed else {
+            return Ok(());
+        };
+        let open = bases.into_iter().filter(|base| !self.held.contains(base));
+        let open = open.collect::<BTreeSet<_>>();
+        let oids = open.iter().map(|oid| oid.as_bytes().try_into());
+        let oids = oids
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::UnsupportedObjectFormat)?;
+        let found = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(Error::Cancelled),
+            found = completed.visibility.contains_in_any(&completed.closures, &oids) => found?,
+        };
+        let found = open.into_iter().zip(found);
+        self.held
+            .extend(found.filter_map(|(base, is_held)| is_held.then_some(base)));
+        Ok(())
+    }
+
+    /// Tell whether the client has all of `bases`. The response must hold none of them.
+    async fn hold(&mut self, bases: &[ObjectId], cancellation: &CancellationToken) -> Result<bool> {
+        self.learn(bases.iter().copied(), cancellation).await?;
+        Ok(bases.iter().all(|base| self.held.contains(base)))
+    }
 }
 
 pub(crate) struct PackStreamVerifier {
@@ -441,6 +515,10 @@ impl GeneratedPack {
     ///
     /// All of it is in memory, so callers bound [`Self::size`] first.
     pub async fn read_sideband(&self, head: Vec<u8>) -> Result<Vec<u8>> {
+        // Callers read a small pack right after it was written, before it leaves memory.
+        if self.size < INLINE_BYTES {
+            return self.append_sideband(head).map_err(io_error);
+        }
         let pack = self.clone();
         let read = tokio::task::spawn_blocking(move || pack.append_sideband(head));
         let read = read.await.map_err(|source| Error::DecodeTask { source })?;
@@ -693,7 +771,7 @@ impl RemoteGitRepository {
         object_ids: &[ObjectId],
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        self.generate_pack_with_bases_mode(object_ids, &[], false, false, cancellation)
+        self.generate_pack_with_bases_mode(object_ids, ThinBases::default(), false, cancellation)
             .await
     }
 
@@ -760,9 +838,8 @@ impl RemoteGitRepository {
                 generate_pack_with_operation(
                     &operation,
                     &[],
-                    &[],
+                    ThinBases::default(),
                     None,
-                    false,
                     "empty_native_negotiation",
                     cancellation,
                 )
@@ -792,46 +869,33 @@ impl RemoteGitRepository {
         operation.finish(result).await
     }
 
-    /// Generate a pack that may retain deltas against client-proven base
-    /// objects. Every base not in `object_ids` must already be held by the
-    /// receiving Git client under the pinned negotiation result.
+    /// Generate a pack whose deltas can build on objects that the client has.
+    ///
+    /// The client must have `thin_bases` under the pinned negotiation result, and the
+    /// `completed` closures once it has `object_ids`. A delta with any other base
+    /// outside the pack is sent as a whole object.
     pub async fn generate_pack_with_bases(
         &self,
         object_ids: &[ObjectId],
         thin_bases: &[ObjectId],
+        completed: Option<&CompletedClosures>,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        self.generate_pack_with_bases_mode(object_ids, thin_bases, false, false, cancellation)
-            .await
-    }
-
-    /// Generate a thin pack for an unfiltered, non-shallow client whose common
-    /// haves prove the complete prior object closure.
-    ///
-    /// Callers must only use this for the terminal Git negotiation where the
-    /// request has no filter or shallow boundary and the client advertised
-    /// `thin-pack`. Git's common-have contract then permits delta entries to
-    /// retain any base already reachable from those haves; other requests use
-    /// [`Self::generate_pack_with_bases`] and materialize those bases.
-    pub async fn generate_pack_with_external_bases(
-        &self,
-        object_ids: &[ObjectId],
-        thin_bases: &[ObjectId],
-        cancellation: &CancellationToken,
-    ) -> Result<GeneratedPack> {
-        self.generate_pack_with_bases_mode(object_ids, thin_bases, false, true, cancellation)
+        let bases = ThinBases {
+            held: thin_bases.iter().copied().collect(),
+            completed,
+        };
+        self.generate_pack_with_bases_mode(object_ids, bases, false, cancellation)
             .await
     }
 
     async fn generate_pack_with_bases_mode(
         &self,
         object_ids: &[ObjectId],
-        thin_bases: &[ObjectId],
+        mut thin_bases: ThinBases<'_>,
         allow_dense_selected_assembly: bool,
-        allow_external_bases: bool,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        let allow_external_bases = allow_external_bases && !thin_bases.is_empty();
         let operation = self
             .operation(OperationKind::UploadPack, cancellation)
             .await?;
@@ -871,22 +935,17 @@ impl RemoteGitRepository {
         let result = async {
             match result {
                 Ok(unique) => {
-                    match try_reuse_exact_pack(
+                    let reused = try_reuse_exact_pack(
                         self,
                         &operation,
                         &unique,
-                        if allow_external_bases {
-                            thin_bases
-                        } else {
-                            &[]
-                        },
+                        &mut thin_bases,
                         cancellation,
-                    )
-                    .await
-                    {
+                    );
+                    match reused.await {
                         Ok(Some(pack)) => Ok(pack),
                         Ok(None) => {
-                            if thin_bases.is_empty() {
+                            if thin_bases.held.is_empty() {
                                 match Self::try_consolidate_complete_pack(
                                     self,
                                     &operation,
@@ -916,7 +975,8 @@ impl RemoteGitRepository {
                                                         self,
                                                         &operation,
                                                         &unique,
-                                                        &[],
+                                                        None,
+                                                        &mut thin_bases,
                                                         cancellation,
                                                     )
                                                     .await?;
@@ -937,7 +997,6 @@ impl RemoteGitRepository {
                                                                 &unique,
                                                                 thin_bases,
                                                                 None,
-                                                                allow_external_bases,
                                                                 "packed_entries",
                                                                 cancellation,
                                                             )
@@ -962,13 +1021,12 @@ impl RemoteGitRepository {
                                     // small frontier that can never amortize downloading complete
                                     // members and their sidecars; the normal bounded writer is
                                     // cheaper for those fetches.
-                                    let mut allowed_external_bases = thin_bases.to_vec();
-                                    allowed_external_bases.extend(unique.iter().copied());
                                     match Self::try_concatenate_selected_packs(
                                         self,
                                         &operation,
                                         &unique,
-                                        &allowed_external_bases,
+                                        Some(&selected_object_set),
+                                        &mut thin_bases,
                                         cancellation,
                                     )
                                     .await?
@@ -980,7 +1038,6 @@ impl RemoteGitRepository {
                                                 &unique,
                                                 thin_bases,
                                                 Some(&selected_object_set),
-                                                allow_external_bases,
                                                 "packed_entries",
                                                 cancellation,
                                             )
@@ -993,7 +1050,6 @@ impl RemoteGitRepository {
                                         &unique,
                                         thin_bases,
                                         Some(&selected_object_set),
-                                        allow_external_bases,
                                         "packed_entries",
                                         cancellation,
                                     )
@@ -1045,9 +1101,8 @@ impl RemoteGitRepository {
         let pack = generate_pack_with_operation(
             operation,
             object_ids,
-            &[],
+            ThinBases::default(),
             Some(&selected_objects),
-            false,
             "selected_packed_entries",
             cancellation,
         )
@@ -1055,11 +1110,13 @@ impl RemoteGitRepository {
         Ok(Some(pack))
     }
 
+    /// Deltas in one member can build on `selected_objects` of the others, if given.
     async fn try_concatenate_selected_packs(
         repository: &RemoteGitRepository,
         operation: &crate::OperationContext,
         object_ids: &[ObjectId],
-        allowed_external_bases: &[ObjectId],
+        selected_objects: Option<&HashSet<ObjectId>>,
+        thin_bases: &mut ThinBases<'_>,
         cancellation: &CancellationToken,
     ) -> Result<Option<GeneratedPack>> {
         if object_ids.len() < 2 || repository.state.inventory.len() < 2 {
@@ -1076,19 +1133,22 @@ impl RemoteGitRepository {
             return Ok(None);
         };
 
+        let mut outside = Vec::new();
         for group in &grouped {
-            if operation
-                .single_pack_checksum_for_exact_objects(
-                    group.inventory.pack_id,
-                    &group.objects,
-                    allowed_external_bases,
-                )
-                .await?
-                .is_none()
-            {
+            let pack = operation.pack_of_exact_objects(group.inventory.pack_id, &group.objects);
+            let Some((_, bases)) = pack.await? else {
                 return Ok(None);
-            }
+            };
+            let is_sent =
+                |base: &ObjectId| selected_objects.is_some_and(|sent| sent.contains(base));
+            outside.extend(bases.into_iter().filter(|base| !is_sent(base)));
         }
+        if !thin_bases.hold(&outside, cancellation).await? {
+            return Ok(None);
+        }
+        operation
+            .charge(BudgetDimension::LogicalObjects, object_ids.len() as u64)
+            .await?;
         let selected = grouped
             .into_iter()
             .map(|group| group.inventory)
@@ -1123,7 +1183,7 @@ impl RemoteGitRepository {
             selected_objects = object_ids.len(),
             source_bytes = source_artifact_bytes,
             response_bytes = pack.size,
-            thin_pack = !allowed_external_bases.is_empty(),
+            thin_pack = selected_objects.is_some(),
             pack_generation_ms = started.elapsed().as_millis() as u64,
             "remote Git response pack concatenated from complete selected members"
         );
@@ -2267,9 +2327,8 @@ async fn produce_cached_pack_under_lease(
         let generated = repository
             .generate_pack_with_bases_mode(
                 object_ids,
-                &[],
+                ThinBases::default(),
                 allow_dense_selected_assembly,
-                false,
                 cancellation,
             )
             .await?;
@@ -2307,9 +2366,8 @@ async fn produce_cached_pack_without_lease(
     let generated = repository
         .generate_pack_with_bases_mode(
             object_ids,
-            &[],
+            ThinBases::default(),
             allow_dense_selected_assembly,
-            false,
             cancellation,
         )
         .await?;
@@ -2988,7 +3046,7 @@ async fn try_reuse_exact_pack(
     repository: &RemoteGitRepository,
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
-    allowed_external_bases: &[ObjectId],
+    thin_bases: &mut ThinBases<'_>,
     cancellation: &CancellationToken,
 ) -> Result<Option<GeneratedPack>> {
     let inventories = repository.exact_pack_reuse_inventory(object_ids);
@@ -2997,16 +3055,16 @@ async fn try_reuse_exact_pack(
         if inventory.object_count != object_ids.len() as u64 {
             continue;
         }
-        let Some(expected_checksum) = operation
-            .single_pack_checksum_for_exact_objects(
-                inventory.pack_id,
-                object_ids,
-                allowed_external_bases,
-            )
-            .await?
-        else {
+        let pack = operation.pack_of_exact_objects(inventory.pack_id, object_ids);
+        let Some((expected_checksum, bases)) = pack.await? else {
             continue;
         };
+        if !thin_bases.hold(&bases, cancellation).await? {
+            continue;
+        }
+        operation
+            .charge(BudgetDimension::LogicalObjects, inventory.object_count)
+            .await?;
         if inventory.pack_size > operation.max_response_bytes() {
             return Err(Error::LimitExceeded {
                 limit: "pack response bytes",
@@ -3113,9 +3171,8 @@ fn inspect_reused_pack(
 async fn generate_pack_with_operation(
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
-    thin_bases: &[ObjectId],
+    mut thin_bases: ThinBases<'_>,
     selected_objects: Option<&HashSet<ObjectId>>,
-    allow_external_bases: bool,
     strategy: &'static str,
     cancellation: &CancellationToken,
 ) -> Result<GeneratedPack> {
@@ -3125,9 +3182,9 @@ async fn generate_pack_with_operation(
         actual: object_ids.len() as u64,
         maximum: u32::MAX as u64,
     })?;
+    let runtime = operation.runtime();
     let space = operation.state().response_space(0, cancellation).await?;
     let mut writer = PackWriter::new(object_count, operation.max_response_bytes(), space)?;
-    let thin_bases = thin_bases.iter().copied().collect::<HashSet<_>>();
     let mut emitted = HashSet::with_capacity(object_ids.len());
     let mut stats = PackAssemblyStats::default();
     // Resolve proven selections once, then batch in pack order. OID-order
@@ -3141,23 +3198,14 @@ async fn generate_pack_with_operation(
             });
         }
         let mut entries = object_ids.iter().copied().zip(locators).collect::<Vec<_>>();
-        let ordering_cancellation = cancellation.clone();
-        Some(
-            tokio::task::spawn_blocking(move || {
-                if ordering_cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                entries.sort_unstable_by_key(|(_, locator)| {
-                    (locator.pack_id, locator.location.pack_offset)
-                });
-                if ordering_cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                Ok(entries)
-            })
-            .await
-            .map_err(|source| Error::DecodeTask { source })??,
-        )
+        let bytes = size_of_val(entries.as_slice()) as u64;
+        let sort = move || {
+            entries.sort_unstable_by_key(|(_, locator)| {
+                (locator.pack_id, locator.location.pack_offset)
+            });
+            Ok(entries)
+        };
+        Some(runtime.run_sized(bytes, cancellation, sort).await?)
     } else {
         None
     };
@@ -3169,7 +3217,7 @@ async fn generate_pack_with_operation(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    let part_bytes = (operation.runtime().resident.maximum() / GENERATION_PART_SHARE) as u64;
+    let part_bytes = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
     for (batch_index, batch) in object_ids.chunks(OBJECT_BATCH_SIZE).enumerate() {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -3221,25 +3269,24 @@ async fn generate_pack_with_operation(
                 .collect::<HashSet<_>>();
             // Selected dense responses preserve REF_DELTA dependencies by object
             // ID. Conservative responses order entries for their historical
-            // OFS_DELTA handling. External thin packs rewrite OFS_DELTA entries
-            // to REF_DELTA and have a client-proven base closure, so sorting the
-            // full part only adds CPU and memory without changing correctness.
-            let entries = if selected_objects.is_none() && !allow_external_bases {
+            // OFS_DELTA handling.
+            let entries = if selected_objects.is_none() {
                 order_packed_entries(entries, &displaced)?
             } else {
                 entries
             };
+            // Ask about the bases of a whole part at once, since each question reads pages.
+            let bases = entries.iter().filter_map(|entry| entry.base_oid);
+            let sent = selected_objects.unwrap_or(&emitted);
+            thin_bases
+                .learn(bases.filter(|base| !sent.contains(base)), cancellation)
+                .await?;
             let materialize = entries
                 .iter()
                 .map(|entry| {
+                    let sent = selected_objects.unwrap_or(&emitted);
                     let materialize = displaced.contains(&entry.oid)
-                        || should_materialize_entry(
-                            entry,
-                            selected_objects,
-                            &emitted,
-                            &thin_bases,
-                            allow_external_bases,
-                        );
+                        || should_materialize_entry(entry, sent, &thin_bases.held);
                     if selected_objects.is_none() {
                         emitted.insert(entry.oid);
                     }
@@ -3251,7 +3298,7 @@ async fn generate_pack_with_operation(
             // next; every call sees the whole part for in-part delta bases.
             let mut start = 0;
             for slice in materialization_slices(&entries, &materialize, part_bytes)? {
-                let room = &operation.runtime().expanded_room;
+                let room = &runtime.expanded_room;
                 let _expanded_room = room.take(slice.bytes, cancellation).await?;
                 let objects = operation
                     .materialize_packed_entries(entries.clone(), &slice.oids)
@@ -3263,26 +3310,20 @@ async fn generate_pack_with_operation(
                 let end = slice.end;
                 let slice = entries[start..end].to_vec();
                 start = end;
-                writer.reserve(&slice, &materialized, cancellation).await?;
+                let bytes = writer.reserve(&slice, &materialized, cancellation).await?;
                 let part_cancellation = cancellation.clone();
-                let (next_writer, part_stats) = tokio::task::spawn_blocking(move || {
-                    writer.write_entries(slice, materialized, &part_cancellation)
-                })
-                .await
-                .map_err(|source| Error::DecodeTask { source })??;
+                let write = move || writer.write_entries(slice, materialized, &part_cancellation);
+                let (next_writer, part_stats) =
+                    runtime.run_sized(bytes, cancellation, write).await?;
                 writer = next_writer;
                 stats.add(part_stats);
             }
         }
     }
 
-    if cancellation.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-    let finish_cancellation = cancellation.clone();
-    let pack = tokio::task::spawn_blocking(move || writer.finish(&finish_cancellation))
-        .await
-        .map_err(|source| Error::DecodeTask { source })??;
+    let (bytes, finish_cancellation) = (writer.size, cancellation.clone());
+    let finish = move || writer.finish(&finish_cancellation);
+    let pack = runtime.run_sized(bytes, cancellation, finish).await?;
     let size = pack.size;
     operation
         .charge(BudgetDimension::ResponseBytes, size)
@@ -3295,7 +3336,7 @@ async fn generate_pack_with_operation(
         copied_entries = stats.copied_entries,
         converted_deltas = stats.converted_deltas,
         materialized_entries = stats.materialized_entries,
-        external_bases = allow_external_bases,
+        thin_bases = thin_bases.held.len(),
         source_bytes = stats.source_bytes,
         response_bytes = size,
         pack_generation_ms = started.elapsed().as_millis() as u64,
@@ -3377,32 +3418,15 @@ fn materialization_slices(
     Ok(slices)
 }
 
-fn should_materialize_selected_entry(
+/// Whether an entry is a delta that the client could not resolve.
+fn should_materialize_entry(
     entry: &crate::reader::RemoteGitPackedEntry,
-    selected: &HashSet<ObjectId>,
+    sent: &HashSet<ObjectId>,
     thin_bases: &HashSet<ObjectId>,
 ) -> bool {
     entry
         .base_oid
-        .is_some_and(|base| !selected.contains(&base) && !thin_bases.contains(&base))
-}
-
-fn should_materialize_entry(
-    entry: &crate::reader::RemoteGitPackedEntry,
-    selected_objects: Option<&HashSet<ObjectId>>,
-    emitted: &HashSet<ObjectId>,
-    thin_bases: &HashSet<ObjectId>,
-    allow_external_bases: bool,
-) -> bool {
-    selected_objects.map_or_else(
-        || {
-            !allow_external_bases
-                && entry
-                    .base_oid
-                    .is_some_and(|base| !emitted.contains(&base) && !thin_bases.contains(&base))
-        },
-        |selected| should_materialize_selected_entry(entry, selected, thin_bases),
-    )
+        .is_some_and(|base| !sent.contains(&base) && !thin_bases.contains(&base))
 }
 
 fn delta_base_is_displaced(
@@ -3544,13 +3568,13 @@ impl PackWriter {
         })
     }
 
-    /// Take the disk space that writing `entries` needs at most.
+    /// Take the disk space that writing `entries` needs at most, and return its size.
     async fn reserve(
         &self,
         entries: &[crate::reader::RemoteGitPackedEntry],
         materialized: &HashMap<ObjectId, RemoteGitObject>,
         cancellation: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         // Beside its data, an entry has a header, perhaps a 20-byte base, and what
         // zlib adds to data that it can't compress.
         let written = |entry: &crate::reader::RemoteGitPackedEntry| {
@@ -3562,7 +3586,8 @@ impl PackWriter {
         let added = entries.iter().map(written).sum::<u64>();
         self.space
             .grow_to(self.size + added + 20, cancellation)
-            .await
+            .await?;
+        Ok(added)
     }
 
     fn write_entries(

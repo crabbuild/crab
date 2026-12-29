@@ -283,10 +283,102 @@ async fn a_file_that_a_partial_clone_needs_is_not_kept() {
     server.shutdown_runtimes().await.unwrap();
 }
 
+/// Push three versions of a file, and return their commits.
+async fn push_versions(path: &std::path::Path, url: &str) -> [String; 3] {
+    success(path, &["init", "-b", "main"]).await;
+    let mut commits = Vec::new();
+    for version in ["first", "second", "third"] {
+        std::fs::write(path.join("file"), version).unwrap();
+        success(path, &["add", "file"]).await;
+        success(path, &["commit", "-m", version]).await;
+        success(path, &["push", url, "main"]).await;
+        commits.push(success(path, &["rev-parse", "HEAD"]).await);
+    }
+    commits.try_into().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_that_name_the_same_haves_share_the_pack_of_an_update() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let [_, old, tip] = push_versions(source.path(), &url).await;
+    let own = "1".repeat(40);
+    // The third client takes no deltas against what it has. The last one also has a
+    // commit of its own.
+    let have = format!("0032have {old}\n");
+    for (request, kept) in [
+        (format!("000dthin-pack{have}"), 1),
+        (format!("000dthin-pack{have}"), 1),
+        (have.clone(), 2),
+        (format!("{have}0032have {own}\n"), 3),
+    ] {
+        let update = pack(plain_clone(&server, &tip, &request).await).await;
+        assert_eq!(update[8..12], 3_u32.to_be_bytes(), "{request}");
+        assert_eq!(server.clones.entries().len(), kept, "{request}");
+    }
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_update_acknowledges_the_haves_of_each_client_in_its_order() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let [older, old, tip] = push_versions(source.path(), &url).await;
+    for [first, second] in [[&older, &old], [&old, &older]] {
+        let request = format!(
+            "0012command=fetch\n00010032want {tip}\n0032have {first}\n0032have {second}\n0000"
+        );
+        let request = upload_pack(Body::from(request));
+        let reply = router(Arc::clone(&server)).oneshot(request).await.unwrap();
+        let reply = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
+        let opening = format!(
+            "0014acknowledgments\n0031ACK {first}\n0031ACK {second}\n000aready\n0001000dpackfile\n"
+        );
+        assert!(reply.starts_with(opening.as_bytes()), "{opening}");
+    }
+    assert_eq!(server.clones.entries().len(), 1);
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_client_builds_an_update_whose_first_client_left() {
+    let server = fixtures::fixture().await;
+    let (url, stop, http) = serve(&server).await;
+    let source = tempfile::tempdir().unwrap();
+    let [_, old, tip] = push_versions(source.path(), &url).await;
+    let have = format!("0032have {old}\n");
+    pack(plain_clone(&server, &tip, &have).await).await;
+    let key = server.clones.entries().keys().next().unwrap().clone();
+    eventually(|| server.clones.drop_oldest()).await;
+
+    let first = server.clones.join(key, &server.metrics);
+    assert!(first.is_first);
+    let leave = async {
+        eventually(|| Arc::strong_count(&first.shared) == 3).await;
+        drop(first);
+    };
+    let (next, ()) = tokio::join!(plain_clone(&server, &tip, &have), leave);
+    assert_eq!(pack(next).await[8..12], 3_u32.to_be_bytes());
+    stop.cancel();
+    http.await.unwrap();
+    server.cancellation.cancel();
+    server.shutdown_runtimes().await.unwrap();
+}
+
 fn key() -> Key {
     Key {
         repository: RepositoryIdentity::new("provider", "repository", 1).unwrap(),
         wants: Vec::new(),
+        haves: Vec::new(),
+        is_thin: false,
         deepen: None,
         deepen_since: None,
         filter: UploadPackFilter::None,
@@ -328,6 +420,22 @@ async fn clients_share_a_failure_unless_it_is_one_of_their_own() {
 
     // The next client tries again.
     assert!(clones.join(key(), &metrics).is_first);
+}
+
+#[tokio::test]
+async fn packs_of_updates_give_way_before_those_of_clones() {
+    let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
+    let update = Key {
+        haves: vec![ObjectId::null(gix_hash::Kind::Sha1)],
+        ..key()
+    };
+    for key in [key(), update] {
+        let joined = clones.join(key, &metrics);
+        let built = joined.shared.pack.set(Err(Arc::new(GitError::Busy)));
+        assert!(built.is_ok());
+    }
+    assert!(clones.drop_oldest());
+    assert!(clones.entries().contains_key(&key()));
 }
 
 #[tokio::test(start_paused = true)]

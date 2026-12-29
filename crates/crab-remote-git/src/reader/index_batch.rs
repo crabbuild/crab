@@ -3,6 +3,9 @@ use crate::runtime::{PackIndexBatchFlightKey, PackIndexCacheKey, PackIndexes};
 
 const MAX_INDEXES_PER_WINDOW: usize = 256;
 
+/// Packs whose resident indexes a lookup searches before a checkpoint's pages.
+const LARGEST_PACKS: usize = 32;
+
 // Inputs are sorted by object ID; requested positions retain caller order and
 // duplicates. Index positions refer only to the already verified index.
 pub(super) fn visit_index_matches<T: Ord>(
@@ -152,6 +155,18 @@ fn is_self_contained(lookup: &GitObjectLookup) -> bool {
     matches!(lookup, GitObjectLookup::Hit(locator) if locator.metadata.delta_base_oid.is_none())
 }
 
+/// Positions and IDs of the objects that still lack a location.
+pub(super) fn misses(
+    lookups: &[GitObjectLookup],
+    requested: &[[u8; 20]],
+) -> (Vec<usize>, Vec<[u8; 20]>) {
+    let lookups = lookups.iter().zip(requested).enumerate();
+    lookups
+        .filter(|(_, (lookup, _))| matches!(lookup, GitObjectLookup::Miss))
+        .map(|(position, (_, oid))| (position, *oid))
+        .unzip()
+}
+
 pub(super) enum PackIndexRead {
     Individual(MerkleHash),
     Window(IndexWindow),
@@ -166,6 +181,46 @@ pub(super) struct IndexWindow {
 }
 
 impl RemoteGitReader {
+    /// Locate missing objects in the largest packs whose indexes are in memory.
+    ///
+    /// Reads nothing. An entry whose delta base is in another pack stays open,
+    /// because only the checkpoint names copies that never need each other.
+    pub(super) async fn fill_from_resident_indexes(
+        &self,
+        lookups: &mut [GitObjectLookup],
+        requested: &[[u8; 20]],
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        let (positions, missing) = misses(lookups, requested);
+        let mut found = BatchLookup::new(&missing)?;
+        for pack in self.largest_packs() {
+            if found.is_complete() {
+                break;
+            }
+            let key = PackIndexCacheKey::new(&self.identity, pack.pack_id);
+            let maximum = self.limits.max_pack_index_bytes;
+            if let Some(index) = self.runtime.resident_pack_index(&key, maximum) {
+                found.visit(pack.pack_id, &index, cancellation)?;
+            }
+        }
+        for (position, lookup) in positions.into_iter().zip(found.into_lookups()) {
+            if is_self_contained(&lookup) {
+                lookups[position] = lookup;
+            }
+        }
+        Ok(())
+    }
+
+    fn largest_packs(&self) -> &[GitPackInventoryEntry] {
+        self.largest_packs.get_or_init(|| {
+            let packs = self.inventory.unlisted().values().copied();
+            let mut packs = packs.collect::<Vec<_>>();
+            packs.sort_unstable_by_key(|pack| std::cmp::Reverse(pack.object_count));
+            packs.truncate(LARGEST_PACKS);
+            packs
+        })
+    }
+
     /// Join the reads of indexes that lie next to each other in one object.
     pub(super) fn plan_pack_index_reads(
         &self,

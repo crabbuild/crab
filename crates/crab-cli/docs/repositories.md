@@ -81,7 +81,9 @@ git push -u origin HEAD
 - `crab repo clone [HOST/]OWNER/NAME [DIR]` supplies credentials for this
   clone only. Run `crab auth setup-git` once for subsequent stock Git
   operations. It installs a host-specific helper in your global Git config.
-  Logout removes the helper if the entries still match.
+  The helper starts Crab only when Git asks for credentials. After upgrading
+  from v2.0.0-alpha.2 through alpha.4, rerun `crab auth setup-git` to update
+  the old helper. Setup and logout leave other helpers unchanged.
 - If creation succeeded but cloning failed, retry only `crab repo clone`.
   After a lost response the CLI checks the creation request ID with read-only
   requests for up to 30 seconds. If you requested a README, license or

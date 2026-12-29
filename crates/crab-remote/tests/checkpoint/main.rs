@@ -21,7 +21,7 @@ use crab_metadata::git_visibility::GitVisibilityEdit;
 use crab_read::capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryView};
 use crab_storage::{
     ImmutableWriteVerification, StorageObservation, StorageObserver, StorageOperation, Store,
-    StoreLayout,
+    StoreLayout, test_support::ObjectReadKind,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -110,7 +110,12 @@ async fn maintenance_folds_fewer_publications_once_they_take_enough_bytes() {
     let maintain = async |due_bytes| {
         let cancel = CancellationToken::new();
         crab_remote::checkpoint::maintain_capsule_repository_observed(
-            &layout, 32, due_bytes, LIMIT, &cancel, None,
+            &layout,
+            32,
+            due_bytes,
+            LIMIT,
+            &cancel,
+            Default::default(),
         )
         .await
         .unwrap()
@@ -118,6 +123,35 @@ async fn maintenance_folds_fewer_publications_once_they_take_enough_bytes() {
     };
     let published = [maintain(pending + 1).await, maintain(pending).await];
     assert_eq!(published, [false, true]);
+}
+
+#[tokio::test]
+async fn maintenance_without_work_reads_only_the_checkpoint_footer() {
+    let (layout, observations) = fixture().await;
+    let maintain = async |threshold| {
+        let cancel = CancellationToken::new();
+        let maintained = crab_remote::checkpoint::maintain_capsule_repository(
+            &layout,
+            threshold,
+            LIMIT,
+            u64::MAX,
+            &cancel,
+        );
+        maintained.await.unwrap().published
+    };
+    assert!(maintain(1).await);
+    publish_blob(&layout, "later").await;
+    let view = view(&layout).await;
+    let checkpoint = view.root().root().checkpoint().unwrap().hash();
+    observations.2.reset();
+    assert!(!maintain(32).await);
+    let requests = observations.2.requests().into_iter();
+    let immutable = requests
+        .filter(|request| request.kind == ObjectReadKind::Range)
+        .map(|request| request.location)
+        .collect::<Vec<_>>();
+    let footer = layout.capsule_checkpoint_path(checkpoint).to_string();
+    assert_eq!(immutable, [footer]);
 }
 
 #[tokio::test]

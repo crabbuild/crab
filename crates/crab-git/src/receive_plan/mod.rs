@@ -27,8 +27,8 @@ pub use {
     graph::{Peeled, ReceivedGraph},
     received::{Received, ReceivedEntry, ReceivedObject, VerifiedObjects},
     visibility::{
-        CommitObserver, RefVisibility, VisibilitySource, beyond_priors, plan_visibility,
-        plan_visibility_with_commits,
+        CommitObserver, HistoryStep, RefVisibility, VisibilitySource, beyond_priors, history_steps,
+        plan_visibility, plan_visibility_with_commits,
     },
 };
 
@@ -409,6 +409,8 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
     crate::refname::validate_ref_namespace(refs.keys().map(String::as_str))?;
     let mut validator = Validator::new(graph, source, limits, cancelled);
     validator.check_received()?;
+    // A push can create a thousand branches at old commits.
+    validator.ask_unreceived(updates.iter().filter_map(|update| update.new))?;
     let mut roots = Vec::new();
     let mut peeled = BTreeMap::new();
     let mut tag_commits = BTreeMap::new();
@@ -453,7 +455,7 @@ pub fn validate<R: Received, S: GraphSource, C: Fn() -> bool>(
         }
         if validator.source.subtree().is_some() && kind == Kind::Commit {
             let tree = validator.commit_tree(current)?;
-            validator.inspect_subtree(tree, &mut inspected_trees)?;
+            validator.inspect_subtree(None, tree, &mut inspected_trees)?;
         }
         if let Some(old) = update.old
             && let Some(watched) = validator.source.watched_directory()

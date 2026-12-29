@@ -131,14 +131,14 @@ fn scan(
             .get(reference.offset as usize..end as usize)
             .ok_or_else(|| corrupt("capsule hint page escapes its run"))?;
         match crate::pages::decode(bytes, &reference, kind, body.len() as u64, path)? {
-            Page::Leaf(values) => {
-                for (key, value) in &values {
+            Page::Leaf(leaf) => {
+                for (key, value) in leaf.iter() {
                     if kind == KIND {
                         row_value(key, value, sequence)?;
                     }
                     work.admit_materialized(2 * (key.len() + value.len() + 96) as u64)?;
                 }
-                rows.extend(values);
+                rows.extend(leaf.to_rows());
             }
             Page::Branch(children) => pending.extend(children.into_iter().rev()),
         }

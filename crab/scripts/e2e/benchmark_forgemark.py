@@ -3,6 +3,7 @@
 The default strategy pushes branches. Clone and session read a seeded base branch.
 """
 import argparse
+from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -22,7 +23,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
-from benchmark_hosted_git import counted_storage, percentiles
+from benchmark_hosted_git import Traffic, counted_storage, percentiles
 from hosted_git import certificates, hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
 
@@ -69,9 +70,11 @@ class GitBackend(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def process(root, env, address, *args):
-    with subprocess.Popen(args, env=env, cwd=root, stdout=subprocess.DEVNULL,
+def process(root, env, address, *args, traffic=None):
+    with subprocess.Popen(args, env=env, cwd=root, stdout=subprocess.PIPE if traffic else subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as child:
+        if traffic:
+            traffic.observe(child.stdout)
         try:
             for _ in range(200):
                 try:
@@ -90,6 +93,8 @@ def process(root, env, address, *args):
                 child.wait(timeout=20)
             except subprocess.TimeoutExpired:
                 child.kill()
+            if traffic:
+                traffic.thread.join()
 
 
 @contextmanager
@@ -124,6 +129,34 @@ def accepted_groups(lines):
     return groups
 
 
+def receive_slices(requests, start, seconds):
+    """Expose stalls hidden by one aggregate rate. Each row covers ten complete seconds."""
+    intervals = [[] for _ in range(seconds // 10)]
+    for kind, elapsed, end, status in requests:
+        index = int((end - start) // 10)
+        if kind == "git-receive-pack" and status == 200 and 0 <= index < len(intervals):
+            intervals[index].append(elapsed)
+    return [[i * 10, len(values), *(percentiles(values) if values else [])]
+            for i, values in enumerate(intervals)]
+
+
+def git_http_metrics(requests, result):
+    """Count the whole level, including warmup. ForgeMark owns the timed score."""
+    durations = {}
+    errors = Counter()
+    for kind, elapsed, _, status in requests:
+        if status == 200:
+            durations.setdefault(kind, []).append(elapsed)
+        elif status >= 400:
+            errors[str(status)] += 1
+    uploads = len(durations.get("git-upload-pack", ()))
+    if uploads < result.get("clone_ok", 0):
+        raise RuntimeError("Missing clone responses in the proxy log")
+    return dict(receive_pack_http_200=len(durations.get("git-receive-pack", ())),
+                upload_pack_http_200=uploads, http_errors=errors,
+                git_ms={kind: percentiles(values) for kind, values in durations.items()})
+
+
 def failure_counts(lines):
     # A Git client sees the same HTTP 503 for different owner and receive errors.
     # Keep only known event names. Error details can identify the repository.
@@ -131,7 +164,9 @@ def failure_counts(lines):
               b"Repository owner could not be confirmed", b"cell_overload_refused",
               b"Repository owner transport failed", b"Repository moved while its owner was asked",
               b"Accepted Git pushes are not installed yet", b"Git push append is unresolved",
-              b"Git push outcome is unknown", b"Git push authority expired", b"SELF-FENCE")
+              b"Git push outcome is unknown", b"Git push authority expired", b"SELF-FENCE",
+              b"node_lease_watchdog_fence", b"node_lease_record_missing_fence",
+              b"node_lease_record_mismatch_fence")
     return Counter(event.decode() for line in lines for event in events if event in line)
 
 
@@ -148,6 +183,16 @@ def server_events(lines):
             phases.setdefault(phase, []).append(number(rb"elapsed_ms", line))
         elif b"Git push log append committed" in line:
             appends[int(number(rb"count", line))] += 1
+        elif b'event="log_ship_round"' in line:
+            # These samples describe replication rounds. One round can cover
+            # several pushes and a peer can report a later, redundant ack.
+            phases.setdefault("capture", []).append(number(rb"capture_ms", line))
+            phases.setdefault("capture_fsync", []).append(number(rb"fsync_us", line) / 1000)
+            phases.setdefault("ship", []).append(number(rb"ship_ms", line))
+        elif b'event="log_append_serve"' in line:
+            phases.setdefault("follower_fsync", []).append(number(rb"state_fsync_us", line) / 1000)
+        elif b'event="log_append_rtt"' in line:
+            phases.setdefault("follower_rtt", []).append(number(rb"rtt_ms", line))
         elif b"accepted Git pushes reached the origin" in line:
             installs[int(number(rb"entries", line))] += 1
             phases.setdefault("origin", []).append(number(rb"elapsed_ms", line))
@@ -206,7 +251,7 @@ def verify_branch_progress(subjects, levels):
             if not match:
                 raise AssertionError(f"Missing or incorrect writer tip for {ref}")
             attempts += int(match[1]) + 1
-        if attempts < ok or (receives is not None and attempts != receives):
+        if attempts < ok or attempts != receives:
             raise AssertionError(f"{writers} writers reached {attempts} attempts, "
                                  f"observed {ok} timed successes and {receives} HTTP 200 receives")
 
@@ -280,21 +325,25 @@ def stock_sessions(git, home, url, writers):
         raise AssertionError("Session cleanup left unexpected branches")
 
 
-def read_level(git, home, url, strategy, readers, rounds):
+def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anonymous=False):
     """One new commit per burst. Exclude setup, publication and verification from client timings."""
     clients = [f"reader-{readers}-{i}" for i in range(readers)]
+    # Suppress the configured helper only for readers. A private repository
+    # must fail this comparison instead of silently falling back to a login.
+    options = ("-c", "credential.helper=") if anonymous else ()
     for client in clients:
-        git("clone", "--branch", "main", url, client)
+        git(*options, "clone", "--branch", "main", url, client)
     command, ref = (("pull", "--ff-only"), "HEAD") if strategy == "pull" else (("fetch",), "origin/main")
     barrier = threading.Barrier(readers, timeout=60)
 
     def read(client):
         barrier.wait()
         start = time.perf_counter()
-        git("-C", client, *command, "origin", "main")
+        git("-C", client, *options, *command, "origin", "main")
         return start, time.perf_counter()
 
     durations = []
+    windows = []
     elapsed = 0
     with ThreadPoolExecutor(max_workers=readers) as pool:
         for i in range(rounds + 1):
@@ -304,7 +353,10 @@ def read_level(git, home, url, strategy, readers, rounds):
             git("-C", "seed", "commit", "-m", f"change {i}")
             expected = git("-C", "seed", "rev-parse", "HEAD")
             git("-C", "seed", "push", url, "main")
+            entered = time.time()
             spans = list(pool.map(read, clients))
+            if i:
+                windows.extend((entered, time.time()))
             for client in clients:
                 if git("-C", client, "rev-parse", ref) != expected:
                     raise AssertionError(f"{strategy} returned a stale tip")
@@ -314,8 +366,20 @@ def read_level(git, home, url, strategy, readers, rounds):
                 durations.extend(1000 * (end - start) for start, end in spans)
                 elapsed += max(end for _, end in spans) - min(start for start, _ in spans)
     p50, p95, p99 = percentiles(durations)
-    return dict(concurrency=readers, ok=len(durations), reads=readers * rounds,
-                ops_per_sec=len(durations) / elapsed, p50_ms=p50, p95_ms=p95, p99_ms=p99)
+    metrics = dict(concurrency=readers, ok=len(durations), reads=readers * rounds,
+                   ops_per_sec=len(durations) / elapsed, p50_ms=p50, p95_ms=p95, p99_ms=p99)
+    if anonymous:
+        metrics["anonymous"] = True
+    if traffic:
+        # Caddy timestamps each completed RPC on the client host. Count only
+        # successful upload-pack POSTs in timed bursts, excluding seed pushes.
+        time.sleep(0.3)
+        uploads = [ms for kind, ms, end, status in traffic.git_ms
+                   if kind == "git-upload-pack" and status == 200 and bisect_right(windows, end) % 2]
+        if len(uploads) < len(durations):
+            raise RuntimeError("Missing upload-pack responses in the proxy log")
+        metrics.update(upload_pack_http_200=len(uploads), upload_pack_ms=percentiles(uploads))
+    return metrics
 
 
 def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restart=None, log=None):
@@ -324,9 +388,8 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if proc.returncode:
             status = re.search(rb"(?:returned error: |HTTP )(\d{3})", proc.stderr)
             code = status[1].decode() if status else "unknown"
-            operation = cmd[2] if cmd[0] == "-C" else cmd[0]
-            if operation == "-c":
-                operation = cmd[4]
+            index = 2 if cmd[0] == "-C" else 0
+            operation = cmd[index + 2] if cmd[index] == "-c" else cmd[index]
             raise RuntimeError(f"git {operation} exited {proc.returncode}, HTTP status {code}")
         return proc.stdout
 
@@ -352,9 +415,9 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         print(json.dumps(dict(target=name, verified_branches=1)), flush=True)
         return
     if args.strategy == "stock":
-        before = traffic.counts.copy() if traffic else None
+        before = traffic.counts.copy() if log is not None else None
         expected = push_stock_branches(git, url, args.writers, args.refs_per_push)
-        counts = dict(traffic.counts - before) if traffic else None
+        counts = dict(traffic.counts - before) if log is not None else None
         verify_mirror(git, url, restart, expected)
         print(json.dumps(dict(target=name, strategy="stock", writers=args.writers,
                               refs_per_push=args.refs_per_push, storage=counts,
@@ -365,19 +428,17 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
     levels = []
     for writers in args.writers:
         if args.strategy in ("fetch", "pull"):
-            metrics = read_level(git, home, url, args.strategy, writers, args.read_rounds)
+            metrics = read_level(git, home, url, args.strategy, writers, args.read_rounds, traffic,
+                                 anonymous=args.public_reads)
             print(json.dumps(dict(target=name, strategy=args.strategy, **metrics)), flush=True)
             continue
         output = home / f"result-{writers}.json"
-        if traffic:
-            time.sleep(0.3)
+        time.sleep(0.3)
+        git_start = len(traffic.git_ms)
+        if log is not None:
             start = os.fstat(log.fileno()).st_size
             before = traffic.counts.copy()
             storage_start = len(traffic.storage_ms)
-            git_start = len(traffic.git_ms)
-            window = [time.time()]
-            receives = traffic.receives
-            errors = traffic.http_errors.copy()
         command = ["forgemark", "-remote", f"https://{uri.netloc}", "-repos", uri.path.lstrip("/"),
                    "-insecure", "-token-file", "-", "-ref-namespace", "refs/heads/",
                    "-strategy", args.strategy, "-branch-prefix", f"load{writers}/",
@@ -385,14 +446,20 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                    "-files-min", "1", "-files-max", "1", "-file-size", "1024", "-out", str(output)]
         if args.strategy != "branch":
             command += ["-base-ref", "main", "-clone-depth", str(args.clone_depth)]
+        window = [time.time()]
         subprocess.run(command, env=env, cwd=home, input=secret, capture_output=True, check=True,
                        timeout=args.seconds + args.warmup + 180)
+        window.append(time.time())
         report = json.loads(output.read_bytes())
         result = report["levels"][0]
+        time.sleep(0.3)
+        git_requests = traffic.git_ms[git_start:]
+        http = git_http_metrics(git_requests, result)
+        if args.strategy == "branch":
+            # Proxy completions approximate the timed window.
+            http["receive_slices"] = receive_slices(git_requests, window[0] + args.warmup, args.seconds)
         counts = None
-        if traffic:
-            window.append(time.time())
-            time.sleep(0.3)
+        if log is not None:
             end = traffic.counts.copy()
             # Read only this writer level without moving the live server's
             # file offset. Never emit raw log lines or repository identities.
@@ -401,14 +468,8 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             groups = accepted_groups(lines)
             counts = dict(end - before)
             counts.update(server_events(lines))
-            counts["receive_pack_http_200"] = traffic.receives - receives
-            counts["http_errors"] = traffic.http_errors - errors
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
-            requests = {}
-            for kind, elapsed in traffic.git_ms[git_start:]:
-                requests.setdefault(kind, []).append(elapsed)
-            counts["git_ms"] = {k: percentiles(v) for k, v in requests.items()}
             # Even an idle node renews its lease, so a long gap is a stall.
             times = sorted([*window, *(t for t in traffic.storage_at if window[0] < t < window[1])])
             counts["longest_storage_gap_s"] = round(max(b - a for a, b in zip(times, times[1:])), 3)
@@ -421,10 +482,9 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if args.strategy == "session":
             metrics["clones_per_sec"] = result.get("clone_ok", 0) / result["window_sec"]
         metrics["nodes"] = args.nodes if name in ("crab", "enroute-fleet") else 1
-        print(json.dumps(dict(target=name, strategy=args.strategy, storage=counts, **metrics)), flush=True)
+        print(json.dumps(dict(target=name, strategy=args.strategy, http=http, storage=counts, **metrics)), flush=True)
         if args.strategy == "branch":
-            total = counts["receive_pack_http_200"] if counts else None
-            levels.append((writers, report["run_id"], result["ok"], total))
+            levels.append((writers, report["run_id"], result["ok"], http["receive_pack_http_200"]))
         if not successful_level(result):
             failed = True
     advertised = sorted(git("-C", "seed", "ls-remote", "--heads", url).splitlines())
@@ -457,6 +517,7 @@ def proxy(root, env, upstreams):
     """Serve the given local ports under one HTTPS origin, as Crab's harness does for its nodes."""
     front = port()
     origin = f"https://127.0.0.1:{front}"
+    traffic = Traffic()
     (root / "Caddyfile").write_text(f"""{{
  admin off
  auto_https off
@@ -464,11 +525,17 @@ def proxy(root, env, upstreams):
 {origin} {{
  bind 127.0.0.1
  tls "{root}/public.crt" "{root}/public.key"
+ log {{
+  output stdout
+  format json
+ }}
  reverse_proxy {" ".join(f"127.0.0.1:{upstream}" for upstream in upstreams)}
 }}
 """)
-    with process(root, env, front, "caddy", "run", "--config", "Caddyfile"):
-        yield origin
+    with process(root, env, front, "caddy", "run", "--config", "Caddyfile", traffic=traffic):
+        yield origin, traffic
+    if traffic.git_server_errors:
+        raise RuntimeError("Git HTTP failures during verification")
 
 
 def control(args, name, root):
@@ -482,14 +549,16 @@ def control(args, name, root):
 
     certificates(run, root, "public", "rsa:2048")
     upstream = port()
-    with backend(name, root, env, upstream, run), proxy(root, env, [upstream]) as origin:
-        benchmark(args, name, root, env, f"{origin}/alice/perf.git")
+    with backend(name, root, env, upstream, run), proxy(root, env, [upstream]) as (origin, traffic):
+        benchmark(args, name, root, env, f"{origin}/alice/perf.git", traffic=traffic)
 
 
 def enroute_fleet(root, env, binary, *, scenario, run_client, args):
     """Enroute as it replicates in production: each node holds the logs and serves Git, and a majority
     of them has every write on disk before the reply. Object storage is the same as Crab's."""
     env = dict(env, SSL_CERT_FILE=str(root / "public-ca.crt"), GIT_SSL_CAINFO=str(root / "public-ca.crt"))
+    if args.node_workers is not None:
+        env["TOKIO_WORKER_THREADS"] = str(args.node_workers)
 
     def run(*cmd):
         subprocess.run(cmd, cwd=root, env=env, capture_output=True, check=True, timeout=60)
@@ -531,8 +600,9 @@ api = "127.0.0.1:{api}"
             wait(lambda: replicas(internal) is not None, "An Enroute node did not become ready")
         run("enroute", "repo", "create", "--api", f"http://127.0.0.1:{nodes[0][2]}", "alice/perf")
         wait(lambda: all(replicas(internal) for *_, internal in nodes), "The repository lacks a replica")
-        origin = stack.enter_context(proxy(root, env, [git for _, git, *_ in nodes]))
-        benchmark(args, "enroute-fleet", root, env, f"{origin}/alice/perf.git")
+        ports = [git for _, git, *_ in nodes]
+        origin, traffic = stack.enter_context(proxy(root, env, ports))
+        benchmark(args, "enroute-fleet", root, env, f"{origin}/alice/perf.git", traffic=traffic)
 
 
 def hosted(root, env, binary, *, scenario, run_client, args):
@@ -547,7 +617,8 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         crab("auth", "login", "--hostname", browser.host, "--with-token", data=token)
         crab("auth", "setup-git")
         owner = "engineering" if args.organization else "alice"
-        url = json.loads(crab("repo", "create", f"{owner}/perf", "--private", "--json"))["data"]["cloneUrl"]
+        visibility = "--public" if args.public_reads else "--private"
+        url = json.loads(crab("repo", "create", f"{owner}/perf", visibility, "--json"))["data"]["cloneUrl"]
         # ForgeMark resets each agent to an orphan history every 128 commits.
         # Only its disposable branches need rewrites. A policy rejection is
         # otherwise reported as a CAS loss even with one writer per branch.
@@ -555,16 +626,19 @@ def hosted(root, env, binary, *, scenario, run_client, args):
             browser.allow_rewrites(f"{owner}/perf", [f"load{n}/**" for n in args.writers])
         benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
 
-    if args.append_requests is not None:
-        env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
+    if args.node_workers is not None:
+        env["TOKIO_WORKER_THREADS"] = str(args.node_workers)
     # Only numeric summaries leave the temporary workspace.
     env.update(NO_COLOR="1", RUST_LOG="cellar=warn,crab_server=warn,crab_server::git::receive=info,crab_server::git::receive::push_log=debug,"
                                       "crab_remote::prepare=info,"
                                       "crab_server::server::http::owner=debug,cellar::actor=info")
+    if args.append_requests is not None:
+        env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
+        env["RUST_LOG"] += ",cellar::node_log=info,cellar::ltx_repl=info"
     with counted_storage(root, env) as traffic, tempfile.TemporaryFile() as log:
         try:
             hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe,
-                              server_stderr=log, nodes=args.nodes)
+                              server_stderr=log, nodes=args.nodes, disk_gib=args.cellar_disk_gib)
         finally:
             # The proxy has stopped. Drain the access log before accepting a
             # clean run, including errors hidden by a successful client retry.
@@ -576,11 +650,26 @@ def hosted(root, env, binary, *, scenario, run_client, args):
             print(json.dumps(dict(target="crab", accepted_groups=accepted_groups(log), failures=failures,
                                   receive_pack_http_200=traffic.receives, http_errors=traffic.http_errors,
                                   git_server_errors=traffic.git_server_errors)), flush=True)
+        # A surviving replica can serve the mirror after another node lost its lease.
+        if failures["SELF-FENCE"]:
+            raise RuntimeError("Cellar node self-fenced during the run")
         if traffic.git_server_errors:
             raise RuntimeError("Git HTTP failures during verification")
         per_client = SESSION_CHANGES + 1 if args.strategy == "stock-session" else 1
         if args.strategy in ("stock", "stock-session") and traffic.receives < 1 + per_client * sum(args.writers):
             raise RuntimeError("Missing receive-pack responses in the proxy log")
+
+
+def node_options(parser):
+    def positive(value):
+        count = int(value)
+        if count < 1:
+            raise argparse.ArgumentTypeError("Node workers and Cellar disk budgets must be positive")
+        return count
+
+    parser.add_argument("--node-workers", type=positive,
+                        help="Tokio workers per Crab or replicated Enroute process. Does not limit CPU usage")
+    parser.add_argument("--cellar-disk-gib", type=positive, default=32, help="Cellar local disk budget per node in GiB")
 
 
 if __name__ == "__main__":
@@ -599,16 +688,21 @@ if __name__ == "__main__":
                         help="Stock Git only. Compare 256 refs with 257 to exercise direct publication")
     parser.add_argument("--read-rounds", type=int, default=100,
                         help="Fetch and pull use this many bursts after one warmup burst instead of timed windows")
+    parser.add_argument("--public-reads", action="store_true",
+                        help="Fetch and pull without a credential helper. Use a public Crab repository")
     parser.add_argument("--seed-files", type=int, default=0, help="Files in the base branch")
     parser.add_argument("--seed-bytes", type=int, default=4096, help="Size of each base branch file")
     parser.add_argument("--nodes", type=int, default=1,
                         help="Servers of Crab and enroute-fleet behind the proxy. With one Crab server, object "
                              "storage proves each commit. With more, fsyncs on the nodes do")
+    node_options(parser)
     parser.add_argument("--append-requests", type=int, choices=(1, 2, 4, 8), help=argparse.SUPPRESS)
     parser.add_argument("--organization", action="store_true",
                         help="Crab only. An organization's repository checks membership and policy as well")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
+    if args.public_reads and args.strategy not in ("fetch", "pull"):
+        parser.error("--public-reads requires fetch or pull")
     if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.nodes < 1 or args.read_rounds < 1 or min(
             args.warmup, args.settle_seconds, args.clone_depth, args.seed_files, args.seed_bytes) < 0:
         parser.error("Require assertions, positive writers, seconds and nodes, and no negative values")

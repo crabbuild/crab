@@ -3,16 +3,8 @@
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
 `cellar-main` SDK, imported as `cellar`, at revision
 [`9863c8ff7`](https://github.com/crabbuild/cellar/commit/9863c8ff7050d1817890ef5cba7b8f2947d676ed)
-of Cellar's main branch. That is ahead of the
-[0.4.1 release](https://github.com/crabbuild/cellar/releases/tag/v0.4.1), because
-Crab needs two later fixes:
-
-- A commit that falls into a checkpoint no longer makes Cellar upload the whole
-  database of its Cell. In a busy repository, pushes waited seconds for that.
-  ([cellar#523](https://github.com/crabbuild/cellar/pull/523))
-- The threads that take over when a Cell keeps a worker busy have a stack that is
-  large enough for Crab's tasks.
-  ([cellar#574](https://github.com/crabbuild/cellar/pull/574))
+of Cellar's main branch. This revision includes the replication and SQLite
+checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
 
 The matching `cellar-container` adapter supports
 [native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
@@ -923,7 +915,9 @@ ready matrix ranges and their digest changes with that representation.
   durability checks.
 - Transport requests and replies use bounded JSON.
 - Named public repository requests confirm the Repository Cell owner before
-  dispatch. Concurrent public Iceberg SQL requests for one repository
+  dispatch. A small one can go to a recent owner at once, which then
+  [confirms it](docs/cellar-architecture.md#end-to-end-read-and-write-path).
+  Concurrent public Iceberg SQL requests for one repository
   can share a lookup only if all joined before the Cellar call started.
   Never cache a proof across calls. Forwarded requests and explicit
   revalidation each perform their own lookup.
@@ -952,9 +946,9 @@ ready matrix ranges and their digest changes with that representation.
 - Receipts expire after the request expiry plus a 24-hour retention window.
   Later mutations prune them in bounded steps.
 - The push log's `Append` keeps no such receipt, because it would add several
-  database pages to every push. Its pushes leave receipts of their own, and it
-  recognizes a repetition by them. If the refs of a push have moved on since, a
-  repetition commits nothing.
+  database pages to every push. The log knows the request and the transaction of
+  each push for an hour, and `Append` recognizes a repetition by them. If the refs
+  of a push have moved on since, a repetition commits nothing.
 - The typed client retries one unavailable mutation response. The retry uses
   the identical serialized request and receipt identity, within the original
   30-second deadline. This recovers an ambiguous peer disconnect during handoff

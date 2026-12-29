@@ -52,8 +52,10 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
 | `server/http/boundary.rs` | Binds browser mutation headers to the stable repository UUID. The public catalog exposes that UUID. |
-| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. |
+| `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. Sends a Git request to the last known owner before this node checks it (`relay`), if this node admitted the same credential to that repository in the last ten minutes. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
+| `repository/views.rs` | The last opened Git view of each repository, for its next request or push log session. |
+| `repository/history.rs` | Older tips of a repository that its first push told, until a checkpoint has them. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
 | `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
 | `server/` | Composes the owners above and manages ordered startup/shutdown. |
@@ -87,9 +89,10 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `git/` | Native Git, object, receive, and LFS endpoints and their route assembly. Also answers at GitHub's `/{owner}/{name}.git/` layout (`git::transport_tail`), which gh builds clone URLs from. |
 | `git/keepalive.rs` | Starts a slow push or fetch reply early and keeps its connection from going idle. |
-| `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clones. |
+| `git/clones.rs` | Packs that fetches with equal wants and haves share, and how long each one stays. |
+| `git/replies.rs` | Fetch replies that carry a small pack in one piece, their memory, and the ones that a node keeps for later clients. |
 | `git/go_import.rs` | Answers Go module discovery (`?go-get=1`) for repository paths from the router fallback, using the path alone. |
-| `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. Pushes and frequent fetches keep a session open. `worker.rs` installs accepted pushes at the origin and recovers them. |
+| `git/receive/push_log/` | Accepted pushes that object storage lacks. `mod.rs` owns the owner's session, live view and local ref locks. `worker.rs` installs accepted pushes at the origin, recovers them, ends a quiet log and decides how long its session stays open. |
 | `git/receive/fence.rs` | Moves a repository between logged pushes and publications that write object storage directly. |
 | `git/receive/push_attribution.rs` | Records the exact planned Git transaction and committed predecessor for PR auto-merge. |
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
@@ -106,7 +109,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | --- | --- |
 | `src/cells/runtime.rs` | Native runtime. |
 | `src/cells/client.rs` | Authority-checked `CellClient` and target-bound read receipts. `src/cells/timing.rs` measures local SQL command phases outside durable receipts. |
-| `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. |
+| `src/cells/loaded.rs` | Keeps a Cell loaded on a server at its Cell limit: sandboxes, runs with active jobs, and repositories that this server publishes to. Tells when Cellar unloads the Cell of a repository. |
 | `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
@@ -122,7 +125,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `actions/plan/cache.rs`, `cells/repository/actions/cache.rs`, `cells/application/artifact_transfer.rs` | Native cache inputs, job home isolation, attempt-local selection, repository quota, signed publication, restore holds and retirement-gated eviction. `cells/repository/actions/caches.rs` lists and removes published entries for writers. |
 | `actions/plan/artifact.rs`, `cells/action_artifacts.rs`, `cells/application/artifact_transfer.rs`, `cells/application/artifact.cjs` | Artifact selection and workspace or temporary directory boundaries, attempt-scoped reservations and expiry, verified ZIP transfers. |
 | `cells/repository/actions/`, `cells/actions.rs`, `cells/application/action_recovery.rs`, `cells/executor.rs`, `cells/enrollment.rs`, `cells/watchdog.rs`, `cells/action_logs.rs`, `cells/action_output.rs`, `server/management/action_sources.rs`, `server/management/action_pulls.rs` | Manual source reservations, signed push and PR opening, reopen and ref update reservations, policy-triggered refresh, signed queue candidate reservations and retirement, native required workflow selection in the final merge snapshot, catalog pin checks, workflow identities at Git publication, receipt-confirmed admission, the Repository start and job update queue, paginated run history and terminal receipts, signed release and executor approvals, executor reports, host lease enforcement, worker-loss guards, loaded Cells for running sandboxes, reasons for jobs that lose theirs, verified object-backed log pages and shared output cleanup, catalog-backed retirement, alarm-driven source expiry, per-attempt ActionRun receipts and deadline delivery. `cells/repository/actions/captures.rs` settles manual and scheduled requests whose Git publication was never confirmed. `cells/repository/actions/schedules.rs` arms the shared alarm from signed UTC cron lines and hands due events to the same Git capture as dispatch. `cells/repository/actions/skips.rs` keeps the reason for each event that starts no run. `cells/repository/actions/groups.rs` decides who holds each concurrency group and who waits for it. `cells/repository/actions/lines.rs` counts the events and runs that rely on each branch or private root and retires a root after the last of them. One event starts a run for each approved workflow, and all of them share its commit. Repository Actions and issue transfers share one alarm via `repository::schedule`. |
-| `cells/repository/git_log.rs` | Durable push log: entries, leaves, sessions, request receipts and the time limit on a push's authority. |
+| `cells/repository/git_log/` | Durable push log. `mod.rs` owns sessions, appends and the time limit on a push's authority. `record.rs` owns the row of each push, and what stays of it once it is filed. `shipped.rs` reads and deletes what released versions left. |
 | `cells/repository/deploy_tokens/` | Deploy-token ledger and atomic issue/revoke security outbox. |
 | `cells/repository/file_commands/` | Compact UUID-bound file reservations and frozen author, time, and ref metadata. `api/contents/` hashes bytes and builds Git. `git/receive/` owns publication proof. |
 
@@ -475,6 +478,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Credentials
 
 - A successful check of a Git or personal access token may serve the same process for `auth::state::CHECK_REUSE`. Check expiry, local revocation and a personal token's secret on every use. Every durable revocation awaits `revocation_settled` before it reports success. A push asks `Principal::is_admitted` again right before it commits. Never reuse a failed check, a browser session or an S3 key.
+- An earlier admission (`owner::admit`) grants nothing. It only lets the owner check a request first, which checks every request that arrives. Only a request that this node checked itself can end with the owner's refusal. Never send the owner an unchecked request of a client without an admission: the time or the kind of the answer would tell that a private repository exists. For the same reason, no request waits for what this node reads ahead of its checks until the last of them admitted it.
 - Personal access tokens are issued, listed, and revoked from a browser session only. Verification uses the account revision pinned at issuance.
 - Personal access tokens carry no OIDC group evidence. Without `repo` scope they hold no member grant.
 - The boundary accepts personal access tokens only in the `Authorization` header of GitHub API requests and as the Basic password on Git transport. The Hugging Face listener accepts them as Bearer credentials on its own port.
@@ -492,15 +496,20 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Git receive and publication
 
 - Git receive validation, publication outcome, and protocol acknowledgement are distinct steps. Trace validate/publish and fault tests before changing error mapping. Source: `crates/crab-server/src/git/receive/mod.rs`.
-- An eligible push of up to 256 branches or tags commits in the push log. Its receipt, webhooks, pull request updates, Actions reservations, issue closures and push hints commit in that same `Append`. Changes that need private roots or workflow discovery retry directly after settlement. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+- An eligible push of branches and tags commits in the push log. Its receipt, webhooks, pull request updates, Actions reservations, issue closures and push hints commit in that same `Append`. Changes that need private roots, workflow discovery or webhooks for more than 256 refs retry directly after settlement. Every other ref write is a direct publication. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 - A direct publication, and every other writer that holds ref leases, starts with `fence::hold_refs` or `Fence::start_for`. Both settle the log first. Writing the origin beside an open session forks the ref chain.
 - Read refs, roots and leaves of a managed repository through `push_log.capture()` and what derives from it. `Repository.layout` is the origin alone. It lacks accepted pushes until the worker installs them, and names them by run afterwards.
 - Only the owner shows an accepted push before the origin has it. Background work that acts on refs runs on the owner, through `Server::owned_repositories` or `local_repository_owner`. A handler that decides something from another repository's refs calls `Server::catch_up` on it first. Forks need neither: their pushes are direct and they open no session.
 - The push log worker never overwrites a head that it did not expect and never drops an accepted push. It keeps the entry and retries. Recovery reads every page of the log before it installs, because the origin can already show a head from any of them.
+- A push log session outlasts its log, but not its loaded Cell. Other nodes ask the owner of every publication pin whether it still runs, and each question loads the Cell. So the worker closes a session without a log once `CellClient::unloaded` tells. See [how long a session stays open](DESIGN.md#stay-open-after-a-push).
 - Pushes and reads of an open push log session continue one opened Git view. Take it from `PushLog::git_view` or `Turn::git_view`, and never change a view in place.
+- A view that `LastViews` keeps tells nothing about a repository's current refs. Capture them first, with `CapsuleRepositoryCapture::current`, and open their view through `LastViews::open`. It keeps no view that names leaves of a push log.
 - The `Append` of a push reports whether webhook deliveries wait, and only then does the push wake their sender. A wake for every push would make each next append wait for the sender's reads.
 - The `Append` keeps no transport receipt. It finds its own repetition by the transactions of its group, which are new for every attempt. Any other operation that must not run twice needs the receipt.
+- Every node that proves a commit writes each changed page several times, so a push adds one row to the Cell and no index entries beside it. What only readers need waits in that row until later appends file many pushes at once. Such readers go through `git_log::unfiled` first. A session ends only once every push is filed, so a direct publication never records anything ahead of an older push.
 - A maintenance pass that no reader asked for builds no browse indexes while accepted pushes wait for object storage. The next push would replace them. Its `BranchMove` pass, or the poll, builds them once the log is empty.
+- After a long build, such passes also leave the indexes out for twenty times as long as it took (`maintenance::IndexDemand`), because its cost grows with the repository. So anything that needs an index of the current refs must ask with `MaintenanceTrigger::Repair`.
+- After a failed build even that waits, and longer after each further failure. A build that can never succeed, such as one of an index beyond its size limit, would otherwise run again for every request of an open browser tab. The pass still brings the refs in the Cell up to date, because filters on pull requests need no index.
 - Direct Git ref writes from HTTP Git and the browser reserve webhook work before publication. They recover through the immutable plan receipt.
 - Their branch/tag `create` and `delete` webhook events share that reservation. Each ref is verified against the committed plan.
 - An Actions push event needs no private root while its branch reaches its commit. `cells/repository/actions/lines.rs` tracks the branches with such events. If a publication rewrites or deletes one, `git/receive/action_push.rs` derives a root for the previous tip from the public update and immutable plan. Each created ref stores the object list of its whole history and leaves its head object behind, so never add one for a commit that another ref keeps. For direct publication require one Git transaction and a durable publication decision before handing off the event or the root. Keep private edits out of user commands and webhook payloads. Read a command's receipt through `requested_edits`, because it also names these roots.
@@ -814,13 +823,14 @@ These are the cross-path rules. Read them before changing any owner above.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log.rs`, `crates/crab-write/src/capsule_protocol/logged/mod.rs` |
+| HTTP receive | `crates/crab-server/src/git/receive/mod.rs` | `src/git/receive/push_log/mod.rs`, `src/cells/repository/git_log/mod.rs`, `crates/crab-write/src/capsule_protocol/logged/mod.rs` |
 | Package registries | `crates/crab-server/src/api/packages.rs` | `src/packages/`, `src/cells/package_registry/`, `src/cells/package_registry_catalog.rs`, `packages/ui/src/features/packages/`, `docs/packages.md` |
 | Content reads | `crates/crab-server/src/api/contents/mod.rs` | `crates/crab-remote-git/src/snapshot/mod.rs` |
 | Auth or routing | `crates/crab-server/src/server/http/mod.rs` | `crates/crab-server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `crates/crab-server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
 | Dataset SQL and worker protocol | `crates/crab-server/src/api/datasets/sharded/sql.rs` | `src/sql_worker/mod.rs`, `src/iceberg/query/mod.rs`, `src/iceberg/scan_plan.rs`, `src/api/datasets/queries.rs`, `src/cells/repository/dataset_sql.rs`, `src/api/datasets/tests.rs`, `src/server/peer_e2e_tests/datasets.rs` |
 | Native Lance retrieval and PR comparison | `crates/crab-server/src/api/datasets/lance/nearest.rs` | `lance-reader/src/nearest.rs`, `src/api/datasets/lance/worker.rs`, `src/s3/tests/lancedb.rs`, `crab/scripts/e2e/qualify_lance_commit.py` |
+| Protected Lance release checks | `examples/ci/retrieval_checks.py` | `examples/ci/lance_release.py`, `src/cells/repository/integrations/policies.rs`, `src/api/integrations/pipelines/tests/policies.rs`, `crab/scripts/e2e/qualify_lance_release.py` |
 | Git LFS dataset qualification | `crates/crab-server/src/api/datasets/qualification/taxi.rs` | `crab/scripts/e2e/run_dataset_scale.py`, `crab/scripts/verify-dataset-scale-report.py` |
 | Sharded Parquet queries and preparation | `crates/crab-server/src/api/datasets/sharded/mod.rs` | `src/api/datasets/index/worker.rs`, `src/cells/repository/dataset_jobs.rs`, `src/metrics/datasets.rs`, `docs/repository-apis.md` |
 | Management and capacity | `crates/crab-server/src/server/management/mod.rs` | `src/server/capacity.rs`, `src/metrics/mod.rs` |

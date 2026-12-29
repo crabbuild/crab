@@ -346,6 +346,7 @@ async fn prepare_updates(
             watched_directory: None,
             retained_tips,
             borrow_closures: false,
+            history: None,
             layout: layout.clone(),
             graph: crab_git::receive_plan::GraphLimits {
                 max_ref_updates: 16,

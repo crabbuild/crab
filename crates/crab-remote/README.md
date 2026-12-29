@@ -51,7 +51,9 @@ are logged and full attribution continues.
 ### Repair physical pages
 
 Build object ID and pack-offset pages from complete authenticated sidecars.
-Verify all pages before readiness and keep them through path publication.
+The upload proves the stored bytes, so a new index is not read back. A pass
+over unchanged refs verifies every page of the index that it reuses. Keep the
+pages through path publication.
 
 The elected owner repairs missing or corrupt pages. Foreground reads report
 those errors without scanning whole pack indexes.

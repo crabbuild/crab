@@ -272,7 +272,7 @@ async fn copy_catalog(
         .repositories
         .get(&("alice".to_owned(), name.to_owned()))
         .unwrap();
-    let view = repository.open_git_view().await.unwrap();
+    let view = repository.open_git_view(&harness.server).await.unwrap();
     let lookup = view
         .pointer_catalog_lookup(
             &repository.layout,

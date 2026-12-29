@@ -1168,13 +1168,12 @@ async fn checkpoint_at_linked_history_limit(cold: bool) {
     // Five hundred linked leaves exceed the physical source limit. Consolidation
     // must preserve the complete pre-append object set across the new packs.
     assert!(layered.sources().len() < before.capsule_run_sources().len());
-    let snapshot = layered
+    let store = repository.layout.store();
+    let visible = layered
         .visibility_reader(&repository.layout, MAX_CAPSULE_READ_BYTES)
         .unwrap()
-        .unwrap()
-        .materialize(repository.layout.store())
-        .await
         .unwrap();
+    let index = visible.index(store).await.unwrap();
     // Checkpoints sort the dictionary, while incremental reads retain append ordinals.
     let mut expected = before
         .git_visibility_index()
@@ -1183,11 +1182,9 @@ async fn checkpoint_at_linked_history_limit(cold: bool) {
         .objects()
         .to_vec();
     expected.sort_unstable();
-    assert_eq!(snapshot.objects(), expected);
-    assert_eq!(
-        snapshot.member_admission().unwrap().len(),
-        snapshot.objects().len()
-    );
+    assert_eq!(index.objects(), expected);
+    let members = visible.object_members(store, &expected).await.unwrap();
+    assert!(members.iter().all(Option::is_some));
     assert_eq!(after.root().root().refs(), before.refs());
     assert_eq!(
         after.root().root().compacted_ref_transactions(),

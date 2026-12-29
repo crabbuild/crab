@@ -98,8 +98,8 @@ Projection reads and builds borrow runtime-owned Cells like collaboration
 requests. Cold read completion does not drain the Cell or wait for a build.
 Cellar owns retained Cells, idle eviction, pressure policy, and node shutdown.
 
-The current unshipped path-state codec interns raw components per layer and
-rejects aggregate writes above the reader budget before publishing any layers.
+The path-state codec interns raw components per layer and rejects aggregate
+writes above the reader budget before publishing any layers.
 The full Next.js/RustFS idle and mixed-load qualification remains in progress.
 
 ## Browser navigation
@@ -1153,7 +1153,11 @@ Parquet source or a prepared conversion.
 Use an [eligible IVF_FLAT index](repository-apis.md#native-indexed-vector-retrieval)
 on each side and embeddings from the same model. A record can leave the
 results without being deleted. A missing required result is a review warning.
-It does not block merge or create a persistent check.
+Each side shows its adaptive probe count and indexed fragment coverage.
+For a merge requirement, configure a [version-controlled evaluation
+suite](checks.md#evaluate-a-version-controlled-native-suite). Inspect
+**Checks → Retrieval release** for the proposed source, tree, suite
+digest and per-query results before a promotion or rollback.
 
 ### Review a LanceDB update
 

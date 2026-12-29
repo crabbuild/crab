@@ -316,10 +316,11 @@ it. The memory for all reads of a process is 256 MiB with 1 GiB of memory, 384 M
 2 GiB and at most 417 MiB. The largest object has to fit, so use at least 2 GiB if an
 import stored one of nearly 256 MiB.
 
-Clones of the same commits share one pack, as when the jobs of a pipeline start
-together. The first request builds it, and the others wait without a slot. The
-pack stays on local disk for five minutes, unless anything else needs the space.
-Every request still has to see the commits that it asks for.
+Fetches of the same commits share one pack if their clients name the same history
+or none, as when the jobs of a pipeline start together. The first request builds
+it, and the others wait without a slot. The pack stays on local disk for up to five
+minutes, unless anything else needs the space. Every request still has to see the
+commits that it asks for.
 
 Git lists refs first and asks for their commits in a second request. When a force
 push or a deletion takes a commit away in between, the repository's owner still
@@ -752,7 +753,7 @@ publications that write object storage directly.
 After a marker attempt, the transaction can be committed even when the client loses the response.
 The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan.
 
-Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. A logged push keeps such a receipt for one hour.
+Retrying that identical wire request can resolve its durable plan receipt after a lost response or pod restart and return the normal Git success report without publishing a second transaction. The [push log](../DESIGN.md#recover) recognizes a repeated request for one hour.
 
 An inconclusive outcome with no committed receipt still returns HTTP 503 without inventing a per-ref rejection; do not change the request and blindly replay it, because matching current refs alone do not prove which historical transaction committed.
 

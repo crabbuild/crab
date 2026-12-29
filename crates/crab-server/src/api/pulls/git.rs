@@ -124,7 +124,7 @@ pub(super) async fn head_up_to_date(
         .map(|id| fork_repository(server, upstream, id))
         .transpose()?;
     let repo = fork.as_deref().unwrap_or(upstream);
-    let view = repo.open_git_view().await?;
+    let view = repo.open_git_view(server).await?;
     // The index answers reachability from a named ref. Check its tip in the
     // same capture so an advanced head cannot make stale checks look valid.
     if view.refs().get(&pull.head_ref).map(String::as_str) != Some(head_oid) {

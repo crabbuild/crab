@@ -386,6 +386,23 @@ async fn settle_maintenance(server: &Server, repo: &Repository) -> crate::Result
     .unwrap()
 }
 
+#[tokio::test]
+async fn attribution_tells_when_the_build_after_a_failed_one_can_start() {
+    let server = fixture_without_cells().await;
+    let repo = repository(&server);
+    crate::tests::git::publish_blob_at_current(&repo.layout, b"No index\n").await;
+    repo.index_demand.built(Duration::from_secs(60), true);
+    let (status, body) = get(&server, "tree-attribution").await;
+    let is_running = repo.maintenance_running().await;
+    close(&server).await;
+    let seconds = body["retry_after_ms"].as_u64().unwrap() / 1000;
+    assert_eq!(
+        (status, is_running, (20..=30).contains(&seconds)),
+        (StatusCode::ACCEPTED, false, true),
+        "{body}"
+    );
+}
+
 /// Serve the producer's stored page while path state fails, on this server as
 /// soon as it publishes and on another replica, then compare it with the
 /// complete answer. No other request shape or capture may use the page.
@@ -466,6 +483,8 @@ async fn early_first_page_matches_complete_attribution(server: Arc<Server>) {
 
     drop(admission);
     faults.unblock_body_reads_for(&checkpoint);
+    // The next build does not have to wait here for the rest after a failure.
+    repo.index_demand.built(Duration::ZERO, false);
     let completed = settle_maintenance(&server, &repo).await;
     // The complete record replaces the early one, so no reader keeps the page.
     let retained = crab_metadata::capsule_protocol::load_browse_indexes(&repo.layout)

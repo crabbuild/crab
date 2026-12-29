@@ -1,7 +1,7 @@
 use super::paged::{CommitGraphLayerPages, record};
 use super::*;
-use crate::pages::PageWork;
-use crate::pages::{self, Kind};
+use crate::pages::{self, Kind, PageRef, PageWork};
+use futures_util::{StreamExt, TryStreamExt};
 use std::collections::BTreeSet;
 
 /// Immutable graph point lookups; record presence does not prove ref visibility.
@@ -119,7 +119,7 @@ impl CommitGraphReader {
                 .iter()
                 .map(|(reference, _)| *reference)
                 .collect::<Vec<_>>();
-            let nodes = self.ancestry_nodes(store, &references, &mut work).await?;
+            let nodes = self.ancestry_nodes(store, &references, &work).await?;
             let mut next = BTreeMap::<[u8; 32], (ancestry::Reference, Vec<usize>)>::new();
             for ((_, positions), node) in std::mem::take(&mut pending).into_iter().zip(nodes) {
                 if node.children.is_none() && node.reference.end() > u64::from(root) + 1 {
@@ -157,27 +157,23 @@ impl CommitGraphReader {
         &self,
         store: &Store,
         references: &[ancestry::Reference],
-        work: &mut PageWork,
+        work: &PageWork,
     ) -> Result<Vec<ancestry::Node>> {
         let keys = references
             .iter()
             .map(|reference| reference.hash.to_vec())
             .collect::<Vec<_>>();
+        let layers = self.descriptor.layers.iter().enumerate();
+        let trees = layers
+            .map(|(layer, reference)| {
+                Ok((layer, &self.roots(reference)?.ancestry_nodes, &keys[..]))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let found = self
+            .lookups(store, Kind::CommitAncestryNodes, trees, work)
+            .await?;
         let mut output = vec![None; references.len()];
-        for (layer, reference) in self.descriptor.layers.iter().enumerate() {
-            let values = self
-                .cache
-                .lookup(
-                    store,
-                    &self.paths[layer],
-                    layer,
-                    0..self.descriptor.layers[layer].bytes,
-                    &self.roots(reference)?.ancestry_nodes,
-                    Kind::CommitAncestryNodes,
-                    &keys,
-                    work,
-                )
-                .await?;
+        for values in found {
             for (index, value) in values.into_iter().enumerate() {
                 let Some(value) = value else { continue };
                 if output[index].is_some() {
@@ -237,24 +233,15 @@ impl CommitGraphReader {
     ///
     /// The caller admits request/output counts and supplies an operation-budgeted store.
     pub async fn ordinals(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<Option<u32>>> {
-        let mut work = self.work();
-        let mut output = vec![None; oids.len()];
+        let work = self.work();
         let keys = oids.iter().map(|oid| oid.to_vec()).collect::<Vec<_>>();
-        for (layer, reference) in self.descriptor.layers.iter().enumerate() {
-            let roots = self.roots(reference)?;
-            let values = self
-                .cache
-                .lookup(
-                    store,
-                    &self.paths[layer],
-                    layer,
-                    0..self.descriptor.layers[layer].bytes,
-                    &roots.oids,
-                    Kind::CommitOids,
-                    &keys,
-                    &mut work,
-                )
-                .await?;
+        let layers = self.descriptor.layers.iter().enumerate();
+        let trees = layers
+            .map(|(layer, reference)| Ok((layer, &self.roots(reference)?.oids, &keys[..])))
+            .collect::<Result<Vec<_>>>()?;
+        let found = self.lookups(store, Kind::CommitOids, trees, &work).await?;
+        let mut output = vec![None; oids.len()];
+        for (reference, values) in self.descriptor.layers.iter().zip(found) {
             for (index, value) in values.into_iter().enumerate() {
                 let Some(value) = value else { continue };
                 let ordinal = u32::from_le_bytes(value.as_slice().try_into().map_err(|_| {
@@ -270,7 +257,7 @@ impl CommitGraphReader {
             }
         }
         let ordinals = output.iter().flatten().copied().collect::<Vec<_>>();
-        let records = self.raw_records(store, &ordinals, &mut work).await?;
+        let records = self.raw_records(store, &ordinals, &work).await?;
         let mut records = records.into_iter();
         for (oid, ordinal) in oids.iter().zip(&output) {
             if ordinal.is_some()
@@ -293,8 +280,8 @@ impl CommitGraphReader {
         store: &Store,
         ordinals: &[u32],
     ) -> Result<Vec<Option<CommitGraphRecord>>> {
-        let mut work = self.work();
-        let output = self.raw_records(store, ordinals, &mut work).await?;
+        let work = self.work();
+        let output = self.raw_records(store, ordinals, &work).await?;
         let parent_ids = output
             .iter()
             .flatten()
@@ -302,7 +289,7 @@ impl CommitGraphReader {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>();
-        let parent_records = self.raw_records(store, &parent_ids, &mut work).await?;
+        let parent_records = self.raw_records(store, &parent_ids, &work).await?;
         let parents = parent_ids
             .into_iter()
             .zip(parent_records)
@@ -339,14 +326,40 @@ impl CommitGraphReader {
             .ok_or_else(|| crate::validation::corrupt_object("graph", "paged roots are absent"))
     }
 
+    /// Look keys up in several layers side by side, so that a cold query waits as long
+    /// as the deepest tree takes, however many layers the graph has.
+    async fn lookups(
+        &self,
+        store: &Store,
+        kind: Kind,
+        trees: Vec<(usize, &PageRef, &[Vec<u8>])>,
+        work: &PageWork,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>> {
+        let reads = trees.into_iter().map(|(layer, root, keys)| {
+            let mut work = work.clone();
+            async move {
+                let source = 0..self.descriptor.layers[layer].bytes;
+                let path = &self.paths[layer];
+                self.cache
+                    .lookup(store, path, layer, source, root, kind, keys, &mut work)
+                    .await
+            }
+        });
+        futures_util::stream::iter(reads.collect::<Vec<_>>())
+            .buffered(pages::LAYER_READS)
+            .try_collect()
+            .await
+    }
+
     async fn raw_records(
         &self,
         store: &Store,
         ordinals: &[u32],
-        work: &mut PageWork,
+        work: &PageWork,
     ) -> Result<Vec<Option<CommitGraphRecord>>> {
         let mut output = vec![None; ordinals.len()];
-        let mut requests = BTreeMap::<usize, Vec<(usize, Vec<u8>)>>::new();
+        // The positions in `ordinals` and the keys that each layer holds.
+        let mut requests = BTreeMap::<usize, (Vec<usize>, Vec<Vec<u8>>)>::new();
         for (index, ordinal) in ordinals.iter().copied().enumerate() {
             if ordinal >= self.descriptor.commit_count {
                 continue;
@@ -359,31 +372,22 @@ impl CommitGraphReader {
                 .ok_or_else(|| {
                     crate::validation::corrupt_object("graph", "ordinal has no layer")
                 })?;
-            requests
-                .entry(layer)
-                .or_default()
-                .push((index, ordinal.to_be_bytes().to_vec()));
+            let (positions, keys) = requests.entry(layer).or_default();
+            positions.push(index);
+            keys.push(ordinal.to_be_bytes().to_vec());
         }
-        for (layer, requests) in requests {
-            let keys = requests
-                .iter()
-                .map(|(_, key)| key.clone())
-                .collect::<Vec<_>>();
-            let root = &self.roots(&self.descriptor.layers[layer])?.records;
-            let values = self
-                .cache
-                .lookup(
-                    store,
-                    &self.paths[layer],
-                    layer,
-                    0..self.descriptor.layers[layer].bytes,
-                    root,
-                    Kind::CommitRecords,
-                    &keys,
-                    work,
-                )
-                .await?;
-            for ((index, _), value) in requests.into_iter().zip(values) {
+        let trees = requests
+            .iter()
+            .map(|(&layer, (_, keys))| {
+                let roots = self.roots(&self.descriptor.layers[layer])?;
+                Ok((layer, &roots.records, &keys[..]))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let found = self
+            .lookups(store, Kind::CommitRecords, trees, work)
+            .await?;
+        for ((layer, (positions, _)), values) in requests.into_iter().zip(found) {
+            for (index, value) in positions.into_iter().zip(values) {
                 let value = value.ok_or_else(|| {
                     crate::validation::corrupt_object("graph", "dense record is absent")
                 })?;

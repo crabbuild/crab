@@ -125,9 +125,10 @@ The session supports:
 - the bounded filter matrix: `blob:none`; `blob:limit=<n>[kmg]`; `tree:<depth>`;
   `object:type={tag,commit,tree,blob}`; `sparse:oid=<full SHA-1>`; and
   repeated filters or percent-encoded `combine:` intersections;
-- `thin-pack` and `ofs-delta` request options are accepted; authenticated
-  external bases are eligible only for a complete, unfiltered, non-shallow
-  transition. Other responses remain self-contained;
+- `thin-pack` and `ofs-delta` request options are accepted. A delta can name
+  a base outside the response if the client provably has it: it named the
+  object, or a wanted ref reaches the object and the response leaves it out.
+  The second proof needs an unfiltered, non-shallow fetch;
 - standard local Git pack installation on the v2 path.
 
 The line helper normalizes `--shallow-since` date expressions through Git's

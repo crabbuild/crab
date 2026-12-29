@@ -561,7 +561,8 @@ function CheckRunDetail({
               {run.provider &&
               run.provider !== "crab" &&
               run.provider !== "crab_actions" &&
-              step.name === "Retrieval quality" &&
+              (step.name === "Retrieval quality" ||
+                step.name === "Retrieval release") &&
               step.log ? (
                 <RetrievalComparison
                   repo={repo}

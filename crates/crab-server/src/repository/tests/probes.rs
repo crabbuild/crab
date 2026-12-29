@@ -111,6 +111,7 @@ async fn wide_raw_byte_tree_keeps_its_attribution_across_pages() {
         server.cancellation.clone(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,
+        None,
         Some(crate::repository::maintenance::ProjectionContext {
             repository_id: repo.id,
             client: server.cells.as_ref().map(|router| (**router).clone()),
@@ -119,7 +120,8 @@ async fn wide_raw_byte_tree_keeps_its_attribution_across_pages() {
             runtime: Arc::clone(&server.runtime),
             options: server.options,
             probes: repo.browse_probes.clone(),
-            push_log: None,
+            push_log: Arc::clone(&repo.push_log),
+            demand: Default::default(),
         }),
     )
     .await

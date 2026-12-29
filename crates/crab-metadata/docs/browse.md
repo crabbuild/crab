@@ -123,6 +123,20 @@ capsule graph reader.
 Its carry rule caps the layer directory at 32 entries even for decreasing
 append batch sizes; internal page directories remain bounded.
 
+### Continue a stored graph
+
+An append writes the same bytes whichever way the graph before it was read.
+
+| Function | Proves | Use it to |
+| --- | --- | --- |
+| `load_split_commit_graph` | Every page, the physical coverage and that all ancestor sets follow from the commits | Read, check or repair a graph |
+| `open_split_commit_graph` | The hash of every layer, all commits and the positional digest | Append to a graph that an earlier pass stored |
+
+The append to an opened graph builds the ancestor sets of the new commits only.
+It decodes the stored pages that these sets refer to and fails if a set is
+missing. A merge takes over the stored rows of the layers that it replaces.
+So a small push no longer pays for the sets of the whole history.
+
 ### Read graph layers
 
 `CommitGraphReader` loads only the descriptor and dependency ranges, preserves duplicate query
@@ -136,7 +150,9 @@ CLI push and read it in the remote helper. Lazy capsule readers reject that
 format; maintenance may rebuild the unreleased eager browse index into pages.
 
 Path and graph readers share the authenticated page codec and an 8-MiB/256-page
-cache; each cache belongs to one immutable captured layer directory.
+cache; each cache belongs to one immutable captured layer directory. A cached leaf
+keeps its stored form, which lookups search directly, so it takes hardly more memory
+than its stored bytes.
 
 ### Budget lookup waves
 
@@ -148,6 +164,10 @@ not individual page admission.
 
 Warm waves avoid cold-read orchestration; existing proof-block read-ahead and
 captured-source boundaries remain unchanged.
+
+A query can need pages of every layer of an index. Path and graph readers look
+into up to eight layers at a time. That sends the same requests as one layer after
+the other, but a cold query waits only for the layers that it cannot read together.
 
 `CommitGraphView` supplies the same positional queries to complete maintenance
 graphs and immutable paged readers. Path-state opening binds the paged descriptor's
@@ -182,15 +202,44 @@ authenticated directories. Raw components are stored once per layer, with
 checked component ordinals on edges.
 
 `PathStateReader` fetches only the pages required by a point/batch query.
-Maintenance loads complete layers instead, which verifies their hashes and
+`load_path_state` reads complete layers instead, which verifies their hashes and
 physical page coverage.
 
-Checkpoint construction carries similarly sized layers and keeps older layer
-references stable during smaller compactions.
+### Append without loading every layer
 
-No release tag contains a path-state format; maintenance rebuilds
-unshipped derived indexes rather than
-reading retired versions.
+`open_path_state` reads the descriptor and keeps all layers in the store.
+`PathStateBuild::read_stored` then prepares one append.
+
+1. It follows the changed paths through the stored nodes and reads their pages.
+   Each page proves its hash.
+2. It reads a layer whole if the append merges that layer.
+3. `append` builds the same layers as after a complete load. It fails if a part
+   that it needs was not read.
+
+`verify_path_state` proves the layers of an opened index, one at a time.
+[Captured browse indexes](../../crab-write/docs/maintenance.md#continue-from-the-last-pass)
+tells which passes do that.
+
+### Merge layers and bound memory
+
+An append first decides which of the last layers it merges into its own.
+
+| Rule | Reason |
+| --- | --- |
+| Three layers at a time join while their bytes are at most four times all that follows them | Many small appends do not rewrite a much larger layer |
+| At most 96 MiB of stored layers join, counted decoded | A merge holds them in memory, where they take about twice as much |
+| The last layer always joins if the index would get more than 32 layers | Readers refuse more |
+
+The merged layer holds the old ones one after the other, so an append gives the
+same bytes as one large append. References into older layers stay as they are.
+
+A long build works in steps. After each one, `PathStateWrite::into_index` keeps the
+newest layers up to the same 96 MiB and forgets the rest. `read_stored` reads what
+the next step needs of them. So memory depends on the size of a step and not on the
+length of the history.
+
+`v2.0.0-alpha.2` and later releases write this format. Maintenance rebuilds an
+index that it cannot read instead of converting it.
 
 Validated index descriptors/layers expose only immutable
 accessors, so checkpoint append reuses the verified prefix instead of rescanning
@@ -202,6 +251,11 @@ Uploads admit the descriptor plus every retained/new layer against the intended
 reader's byte limit before writing any layer; capsule and manifest builders use
 their existing `max_path_state_bytes` bound. An oversized construction returns a
 structured size error and cannot publish checkpoint or completion readiness.
+
+The default bound is 1 GiB of decoded layers. A history with 24,000 commits
+(yt-dlp) takes 203 MiB. One query still reads at most 256 MiB, however large its
+index is. Releases up to v2.0.0-alpha.4 stop at 256 MiB, so their `crab fsck` calls
+a larger index corrupt.
 
 Path-state construction and in-memory validation need no storage feature;
 encoded-layer decoding is private to storage loading and codec tests.

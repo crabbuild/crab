@@ -10,6 +10,8 @@ mod lookup;
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_PAGES: usize = 256;
 pub(crate) const READ_AHEAD_BYTES: u64 = 64 * 1024;
+/// Trees that one query reads at the same time.
+pub(crate) const LAYER_READS: usize = 8;
 
 #[derive(Debug, Default)]
 pub(crate) struct PageCache {
@@ -308,7 +310,7 @@ impl PageCache {
                 .await?;
             for page in pages {
                 match page.as_ref() {
-                    Page::Leaf(values) => rows.extend(values.iter().cloned()),
+                    Page::Leaf(leaf) => rows.extend(leaf.to_rows()),
                     Page::Branch(children) => pending.extend(children.iter().cloned()),
                 }
             }
@@ -350,12 +352,13 @@ impl PageCache {
                 .fetch(store, path, 0, source.clone(), &reference, kind)
                 .await?;
             match page.as_ref() {
-                Page::Leaf(rows) => {
-                    if let Some(row) = rows
+                Page::Leaf(leaf) => {
+                    let (first, last) = (keys.start().as_slice(), keys.end().as_slice());
+                    let found = leaf
                         .iter()
-                        .find(|(key, value)| keys.contains(key) && matches(value))
-                    {
-                        return Ok(Some(row.clone()));
+                        .find(|(key, value)| first <= *key && *key <= last && matches(value));
+                    if let Some((key, value)) = found {
+                        return Ok(Some((key.to_vec(), value.to_vec())));
                     }
                 }
                 Page::Branch(children) => pending.extend(children.iter().rev().cloned()),

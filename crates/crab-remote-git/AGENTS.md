@@ -43,11 +43,14 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve operation work budgets and cancellation through object lookup/decode, including cache hits; individual request limits do not bound aggregate work.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
-- Views of one placement share cached pack indexes and raw pack windows, because
-  the pack ID alone determines them. Key decoded objects, misses and generated
+- Views of one placement share cached pack indexes and raw pack windows and
+  entries, because the pack ID alone determines them. Check an entry from the cache
+  like one from the origin. Key decoded objects, misses and generated
   packs by the view's snapshot digest. A shared object would hide that a view's
   own inventory lacks it.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.
+- A delta in a response may name a base outside it only if the client provably has that base. It said so (`thin_bases`), or one of the `CompletedClosures` holds the object and the response leaves it out. Send any other delta as a whole object, because a client cannot install a pack whose base it lacks.
+  Source: `crates/crab-remote-git/src/pack.rs`.
 - A response pack holds `ResponseSpace` for its files until they are deleted, also
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source

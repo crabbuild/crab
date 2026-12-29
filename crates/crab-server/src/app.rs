@@ -1407,6 +1407,18 @@ pub(crate) async fn fetch_membership(
     Ok(shared.await?.0)
 }
 
+/// Read the grants of a repository while a Git request for it is still being checked, so
+/// that [`push_membership`] and [`fetch_membership`] find them in memory.
+pub(crate) async fn read_grants_ahead(server: &Server, repo: &Repository) {
+    if let Some(catalog) = server.catalog()
+        && repo.forked_from.is_none()
+    {
+        let config = &repo.config;
+        let grants = catalog.membership_for_repository(repo.id, &config.owner, &config.name);
+        recent::authorize(grants).await;
+    }
+}
+
 /// Git requests share what they read. A refusal always rests on reads of its own.
 async fn shared_membership(
     server: &Server,

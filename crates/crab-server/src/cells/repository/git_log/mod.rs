@@ -1,19 +1,23 @@
 //! Durable log of Git publications that the repository owner installs at the origin later.
 //!
 //! An accepted entry is a committed push. The owner answers reads from it and
-//! writes its leaf and ref head to object storage afterwards. One owner session
-//! extends the log at a time. A publication that writes the origin directly must
-//! find the log settled and ends that session.
+//! writes its leaf and ref head to object storage afterwards. Some later append then
+//! files it together with others: it moves the hints of these pushes to where readers
+//! look for them and leaves only receipts in the log. One owner session extends the
+//! log at a time. A publication that writes the origin directly must find every entry
+//! filed and ends that session.
+
+mod record;
+mod shipped;
 
 use std::{
     sync::LazyLock,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use bytes::Bytes;
+use crab_git::receive_wire::MAX_COMMANDS;
 use crab_metadata::capsule_protocol::{
-    AcceptedPublication, AcceptedRef, CapsulePointer, CapsuleRefEdit, CapsuleTransaction,
+    AcceptedPublication, AcceptedRef, CapsuleRefEdit, CapsuleTransaction,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -26,39 +30,25 @@ use super::{
 };
 use crate::cells::{
     Error, Result,
-    application::{
-        MAX_DOCUMENT_BYTES, MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction,
-    },
+    application::{MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction},
 };
+pub(crate) use record::Leaf;
+pub(super) use record::unfiled;
+use record::{Header, Names, Record};
 
 const STATE: &str = "git/log/state";
-const ENTRIES: &str = "git/log/entry/";
-const LEAVES: &str = "git/log/leaf/";
-const REQUESTS: &str = "git/log/request/";
-const EXPIRIES: &str = "git/log/expiry/";
 
-/// Leaf bytes in one document. Base64 keeps this below the document limit.
-const CHUNK: usize = 90 * 1024;
-const CHUNKS_PER_PAGE: usize = 8;
 /// Largest leaf kept in the Cell. The owner stores a larger one before appending.
 pub(crate) const MAX_LEAF: usize = 1024 * 1024;
 /// Accepted entries that the origin may lack. This bounds recovery work.
 pub(crate) const MAX_PENDING: u64 = 2048;
-/// Installed entries that an append deletes for each of its pushes. The owner installs
-/// many at a time, and deleting them together would hold up every push behind it.
-const APPEND_TRIM: u64 = 4;
-/// Installed entries that one [`Settle`] deletes.
-const SETTLE_TRIM: u64 = 256;
-/// Refs that one entry can change. The entry then fits into a document even with the
-/// longest names that the origin can hold, unless [`Entry::fits`] finds many quotes.
-pub(crate) const MAX_REFS: usize = 256;
+/// Refs of new pushes after which an append files older ones. Pushes that are filed
+/// together share the pages that they change, but hold up every push behind them.
+const APPEND_WORK: u64 = 32;
+/// Refs of installed pushes that one [`Settle`] files, unless a single push has more.
+const SETTLE_WORK: u64 = 256;
 /// Pushes that one [`Append`] can commit. This bounds how long it holds up the Cell.
 pub(crate) const MAX_GROUP: usize = 32;
-/// How long a client can repeat a push and learn that it already committed.
-const RECEIPT_TTL_MS: i64 = 60 * 60 * 1000;
-/// Expired receipts that one group may delete. This also catches up behind a full one.
-const MAX_EXPIRED: usize = 48;
-const _: () = assert!(MAX_EXPIRED > MAX_GROUP);
 /// How long a push may rely on the access and organization policy that it read.
 ///
 /// Every host must use the same limit, because a change to either waits for it.
@@ -99,6 +89,11 @@ impl Authority {
         self.lasts(Duration::ZERO)
     }
 
+    /// Whether the Cell has enough time left to start committing this push.
+    pub(crate) fn can_append(self) -> bool {
+        self.lasts(GROUP_TIME)
+    }
+
     /// Whether another push that relies on the same reads can still commit in time.
     pub(crate) fn is_shareable(self) -> bool {
         self.lasts(AUTHORITY_TTL / 2)
@@ -133,8 +128,14 @@ pub(crate) struct State {
     pub(crate) next: u64,
     /// The origin has every entry up to and including this one.
     pub(crate) applied: u64,
-    /// The documents of these entries are gone as well.
+    /// These entries are filed as well.
     trimmed: u64,
+    /// Work of new entries since an append last filed older ones, see [`Record::work`].
+    ///
+    /// Released versions do not know this field. They refuse the log because of it,
+    /// instead of missing the pushes that only its records hold.
+    #[serde(default)]
+    owed: u64,
 }
 
 impl Default for State {
@@ -144,6 +145,7 @@ impl Default for State {
             next: 1,
             applied: 0,
             trimmed: 0,
+            owed: 0,
         }
     }
 }
@@ -153,20 +155,24 @@ impl State {
         self.applied + 1 == self.next
     }
 
-    /// Whether no session extends this log and no installed entry is left in it.
+    /// Whether no session extends this log and none of its entries has to be filed.
     pub(crate) fn has_ended(&self) -> bool {
-        self.session.is_nil() && self.is_settled() && self.trimmed == self.applied
+        self.session.is_nil() && self.is_filed()
     }
 
-    /// Take one position for a settled log, so that no earlier session can append.
+    fn is_filed(&self) -> bool {
+        self.is_settled() && self.trimmed == self.applied
+    }
+
+    /// Take one position of a filed log, so that no earlier session can append.
     fn end_session(&mut self) {
-        self.session = Uuid::nil();
-        // This position has no documents.
-        if self.trimmed == self.applied {
-            self.trimmed = self.next;
-        }
-        self.applied = self.next;
-        self.next += 1;
+        *self = Self {
+            session: Uuid::nil(),
+            next: self.next + 1,
+            applied: self.next,
+            trimmed: self.next,
+            owed: 0,
+        };
     }
 
     /// Note entries that the origin has. An older mark changes nothing.
@@ -178,21 +184,16 @@ impl State {
         Ok(())
     }
 
-    /// Delete up to `limit` installed entries.
-    fn trim(&mut self, context: &Transaction<'_>, limit: u64) -> Result<()> {
-        let last = self.applied.min(self.trimmed.saturating_add(limit));
-        while self.trimmed < last {
-            self.trimmed += 1;
-            let key = entry_key(self.trimmed);
-            // A settled publication takes a position without leaving an entry.
-            let Some(entry) = context.document::<Entry>(&key)? else {
-                continue;
-            };
-            for chunk in 0..entry.chunks {
-                context.delete_document(&leaf_key(self.trimmed, chunk))?;
-            }
-            context.delete_document(&key)?;
+    /// File installed entries, the oldest first, for at most `work` unless one takes more.
+    fn file(&mut self, context: &mut Transaction<'_>, work: u64) -> Result<()> {
+        if self.trimmed == self.applied {
+            return Ok(());
         }
+        shipped::expire(context)?;
+        self.trimmed = match shipped::delete(context, self.applied)? {
+            Some(last) => last,
+            None => record::file(context, self.applied, work)?,
+        };
         Ok(())
     }
 }
@@ -203,81 +204,23 @@ impl State {
 pub(crate) struct Entry {
     pub(crate) placement: u64,
     pub(crate) accepted: AcceptedPublication,
-    /// Leaf documents beside this entry. Zero means that the origin has the leaf.
-    pub(crate) chunks: usize,
 }
 
 impl Entry {
-    /// Whether a document can hold this entry. The other documents of a push always fit.
-    pub(crate) fn fits(&self) -> bool {
-        serde_json::to_vec(self).is_ok_and(|json| json.len() <= MAX_DOCUMENT_BYTES)
+    /// Whether the log can hold this entry together with its leaf.
+    pub(crate) fn fits(&self, leaf: Option<&Leaf>) -> bool {
+        let leaf = leaf.map_or(0, Leaf::text_len);
+        serde_json::to_vec(self).is_ok_and(|json| json.len() + leaf <= ENTRY_TEXT)
     }
 }
 
-/// Latest publication of one client request.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    sequence: u64,
-    transaction: CapsuleTransaction,
-}
-
-/// Position of one receipt in its removal order.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Expiry {
-    at_ms: i64,
-    request: String,
-}
-
-fn entry_key(sequence: u64) -> String {
-    format!("{ENTRIES}{sequence:020}")
-}
-
-fn leaf_prefix(sequence: u64) -> String {
-    format!("{LEAVES}{sequence:020}/")
-}
-
-fn leaf_key(sequence: u64, chunk: usize) -> String {
-    format!("{}{chunk:04}", leaf_prefix(sequence))
-}
-
-fn request_key(request: &str) -> String {
-    format!("{REQUESTS}{request}")
-}
-
-fn expiry_key(sequence: u64) -> String {
-    format!("{EXPIRIES}{sequence:020}")
-}
-
-/// Split a leaf into the documents that [`Append`] stores.
-pub(crate) fn encode_leaf(leaf: &Bytes) -> Vec<String> {
-    leaf.chunks(CHUNK)
-        .map(|part| STANDARD.encode(part))
-        .collect()
-}
-
-/// Join leaf documents and prove that they are the bytes that `leaf` names.
-pub(crate) fn decode_leaf(leaf: &CapsulePointer, chunks: &[String]) -> Result<Bytes> {
-    let mut bytes = Vec::with_capacity(chunks.len() * CHUNK);
-    for chunk in chunks {
-        STANDARD
-            .decode_vec(chunk, &mut bytes)
-            .map_err(|_| Error::Invalid("Git log leaf is not base64"))?;
-    }
-    if bytes.len() as u64 != leaf.size() || blake3::hash(&bytes).to_hex().as_str() != leaf.hash() {
-        return Err(Error::Invalid("Git log leaf differs from its publication"));
-    }
-    Ok(bytes.into())
-}
-
-/// Require an installed log and end its session, so that a late append fails.
+/// Require a filed log and end its session, so that a late append fails.
 /// The caller's decision commits in this transaction.
 pub(super) fn settle(context: &Transaction<'_>) -> Result<bool> {
     let Some(mut state) = context.document::<State>(STATE)? else {
         return Ok(true);
     };
-    if !state.is_settled() {
+    if !state.is_filed() {
         return Ok(false);
     }
     state.end_session();
@@ -300,8 +243,6 @@ pub(crate) struct Group {
     pub(crate) auto_merge: bool,
     /// Latest contiguous entry that the owner has installed.
     pub(crate) applied: u64,
-    /// Latest position that the session knew when it sent this group.
-    pub(crate) seen: u64,
     /// No two of them change the same ref.
     pub(crate) pushes: Vec<Submission>,
 }
@@ -314,9 +255,13 @@ pub(crate) struct Submission {
     pub(crate) replaces: bool,
     /// Digest of the client's request. A client that lost its reply repeats it.
     pub(crate) request: String,
+    /// Latest position that the owner knew when it first sent this push. If an earlier
+    /// attempt committed, it stands behind that.
+    pub(crate) seen: u64,
     pub(crate) transaction: CapsuleTransaction,
     pub(crate) entry: Entry,
-    pub(crate) leaf: Vec<String>,
+    /// Nothing if the origin has the leaf.
+    pub(crate) leaf: Option<Leaf>,
     /// Records that commit with the push, so that no reader has to prove its plan.
     pub(crate) hints: Hints,
     pub(crate) closure: Option<commits::Reservation>,
@@ -343,16 +288,21 @@ pub(crate) enum Outcome {
     Busy,
 }
 
-fn validate(input: &Submission) -> Result<()> {
+/// Check a push, and return its names.
+fn validate(input: &Submission) -> Result<Names> {
     let invalid = || Error::Invalid("incompatible Git log entry");
+    let digest = |hex: &str| blake3::Hash::from_hex(hex).map_err(|_| invalid());
     let Entry {
         placement,
         accepted,
-        chunks,
     } = &input.entry;
     let edits = input.transaction.edits();
     let plan = input.transaction.plan_id().ok_or_else(invalid)?;
     let transaction = input.transaction.id().map_err(|_| invalid())?;
+    let names = Names {
+        request: digest(&input.request)?,
+        transaction: digest(&transaction)?,
+    };
     let moves = |(edit, moved): (&CapsuleRefEdit, &AcceptedRef)| {
         let name = edit.ref_name();
         (name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
@@ -363,14 +313,12 @@ fn validate(input: &Submission) -> Result<()> {
             && moved.peeled_oid.as_deref() == edit.peeled_oid()
     };
     if *placement == 0
-        || blake3::Hash::from_hex(&input.request).is_err()
         // The leaf commits to this exact plan and these exact refs.
         || accepted.transaction_id().ok() != Some(transaction.as_str())
         || accepted.leaf.newest_base_root_digest() != input.transaction.base_root_digest()
-        || !(1..=MAX_REFS).contains(&edits.len())
+        || !(1..=MAX_COMMANDS).contains(&edits.len())
         || edits.len() != accepted.refs.len()
         || !edits.iter().zip(&accepted.refs).all(moves)
-        || *chunks != input.leaf.len()
         || !input.hints.describe(&input.transaction)
         || input.closure.as_ref().is_some_and(|closure| {
             let publication = &closure.publication;
@@ -386,15 +334,20 @@ fn validate(input: &Submission) -> Result<()> {
     {
         return Err(invalid());
     }
-    if !input.leaf.is_empty() {
-        decode_leaf(&accepted.leaf, &input.leaf)?;
+    if let Some(leaf) = &input.leaf {
+        leaf.unpack(&accepted.leaf)?;
     }
-    Ok(())
+    Ok(names)
 }
 
 impl Submission {
-    fn publish_actions(&self, context: &mut Transaction<'_>) -> Result<bool> {
+    /// Reserve what this push starts. Returns false if only a direct publication can.
+    fn publish_events(&self, context: &mut Transaction<'_>) -> Result<bool> {
         use super::actions::{lines, publication, push, refresh};
+        let changes = self.transaction.edits().len();
+        if self.webhooks.is_some() && !webhooks::can_deliver(context, changes)? {
+            return Ok(false);
+        }
         let observed = &self.events.observed;
         let branch = self.events.push.as_deref();
         let events = branch.into_iter().chain(&observed.tags);
@@ -444,34 +397,32 @@ impl Submission {
 }
 
 impl State {
-    /// Store one validated push with its records, and return its position.
-    fn record(&mut self, context: &mut Transaction<'_>, mut push: Submission) -> Result<u64> {
+    /// Store one validated push, and return its position.
+    fn record(
+        &mut self,
+        context: &mut Transaction<'_>,
+        mut push: Submission,
+        names: Names,
+    ) -> Result<u64> {
         let sequence = self.next;
         self.next += 1;
-        for (chunk, part) in push.leaf.iter().enumerate() {
-            context.put_document(&leaf_key(sequence, chunk), part)?;
-        }
-        context.put_document(&entry_key(sequence), &push.entry)?;
-        let plan = push.transaction.plan_id().map(str::to_owned);
-        let changes = webhooks::changes(&push.transaction);
-        // The same request can be valid again after its refs moved back.
-        let receipt = Receipt {
-            sequence,
-            transaction: push.transaction,
-        };
-        context.put_document(&request_key(&push.request), &receipt)?;
-        let expiry = Expiry {
-            at_ms: context.now_ms().saturating_add(RECEIPT_TTL_MS),
-            request: push.request,
-        };
-        context.put_document(&expiry_key(sequence), &expiry)?;
         if let Some(recent) = &mut push.hints.recent {
-            let transaction = push.entry.accepted.transaction_id();
-            recent.intent.transaction = transaction.ok().map(str::to_owned);
+            recent.intent.transaction = Some(names.transaction.to_string());
         }
-        push.hints.record(context);
-        if let (Some(plan), Some(destinations)) = (plan, push.webhooks) {
-            webhooks::push_committed(context, &plan, changes, destinations)?;
+        let record = Record {
+            names,
+            header: Header {
+                at_ms: context.now_ms(),
+                entry: push.entry,
+                hints: push.hints,
+            },
+            leaf: push.leaf,
+        };
+        record.put(context, sequence)?;
+        self.owed += record.work();
+        if let (Some(plan), Some(destinations)) = (push.transaction.plan_id(), push.webhooks) {
+            let changes = webhooks::changes(&push.transaction);
+            webhooks::push_committed(context, plan, changes, destinations)?;
         }
         if let Some(closure) = push.closure {
             commits::close_committed(context, closure)?;
@@ -483,26 +434,37 @@ impl State {
 /// Outcomes of a group that ran before, if this is its repetition.
 ///
 /// The owner repeats an append whose reply was lost, and the first one may have
-/// committed. Its pushes then left receipts with their transactions, which no other
-/// attempt shares.
+/// committed. The transactions of its pushes tell, which no other attempt shares.
 fn repeated(
     context: &Transaction<'_>,
+    state: &State,
     group: &Group,
+    names: &[Names],
 ) -> Result<Option<MutationResult<Vec<Outcome>>>> {
-    let mut sequences = Vec::with_capacity(group.pushes.len());
-    for push in &group.pushes {
-        sequences.push(
-            match context.document::<Receipt>(&request_key(&push.request))? {
-                Some(receipt) if receipt.transaction == push.transaction => Some(receipt.sequence),
-                // The refs of a push stay locked until its append has returned. So if
-                // the same request has committed since, nobody waits for this one.
-                Some(receipt) if receipt.sequence > group.seen => {
-                    let outcomes = vec![Outcome::Stale; group.pushes.len()];
-                    return Ok(Some(MutationResult::Rejected(outcomes)));
-                }
-                _ => None,
-            },
-        );
+    let seen = group.pushes.iter().map(|push| push.seen).min();
+    let seen = seen.unwrap_or_default();
+    if state.next - 1 <= seen {
+        return Ok(None);
+    }
+    let mut sequences = vec![None; names.len()];
+    let is_outdated = record::find(context, |sequence, found| {
+        if sequence <= seen {
+            return Some(false);
+        }
+        let mut pushes = group.pushes.iter().zip(names);
+        let push = pushes
+            .position(|(push, names)| push.seen < sequence && names.request == found.request)?;
+        // The refs of a push stay locked until its append has returned. So if the same
+        // request has committed since, nobody waits for this one.
+        if names[push].transaction != found.transaction {
+            return Some(true);
+        }
+        sequences[push] = Some(sequence);
+        None
+    })?;
+    if is_outdated == Some(true) {
+        let outcomes = vec![Outcome::Stale; names.len()];
+        return Ok(Some(MutationResult::Rejected(outcomes)));
     }
     if sequences.iter().all(Option::is_none) {
         return Ok(None);
@@ -514,26 +476,6 @@ fn repeated(
         None => Outcome::Expired,
     });
     Ok(Some(MutationResult::Success(outcomes.collect())))
-}
-
-/// Delete the oldest expired receipts after a group has added `new` ones.
-fn expire_receipts(context: &Transaction<'_>, new: usize) -> Result<()> {
-    // More removals than new receipts always catch up with a busier past.
-    let limit = (2 * new).min(MAX_EXPIRED);
-    for (key, expired) in context.documents_after::<Expiry>(EXPIRIES, None, limit)? {
-        if expired.at_ms > context.now_ms() {
-            break;
-        }
-        let receipt = request_key(&expired.request);
-        // A later publication of this request has its own expiry.
-        if let Some(latest) = context.document::<Receipt>(&receipt)?
-            && expiry_key(latest.sequence) == key
-        {
-            context.delete_document(&receipt)?;
-        }
-        context.delete_document(&key)?;
-    }
-    Ok(())
 }
 
 /// Commit pushes, and tell the outcome of each in order.
@@ -555,8 +497,10 @@ impl Mutation for Append {
         if group.session.is_nil() || !(1..=MAX_GROUP).contains(&count) {
             return Err(Error::Invalid("incompatible Git log group"));
         }
-        group.pushes.iter().try_for_each(validate)?;
-        if let Some(outcomes) = repeated(context, &group)? {
+        let names = group.pushes.iter().map(validate);
+        let names = names.collect::<Result<Vec<_>>>()?;
+        let mut state: State = context.document(STATE)?.unwrap_or_default();
+        if let Some(outcomes) = repeated(context, &state, &group, &names)? {
             return Ok(outcomes);
         }
         let refuse = |outcome| Ok(MutationResult::Rejected(vec![outcome; count]));
@@ -566,7 +510,6 @@ impl Mutation for Append {
         if git_publication::undecided(context)? {
             return refuse(Outcome::Busy);
         }
-        let mut state: State = context.document(STATE)?.unwrap_or_default();
         if state.session != group.session {
             // Only a session that saw every earlier entry may take over. An
             // append from the session it replaces then fails here.
@@ -581,15 +524,21 @@ impl Mutation for Append {
             return refuse(Outcome::Policy);
         }
         state.advance(group.applied)?;
-        state.trim(context, APPEND_TRIM * count as u64)?;
-        let first = state.next;
+        // An earlier push of many refs can take longer to file than an authority lasts.
+        // So do this before looking at any, and keep it if all of them have ended.
+        let files = state.owed >= APPEND_WORK;
+        if files {
+            // More than new pushes added, so that a log that fell behind catches up.
+            state.file(context, state.owed + state.owed / 2)?;
+            state.owed = 0;
+        }
         let mut outcomes = Vec::with_capacity(count);
         // Earliest end of an authority that an accepted push relies on.
         let mut granted: Option<Authority> = None;
-        for push in group.pushes {
+        for (push, names) in group.pushes.into_iter().zip(names) {
             let authority = push.authority;
             // One authority that ends before the commit would refuse the whole group.
-            outcomes.push(if !authority.lasts(GROUP_TIME) {
+            outcomes.push(if !authority.can_append() {
                 Outcome::Expired
             } else if state.next - state.applied > MAX_PENDING {
                 Outcome::Busy
@@ -597,20 +546,19 @@ impl Mutation for Append {
                 granted = Some(granted.map_or(authority, |earlier| earlier.min(authority)));
                 // A direct retry settles the log first. Roll back the whole
                 // group, including reservations made by earlier members.
-                if !push.publish_actions(context)? {
+                if !push.publish_events(context)? {
                     return refuse(Outcome::Busy);
                 }
                 Outcome::Accepted {
-                    sequence: state.record(context, push)?,
+                    sequence: state.record(context, push, names)?,
                     delivers: false,
                 }
             });
         }
-        let Some(granted) = granted else {
+        if granted.is_none() && !files {
             return Ok(MutationResult::Rejected(outcomes));
-        };
+        }
         context.put_document(STATE, &state)?;
-        expire_receipts(context, (state.next - first) as usize)?;
         // Asking the Cell after each push would delay the next append.
         let is_due = webhooks::is_due(context)?;
         for outcome in &mut outcomes {
@@ -619,7 +567,7 @@ impl Mutation for Append {
             }
         }
         // Storing them took time too, and only the commit makes them count.
-        if !granted.is_current() {
+        if granted.is_some_and(|granted| !granted.is_current()) {
             return refuse(Outcome::Expired);
         }
         Ok(MutationResult::Success(outcomes))
@@ -635,7 +583,7 @@ pub(crate) struct Mark {
 
 /// Record installed entries and end the session once the origin has every entry.
 ///
-/// Repeat this until the state has ended: each call deletes a bounded number of
+/// Repeat this until the state has ended: each call files a bounded number of
 /// entries. Returns nothing if the repository moved to another owner epoch.
 pub(crate) struct Settle;
 
@@ -654,8 +602,8 @@ impl Mutation for Settle {
         }
         let mut state: State = context.document(STATE)?.unwrap_or_default();
         state.advance(input.applied)?;
-        state.trim(context, SETTLE_TRIM)?;
-        if state.is_settled() && state.trimmed == state.applied {
+        state.file(context, SETTLE_WORK)?;
+        if state.is_filed() {
             state.end_session();
         }
         context.put_document(STATE, &state)?;
@@ -663,20 +611,40 @@ impl Mutation for Settle {
     }
 }
 
+/// Position, entry and leaf of a push. Without the leaf, the origin has it.
+pub(crate) type Logged = (u64, Entry, Option<Leaf>);
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Page {
     pub(crate) epoch: u64,
     pub(crate) state: State,
     /// Uninstalled entries after the requested sequence, in order.
-    pub(crate) entries: Vec<(u64, Entry)>,
+    pub(crate) entries: Vec<Logged>,
 }
 
-/// Load uninstalled entries after a sequence. A short page is the last one.
+/// Load uninstalled entries after a sequence. The last page is empty.
 pub(crate) struct Load;
 
-/// A result has to hold this many entries of any size, or nobody can recover the log.
-pub(crate) const PAGE: usize = 15;
-const _: () = assert!(PAGE * MAX_DOCUMENT_BYTES < MAX_RESULT_BYTES);
+/// Text of the entries that complete a page.
+const PAGE: usize = 512 * 1024;
+/// Text of the largest entry with its leaf. A result has to hold it behind the others,
+/// or nobody can recover the log.
+const ENTRY_TEXT: usize = MAX_RESULT_BYTES - PAGE - 32 * 1024;
+
+/// Take the first entries that make up a page.
+fn page(entries: impl Iterator<Item = Result<Logged>>) -> Result<Vec<Logged>> {
+    let mut page = Vec::new();
+    let mut text = 0;
+    for entry in entries {
+        let entry = entry?;
+        text += serde_json::to_vec(&entry)?.len();
+        page.push(entry);
+        if text >= PAGE {
+            break;
+        }
+    }
+    Ok(page)
+}
 
 impl Read for Load {
     const CLASS: &'static str = super::CLASS;
@@ -686,58 +654,21 @@ impl Read for Load {
 
     fn execute(context: &mut Transaction<'_>, after: u64) -> Result<Page> {
         let state: State = context.document(STATE)?.unwrap_or_default();
-        // Installed entries can wait for their deletion.
-        let after = entry_key(after.max(state.applied));
-        let entries = context
-            .documents_after::<Entry>(ENTRIES, Some(&after), PAGE)?
-            .into_iter()
-            .map(|(key, entry)| {
-                let sequence = key
-                    .strip_prefix(ENTRIES)
-                    .and_then(|value| value.parse().ok())
-                    .ok_or(Error::Invalid("invalid Git log key"))?;
-                Ok((sequence, entry))
-            })
-            .collect::<Result<_>>()?;
+        // Installed entries can wait to be filed.
+        let after = after.max(state.applied);
+        let mut entries = page(shipped::after(context, after)?)?;
+        if entries.is_empty() {
+            let records = record::after(context, after)?;
+            entries = page(records.map(|record| {
+                let (sequence, Record { header, leaf, .. }) = record?;
+                Ok((sequence, header.entry, leaf))
+            }))?;
+        }
         Ok(Page {
             epoch: context.owner_epoch()?,
             state,
             entries,
         })
-    }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LeafInput {
-    pub(crate) sequence: u64,
-    /// Chunks already read.
-    pub(crate) skip: usize,
-}
-
-/// Read a bounded run of leaf documents for recovery.
-pub(crate) struct Leaf;
-
-impl Read for Leaf {
-    const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 526;
-    type Input = LeafInput;
-    type Output = Vec<String>;
-
-    fn execute(context: &mut Transaction<'_>, input: LeafInput) -> Result<Vec<String>> {
-        let after = input
-            .skip
-            .checked_sub(1)
-            .map(|chunk| leaf_key(input.sequence, chunk));
-        Ok(context
-            .documents_after::<String>(
-                &leaf_prefix(input.sequence),
-                after.as_deref(),
-                CHUNKS_PER_PAGE,
-            )?
-            .into_iter()
-            .map(|(_, chunk)| chunk)
-            .collect())
     }
 }
 
@@ -748,14 +679,20 @@ impl Read for FindRequest {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 527;
     type Input = String;
-    type Output = Option<CapsuleTransaction>;
+    type Output = Option<String>;
 
     fn execute(context: &mut Transaction<'_>, request: String) -> Result<Self::Output> {
-        let receipt = context.document::<Receipt>(&request_key(&request))?;
-        Ok(receipt.map(|receipt| receipt.transaction))
+        let digest = blake3::Hash::from_hex(&request)
+            .map_err(|_| Error::Invalid("invalid Git request digest"))?;
+        let found = record::find(context, |_, push| {
+            (push.request == digest).then_some(push.transaction)
+        })?;
+        match found {
+            Some(transaction) => Ok(Some(transaction.to_string())),
+            None => shipped::find(context, &request),
+        }
     }
 }
 
 #[cfg(test)]
-#[path = "git_log_tests.rs"]
 pub(super) mod tests;

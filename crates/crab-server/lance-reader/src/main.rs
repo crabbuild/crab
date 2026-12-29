@@ -1,8 +1,9 @@
 //! Isolated Lance reader. The parent owns authorization and all bytes.
 use std::{
+    collections::HashMap,
     fmt,
     io::{self, Read, Write},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use arrow_ipc::writer::StreamWriter;
@@ -33,8 +34,10 @@ mod transaction;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-#[derive(Debug)]
-struct Pipe;
+#[derive(Debug, Default, Clone)]
+struct Pipe {
+    index_sizes: Arc<Mutex<HashMap<String, u64>>>,
+}
 
 impl fmt::Display for Pipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,7 +47,7 @@ impl fmt::Display for Pipe {
 
 impl WrappingObjectStore for Pipe {
     fn wrap(&self, _: &str, _: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        Arc::new(Self)
+        Arc::new(self.clone())
     }
 }
 
@@ -62,21 +65,43 @@ fn transport(source: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Err
 }
 
 fn read(location: Path, options: GetOptions) -> StoreResult<GetResult> {
+    read_from_pipe(location, options, None)
+}
+
+fn read_from_pipe(
+    location: Path,
+    options: GetOptions,
+    pipe: Option<&Pipe>,
+) -> StoreResult<GetResult> {
     // One transaction owns the pipe through the final byte, including concurrent scans.
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let path = location.as_ref();
-    writeln!(output, "{}", json!(["size", path])).map_err(transport)?;
-    output.flush().map_err(transport)?;
-    let mut size = [0; 8];
-    input.read_exact(&mut size).map_err(transport)?;
-    let size = u64::from_le_bytes(size);
-    if size == 0 {
-        return Err(Error::NotFound {
-            path: path.into(),
-            source: "outside inventory".into(),
-        });
-    }
+    // Every partition uses the same immutable index files. Register each once
+    // with this scan's broker so repeated size queries don't exhaust its frame cap.
+    let mut sizes = pipe
+        .filter(|_| path.starts_with("table/_indices/"))
+        .map(|p| p.index_sizes.lock().map_err(|_| denied()))
+        .transpose()?;
+    let size = if let Some(size) = sizes.as_ref().and_then(|sizes| sizes.get(path)) {
+        *size
+    } else {
+        writeln!(output, "{}", json!(["size", path])).map_err(transport)?;
+        output.flush().map_err(transport)?;
+        let mut size = [0; 8];
+        input.read_exact(&mut size).map_err(transport)?;
+        let size = u64::from_le_bytes(size);
+        if size == 0 {
+            return Err(Error::NotFound {
+                path: path.into(),
+                source: "outside inventory".into(),
+            });
+        }
+        if let Some(sizes) = sizes.as_mut() {
+            sizes.insert(path.to_string(), size);
+        }
+        size
+    };
     let meta = ObjectMeta {
         location: location.clone(),
         size,
@@ -112,7 +137,8 @@ fn read(location: Path, options: GetOptions) -> StoreResult<GetResult> {
 impl ObjectStore for Pipe {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
         let path = path.clone();
-        tokio::task::spawn_blocking(move || read(path, options))
+        let pipe = self.clone();
+        tokio::task::spawn_blocking(move || read_from_pipe(path, options, Some(&pipe)))
             .await
             .map_err(transport)?
     }
@@ -228,7 +254,7 @@ async fn main() -> Result<()> {
         Some("--sql") => Some(read_input(16384)?),
         _ => None,
     };
-    let dataset = open(Arc::new(Pipe), version, reader).await?;
+    let dataset = open(Arc::new(Pipe::default()), version, reader).await?;
     let manifest = dataset.manifest();
     if manifest.version != version
         || manifest.branch.is_some()

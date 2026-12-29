@@ -31,6 +31,28 @@ async fn indexed_fixture() -> (Arc<Server>, Arc<Repository>) {
     (server, repository)
 }
 
+/// Publish a tag on the default branch, so that no index names the current refs.
+async fn publish_tag(repository: &Repository) {
+    let root = load_root(&repository.layout).await.unwrap();
+    let view = open_view(&repository.layout).await.unwrap();
+    let oid = view.refs()["refs/heads/main"].clone();
+    let transaction = CapsuleTransaction::new(
+        root.record().digest(),
+        vec![CapsuleRefEdit::new(
+            "refs/tags/probe",
+            None,
+            Some(oid),
+            None,
+        )],
+    )
+    .unwrap();
+    let capsule = Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap();
+    crab_write::capsule_protocol::publish(&repository.layout, root, &transaction, capsule)
+        .await
+        .unwrap();
+    repository.expire_browse_probe().await;
+}
+
 #[tokio::test]
 async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
     let server = fixtures::fixture().await;
@@ -58,7 +80,8 @@ async fn unchanged_projection_reconciliation_does_not_publish_a_mutation() {
         runtime: Arc::clone(&server.runtime),
         options: server.options,
         probes: repository.browse_probes.clone(),
-        push_log: None,
+        push_log: Arc::clone(&repository.push_log),
+        demand: Default::default(),
     };
     reconcile(&repository.layout, context(), &server.cancellation)
         .await
@@ -90,28 +113,11 @@ async fn source_probe_observes_ref_only_publication_and_same_state_index_changes
         .await
         .unwrap();
     let root = load_root(&repository.layout).await.unwrap();
-    let root_etag = root.etag().clone();
-    let view = open_view(&repository.layout).await.unwrap();
-    let oid = view.refs()["refs/heads/main"].clone();
-    let transaction = CapsuleTransaction::new(
-        root.record().digest(),
-        vec![CapsuleRefEdit::new(
-            "refs/tags/probe",
-            None,
-            Some(oid),
-            None,
-        )],
-    )
-    .unwrap();
-    let capsule = Capsule::build(&transaction, Vec::new(), Vec::new()).unwrap();
-    crab_write::capsule_protocol::publish(&repository.layout, root, &transaction, capsule)
-        .await
-        .unwrap();
+    publish_tag(&repository).await;
     assert_eq!(
         load_root(&repository.layout).await.unwrap().etag(),
-        &root_etag
+        root.etag()
     );
-    repository.expire_browse_probe().await;
     let changed = current_source(&repository, &server, &server.cancellation)
         .await
         .unwrap();
@@ -277,6 +283,131 @@ async fn background_poll_respects_the_branch_rebuild_deadline() {
     fixtures::close(&server).await;
 }
 
+/// Whether the stored indexes name the current refs.
+async fn has_indexes(server: &Server, repository: &Repository) -> bool {
+    let source = current_source(repository, server, &server.cancellation);
+    source.await.unwrap().path_state_hash.is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_after_a_push_leaves_costly_indexes_to_the_next_reader() {
+    let (server, repository) = indexed_fixture().await;
+    let finished = async || {
+        while repository.maintenance_running().await {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
+    publish_tag(&repository).await;
+    let push = repository.schedule_maintenance(&server, MaintenanceTrigger::BranchMove);
+    push.await.unwrap();
+    finished().await;
+    let after_push = has_indexes(&server, &repository).await;
+    // The reader gets a pass of its own, although this one just ended.
+    let read = repository.schedule_maintenance(&server, MaintenanceTrigger::Repair);
+    let read = read.await.unwrap();
+    finished().await;
+    let after_read = has_indexes(&server, &repository).await;
+    fixtures::close(&server).await;
+    assert_eq!(
+        (after_push, read, after_read),
+        (false, MaintenanceSchedule::Started, true)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_pass_that_a_reader_wakes_builds_costly_indexes() {
+    let (server, repository) = indexed_fixture().await;
+    let schedule = |trigger| repository.schedule_maintenance(&server, trigger);
+    schedule(MaintenanceTrigger::BranchMove).await.unwrap();
+    repository.finish_maintenance().await.unwrap();
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
+    publish_tag(&repository).await;
+    schedule(MaintenanceTrigger::BranchMove).await.unwrap();
+    schedule(MaintenanceTrigger::Repair).await.unwrap();
+    repository.finish_maintenance().await.unwrap();
+    let is_built = has_indexes(&server, &repository).await;
+    fixtures::close(&server).await;
+    assert!(is_built);
+}
+
+#[tokio::test]
+async fn a_poll_comes_again_while_a_costly_index_build_rests() {
+    let (server, repository) = indexed_fixture().await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    repository
+        .index_demand
+        .built(Duration::from_secs(60), false);
+    let scheduled = repository
+        .schedule_maintenance(&server, MaintenanceTrigger::Poll(&source))
+        .await
+        .unwrap();
+    fixtures::close(&server).await;
+    assert_eq!(scheduled, MaintenanceSchedule::Deferred);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_index_build_still_brings_the_refs_to_the_cell() {
+    let mut server = fixtures::fixture().await;
+    let limits = crab_remote_git::ObjectLimits {
+        max_path_state_bytes: 1,
+        ..server.options.object_limits()
+    };
+    Arc::get_mut(&mut server).unwrap().options =
+        crab_remote_git::RepositoryOptions::new(limits, server.options.operation_limits()).unwrap();
+    let repository = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"Too large\n").await;
+    let pass = repository.schedule_maintenance(&server, MaintenanceTrigger::Repair);
+    pass.await.unwrap();
+    let pass = repository.finish_maintenance().await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    let cell = state(&server.cells().unwrap(), repository.id)
+        .await
+        .unwrap();
+    fixtures::close(&server).await;
+    assert_eq!(
+        (pass.is_err(), cell.source_token),
+        (true, Some(source.source_token))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_brings_the_refs_to_the_cell_while_a_failed_index_build_rests() {
+    let server = fixtures::fixture().await;
+    let repository = server
+        .repositories
+        .get(&("team".into(), "repo".into()))
+        .unwrap();
+    crate::tests::git::publish_blob_at_current(&repository.layout, b"Only refs\n").await;
+    repository.index_demand.built(Duration::from_secs(60), true);
+    let pass = repository.schedule_maintenance(&server, MaintenanceTrigger::Repair);
+    pass.await.unwrap();
+    repository.finish_maintenance().await.unwrap();
+    let is_indexed = has_indexes(&server, &repository).await;
+    let source = current_source(&repository, &server, &server.cancellation)
+        .await
+        .unwrap();
+    let cell = state(&server.cells().unwrap(), repository.id)
+        .await
+        .unwrap();
+    fixtures::close(&server).await;
+    assert_eq!(
+        (is_indexed, cell.source_token),
+        (false, Some(source.source_token))
+    );
+}
+
 #[tokio::test]
 async fn completed_maintenance_reuses_exact_source_until_repair() {
     let (server, repository) = indexed_fixture().await;
@@ -332,6 +463,7 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
         server.cancellation.clone(),
         crate::repository::maintenance::Pass::BackgroundMaintenance,
         None,
+        None,
         Some(crate::repository::maintenance::ProjectionContext {
             repository_id: repository.id,
             client: None,
@@ -340,7 +472,8 @@ async fn contended_generation_owner_cannot_prove_completed_maintenance() {
             runtime: Arc::clone(&server.runtime),
             options: server.options,
             probes: repository.browse_probes.clone(),
-            push_log: None,
+            push_log: Arc::clone(&repository.push_log),
+            demand: Default::default(),
         }),
     )
     .await

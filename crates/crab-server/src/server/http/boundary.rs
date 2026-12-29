@@ -118,6 +118,19 @@ pub(crate) struct HandlerTiming {
     pub finished: Instant,
 }
 
+/// Wait for a check, and run `ahead` meanwhile unless the answer is known at once.
+///
+/// The answer never waits for `ahead`, because this or a later check can still refuse
+/// the request.
+async fn beside<T>(check: impl Future<Output = T>, ahead: impl Future<Output = ()>) -> T {
+    let mut check = std::pin::pin!(check);
+    tokio::select! {
+        biased;
+        output = check.as_mut() => output,
+        () = ahead => check.await,
+    }
+}
+
 async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next) -> Response {
     let entered = Instant::now();
     let observe_payload = if server.billing.is_some()
@@ -193,9 +206,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             || crate::auth::device::machine_path(request.method(), request.uri().path());
     // Catalog metadata and ranked retrieval accept repository read tokens.
     // Browser POSTs still pass the ordinary CSRF and repository ID checks.
-    let dataset_token_read = repository_tail(request.uri().path()).is_some_and(|tail| {
+    let dataset_read = repository_tail(request.uri().path()).is_some_and(|tail| {
         crate::api::datasets::catalog_read(request.method(), tail)
-            || (request.method() == axum::http::Method::POST && tail == "datasets/retrieve")
+            || (request.method() == axum::http::Method::POST
+                && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
     });
     // Only the explicit coordinator accepts a repository Git write token.
     // It remains a mutation and takes the normal archive and publication checks.
@@ -206,7 +220,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             Some("datasets/lance/commit")
         )
     );
-    let dataset_request = dataset_token_read
+    let dataset_request = dataset_read
         || lance_commit
         || matches!(
             *request.method(),
@@ -214,6 +228,56 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         ) && repository_tail(request.uri().path()).is_some_and(dataset_integration);
     let integration_request = integration_api_path(request.uri().path()) || dataset_request;
     let token_request = integration_request && request.headers().contains_key("authorization");
+    // Resolve decoded route parameters using Axum's extractor. Credentials alone
+    // never authorize repository access; routing config supplies no grant.
+    let params = request
+        .extract_parts::<Path<std::collections::HashMap<String, String>>>()
+        .await
+        .ok()
+        .map(|Path(params)| params);
+    let address = params.as_ref().and_then(|params| {
+        let owner = params.get("owner")?.as_str();
+        let name = params
+            .get(if github_request { "repo" } else { "name" })?
+            .as_str();
+        let name = if git_request {
+            name.strip_suffix(".git")?
+        } else {
+            name
+        };
+        Some((owner, name))
+    });
+    let git_repository = address
+        .filter(|_| (git_push || git_fetch) && delegated.is_none() && internal_import.is_none())
+        .and_then(|(owner, name)| server.repositories.get(&(owner.into(), name.into())));
+    // The owner checks each request itself. A client that this node admitted lately need
+    // not wait until both have checked it.
+    if let Some(repository) = &git_repository
+        && !forwarded
+        && !git_capabilities
+        && server.billing.is_none()
+    {
+        match super::owner::relay(&server, repository.id, request).await {
+            super::owner::Dispatch::Local(local) => request = local,
+            super::owner::Dispatch::Response(response) => return response,
+        }
+    }
+    // Read what else decides about the request while its credential is still being checked.
+    // The checks below find these answers in memory.
+    let needs_proof = git_repository.as_ref().is_some_and(|repository| {
+        !git_capabilities && super::owner::needs_proof(&server, repository.id, &request)
+    });
+    let ahead = async {
+        if let Some(repository) = &git_repository {
+            let prove = async {
+                if needs_proof {
+                    super::owner::prove_ahead(&server, repository.id).await;
+                }
+            };
+            tokio::join!(app::read_grants_ahead(&server, repository), prove);
+        }
+    };
+    let mut ahead = std::pin::pin!(futures_util::future::maybe_done(ahead));
     let authentication_started = Instant::now();
     let mut bad_credentials = false;
     let mut authentication_refusal = None;
@@ -235,10 +299,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
     } else {
         match &server.auth {
             Some(auth) if git_request || token_request => {
-                match auth
-                    .git_principal(&server, request.headers(), git_request)
-                    .await
-                {
+                let principal = auth.git_principal(&server, request.headers(), git_request);
+                match beside(principal, ahead.as_mut()).await {
                     Ok(principal) => principal,
                     Err(error) => {
                         authentication_refusal = Some(error.into_response());
@@ -329,13 +391,6 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             .auth
             .as_ref()
             .is_some_and(|auth| !auth.accepts_mutation(&principal, request.headers(), forwarded));
-    // Resolve decoded route parameters using Axum's extractor. Credentials alone
-    // never authorize repository access; routing config supplies no grant.
-    let params = request
-        .extract_parts::<Path<std::collections::HashMap<String, String>>>()
-        .await
-        .ok()
-        .map(|Path(params)| params);
     let browser_repository = protected
         && params
             .as_ref()
@@ -369,18 +424,6 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && !rejected_mutation
         && (principal.authenticated() || public_read)
     {
-        let address = params.as_ref().and_then(|params| {
-            let owner = params.get("owner")?.as_str();
-            let name = params
-                .get(if github_request { "repo" } else { "name" })?
-                .as_str();
-            let name = if git_request {
-                name.strip_suffix(".git")?
-            } else {
-                name
-            };
-            Some((owner, name))
-        });
         if let Some((owner, name)) = address {
             let key = (owner.to_owned(), name.to_owned());
             let mut repository = server.repositories.get(&key);
@@ -432,14 +475,19 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                 } else {
                     let current = if git_push {
                         let access = app::push_membership(&server, &principal, &repository);
-                        access.await.map(|(current, _)| current)
+                        let access = beside(access, ahead.as_mut()).await;
+                        access.map(|(current, _)| current)
                     } else if git_fetch {
-                        app::fetch_membership(&server, &principal, &repository).await
+                        let access = app::fetch_membership(&server, &principal, &repository);
+                        beside(access, ahead.as_mut()).await
                     } else {
                         app::membership(&server, &principal, &repository).await
                     };
                     match current {
                         Ok(current) => {
+                            // Never wait for this earlier. The time would tell a client
+                            // without access that the repository exists.
+                            ahead.as_mut().await;
                             principal = current.principal;
                             true
                         }
@@ -451,6 +499,9 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
                     }
                 };
                 if current {
+                    if git_repository.is_some() {
+                        super::owner::admit(&server, repository.id, request.headers());
+                    }
                     admitted_public_repository = principal.is_public_reader(repository.id);
                     resolved_repository_id = Some(repository.id);
                     principal = principal.scoped_to_repository(Some(repository.id));
@@ -563,11 +614,6 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         // captured UUID; absent/invalid identity denies repository access.
         principal = principal.scoped_to_repository(requested_repository);
     }
-    // Native nearest queries are browser reads. They retain the CSRF and
-    // repository ID checks without opting in to Git token authentication.
-    let dataset_read = dataset_token_read
-        || (request.method() == axum::http::Method::POST
-            && repository_tail(request.uri().path()) == Some("datasets/lance/nearest"));
     let writes_repository = unsafe_method
         && !dataset_read
         && !git_read

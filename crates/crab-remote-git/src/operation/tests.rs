@@ -352,6 +352,20 @@ fn batch_concurrency_is_derived_from_aggregate_byte_and_object_limits() {
 }
 
 #[test]
+fn a_batch_reads_several_ranges_at_once_on_a_host_with_one_processor() {
+    let runtime = crate::RuntimeOptions {
+        max_decode_concurrency: 1,
+        ..crate::RuntimeOptions::default()
+    };
+    let lanes = batch_concurrency(
+        runtime,
+        crate::ObjectLimits::default(),
+        crate::OperationLimits::default(),
+    );
+    assert!(lanes > 1, "{lanes} lanes");
+}
+
+#[test]
 fn batch_concurrency_keeps_one_lane_for_a_smaller_aggregate_limit() {
     let object = crate::ObjectLimits::default();
     let operation = crate::OperationLimits {

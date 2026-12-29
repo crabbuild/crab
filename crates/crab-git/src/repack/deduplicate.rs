@@ -109,8 +109,8 @@ impl Union {
     /// Choose where the first encoding of an object would make a chain too long.
     /// Returns `None` if the first encodings form a cycle.
     ///
-    /// The first source of an object wins otherwise. A thin push brings the version
-    /// that it changed in full, so that rule alone chains all pushes to the first.
+    /// The first source of an object wins otherwise. A push can bring the version that
+    /// it changed in full, so that rule alone chains such pushes to the first.
     fn later_sources(&self) -> Option<LaterSources> {
         let mut children = HashMap::<_, Vec<_>>::new();
         let mut pending = VecDeque::new();

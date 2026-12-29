@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "config": "default",
+  "split": "train",
+  "field": "vector",
+  "key": "id",
+  "metric": "l2",
+  "model": "survey",
+  "revision": "r1",
+  "k": 2,
+  "min_score": 0.95,
+  "max_drop": 0.02,
+  "queries": [
+    {"id": "first", "slice": "start", "relevant": [0], "vector": [0, 1]},
+    {"id": "last", "slice": "end", "relevant": [511], "vector": [511, 1]}
+  ]
+}

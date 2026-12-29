@@ -15,12 +15,12 @@ use crab_metadata::{
     manifests::Manifest,
     path_state::{
         PathStateBuild, PathStateIndex, PathStateInput, PathStateMutation, append_path_state,
-        load_path_state, load_path_state_checkpoint, load_path_state_checkpoint_record,
-        publish_path_state_checkpoint, upload_path_state,
+        load_path_state_checkpoint_record, open_path_state, open_path_state_checkpoint,
+        publish_path_state_checkpoint, upload_path_state, verify_path_state,
     },
     split_commit_graph::{
         CommitGraphInput, CommitGraphRecord, SplitCommitGraph, load_split_commit_graph,
-        upload_split_commit_graph,
+        open_split_commit_graph, upload_split_commit_graph,
     },
 };
 use crab_remote_git::{
@@ -110,13 +110,28 @@ where
     result.and(owner.release().await.map_err(Into::into))
 }
 
+/// Stored path state to continue, or the unreadable checkpoint that the next one replaces.
+type PathStateProgress = (Option<PathStateIndex>, Option<String>);
+
+/// Open the checkpoint of a graph.
+///
+/// `verify` reads all of its layers. Without that, damage only shows once an
+/// append reads the damaged page.
 async fn path_state_progress(
     store: &Store,
     layout: &StoreLayout<Store>,
     graph: &SplitCommitGraph,
     max_bytes: u64,
-) -> Result<(Option<PathStateIndex>, Option<String>)> {
-    match load_path_state_checkpoint(store, layout, graph, max_bytes).await {
+    verify: bool,
+) -> Result<PathStateProgress> {
+    let opened = async {
+        let progress = open_path_state_checkpoint(store, layout, graph, max_bytes).await?;
+        if verify && let Some(index) = &progress {
+            verify_path_state(store, layout, index, graph, max_bytes).await?;
+        }
+        Ok(progress)
+    };
+    match opened.await {
         Ok(progress) => Ok((progress, None)),
         Err(error) if immutable_metadata_unavailable(&error) => {
             let record = match load_path_state_checkpoint_record(
@@ -136,17 +151,64 @@ async fn path_state_progress(
     }
 }
 
-fn path_state_is_prefix(index: &PathStateIndex, graph: &SplitCommitGraph) -> bool {
-    index.descriptor().commit_count <= graph.descriptor.commit_count
-        && (0..index.descriptor().commit_count).all(|ordinal| {
-            index
-                .record(ordinal)
-                .zip(graph.record(ordinal))
-                .is_some_and(|(path_record, graph_record)| {
-                    path_record.oid == graph_record.oid
-                        && path_record.first_parent == graph_record.parents.first().copied()
-                })
-        })
+/// Open the complete path state that a record names, unless it cannot be read.
+async fn complete_path_state(
+    store: &Store,
+    layout: &StoreLayout<Store>,
+    graph: &SplitCommitGraph,
+    descriptor_hash: &str,
+    max_bytes: u64,
+    verify: bool,
+) -> Result<Option<PathStateIndex>> {
+    let opened = async {
+        let index = open_path_state(store, layout, descriptor_hash, graph, max_bytes).await?;
+        if verify {
+            verify_path_state(store, layout, &index, graph, max_bytes).await?;
+        }
+        Ok(index)
+    };
+    match opened.await {
+        Ok(index) => Ok(Some(index)),
+        Err(error) if immutable_metadata_unavailable(&error) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether `tips` reach every commit of a graph from ordinal `first` on.
+fn reaches_all_from(
+    graph: &SplitCommitGraph,
+    first: u32,
+    tips: impl Iterator<Item = [u8; 20]>,
+) -> bool {
+    let mut unseen = graph.descriptor.commit_count.saturating_sub(first) as usize;
+    let mut seen = vec![false; unseen];
+    let mut pending = tips
+        .filter_map(|tip| graph.ordinal(&tip))
+        .collect::<Vec<_>>();
+    // Parents have lower ordinals, so a path to these commits stays among them.
+    while let Some(ordinal) = pending.pop() {
+        let Some(seen) = ordinal
+            .checked_sub(first)
+            .and_then(|index| seen.get_mut(index as usize))
+        else {
+            continue;
+        };
+        if !std::mem::replace(seen, true) {
+            unseen -= 1;
+            let record = graph.record(ordinal).into_iter();
+            pending.extend(record.flat_map(|record| &record.parents));
+        }
+    }
+    unseen == 0
+}
+
+/// Tell an append that cannot continue a stored index from other failures.
+fn append_error(error: MetadataError) -> WriteError {
+    if immutable_metadata_unavailable(&error) {
+        WriteError::StoredIndex(error)
+    } else {
+        error.into()
+    }
 }
 
 fn immutable_metadata_unavailable(error: &MetadataError) -> bool {

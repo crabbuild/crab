@@ -3592,7 +3592,7 @@ dependencies = [
  "object_store 0.14.2",
  "proptest",
  "serde_json",
- "sha1 0.10.6",
+ "sha1 0.11.0",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

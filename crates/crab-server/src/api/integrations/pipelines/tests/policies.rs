@@ -253,3 +253,52 @@ async fn retrieval_confirmation_requires_live_pins_and_replays_only_the_same_ver
     task.abort();
     h.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the Lance reader, Python with LanceDB, pyarrow and requests"]
+async fn private_lance_release_requires_verified_promotion_and_rollback() {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
+    let cookie = h.login().await;
+    let repo = &h.server.repositories.values()[0];
+    let scratch = tempfile::tempdir().unwrap();
+    let mut client = tokio::process::Command::new("python")
+        .arg("-B")
+        .arg(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crab/scripts/e2e/qualify_lance_release.py"),
+        )
+        .current_dir(scratch.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", scratch.path())
+        .env("TMPDIR", scratch.path())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let setup = json!({"origin": h.origin, "repository":repo.id, "cookie":cookie});
+    client
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(setup.to_string().as_bytes())
+        .await
+        .unwrap();
+    // The harness doesn't start the production pipeline worker.
+    let status = tokio::time::timeout(Duration::from_secs(180), async {
+        loop {
+            tokio::select! {
+                status = client.wait() => break status.unwrap(),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                    sweep(&h.server,repo,None).await.unwrap();
+                }
+            }
+        }
+    })
+    .await;
+    h.close().await;
+    assert!(status.unwrap().success());
+}

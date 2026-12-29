@@ -41,11 +41,14 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
   there first. Views, catalog lookups and repositories of that capture keep the set,
   because the origin may only store such a leaf inside a run.
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
-- `git_view_after` reuses a run or checkpoint only when both views name the same pointer. It keeps ordered refs and closures only under the same root digest and when every applied transaction is still required. The comparison with the captured heads always runs.
+- `git_view_after` reuses a run or checkpoint only when both views name the same pointer. It keeps ordered refs and closures only under the same root digest and when every applied transaction is still required. The comparison with the captured heads always runs. The new view takes the closures through `CapturedVisibility::for_store`, because only its own capture may show later leaves.
+  Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
+- `CapsuleRepositoryCapture::current` shares the refs of an earlier capture if one listing beside the root proves both unchanged. Pass only a capture from the same origin, and never one with accepted pushes.
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
 - `git_visibility` answers from checkpoint pages on a Git view. `git_visibility_index` builds the complete index. Use it only for work that needs every closure.
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
 - `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs, and no request with a shallow boundary or a filter. A want needs an exact answer, whatever it costs. A have that the likely refs leave open counts as unknown, because clients name commits of deleted refs all the time. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
+  `PackPlan::completed` rests on that rule: the client has whatever its wants reach and the plan leaves out. Set it for no other plan.
   Source: `crates/crab-read/src/fetch_negotiation.rs`.
 - Requests naming hidden refs remain rejected even when arbitrary wants are enabled. This does not imply that the same SHA is denied under every other name; inspect policy and advertisement together.
   Source: `crates/crab-read/src/fetch_admission.rs`.

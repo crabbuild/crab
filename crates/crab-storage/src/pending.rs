@@ -3,11 +3,11 @@
 use std::{fmt, sync::Arc};
 
 use bytes::Bytes;
-use futures_util::{FutureExt, stream::BoxStream};
+use futures_util::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory,
-    path::Path,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    memory::InMemory, path::Path,
 };
 
 use crate::{Result, Store, StoreLayout, map_object_store_error};
@@ -17,6 +17,9 @@ use crate::{Result, Store, StoreLayout, map_object_store_error};
 /// Insert only content-addressed bytes that the log still retains. The origin may
 /// only ever store them inside a larger object. Whoever names one by its own path
 /// therefore keeps the set. Clones share it, and only clones are equal.
+///
+/// A read of a complete body shares its memory. A ranged read returns a copy, so
+/// that a cache can keep the part for longer than anyone needs the body.
 #[derive(Clone, Default)]
 pub struct PendingObjects(Arc<InMemory>);
 
@@ -95,6 +98,18 @@ impl StoreLayout<Store> {
     }
 }
 
+/// Copy a part, because a slice of it would keep the complete body in memory.
+fn detached(part: GetResult) -> GetResult {
+    let payload = match part.payload {
+        GetResultPayload::Stream(chunks) => {
+            let copies = chunks.map_ok(|chunk| Bytes::copy_from_slice(&chunk));
+            GetResultPayload::Stream(copies.boxed())
+        }
+        payload => payload,
+    };
+    GetResult { payload, ..part }
+}
+
 struct PendingStore {
     inner: Arc<dyn ObjectStore>,
     pending: Arc<InMemory>,
@@ -120,6 +135,7 @@ impl ObjectStore for PendingStore {
         if !options.head {
             match self.pending.get_opts(path, options.clone()).await {
                 Err(object_store::Error::NotFound { .. }) => {}
+                Ok(part) if options.range.is_some() => return Ok(detached(part)),
                 result => return result,
             }
         }
@@ -202,6 +218,20 @@ mod tests {
 
         assert!(store.put_if_absent(&path, body.clone()).await.unwrap());
         assert_eq!(origin.get_with_etag(&path).await.unwrap().0, body);
+    }
+
+    #[tokio::test]
+    async fn a_kept_part_does_not_keep_its_pending_body() {
+        let pending = PendingObjects::default();
+        let store = Store::new(Arc::new(InMemory::new())).with_pending_objects(pending.clone());
+        let path = Path::from("repo/v2/capsules/leaf");
+        let body = Arc::<[u8]>::from(&b"accepted leaf"[..]);
+        let leaf = Bytes::from_owner(Arc::clone(&body));
+        pending.insert(&path, leaf).await.unwrap();
+        let part = store.range_get(&path, 9..13).await.unwrap();
+
+        drop((store, pending));
+        assert_eq!((Arc::strong_count(&body), &part[..]), (1, &b"leaf"[..]));
     }
 
     #[tokio::test]

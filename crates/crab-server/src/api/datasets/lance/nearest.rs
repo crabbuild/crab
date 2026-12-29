@@ -23,6 +23,8 @@ struct Request {
 #[derive(Deserialize, Serialize)]
 struct Ranking {
     metric: String,
+    probes: usize,
+    partitions: usize,
     key_type: String,
     indexed_fragments: usize,
     fragments: usize,
@@ -39,6 +41,7 @@ struct Hit {
 #[derive(Serialize)]
 struct Snapshot {
     commit: String,
+    rows: u64,
     table_version: String,
     ranking: Ranking,
 }
@@ -99,6 +102,7 @@ async fn nearest(
                 let ranking: Ranking = serde_json::from_slice(&bytes).map_err(Error::from)?;
                 let mut keys = HashSet::new();
                 if ranking.hits.len() > k
+                    || !(1..=ranking.partitions.min(32)).contains(&ranking.probes)
                     || ranking.indexed_fragments == 0
                     || ranking.indexed_fragments > ranking.fragments
                     || ranking.hits.iter().any(|hit| {
@@ -111,6 +115,7 @@ async fn nearest(
                 }
                 Ok(Snapshot {
                     commit: binding.commit.to_string(),
+                    rows,
                     table_version: table.table_version.clone(),
                     ranking,
                 })
@@ -135,7 +140,7 @@ async fn nearest(
             None
         };
         app::membership(&server, &principal, &repo).await?;
-        Ok(no_store(Json(json!({"base":baseline,"head":head}))))
+        Ok(no_store(Json(json!({"repository":repo.id,"config":target.config,"split":target.split,"base":baseline,"head":head}))))
     })
     .await
     .map_err(|_| Problem::Timeout)??;

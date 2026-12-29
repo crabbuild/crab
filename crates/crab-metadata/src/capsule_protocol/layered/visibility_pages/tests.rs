@@ -521,9 +521,28 @@ async fn warm_checkpoint_membership_rereads_no_origin_pages() {
 async fn bulk_checkpoint_visibility_matches_the_captured_complete_proof() {
     let (layout, checkpoint, reader, _) = fixture(1000, 128 * 1024 * 1024).await;
     assert_eq!(
-        reader.materialize(layout.store()).await.unwrap().as_ref(),
+        &reader.snapshot(layout.store()).await.unwrap(),
         checkpoint.visibility_ordinal_snapshot().unwrap().unwrap()
     );
+}
+
+#[tokio::test]
+async fn only_a_small_complete_index_outlasts_its_users() {
+    let mut reads_again = Vec::new();
+    for objects in [1_000, 50_000] {
+        let (layout, _, reader, reads) = fixture(objects, 128 * 1024 * 1024).await;
+        let index = reader.index(layout.store()).await.unwrap();
+        let first = reads.load(Ordering::SeqCst);
+        // Others share it as long as it is in use.
+        assert!(Arc::ptr_eq(
+            &index,
+            &reader.index(layout.store()).await.unwrap()
+        ));
+        drop(index);
+        reader.index(layout.store()).await.unwrap();
+        reads_again.push(reads.load(Ordering::SeqCst) > first);
+    }
+    assert_eq!(reads_again, [false, true]);
 }
 
 #[tokio::test]

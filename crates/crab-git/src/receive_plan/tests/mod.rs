@@ -97,18 +97,34 @@ fn policy(_: &str) -> RefPolicy {
 }
 
 fn incoming(objects: &[(Kind, Vec<u8>)]) -> IncomingPack {
+    incoming_deltas(objects, |_| None)
+}
+
+/// Receive each object as a delta of an earlier one, if `base` returns its position.
+fn incoming_deltas(
+    objects: &[(Kind, Vec<u8>)],
+    base: impl Fn(usize) -> Option<usize>,
+) -> IncomingPack {
     let mut pack = b"PACK\0\0\0\x02".to_vec();
     pack.extend_from_slice(&(objects.len() as u32).to_be_bytes());
-    for (kind, data) in objects {
-        let header = match kind {
-            Kind::Commit => Header::Commit,
-            Kind::Tree => Header::Tree,
-            Kind::Tag => Header::Tag,
-            Kind::Blob => Header::Blob,
+    let mut offsets = Vec::new();
+    for (position, (kind, data)) in objects.iter().enumerate() {
+        let offset = pack.len() as u64;
+        offsets.push(offset);
+        let (header, data) = match (base(position), kind) {
+            (Some(base), _) => {
+                let base_distance = offset - offsets[base];
+                let delta = rewrite(&objects[base].1, data);
+                (Header::OfsDelta { base_distance }, delta)
+            }
+            (None, Kind::Commit) => (Header::Commit, data.clone()),
+            (None, Kind::Tree) => (Header::Tree, data.clone()),
+            (None, Kind::Tag) => (Header::Tag, data.clone()),
+            (None, Kind::Blob) => (Header::Blob, data.clone()),
         };
         header.write_to(data.len() as u64, &mut pack).unwrap();
         let mut encoder = ZlibEncoder::new(&mut pack, Compression::default());
-        encoder.write_all(data).unwrap();
+        encoder.write_all(&data).unwrap();
         encoder.finish().unwrap();
     }
     let hash = Sha1::digest(&pack);
@@ -118,7 +134,7 @@ fn incoming(objects: &[(Kind, Vec<u8>)]) -> IncomingPack {
         &ScratchSpace::new(&std::env::temp_dir(), 64_u64 * 1024 * 1024),
         ReceiveLimits {
             max_pack_bytes: 16 * 1024 * 1024,
-            max_objects: 1000,
+            max_objects: 4000,
             max_object_bytes: 1024 * 1024,
             max_inflated_bytes: 16 * 1024 * 1024,
             max_delta_depth: 32,
@@ -127,6 +143,23 @@ fn incoming(objects: &[(Kind, Vec<u8>)]) -> IncomingPack {
         |_| Ok(None),
     )
     .unwrap()
+}
+
+/// A delta that takes nothing from its base.
+fn rewrite(base: &[u8], result: &[u8]) -> Vec<u8> {
+    let mut program = Vec::new();
+    for mut size in [base.len(), result.len()] {
+        while size >= 0x80 {
+            program.push(size as u8 | 0x80);
+            size >>= 7;
+        }
+        program.push(size as u8);
+    }
+    for bytes in result.chunks(0x7f) {
+        program.push(bytes.len() as u8);
+        program.extend(bytes);
+    }
+    program
 }
 
 fn tree(entries: &[(&str, &[u8], ObjectId)]) -> Vec<u8> {
@@ -946,5 +979,6 @@ fn changed_paths_cover_modes_and_tree_leaf_replacements() {
     );
 }
 
+mod deltas;
 mod graph;
 mod visibility;

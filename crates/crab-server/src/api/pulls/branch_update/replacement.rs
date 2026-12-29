@@ -79,7 +79,7 @@ impl Intent {
         }
         let head_refs = [pull.head_ref.clone(), self.branch.clone()];
         let work = async |cancel: CancellationToken| {
-            let head = destination.head.open_git_view().await?;
+            let head = destination.head.open_git_view(server).await?;
             let base = if let Some(upstream) = &destination.upstream {
                 upstream.ref_oid(&pull.base_ref).await?
             } else {

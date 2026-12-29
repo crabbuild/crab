@@ -8,9 +8,10 @@ use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::git_object_locator::{GitObjectMetadata, GitObjectOrdinal};
 use crab_metadata::git_visibility::GitVisibilityIndex;
 use crab_remote_git::{
-    BudgetDimension, CorruptionStage, Error as RemoteGitError, GitCatalogVisibilityIndex,
-    ObjectLimits, OperationContext, OperationKind, OperationLimits, RemoteGitObject,
-    RemoteGitRepository, RepositoryOptions, RepositoryRef, RepositoryStateError, Revision,
+    BudgetDimension, CompletedClosures, CorruptionStage, Error as RemoteGitError,
+    GitCatalogVisibilityIndex, ObjectLimits, OperationContext, OperationKind, OperationLimits,
+    RemoteGitObject, RemoteGitRepository, RepositoryOptions, RepositoryRef, RepositoryStateError,
+    Revision,
 };
 use gix_hash::ObjectId;
 use tokio_util::sync::CancellationToken;
@@ -359,8 +360,8 @@ pub struct PackPlan {
     pub include_tags: bool,
     /// Deduplicated object IDs in deterministic selection order.
     pub object_ids: Vec<ObjectId>,
-    /// External bases that would be required by a thin pack; the first producer is self-contained.
-    pub required_bases: Vec<ObjectId>,
+    /// Closures that the client has in full once it has the response, if they are known.
+    pub completed: Option<CompletedClosures>,
     /// Commits that become shallow boundaries in this response.
     pub shallow: Vec<ObjectId>,
     /// Existing shallow commits whose parents are included in this response.
@@ -882,7 +883,7 @@ fn plan_from_tip_bound_transitions(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
-        required_bases: Vec::new(),
+        completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
     }))
@@ -1386,7 +1387,7 @@ async fn plan_with_operation(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
-        required_bases: Vec::new(),
+        completed: None,
         shallow,
         unshallow,
     };
@@ -1716,7 +1717,7 @@ fn plan_from_visibility(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: objects,
-        required_bases: Vec::new(),
+        completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
     }))
@@ -1843,7 +1844,7 @@ async fn plan_from_visibility_catalog(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids,
-        required_bases: Vec::new(),
+        completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
     }))
@@ -1974,7 +1975,7 @@ async fn plan_from_visibility_catalog_ordinals(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: object_ids.into_iter().flatten().collect(),
-        required_bases: Vec::new(),
+        completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
     }))
@@ -2023,7 +2024,7 @@ async fn plan_from_shallow_closure(
         filter: UploadPackFilter::None,
         include_tags: false,
         object_ids: selection.object_ids,
-        required_bases: Vec::new(),
+        completed: None,
         shallow: selection.shallow,
         unshallow: Vec::new(),
     }))
@@ -2322,7 +2323,7 @@ async fn plan_from_visibility_source(
         filter: request.filter.clone(),
         include_tags: request.include_tags,
         object_ids: selection.objects,
-        required_bases: Vec::new(),
+        completed: None,
         shallow: Vec::new(),
         unshallow: Vec::new(),
     }))

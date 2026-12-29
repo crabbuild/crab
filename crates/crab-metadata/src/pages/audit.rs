@@ -52,7 +52,12 @@ impl PageAudit {
         if offset != bytes {
             return corrupt_at(path, "layer contains trailing unreferenced bytes");
         }
-        self.visited.clear();
+        self.leave_layer();
         Ok(())
+    }
+
+    /// Go on with another layer, although some pages of this one were not read.
+    pub(crate) fn leave_layer(&mut self) {
+        self.visited.clear();
     }
 }
