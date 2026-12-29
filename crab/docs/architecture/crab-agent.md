@@ -1940,6 +1940,32 @@ repeat the lookup. The path goes to the guest with the manifest. The
 review digest, edit list and model history stay unchanged. Browser-enabled
 profiles include the admission policy in their digest.
 
+**2026-12-29, selected guidance at `3e5a01a33`.** Writers can
+[attach one file](../../../crates/crab-server/docs/repository-apis.md#attach-a-source)
+to a new Ask or Develop prompt, including a selected issue. Opening the
+dialog or typing a path reads no file. **Preview file** pins the displayed
+branch tip and requests up to 100 lines and 4 KiB. Removing the selection
+clears the excerpt and keeps the prompt. The [phone test](../../../packages/ui/tests/browser/agents.e2e.ts)
+rejected a preview for a different path and checked the submitted coordinates.
+
+In [embedded Chromium](../../../packages/ui/scripts/smoke-agent.mjs) on
+macOS ARM64, the author selected line 2 of `AGENTS.md` from issue 1.
+The [loopback model](../../../crates/crab-server/src/api/agents/tests.rs)
+received only that line as untrusted user data and read the selected issue.
+After reload, the author reviewed three files and approved a draft PR.
+All three published blobs matched the review. Main stayed unchanged.
+
+| Local issue trial | Full GET | Range GET | HEAD | PUT | LIST and DELETE streams | Total | Response bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Without guidance, `00ea838e8` | 1,338 | 187 | 292 | 150 | 100 | 2,067 | 1,438,029 |
+| With guidance | 1,372 | 193 | 299 | 150 | 104 | 2,118 | 1,479,011 |
+
+Both used the in-memory counting store with zero copies or multipart starts.
+The store counts LIST and DELETE together here. Counts cover browser
+activity through publication and blob verification. Scheduling affects the
+difference. Both fit the 4,096-request and 16 MiB response budgets.
+No external model or guest ran.
+
 **2026-12-28, pinned HTML selection at `b4e429fb7`.** The
 [Pi fixture](../../../crates/crab-server/src/api/agents/tests.rs)
 added a stylesheet and deleted a page. After the branch moved, the HTTP
