@@ -1528,6 +1528,66 @@ fn committed_repack_preserves_cross_pack_base_identity_after_source_replacement(
     )
 }
 
+/// A pack of blobs, each stored as a delta of the other content beside it.
+fn delta_pack(blobs: &[(&[u8], &[u8])], directory: &Path) -> RepackSource {
+    let oid = |data| crate::incoming_pack::object_id(gix_object::Kind::Blob, data);
+    let mut pack = b"PACK\0\0\0\x02".to_vec();
+    pack.extend((blobs.len() as u32).to_be_bytes());
+    let mut entries = Vec::new();
+    for (blob, base) in blobs {
+        let start = pack.len();
+        let delta = crate::delta::encode(base, blob).unwrap();
+        let header = gix_pack::data::entry::Header::RefDelta { base_id: oid(base) };
+        header.write_to(delta.len() as u64, &mut pack).unwrap();
+        let mut encoder = flate2::write::ZlibEncoder::new(&mut pack, Default::default());
+        encoder.write_all(&delta).unwrap();
+        encoder.finish().unwrap();
+        entries.push(PackIndexEntry {
+            oid: oid(blob),
+            crc32: crc32fast::hash(&pack[start..]),
+            offset: start as u64,
+        });
+    }
+    let checksum = <[u8; 20]>::from(Sha1::digest(&pack));
+    pack.extend(checksum);
+    let path = directory.join(format!("{}.pack", blake3::hash(&pack).to_hex()));
+    std::fs::write(&path, &pack).unwrap();
+    write_pack_index_v2(&mut entries, &path.with_extension("idx"), checksum.into()).unwrap();
+    source_descriptor(path).unwrap()
+}
+
+#[test]
+fn a_rewrite_reads_a_delta_that_stands_before_its_base() -> Result<(), RepackError> {
+    let root = tempfile::tempdir().map_err(|source| io_error("create test root", source))?;
+    let [newest, middle, oldest] = [1, 2, 3].map(|version| {
+        let mut data = vec![b'.'; 4096];
+        data[100 * version] = b'!';
+        data
+    });
+    // The packs need each other. The second one lacks the version that the first one
+    // holds only after a delta of it.
+    let sources = [
+        delta_pack(&[(&newest, &middle), (&middle, &oldest)], root.path()),
+        delta_pack(&[(&oldest, &middle)], root.path()),
+    ];
+    let mut bases = [middle, oldest].map(|data| RepackDeltaBase {
+        oid: crate::incoming_pack::object_id(gix_object::Kind::Blob, &data),
+        kind: gix_object::Kind::Blob,
+        data,
+    });
+    bases.sort_by_key(|base| base.oid);
+    let lacking = bases.each_ref().map(|base| base.oid);
+    assert_eq!(selected_pack_ref_delta_base_ids(&sources)?, lacking);
+
+    let merged = consolidate_committed_pack_suffix_with_delta_bases(&sources, &bases, 2)?;
+    let [merged] = merged.packs() else {
+        panic!("a merge makes one pack")
+    };
+    assert_eq!(merged.object_count, 3);
+    assert!(merged.external_delta_bases().is_empty());
+    Ok(())
+}
+
 #[test]
 fn repack_git_subprocess_ignores_repository_overrides() -> Result<(), RepackError> {
     let root = tempfile::tempdir().map_err(|source| io_error("create test root", source))?;

@@ -24,6 +24,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::delta_order::DeltaOrder;
 use crate::pack_space::ResponseSpace;
 use crate::reader::PACK_FILE_BUFFER_BYTES;
 use crate::runtime::INLINE_BYTES;
@@ -130,10 +131,9 @@ impl ThinBases<'_> {
         Ok(())
     }
 
-    /// Tell whether the client has all of `bases`. The response must hold none of them.
-    async fn hold(&mut self, bases: &[ObjectId], cancellation: &CancellationToken) -> Result<bool> {
-        self.learn(bases.iter().copied(), cancellation).await?;
-        Ok(bases.iter().all(|base| self.held.contains(base)))
+    /// Whether no delta can build on an object of the client.
+    fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.completed.is_none()
     }
 }
 
@@ -857,7 +857,7 @@ impl RemoteGitRepository {
         mut follower: Option<PackFollower<'_>>,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        let mut thin_bases = ThinBases {
+        let thin_bases = ThinBases {
             held: thin_bases.iter().copied().collect(),
             completed,
         };
@@ -880,15 +880,8 @@ impl RemoteGitRepository {
         // Keep propagation inside this scope so every generation failure still
         // reaches explicit locator-session closure with its semantic error.
         let result = async {
-            let bases = &mut thin_bases;
-            let reused = try_reuse_exact_pack(
-                self,
-                &operation,
-                &unique,
-                bases,
-                &mut follower,
-                cancellation,
-            );
+            let reused =
+                try_reuse_exact_pack(self, &operation, &unique, &mut follower, cancellation);
             if let Some(pack) = reused.await? {
                 return Ok(pack);
             }
@@ -2301,7 +2294,6 @@ async fn try_reuse_exact_pack(
     repository: &RemoteGitRepository,
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
-    thin_bases: &mut ThinBases<'_>,
     follower: &mut Option<PackFollower<'_>>,
     cancellation: &CancellationToken,
 ) -> Result<Option<GeneratedPack>> {
@@ -2312,12 +2304,9 @@ async fn try_reuse_exact_pack(
             continue;
         }
         let pack = operation.pack_of_exact_objects(inventory.pack_id, object_ids);
-        let Some((expected_checksum, bases)) = pack.await? else {
+        let Some(expected_checksum) = pack.await? else {
             continue;
         };
-        if !thin_bases.hold(&bases, cancellation).await? {
-            continue;
-        }
         operation
             .charge(BudgetDimension::LogicalObjects, inventory.object_count)
             .await?;
@@ -2448,8 +2437,9 @@ fn inspect_reused_pack(
 /// Write a pack of `object_ids`, which are unique and make up `selected`.
 ///
 /// Stored entries go into the pack as they are, in the order of their packs. A delta
-/// names its base by ID, so it can come before it. Only a delta whose base the client
-/// neither gets nor has becomes a whole object, unless [`relate`] finds it another base.
+/// names its base by ID, so it can come before it, unless [`DeltaOrder`] forbids that. Only
+/// a delta whose base the client neither gets nor has becomes a whole object, unless
+/// [`relate`] finds it another base.
 async fn copy_packed_entries(
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
@@ -2486,6 +2476,7 @@ async fn copy_packed_entries(
     let mut writer = PackWriter::new(object_count, operation.max_response_bytes(), space)?;
     let mut stats = PackAssemblyStats::default();
     let mut chains = DeltaChains::default();
+    let mut order = (!thin_bases.is_empty()).then(DeltaOrder::default);
     let (queue, mut queued) = mpsc::channel(PARTS_AHEAD);
     let read = operation.read_packed_parts(&parts, queue);
     let write = async {
@@ -2495,18 +2486,29 @@ async fn copy_packed_entries(
             thin_bases
                 .learn(bases.filter(|base| !selected.contains(base)), cancellation)
                 .await?;
+            // What each entry builds on if it stays a delta.
             let held = &thin_bases.held;
-            let mut materialize = entries
+            let mut bases = entries
                 .iter()
-                .map(|entry| should_materialize_entry(entry, selected, held, &mut chains))
+                .map(|entry| kept_base(entry, selected, held, &mut chains))
                 .collect::<Vec<_>>();
-            let entries = Arc::new(entries);
-            let unfit = &materialize;
-            let related = relate(operation, &entries, unfit, versions, largest, cancellation);
-            let related = related.await?;
-            for at in related.keys() {
-                materialize[*at] = false;
+            let mut entries = Arc::new(entries);
+            let related = relate(operation, &entries, &bases, versions, largest, cancellation);
+            let mut related = related.await?;
+            for (entry, base) in entries.iter().zip(&mut bases) {
+                *base = related.get(&entry.oid).map(|delta| delta.base).or(*base);
             }
+            if let Some(order) = &mut order {
+                let oids = entries.iter().map(|entry| entry.oid).collect::<Vec<_>>();
+                let order = order.arrange(&oids, &mut bases, selected);
+                entries = Arc::new(order.iter().map(|at| entries[*at].clone()).collect());
+                bases = order.iter().map(|at| bases[*at]).collect();
+            }
+            let materialize = entries
+                .iter()
+                .zip(&bases)
+                .map(|(entry, base)| entry.base_oid.is_some() && base.is_none())
+                .collect::<Vec<_>>();
             // A small delta can expand to a large object, so packed part bytes
             // cannot bound materialization. Write each slice before expanding the
             // next; every call sees the whole part for in-part delta bases.
@@ -2516,10 +2518,10 @@ async fn copy_packed_entries(
                 let _expanded_room = room.take(slice.bytes, cancellation).await?;
                 let range = start..slice.end;
                 start = slice.end;
-                let mut replaced = HashMap::new();
-                for (at, delta) in related.range(range.clone()) {
-                    replaced.insert(entries[*at].oid, Replacement::Delta(delta.clone()));
-                }
+                let deltas = range.clone().filter(|at| bases[*at].is_some());
+                let deltas = deltas.filter_map(|at| related.remove_entry(&entries[at].oid));
+                let deltas = deltas.map(|(oid, delta)| (oid, Replacement::Delta(delta.entry)));
+                let mut replaced = deltas.collect::<HashMap<_, _>>();
                 if !slice.oids.is_empty() {
                     let objects =
                         operation.materialize_packed_entries(entries.to_vec(), &slice.oids);
@@ -2676,22 +2678,22 @@ fn materialization_slices(
     Ok(slices)
 }
 
-/// Whether an entry is a delta that the client could not resolve.
+/// The base of a stored delta that the client can resolve.
 ///
 /// Call this once for each entry. `chains` holds the deltas that stay.
-fn should_materialize_entry(
+fn kept_base(
     entry: &crate::reader::RemoteGitPackedEntry,
     selected: &HashSet<ObjectId>,
     thin_bases: &HashSet<ObjectId>,
     chains: &mut DeltaChains,
-) -> bool {
-    entry.base_oid.is_some_and(|base| {
-        if selected.contains(&base) {
+) -> Option<ObjectId> {
+    entry.base_oid.filter(|base| {
+        if selected.contains(base) {
             // Copies from different packs can build on each other in a circle,
             // although each chain is sound in its own pack.
-            !chains.link(entry.oid, base)
+            chains.link(entry.oid, *base)
         } else {
-            !thin_bases.contains(&base)
+            thin_bases.contains(base)
         }
     })
 }

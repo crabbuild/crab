@@ -9,7 +9,7 @@ fn oid(number: usize) -> ObjectId {
 }
 
 /// A stored entry whose object has `bytes` bytes.
-fn entry(number: usize, base: Option<usize>, bytes: u64) -> RemoteGitPackedEntry {
+fn entry(number: usize, bytes: u64) -> RemoteGitPackedEntry {
     RemoteGitPackedEntry {
         pack_id: Default::default(),
         base_locator: None,
@@ -18,26 +18,25 @@ fn entry(number: usize, base: Option<usize>, bytes: u64) -> RemoteGitPackedEntry
         header: Header::Blob,
         decompressed_size: bytes,
         header_size: 1,
-        base_oid: base.map(oid),
+        base_oid: None,
         has_outside_base: false,
         bytes: Bytes::new(),
     }
 }
 
 /// Choose bases among `count` versions, of which the first is the newest. `stored` names
-/// the deltas among them with their bases.
-fn chosen(count: usize, stored: &[(usize, usize)], unfit: &[usize]) -> Vec<(usize, usize)> {
+/// the deltas among them that can stay, with their bases.
+fn chosen(count: usize, stored: &[(usize, usize)]) -> Vec<(usize, usize)> {
     let stored = stored.iter().copied().collect::<HashMap<_, _>>();
-    let entries = (0..count).map(|number| entry(number, stored.get(&number).copied(), 1));
-    let entries = entries.collect::<Vec<_>>();
-    let unfit = (0..count).map(|number| unfit.contains(&number));
+    let entries = (0..count).map(|number| entry(number, 1));
+    let bases = (0..count).map(|number| stored.get(&number).copied().map(oid));
     let versions = (1..count).map(|older| VersionPair {
         newer: oid(older - 1),
         older: oid(older),
     });
     let links = choose(
-        &entries,
-        &unfit.collect::<Vec<_>>(),
+        &entries.collect::<Vec<_>>(),
+        &bases.collect::<Vec<_>>(),
         &versions.collect::<Vec<_>>(),
     );
     links.iter().map(|link| (link.entry, link.base)).collect()
@@ -46,36 +45,34 @@ fn chosen(count: usize, stored: &[(usize, usize)], unfit: &[usize]) -> Vec<(usiz
 #[test]
 fn versions_build_on_the_nearest_newer_one_that_does_not_need_them() {
     const OUTSIDE: usize = 9;
-    for (stored, unfit, expected) in [
-        (&[][..], &[][..], &[(1, 0), (2, 1), (3, 2)][..]),
+    for (stored, expected) in [
+        (&[][..], &[(1, 0), (2, 1), (3, 2)][..]),
         // Its base goes out too, so this delta stays.
-        (&[(1, 2)], &[], &[(2, 0), (3, 2)]),
-        // It would close a circle with copies from other packs.
-        (&[(1, 2)], &[1], &[(1, 0), (2, 1), (3, 2)]),
-        (&[(2, OUTSIDE)], &[], &[(1, 0), (2, 1), (3, 2)]),
+        (&[(1, 2)], &[(2, 0), (3, 2)]),
+        (&[(2, OUTSIDE)], &[(1, 0), (2, 1), (3, 2)]),
         // All newer versions build on the oldest one, which only the client can help.
-        (&[(0, 1), (1, 2), (2, 3), (3, OUTSIDE)], &[], &[]),
+        (&[(0, 1), (1, 2), (2, 3), (3, OUTSIDE)], &[]),
     ] {
-        assert_eq!(chosen(4, stored, unfit), expected, "{stored:?} {unfit:?}");
+        assert_eq!(chosen(4, stored), expected, "{stored:?}");
     }
 }
 
 #[test]
 fn the_newest_commit_that_changed_a_version_tells_its_successor() {
-    let entries = [0, 1, 2].map(|number| entry(number, None, 1));
+    let entries = [0, 1, 2].map(|number| entry(number, 1));
     let pair = |newer, older| VersionPair {
         newer: oid(newer),
         older: oid(older),
     };
     // Objects that the response leaves out can't be bases.
     let versions = [pair(7, 2), pair(0, 2), pair(1, 2), pair(1, 7)];
-    let links = choose(&entries, &[false; 3], &versions);
+    let links = choose(&entries, &[None; 3], &versions);
     assert_eq!(links, [Link { entry: 2, base: 0 }]);
 }
 
 #[test]
 fn chains_end_before_they_are_too_long_for_a_client() {
-    let links = chosen(120, &[], &[]).into_iter().collect::<HashMap<_, _>>();
+    let links = chosen(120, &[]).into_iter().collect::<HashMap<_, _>>();
     let longest = (0..120).map(|version| successors(Some(version), |at| links.get(at).copied()));
     let longest = longest.map(Iterator::count).max();
     // The base's chain and the version itself.
@@ -91,20 +88,23 @@ proptest! {
         stored in prop::collection::vec(prop::option::of(0..24_usize), 20),
         versions in prop::collection::vec((0..24_usize, 0..24_usize), 0..60),
     ) {
-        // Stored deltas that stay lead to later entries, so they form no circle themselves.
-        let unfit = stored.iter().enumerate();
-        let unfit = unfit.map(|(at, base)| base.is_some_and(|base| base <= at));
-        let unfit = unfit.collect::<Vec<_>>();
-        let entries = stored.iter().enumerate();
-        let entries = entries.map(|(at, base)| entry(at, *base, 1)).collect::<Vec<_>>();
+        // Stored deltas lead to later entries, so they form no circle themselves.
+        let stored = stored.iter().enumerate();
+        let stored = stored.map(|(at, base)| base.filter(|base| *base > at));
+        let stored = stored.collect::<Vec<_>>();
+        let entries = (0..stored.len()).map(|number| entry(number, 1));
+        let bases = stored.iter().map(|base| base.map(oid));
         let versions = versions.into_iter().map(|(newer, older)| VersionPair {
             newer: oid(newer),
             older: oid(older),
         });
-        let links = choose(&entries, &unfit, &versions.collect::<Vec<_>>());
+        let links = choose(
+            &entries.collect::<Vec<_>>(),
+            &bases.collect::<Vec<_>>(),
+            &versions.collect::<Vec<_>>(),
+        );
 
-        let bases = stored.iter().zip(&unfit);
-        let bases = bases.map(|(base, is_unfit)| base.filter(|base| !is_unfit && *base < 20));
+        let bases = stored.iter().map(|base| base.filter(|base| *base < stored.len()));
         let mut bases = bases.collect::<Vec<_>>();
         for link in links {
             prop_assert_eq!(bases[link.entry].replace(link.base), None);
@@ -120,7 +120,7 @@ fn a_batch_counts_shared_objects_once_and_a_response_expands_only_so_much() {
     const HALF: u64 = EXPANDED_BYTES / 2;
     let sizes = [30, 20, 10, 70, 5, HALF, HALF];
     let entries = sizes.iter().enumerate();
-    let entries = entries.map(|(at, bytes)| entry(at, None, *bytes));
+    let entries = entries.map(|(at, bytes)| entry(at, *bytes));
     let entries = entries.collect::<Vec<_>>();
     let link = |(entry, base)| Link { entry, base };
     let links = [(1, 0), (2, 1), (3, 2), (6, 5), (4, 3)].map(link).to_vec();

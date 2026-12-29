@@ -225,20 +225,22 @@ cancellation also drains the work before release without cancelling the parent
 token or replacing a real producer failure. Request-bound producer closures
 must use the supplied token, not a separately captured caller token.
 
-A selection that equals one stored pack is served as that pack. Every other
-response copies the stored entries of its objects, in the order of their packs, so
-that neighbors share a range read. No object is compressed again unless it must
+A selection that equals one stored pack is served as that pack, if it holds all
+bases of its deltas. Every other response copies the stored entries of its objects,
+in the order of their packs, so that neighbors share a range read. No object is compressed again unless it must
 become whole, or [a large fetch](#new-deltas-in-a-large-fetch) relates it to another
 one. A clone is therefore as compact as the packs that it comes from.
 
 An entry stays a delta if the response holds its base or, in a thin pack, the
 client does. The copied link names the base by its object ID, so the base may
-follow later in the response. Git accepts that. The writer sends an object whole
-in two cases:
+follow later in the response. Git accepts that with one exception, which needs
+[an order](#order-of-a-thin-response). The writer sends an object whole in three
+cases:
 
 - Its base is neither in the response nor provably with the client.
 - Copies from different packs build on each other, and this link would close the
   circle.
+- Its chain leaves a thin pack, and an earlier part has a delta of it already.
 
 Per-entry CRCs and aggregate byte limits stay mandatory. A response is read and
 written in parts of at most 50,000 objects and 8 MiB of packed source bytes. Up to
@@ -249,6 +251,22 @@ A small delta can expand to a large object, so each part is written in slices. T
 whole objects of a slice and their immediate delta bases, sized from the delta
 headers, fit one eighth of the resident envelope. A part is never larger than that
 either.
+
+#### Order of a thin response
+
+A fetch may send objects that its client has already. Suppose that a delta stands
+before such a base, and the chain of that base leaves the pack:
+
+```text
+sent:    newest -> middle -> oldest
+client:            middle    oldest
+```
+
+`git index-pack` can't read `middle` from the pack yet, so it resolves `newest` with
+the client's copy. Versions before 2.50 then fail when they reach `middle` and find
+`newest` resolved. So `DeltaOrder` puts each base whose chain leaves the pack before
+everything that builds on it. Newer versions of Git hide a wrong order. Tests have to
+read it from the response.
 
 #### Send a large pack while it is written
 

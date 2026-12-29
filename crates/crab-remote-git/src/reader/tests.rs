@@ -2055,7 +2055,7 @@ async fn lazy_index_fixture(gap: usize) -> (RemoteGitReader, u64) {
                 range,
             )
             .unwrap()
-            .with_lazy_kinds(kind_range.clone(), Vec::new())
+            .with_lazy_kinds(kind_range.clone(), false)
             .unwrap(),
         );
         inventory.push(GitPackInventoryEntry {
@@ -2631,36 +2631,35 @@ async fn resident_indexes_leave_entries_open_that_need_another_pack() {
 }
 
 #[tokio::test]
-async fn an_exact_pack_names_the_bases_that_it_lacks() {
+async fn a_pack_is_exact_only_with_all_its_bases_and_nothing_else() {
     let runtime = Arc::new(RemoteGitRuntime::default());
     let identity = RepositoryIdentity::new("provider", "repository", 1).expect("identity");
-    let pack_id = MerkleHash::from_hex(&"33".repeat(32)).expect("pack hash");
     let [object, other, base] = [1, 2, 3].map(|byte| gix_hash::ObjectId::from([byte; 20]));
-    runtime
-        .insert_pack_index(
-            crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
-            Arc::new(PackIndex {
-                _reservation: None,
-                object_ids: vec![object, other],
-                pack_offsets: vec![100, 150],
-                crc32: vec![11, 12],
-                offset_order: vec![0, 1],
-                pack_data_end: 200,
-                pack_checksum: [7; 20],
-                external_delta_bases: vec![(object, other), (other, base)],
-                kinds: Default::default(),
-                source_bytes: 1,
-            }),
-        )
-        .await;
+    let [complete, thin] = [0x33, 0x44].map(|byte| MerkleHash::from([byte; 32]));
+    for (pack_id, external_delta_bases) in [(complete, Vec::new()), (thin, vec![(other, base)])] {
+        let index = PackIndex {
+            _reservation: None,
+            object_ids: vec![object, other],
+            pack_offsets: vec![100, 150],
+            crc32: vec![11, 12],
+            offset_order: vec![0, 1],
+            pack_data_end: 200,
+            pack_checksum: [7; 20],
+            external_delta_bases,
+            kinds: Default::default(),
+            source_bytes: 1,
+        };
+        let key = crate::runtime::PackIndexCacheKey::new(&identity, pack_id);
+        runtime.insert_pack_index(key, Arc::new(index)).await;
+    }
     let reader = RemoteGitReader::from_pinned(
         Store::new(Arc::new(InMemory::new())),
         "repository",
-        [GitPackInventoryEntry {
+        [complete, thin].map(|pack_id| GitPackInventoryEntry {
             pack_id,
             object_count: 2,
             pack_size: 220,
-        }],
+        }),
         ReaderLimits::default(),
         Arc::clone(&runtime),
         identity,
@@ -2670,44 +2669,42 @@ async fn an_exact_pack_names_the_bases_that_it_lacks() {
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
     let cancellation = CancellationToken::new();
 
-    for (objects, expected) in [
-        (vec![object], None),
-        (vec![object, base], None),
-        (vec![other, object], Some(([7; 20], vec![base]))),
+    for (pack_id, objects, expected) in [
+        (complete, vec![other, object], Some([7; 20])),
+        (complete, vec![object], None),
+        (complete, vec![object, base], None),
+        (thin, vec![other, object], None),
     ] {
         let pack = reader.pack_of_exact_objects(pack_id, &objects, &budget, &cancellation);
-        assert_eq!(pack.await.expect("pack index"), expected, "{objects:?}");
+        let pack = pack.await.expect("pack index");
+        assert_eq!(pack, expected, "{pack_id} {objects:?}");
     }
     runtime.shutdown().await;
 }
 
 #[tokio::test]
-async fn an_exact_pack_whose_index_is_read_alone_names_its_bases_or_nothing() {
+async fn a_pack_whose_index_is_read_alone_is_exact_only_if_it_is_known_to_have_its_bases() {
     let (mut reader, _) = lazy_index_fixture(0).await;
     let pack_id = MerkleHash::from([1; 32]);
-    let [object, base] = [1, 2].map(|byte| gix_hash::ObjectId::from([byte; 20]));
+    let objects = [gix_hash::ObjectId::from([1; 20])];
     let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
     let cancellation = CancellationToken::new();
     let mut found = Vec::new();
-    for outside_bases in [Some(vec![object, base]), None] {
+    for lacks_bases in [Some(false), Some(true), None] {
         let mut source = RemoteGitPackSource::clone(reader.pack_source(&pack_id).unwrap());
         let lazy = source.lazy_index.as_mut().unwrap();
-        lazy.kinds = lazy
-            .kinds
-            .take()
-            .zip(outside_bases)
-            .map(|(kinds, bases)| LazyPackKinds {
-                outside_bases: bases,
-                ..kinds
-            });
+        let kinds = lazy.kinds.take().zip(lacks_bases);
+        lazy.kinds = kinds.map(|(kinds, lacks_bases)| LazyPackKinds {
+            lacks_bases,
+            ..kinds
+        });
         let inventory = Arc::make_mut(&mut reader.inventory);
         inventory.bind(&pack_id, source).unwrap();
-        let objects = [object];
         let pack = reader.pack_of_exact_objects(pack_id, &objects, &budget, &cancellation);
-        found.push(pack.await.unwrap().map(|(_, bases)| bases));
+        found.push(pack.await.unwrap().is_some());
     }
     reader.runtime.shutdown().await;
-    assert_eq!(found, [Some(vec![base]), None]);
+    assert_eq!(found, [true, false, false]);
 }
 
 #[tokio::test]

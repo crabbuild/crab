@@ -331,24 +331,24 @@ struct LazyPackIndex {
     reverse_index: RemoteGitSidecarRange,
 }
 
-/// The sidecar with the kinds of a pack's objects, and the bases that it lists.
+/// The sidecar with the kinds of a pack's objects.
 #[derive(Debug, Clone)]
 struct LazyPackKinds {
     range: RemoteGitSidecarRange,
-    outside_bases: Vec<gix_hash::ObjectId>,
+    /// Whether deltas of the pack need bases from other packs.
+    lacks_bases: bool,
 }
 
 impl RemoteGitPackSource {
-    /// Bind the sidecar that tells the kinds of the pack's objects, and the bases that
-    /// deltas of the pack need from other packs.
+    /// Bind the sidecar that tells the kinds of the pack's objects.
     ///
-    /// The sidecar lists these bases too, but nothing reads it before something asks for
-    /// a kind. A pack that needs others must never be a complete response, so whoever
-    /// binds the sidecar has to name them.
+    /// `lacks_bases` tells whether deltas of the pack need bases from other packs. Such a
+    /// pack must never be a complete response. The sidecar lists these bases, but nothing
+    /// reads it before something asks for a kind.
     pub fn with_lazy_kinds(
         mut self,
         range: RemoteGitSidecarRange,
-        outside_bases: Vec<gix_hash::ObjectId>,
+        lacks_bases: bool,
     ) -> Result<Self> {
         let invalid = || Error::RepositoryState {
             reason: RepositoryStateError::InconsistentGeneration,
@@ -363,10 +363,7 @@ impl RemoteGitPackSource {
         {
             return Err(invalid());
         }
-        lazy.kinds = Some(LazyPackKinds {
-            range,
-            outside_bases,
-        });
+        lazy.kinds = Some(LazyPackKinds { range, lacks_bases });
         Ok(self)
     }
 
@@ -3468,39 +3465,25 @@ impl RemoteGitReader {
         Ok(index)
     }
 
-    /// Return the checksum of a pack if it holds exactly `object_ids`, with the bases
-    /// that its deltas need from outside of it.
+    /// Return the checksum of a pack if it holds exactly `object_ids`, and all bases that
+    /// its deltas need.
     pub(crate) async fn pack_of_exact_objects(
         &self,
         pack_id: MerkleHash,
         object_ids: &[gix_hash::ObjectId],
         budget: &OperationBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
+    ) -> Result<Option<[u8; 20]>> {
         let index = self.load_pack_index(pack_id, budget, cancellation).await?;
-        if index.object_ids.len() != object_ids.len() {
-            return Ok(None);
-        }
-        let matches = object_ids
-            .iter()
-            .all(|oid| index.object_ids.binary_search(oid).is_ok());
-        if !matches {
-            return Ok(None);
-        }
         let source = self.pack_source(&pack_id);
-        let mut bases = match source.and_then(|source| source.lazy_index.as_ref()) {
-            Some(lazy) => match &lazy.kinds {
-                Some(kinds) => kinds.outside_bases.clone(),
-                // An index that was read alone does not tell what its pack lacks.
-                None => return Ok(None),
-            },
-            None => {
-                let bases = index.external_delta_bases.iter();
-                bases.map(|(_, base)| *base).collect::<Vec<_>>()
-            }
+        let lacks_bases = match source.and_then(|source| source.lazy_index.as_ref()) {
+            // An index that was read alone does not tell what its pack lacks.
+            Some(lazy) => lazy.kinds.as_ref().is_none_or(|kinds| kinds.lacks_bases),
+            None => !index.external_delta_bases.is_empty(),
         };
-        bases.retain(|base| index.object_ids.binary_search(base).is_err());
-        Ok(Some((index.pack_checksum, bases)))
+        let holds = |oid| index.object_ids.binary_search(oid).is_ok();
+        let is_exact = index.object_ids.len() == object_ids.len() && object_ids.iter().all(holds);
+        Ok((is_exact && !lacks_bases).then_some(index.pack_checksum))
     }
 
     pub(crate) async fn download_pack_to_path(

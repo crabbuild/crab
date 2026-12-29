@@ -52,6 +52,12 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.
 - A delta in a response may name a base outside it only if the client provably has that base. It said so (`thin_bases`), or one of the `CompletedClosures` holds the object and the response leaves it out. Send any other delta as a whole object, because a client cannot install a pack whose base it lacks.
   Source: `crates/crab-remote-git/src/pack.rs`.
+- A response must install in a client that has any of its objects already. Git before
+  2.50 then fails on a delta that stands before its base, if the base's own chain leaves
+  the response. `DeltaOrder` prevents that, and a stored pack goes out as a response only
+  if it holds all bases of its deltas. Newer versions of Git hide a wrong order, so read
+  it from the response in tests.
+  Sources: `crates/crab-remote-git/src/delta_order.rs` and `pack.rs`.
 - `copy_packed_entries` writes every response that needs no walk by Git itself. It
   copies stored entries and compresses only an object that must be whole, so the first
   clone after a push waits for no new pack. New deltas are the one exception. They

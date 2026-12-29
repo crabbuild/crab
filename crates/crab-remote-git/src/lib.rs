@@ -3,6 +3,7 @@
 mod budget;
 mod cache;
 mod commit_graph;
+mod delta_order;
 mod error;
 mod inventory;
 mod metrics;

@@ -974,10 +974,39 @@ fn receive(
     // Git appends the bases to the pack, which then counts them too.
     let name = String::from_utf8(installed).unwrap();
     let name = name.trim_end().rsplit('\t').next().unwrap();
-    let path = client.path().join(format!("objects/pack/pack-{name}.pack"));
+    let index = format!("objects/pack/pack-{name}.idx");
+    let listed = git(client.path(), &["verify-pack", "-v", &index], b"");
+    let sent = pack.object_count() as usize;
+    assert_order(&String::from_utf8(listed).unwrap(), sent, step);
+    let path = client.path().join(index).with_extension("pack");
     let installed = std::fs::read(path).unwrap();
     let count = u32::from_be_bytes(installed[8..12].try_into().unwrap());
-    (count - pack.object_count()) as usize
+    count as usize - sent
+}
+
+/// Check where the first `sent` entries of a pack that Git lists stand. Behind them are
+/// the bases that the client had.
+///
+/// A client can have any object of a response already. Git before 2.50 then fails on a
+/// delta that stands before its base, if the chain of that base leaves the response.
+fn assert_order(listed: &str, sent: usize, step: &str) {
+    let entries = listed.lines().map(|line| line.split_whitespace());
+    let entries = entries.map(Iterator::collect::<Vec<_>>);
+    let entries = entries.take_while(|entry| entry[0].len() == 40);
+    let entries = entries.collect::<Vec<_>>();
+    let places = entries.iter().enumerate().map(|(at, entry)| (entry[0], at));
+    let places = places.collect::<HashMap<_, _>>();
+    let bases = entries.iter().map(|entry| Some(places[*entry.get(6)?]));
+    let bases = bases.collect::<Vec<_>>();
+    for (at, base) in bases.iter().enumerate() {
+        let mut chain = std::iter::successors(*base, |at| bases[*at]);
+        let leaves = chain.any(|at| at >= sent);
+        let is_early = base.is_some_and(|base| at < base && base < sent);
+        assert!(
+            !(leaves && is_early),
+            "{step}: entry {at} stands before its base"
+        );
+    }
 }
 
 /// Open what the origin shows by itself, without the pushes that it lacks.

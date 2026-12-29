@@ -763,6 +763,95 @@ async fn a_large_selection_copies_its_entries_and_reads_each_of_them_once() {
     }
 }
 
+/// Write all objects of a stored pack but its last one, which the client has.
+async fn thin_response(entries: Vec<crate::reader::RemoteGitPackedEntry>) -> GeneratedPack {
+    let mut oids = entries.iter().map(|entry| entry.oid).collect::<Vec<_>>();
+    let held = HashSet::from([oids.pop().unwrap()]);
+    let source = SourcePack::new(entries);
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let path = layout.pack_path(&source.inventory.pack_id);
+    store.put(&path, source.bytes.clone().into()).await.unwrap();
+    let runtime = Arc::new(crate::RemoteGitRuntime::default());
+    let limits = crate::OperationLimits::default();
+    let repository = source.repository(store, HashMap::new(), runtime.clone(), limits);
+
+    let cancel = CancellationToken::new();
+    let operation = repository.operation(OperationKind::UploadPack, &cancel);
+    let operation = operation.await.unwrap();
+    let selected = oids.iter().copied().collect::<HashSet<_>>();
+    let bases = ThinBases {
+        held,
+        completed: None,
+    };
+    let pack = copy_packed_entries(&operation, &oids, &selected, bases, &[], None, &cancel);
+    let pack = pack.await;
+    let pack = operation.finish(pack).await.unwrap();
+    runtime.shutdown().await;
+    pack
+}
+
+/// What the entries of a response are, in their order.
+fn headers(pack: &GeneratedPack) -> Vec<Header> {
+    let bytes = std::fs::read(pack.path()).unwrap();
+    let mut rest = &bytes[12..bytes.len() - 20];
+    let mut headers = Vec::new();
+    while !rest.is_empty() {
+        let entry = gix_pack::data::Entry::from_bytes(rest, 0, 20).unwrap();
+        let mut data = flate2::bufread::ZlibDecoder::new(&rest[entry.header_size()..]);
+        io::copy(&mut data, &mut io::sink()).unwrap();
+        rest = data.into_inner();
+        headers.push(entry.header);
+    }
+    headers
+}
+
+/// Three versions of a blob. Each one before the last is stored as a delta of the next.
+fn stored_versions() -> [crate::reader::RemoteGitPackedEntry; 3] {
+    let version = |number: usize| {
+        let mut data = vec![b'.'; 4096];
+        data[100 * number] = b'!';
+        data
+    };
+    [0, 1, 2].map(|number| {
+        let (data, base) = (version(number), version(number + 1));
+        if number == 2 {
+            return valid_packed_entry(blob_oid(&data), Header::Blob, &data, None);
+        }
+        let base_id = blob_oid(&base);
+        let delta = crab_git::delta::encode(&base, &data).unwrap();
+        let header = Header::RefDelta { base_id };
+        valid_packed_entry(blob_oid(&data), header, &delta, Some(base_id))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delta_follows_a_base_that_builds_on_an_object_of_the_client() {
+    let stored = stored_versions();
+    let expected = [stored[1].header, stored[0].header];
+    let pack = thin_response(stored.into()).await;
+    // Git before 2.50 refuses the stored order if the client has the second version too.
+    assert_eq!(headers(&pack), expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_base_goes_out_whole_if_a_part_with_a_delta_of_it_is_written() {
+    let [newest, middle, oldest] = stored_versions();
+    let mut random = blake3::Hasher::new().finalize_xof();
+    let [one, other] = [(); 2].map(|()| {
+        let mut data = vec![0; STREAMED_PART_BYTES as usize / 2 + 1];
+        random.fill(&mut data);
+        let level = Compression::none();
+        packed_entry_of(blob_oid(&data), Header::Blob, &data, None, level)
+    });
+    let expected = [newest.header, Header::Blob, Header::Blob, Header::Blob];
+    // Only one of the large blobs fits in a part.
+    let pack = thin_response(vec![newest, one, other, middle, oldest]).await;
+    assert_eq!(headers(&pack), expected);
+    // The client needs nothing of its own for this response.
+    assert_strict_pack(&pack);
+}
+
 /// Two blobs that are too large for one part, and a small one.
 fn large_pack() -> (SourcePack, [ObjectId; 3]) {
     let mut random = blake3::Hasher::new().finalize_xof();
@@ -1160,13 +1249,13 @@ proptest::proptest! {
 fn a_delta_stays_only_if_the_client_gets_or_has_its_base() {
     let entry = packed_entry(2, Some(1));
     let (none, base) = (HashSet::new(), HashSet::from([ObjectId::from([1; 20])]));
-    let is_whole = |selected, thin_bases| {
-        should_materialize_entry(&entry, selected, thin_bases, &mut DeltaChains::default())
+    let is_delta = |selected, thin_bases| {
+        kept_base(&entry, selected, thin_bases, &mut DeltaChains::default()).is_some()
     };
 
-    assert!(!is_whole(&base, &none));
-    assert!(!is_whole(&none, &base));
-    assert!(is_whole(&none, &none));
+    assert!(is_delta(&base, &none));
+    assert!(is_delta(&none, &base));
+    assert!(!is_delta(&none, &none));
 }
 
 #[test]
@@ -1426,18 +1515,8 @@ impl AsyncWrite for SidebandTestWriter {
 }
 
 fn assert_strict_pack(pack: &GeneratedPack) {
-    let output = std::process::Command::new("git")
-        .args(["index-pack", "--strict", "--stdin"])
-        .stdin(std::process::Stdio::from(
-            std::fs::File::open(pack.path()).expect("open generated pack"),
-        ))
-        .output()
-        .expect("run strict index-pack");
-    assert!(
-        output.status.success(),
-        "strict index-pack failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let workspace = tempfile::tempdir().unwrap();
+    index_pack(pack.path(), &workspace.path().join("response.idx"));
 }
 
 #[test]

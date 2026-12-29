@@ -6,7 +6,7 @@
 //! versions become deltas of a newer one that the client gets too. They build on newer
 //! ones only, so clients at different distances get most of the same deltas.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::iter::successors;
 use std::ops::RangeInclusive;
@@ -42,6 +42,12 @@ pub struct VersionPair {
     pub older: ObjectId,
 }
 
+/// The new entry of a version, which names another base than the stored one.
+pub(crate) struct RelatedEntry {
+    pub(crate) base: ObjectId,
+    pub(crate) entry: Bytes,
+}
+
 /// An object that becomes a delta of another one. Both are positions in the response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Link {
@@ -57,29 +63,30 @@ struct Batch {
     bytes: u64,
 }
 
-/// Find new entries for the versions in a response, by position.
+/// Find new entries for the versions in a response.
 ///
-/// `entries` are all of its stored entries. Those that `unfit` marks can't go out as they
-/// are. `versions` starts with the newest ones. Holds about `batch_bytes` of expanded
-/// objects at once. An object without a new entry had better go out as it is stored,
-/// because compressing it anew takes the server as long as a client needs for its base.
+/// `entries` are all of its stored entries. `bases` has the base of each of them that can go
+/// out as a delta. `versions` starts with the newest ones. Holds about `batch_bytes` of
+/// expanded objects at once. An object without a new entry had better go out as it is
+/// stored, because compressing it anew takes the server as long as a client needs for its
+/// base.
 pub(crate) async fn relate(
     operation: &OperationContext,
     entries: &Arc<Vec<RemoteGitPackedEntry>>,
-    unfit: &[bool],
+    bases: &[Option<ObjectId>],
     versions: &[VersionPair],
     batch_bytes: u64,
     cancellation: &CancellationToken,
-) -> Result<BTreeMap<usize, Bytes>> {
+) -> Result<HashMap<ObjectId, RelatedEntry>> {
     if versions.is_empty() || !RELATED_OBJECTS.contains(&entries.len()) {
-        return Ok(BTreeMap::new());
+        return Ok(HashMap::new());
     }
     let runtime = operation.runtime();
     let identity = &operation.state().identity;
     let described = size_of_val(entries.as_slice()) as u64;
     let choose = {
-        let (entries, unfit, versions) = (Arc::clone(entries), unfit.to_vec(), versions.to_vec());
-        move || Ok(choose(&entries, &unfit, &versions))
+        let (entries, bases, versions) = (Arc::clone(entries), bases.to_vec(), versions.to_vec());
+        move || Ok(choose(&entries, &bases, &versions))
     };
     let links = runtime.run_sized(described, cancellation, choose).await?;
     let pair = |link: &Link| VersionPair {
@@ -114,12 +121,12 @@ pub(crate) async fn relate(
         }
     }
     let related = links.iter().filter_map(|link| {
-        let stored = &entries[link.entry];
-        let delta = deltas
+        let (stored, base) = (&entries[link.entry], entries[link.base].oid);
+        let entry = deltas
             .remove(&pair(link))
-            .filter(|delta| !delta.is_empty())?;
-        let is_better = stored.base_oid.is_some() || delta.len() < stored.bytes.len();
-        is_better.then_some((link.entry, delta))
+            .filter(|entry| !entry.is_empty())?;
+        let is_better = stored.base_oid.is_some() || entry.len() < stored.bytes.len();
+        is_better.then_some((stored.oid, RelatedEntry { base, entry }))
     });
     Ok(related.collect())
 }
@@ -128,16 +135,17 @@ pub(crate) async fn relate(
 ///
 /// A stored delta stays if the response holds its base. Any other version takes the
 /// nearest newer one whose own chain is short enough and doesn't lead back to it.
-fn choose(entries: &[RemoteGitPackedEntry], unfit: &[bool], versions: &[VersionPair]) -> Vec<Link> {
+fn choose(
+    entries: &[RemoteGitPackedEntry],
+    bases: &[Option<ObjectId>],
+    versions: &[VersionPair],
+) -> Vec<Link> {
     let positions = entries
         .iter()
         .enumerate()
         .map(|(at, entry)| (entry.oid, at));
     let positions = positions.collect::<HashMap<_, _>>();
-    let stored = entries.iter().zip(unfit).map(|(entry, is_unfit)| {
-        let base = entry.base_oid.filter(|_| !is_unfit)?;
-        positions.get(&base).copied()
-    });
+    let stored = bases.iter().map(|base| positions.get(&(*base)?).copied());
     let mut bases = stored.collect::<Vec<_>>();
     let mut newer = vec![None; entries.len()];
     let mut links = Vec::new();

@@ -1179,20 +1179,32 @@ pub fn selected_pack_ref_delta_base_ids(
     Ok(requirements.external_bases.into_iter().collect())
 }
 
-/// Repair selected packs against verified bases in a private Git repository.
+/// Install each source in `source_git` with copies of the verified `bases` that it lacks.
 ///
 /// The caller owns the initialized, empty scratch repository and discards it on
 /// error. Source bodies must already match their committed identities. Temporary
 /// base objects are not authority to extend a later repack's selected object set.
-pub fn resolve_pack_delta_bases(
+fn resolve_pack_delta_bases(
     source_git: &Path,
     sources: &[RepackSource],
     bases: &[RepackDeltaBase],
 ) -> Result<(), RepackError> {
-    install_delta_bases(source_git, bases)?;
     for source in sources {
+        let mut lacking = BTreeSet::new();
+        deduplicate::visit_entries(source, |object| {
+            lacking.extend(object.outside_base);
+            Ok(())
+        })?;
+        // A merged pack can hold a delta before a base whose own chain leaves the pack.
+        // Git before 2.50 fails on it if another source brought the repository that base.
+        let alone = tempfile::tempdir_in(source_git)
+            .map_err(|source| io_error("create delta base workspace", source))?;
+        initialize_bare_repository(alone.path())?;
+        let bases = bases.iter().filter(|base| lacking.contains(&base.oid));
+        install_delta_bases(alone.path(), bases)?;
+        let installed = format!("objects/pack/pack-{}.pack", source.canonical_id);
         run_git(
-            &mut complete_thin_pack(source_git, &source.path)?,
+            complete_thin_pack(alone.path(), &source.path)?.arg(source_git.join(installed)),
             "resolve selected Git pack delta bases",
         )?;
     }
@@ -1210,7 +1222,10 @@ fn complete_thin_pack(git_dir: &Path, pack: &Path) -> Result<Command, RepackErro
     Ok(command)
 }
 
-fn install_delta_bases(source_git: &Path, bases: &[RepackDeltaBase]) -> Result<(), RepackError> {
+fn install_delta_bases<'a>(
+    source_git: &Path,
+    bases: impl IntoIterator<Item = &'a RepackDeltaBase>,
+) -> Result<(), RepackError> {
     let mut verified = BTreeMap::new();
     for base in bases {
         if crate::incoming_pack::object_id(base.kind, &base.data) != base.oid {

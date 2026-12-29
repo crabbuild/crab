@@ -752,7 +752,7 @@ impl OperationContext {
         &self,
         pack_id: crab_xet::hash::MerkleHash,
         object_ids: &[gix_hash::ObjectId],
-    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
+    ) -> Result<Option<[u8; 20]>> {
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
         reader
             .pack_of_exact_objects(pack_id, object_ids, &self.budget, &self.cancellation)
