@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[derive(Debug, Default)]
-struct SigningProbe(AtomicU64);
+pub(crate) struct SigningProbe(AtomicU64);
 
 #[async_trait::async_trait]
 impl Signer for SigningProbe {

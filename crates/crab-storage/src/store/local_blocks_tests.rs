@@ -10,15 +10,17 @@ use object_store::{
     throttle::{ThrottleConfig, ThrottledStore},
 };
 use rand::{Rng as _, RngCore as _, SeedableRng as _, rngs::StdRng};
+use tokio::time::Instant;
 
 use super::*;
-use crate::PendingObjects;
+use crate::{PendingObjects, signed_read_tests::SigningProbe};
 
 /// Five blocks and a short one.
 const LENGTH: usize = 5 * BLOCK_BYTES as usize + 10_000;
 
 struct Fixture {
     origin: Arc<InMemory>,
+    slow: Arc<ThrottledStore<Arc<InMemory>>>,
     file: File,
     blocks: LocalBlocks,
     store: Store,
@@ -48,7 +50,8 @@ impl Fixture {
         let blocks = LocalBlocks::new(file.try_clone().unwrap(), blocks * BLOCK_BYTES);
         let reads = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&reads);
-        let store = Store::new(Arc::new(ThrottledStore::new(Arc::clone(&origin), slow)))
+        let slow = Arc::new(ThrottledStore::new(Arc::clone(&origin), slow));
+        let store = Store::new(slow.clone())
             .with_target_identity([3; 32])
             .with_local_blocks(blocks.clone())
             .with_read_request_observer(Arc::new(move |_| {
@@ -56,6 +59,7 @@ impl Fixture {
             }));
         Self {
             origin,
+            slow,
             file,
             blocks,
             store,
@@ -70,14 +74,30 @@ impl Fixture {
         read.await.unwrap()
     }
 
+    async fn read_block(&self, number: u64) {
+        let start = number * BLOCK_BYTES;
+        self.read(start..start + 1).await;
+    }
+
     fn part(&self, range: Range<u64>) -> Bytes {
         self.body.slice(range.start as usize..range.end as usize)
     }
 
+    async fn load_ahead(&self, range: Range<u64>) {
+        let ranges = [(self.path.clone(), range)];
+        self.store.load_local_blocks(&ranges).await;
+    }
+
     /// Wait until the file has what was loaded, and tell how often the origin was read.
     async fn settled(&self) -> usize {
-        let loading = &self.blocks.0.loading;
-        drop(loading.acquire_many(LOADING_BLOCKS as u32).await.unwrap());
+        let Blocks {
+            loading,
+            loading_ahead,
+            ..
+        } = self.blocks.0.as_ref();
+        for loading in [loading, loading_ahead] {
+            drop(loading.acquire_many(LOADING_BLOCKS as u32).await.unwrap());
+        }
         self.reads.load(Ordering::Relaxed)
     }
 }
@@ -186,6 +206,179 @@ async fn a_long_read_loads_no_blocks() {
 }
 
 #[tokio::test]
+async fn a_long_read_is_kept_for_a_caller_that_comes_back() {
+    let fixture = Fixture::new(8).await;
+    let usage = Arc::new(Usage {
+        wants_copies: true,
+        ..Default::default()
+    });
+    let store = fixture.store.clone().with_read_admission(usage);
+    let long = 0..LOADED_BYTES + 1;
+    let read = store.range_get_immutable(&fixture.path, long.clone());
+    assert_eq!(read.await.unwrap(), fixture.part(long.clone()));
+    fixture.settled().await;
+    assert_eq!(
+        (fixture.read(long.clone()).await, fixture.settled().await),
+        (fixture.part(long), 1)
+    );
+}
+
+#[tokio::test]
+async fn a_load_ahead_leaves_nothing_to_its_readers() {
+    let fixture = Fixture::new(24).await;
+    // Whoever comes first gets blocks of its own, and the load brings the others.
+    for number in 0..4 {
+        fixture.read_block(number).await;
+    }
+    for _ in 0..2 {
+        fixture.settled().await;
+        fixture.load_ahead(0..LENGTH as u64).await;
+    }
+    let mut bytes = Vec::new();
+    for start in (0..LENGTH as u64).step_by(100_000) {
+        let end = (start + 100_000).min(LENGTH as u64);
+        bytes.extend_from_slice(&fixture.read(start..end).await);
+    }
+    assert!(bytes == fixture.body);
+    assert_eq!(fixture.settled().await, 5);
+}
+
+#[tokio::test]
+async fn a_load_ahead_of_a_long_object_takes_several_requests() {
+    let fixture = Fixture::new(4 * 70).await;
+    let body = Bytes::from(vec![7; 70 * BLOCK_BYTES as usize]);
+    let origin = &fixture.origin;
+    origin.put(&fixture.path, body.into()).await.unwrap();
+    fixture.load_ahead(0..70 * BLOCK_BYTES).await;
+    let reads = fixture.settled().await;
+    let last = 70 * BLOCK_BYTES - 5..70 * BLOCK_BYTES;
+    assert_eq!(
+        (reads, fixture.read(last).await, fixture.settled().await),
+        (3, Bytes::from(vec![7; 5]), 3)
+    );
+}
+
+/// A signed request would refuse blocks that the end of the object cuts short.
+#[tokio::test]
+async fn a_load_ahead_of_the_last_blocks_is_not_signed() {
+    let fixture = Fixture::new(4 * LONGEST_LOAD).await;
+    let end = LONGEST_LOAD * BLOCK_BYTES - 5;
+    let body = Bytes::from(vec![7; end as usize]);
+    let origin = &fixture.origin;
+    origin.put(&fixture.path, body.into()).await.unwrap();
+    let signer = Arc::new(SigningProbe::default());
+    let store = fixture.store.clone().with_signer(signer);
+    let ranges = [(fixture.path.clone(), 0..end)];
+    store.load_local_blocks(&ranges).await;
+    let reads = fixture.settled().await;
+    let last = fixture.read(end - 5..end).await;
+    assert_eq!(
+        (reads, last, fixture.settled().await),
+        (1, Bytes::from(vec![7; 5]), 1)
+    );
+}
+
+#[tokio::test]
+async fn a_load_ahead_leaves_out_what_would_replace_most_blocks() {
+    let fixture = Fixture::new(23).await;
+    let last = 4 * BLOCK_BYTES..5 * BLOCK_BYTES;
+    let ranges = [0..1, 0..LENGTH as u64, last].map(|range| (fixture.path.clone(), range));
+    fixture.store.load_local_blocks(&ranges).await;
+    assert_eq!(
+        (fixture.settled().await, fixture.blocks.room()),
+        (2, 21 * BLOCK_BYTES)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_read_joins_a_load_ahead() {
+    let fixture = Fixture::with_delay(24, Duration::from_millis(20)).await;
+    let wanted = BLOCK_BYTES + 5..BLOCK_BYTES + 10;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        fixture.read(wanted.clone()).await
+    };
+    let ((), bytes) = tokio::join!(fixture.load_ahead(0..LENGTH as u64), read);
+    assert_eq!(
+        (bytes, fixture.settled().await),
+        (fixture.part(wanted.clone()), 1)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_small_read_leaves_a_load_ahead_that_stalls() {
+    let fixture = Fixture::with_delay(24, Duration::MAX).await;
+    let read = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let slow = &fixture.slow;
+        slow.config_mut(|config| config.wait_get_per_call = Duration::ZERO);
+        fixture.read(0..10).await
+    };
+    let started = Instant::now();
+    let ((), bytes) = tokio::join!(fixture.load_ahead(0..LENGTH as u64), read);
+    assert_eq!(
+        (bytes, started.elapsed()),
+        (fixture.part(0..10), LOAD_AHEAD_TIMEOUT)
+    );
+}
+
+#[tokio::test]
+async fn a_load_ahead_that_fails_ends_the_others() {
+    let fixture = Fixture::new(4 * 70).await;
+    fixture.origin.delete(&fixture.path).await.unwrap();
+    fixture.load_ahead(0..70 * BLOCK_BYTES).await;
+    assert_eq!(fixture.settled().await, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reader_takes_over_only_its_range_of_a_cancelled_load() {
+    let fixture = Fixture::with_delay(24, Duration::from_millis(50)).await;
+    let load = fixture.load_ahead(0..LENGTH as u64);
+    let load = tokio::time::timeout(Duration::from_millis(10), load);
+    let wanted = BLOCK_BYTES + 5..BLOCK_BYTES + 10;
+    let read = async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        fixture.read(wanted.clone()).await
+    };
+    let (load, bytes) = tokio::join!(load, read);
+    assert_eq!(
+        (load.is_err(), bytes, fixture.settled().await),
+        (true, fixture.part(wanted.clone()), 2)
+    );
+    assert_eq!(fixture.blocks.room(), 24 * BLOCK_BYTES);
+}
+
+#[tokio::test]
+async fn a_load_ahead_leaves_a_few_missing_blocks_to_readers() {
+    let fixture = Fixture::new(24).await;
+    for number in 1..5 {
+        fixture.read_block(number).await;
+    }
+    let reads = fixture.settled().await;
+    fixture.load_ahead(0..LENGTH as u64).await;
+    assert_eq!(fixture.settled().await, reads);
+}
+
+#[tokio::test(start_paused = true)]
+async fn loads_ahead_take_no_room_from_readers() {
+    let fixture = Fixture::new(24).await;
+    let others = &fixture.blocks.0.loading_ahead;
+    let others = others.acquire_many(LOADING_BLOCKS as u32).await.unwrap();
+    let load = tokio::time::timeout(
+        Duration::from_millis(20),
+        fixture.load_ahead(0..LENGTH as u64),
+    );
+    let (load, bytes) = tokio::join!(load, fixture.read(0..10));
+    drop(others);
+    assert_eq!(
+        (load.is_err(), bytes, fixture.settled().await),
+        (true, fixture.part(0..10), 1)
+    );
+    // The reader had room for a whole block, so it kept one.
+    assert_eq!(fixture.blocks.room(), 23 * BLOCK_BYTES);
+}
+
+#[tokio::test]
 async fn an_uploaded_body_needs_no_read() {
     let fixture = Fixture::new(24).await;
     let Fixture {
@@ -217,7 +410,7 @@ async fn readers_of_one_block_share_its_load() {
     assert_eq!(fixture.settled().await, 1);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_waiting_reader_takes_over_a_cancelled_load() {
     let fixture = Fixture::with_delay(8, Duration::from_millis(50)).await;
     let cancelled = tokio::time::timeout(Duration::from_millis(5), fixture.read(0..10));
@@ -287,6 +480,7 @@ struct Usage {
     cancellation: CancellationToken,
     requests: AtomicU64,
     bytes: AtomicU64,
+    wants_copies: bool,
 }
 
 #[async_trait::async_trait]
@@ -306,6 +500,10 @@ impl ReadAdmission for Usage {
     ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    fn wants_copies(&self) -> bool {
+        self.wants_copies
     }
 }
 

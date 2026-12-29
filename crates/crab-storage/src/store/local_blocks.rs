@@ -6,13 +6,14 @@ use std::{
     io,
     ops::Range,
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    time::Duration,
 };
 
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, try_join_all};
 use object_store::{ObjectStore, path::Path};
 use tokio::{
-    sync::{OnceCell, Semaphore},
+    sync::{OnceCell, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -29,9 +30,16 @@ const PART_BYTES: usize = 4 * 1024;
 /// Longer reads load no blocks. A clone would otherwise replace what small reads need.
 const LOADED_BYTES: u64 = 1024 * 1024;
 
+/// Blocks that one request brings at most, for callers that ask for more than they read
+/// now.
+const LONGEST_LOAD: u64 = 32;
+
 /// Blocks that all loads hold in memory together. A read that finds no room for its
 /// own asks the origin for nothing but its range.
 const LOADING_BLOCKS: usize = 64;
+
+/// Longest wait of a reader for a load ahead, which has more than it needs.
+const LOAD_AHEAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Bounded copies of immutable objects in one local file.
 ///
@@ -45,10 +53,15 @@ pub struct LocalBlocks(Arc<Blocks>);
 struct Blocks {
     file: File,
     slots: Mutex<Slots>,
-    /// Reads of the origin that other readers can still join.
-    loads: Mutex<HashMap<(Key, u64), Weak<OnceCell<Bytes>>>>,
+    /// Loads that other readers can still join, by their first block and their length.
+    loads: Mutex<HashMap<(Key, u64), Weak<Load>>>,
     loading: Arc<Semaphore>,
+    /// Room of its own for what nobody waits for, so that readers keep theirs.
+    loading_ahead: Arc<Semaphore>,
 }
+
+/// What one request brings, once it is here.
+type Load = OnceCell<Bytes>;
 
 /// Names the store, its transport target and the path.
 type Object = [u8; 32];
@@ -112,6 +125,7 @@ impl LocalBlocks {
             }),
             loads: Mutex::default(),
             loading: Arc::new(Semaphore::new(LOADING_BLOCKS)),
+            loading_ahead: Arc::new(Semaphore::new(LOADING_BLOCKS)),
         }))
     }
 
@@ -196,16 +210,24 @@ impl Blocks {
         }
     }
 
-    /// Join the load of `count` blocks from `first` on, or begin one.
-    fn load(&self, first: Key, count: u64) -> Arc<OnceCell<Bytes>> {
+    /// Join a load that brings `count` blocks from `first` on, or begin one. Tells which
+    /// blocks it brings.
+    fn load(&self, first: Key, count: u64) -> (Key, u64, Arc<Load>) {
         let mut loads = lock(&self.loads);
-        if let Some(load) = loads.get(&(first, count)).and_then(Weak::upgrade) {
+        let running = loads.iter().filter_map(|(&(start, length), load)| {
+            let is_inside = start.object == first.object
+                && start.number <= first.number
+                && first.number + count <= start.number + length;
+            let load = is_inside.then(|| load.upgrade())??;
+            Some((start, length, load))
+        });
+        if let Some(load) = running.min_by_key(|(_, length, _)| *length) {
             return load;
         }
         loads.retain(|_, load| load.strong_count() > 0);
         let load = Arc::default();
         loads.insert((first, count), Arc::downgrade(&load));
-        load
+        (first, count, load)
     }
 }
 
@@ -231,6 +253,23 @@ impl Slots {
             });
         }
         Some(pieces)
+    }
+
+    /// Whether so many new blocks leave most of the others alone.
+    fn has_place_for(&self, count: u64) -> bool {
+        count <= self.maximum as u64 / 4
+    }
+
+    /// What one request should bring of `count` blocks: all from the first missing one to
+    /// the last, unless most between them are here.
+    fn missing(&self, first: Key, count: u64) -> Option<(Key, u64)> {
+        let numbers = first.number..first.number + count;
+        let is_missing = |&number: &u64| !self.index.contains_key(&Key { number, ..first });
+        let missing = numbers.filter(is_missing).collect::<Vec<_>>();
+        let (number, last) = (*missing.first()?, missing.last()?);
+        let count = last + 1 - number;
+        let first = Key { number, ..first };
+        (2 * missing.len() as u64 >= count).then_some((first, count))
     }
 
     /// Take a slot for a block that is not here yet. Whoever takes one fills it.
@@ -354,14 +393,13 @@ impl Store {
         let Some((blocks, _, object)) = self.local_copy(path) else {
             return;
         };
-        let (maximum, rejections) = {
+        let rejections = {
             let slots = lock(&blocks.slots);
-            (slots.maximum, slots.rejections)
+            if !slots.has_place_for(bytes.len() as u64 / BLOCK_BYTES) {
+                return;
+            }
+            slots.rejections
         };
-        // A body must not replace most of the others.
-        if bytes.len() as u64 / BLOCK_BYTES > maximum as u64 / 4 {
-            return;
-        }
         let loaded = Loaded {
             first: Key { object, number: 0 },
             bytes: bytes.clone(),
@@ -369,6 +407,56 @@ impl Store {
         };
         // Without the copy, the first reader asks the origin.
         let _ = blocks.keep(loaded, ()).await;
+    }
+
+    /// Bring ranges of immutable objects here, before someone reads them in small pieces.
+    ///
+    /// Such a reader waits for the origin once for every piece that is missing. This takes
+    /// one request for each 8 MiB instead. It leaves a few gaps between copies to readers.
+    /// Name what matters most first: ranges are left out once they would replace most of
+    /// the other copies. The first request that fails or stalls ends all of them. Readers
+    /// bring what is missing then, and everything without [`LocalBlocks`].
+    pub async fn load_local_blocks(&self, ranges: &[(Path, Range<u64>)]) {
+        let Some((LocalBlocks(blocks), origin)) = &self.local_blocks else {
+            return;
+        };
+        let mut loads = Vec::new();
+        let mut total = 0;
+        for (path, range) in ranges {
+            let Some((.., object)) = self.local_copy(path) else {
+                continue;
+            };
+            let numbers = touched(range);
+            let count = numbers.end - numbers.start;
+            if !lock(&blocks.slots).has_place_for(total + count) {
+                continue;
+            }
+            total += count;
+            for number in numbers.clone().step_by(LONGEST_LOAD as usize) {
+                let count = LONGEST_LOAD.min(numbers.end - number);
+                loads.push((path, Key { object, number }, count));
+            }
+        }
+        let origin = self.loading_from(origin);
+        let loads = loads.into_iter().map(|(path, first, count)| {
+            let origin = &origin;
+            async move {
+                // Readers join a load only once it has its room, because it can wait long.
+                let room = Arc::clone(&blocks.loading_ahead).acquire_many_owned(count as u32);
+                let room = room.await.ok();
+                let missing = lock(&blocks.slots).missing(first, count);
+                let Some((first, count)) = missing else {
+                    return Ok(());
+                };
+                let load = origin.load_blocks(blocks, path, first, count, || room);
+                let loaded = tokio::time::timeout(LOAD_AHEAD_TIMEOUT, load).await;
+                loaded.map_err(io::Error::from)??;
+                Ok::<_, StorageError>(())
+            }
+        });
+        if let Err(error) = try_join_all(loads).await {
+            tracing::debug!(%error, "local copies were not loaded ahead");
+        }
     }
 
     /// Forget copies of `range`, because its bytes failed a check. The next read asks the
@@ -392,12 +480,27 @@ impl Store {
         }
         self.check_cached_read(path).await?;
         let mut bytes = blocks.read(object, range).await;
-        if bytes.is_none() && range.end - range.start <= LOADED_BYTES {
-            let origin = Self {
-                inner: Arc::clone(origin),
-                ..self.clone()
+        let mut admissions = self.direct_read_admissions.iter();
+        let longest = if admissions.any(|admission| admission.wants_copies()) {
+            LONGEST_LOAD * BLOCK_BYTES
+        } else {
+            LOADED_BYTES
+        };
+        if bytes.is_none() && range.end - range.start <= longest {
+            let numbers = touched(range);
+            let (number, count) = (numbers.start, numbers.end - numbers.start);
+            let room = || {
+                let loading = Arc::clone(&blocks.loading);
+                loading.try_acquire_many_owned(count as u32).ok()
             };
-            bytes = origin.load_blocks(blocks, object, path, range).await?;
+            // Without these blocks, or if the object ends before the range does, the caller
+            // reads the range alone.
+            let first = Key { object, number };
+            let origin = self.loading_from(origin);
+            let loaded = origin.load_blocks(blocks, path, first, count, room).await?;
+            let offset = number * BLOCK_BYTES;
+            let wanted = (range.start - offset) as usize..(range.end - offset) as usize;
+            bytes = loaded.and_then(|loaded| loaded.get(wanted).map(Bytes::copy_from_slice));
         }
         let Some(bytes) = bytes else {
             return Ok(None);
@@ -413,33 +516,41 @@ impl Store {
         Ok(Some(bytes))
     }
 
-    /// Read the blocks around `range` from the origin, and keep them.
+    /// This store as loads use it: they read from `origin`.
+    fn loading_from(&self, origin: &Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner: Arc::clone(origin),
+            // A signed request would go past `origin`. It also refuses a range that the end
+            // of the object cuts short, as it does with the last blocks.
+            read_wrapped: true,
+            ..self.clone()
+        }
+    }
+
+    /// Read `count` blocks of an object from the origin, and keep them.
     ///
-    /// Returns nothing if too many loads run already or if the object ends before the
-    /// range does. The caller then reads the range alone.
+    /// Joins a longer load that has them. Returns nothing if that one fails, or without
+    /// `room` in memory for a load of its own.
     async fn load_blocks(
         &self,
         blocks: &Arc<Blocks>,
-        object: Object,
         path: &Path,
-        range: &Range<u64>,
+        first: Key,
+        count: u64,
+        room: impl FnOnce() -> Option<OwnedSemaphorePermit>,
     ) -> Result<Option<Bytes>> {
-        let numbers = touched(range);
-        let count = numbers.end - numbers.start;
-        let number = numbers.start;
-        let first = Key { object, number };
-        let offset = number * BLOCK_BYTES;
-        let load = blocks.load(first, count);
-        // If the reader that loads gives up, the next one that waits takes over.
+        let (start, length, load) = blocks.load(first, count);
+        // If the reader that loads gives up, the next one that waits takes over. But nobody
+        // takes over more than it wants, because that takes longer and needs more room.
         let loaded = load
             .get_or_try_init(|| async {
-                let room = Arc::clone(&blocks.loading).try_acquire_many_owned(count as u32);
-                let room = room.map_err(|_| None)?;
+                let room = (length == count).then(room).flatten().ok_or(None)?;
                 let rejections = lock(&blocks.slots).rejections;
+                let offset = start.number * BLOCK_BYTES;
                 let whole = offset..offset.saturating_add(count * BLOCK_BYTES);
                 let bytes = self.range_get(path, whole).await.map_err(Some)?;
                 let loaded = Loaded {
-                    first,
+                    first: start,
                     bytes: bytes.clone(),
                     rejections,
                 };
@@ -450,8 +561,8 @@ impl Store {
             .await;
         match loaded {
             Ok(bytes) => {
-                let wanted = (range.start - offset) as usize..(range.end - offset) as usize;
-                Ok(bytes.get(wanted).map(Bytes::copy_from_slice))
+                let before = (first.number - start.number) * BLOCK_BYTES;
+                Ok(Some(bytes.slice(bytes.len().min(before as usize)..)))
             }
             Err(None) => Ok(None),
             Err(Some(error)) => Err(error),
