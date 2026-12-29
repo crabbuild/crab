@@ -921,17 +921,30 @@ def check_costs(results, shards):
     client = counts["http"]
     assert counts["payload_get"] == 0
     assert counts["payload_head"] <= 4 * shards
-    # Server-wide totals also contain asynchronous Cell and Git metadata work.
-    # Keep those costs visible and forbid all mutations or listings of dataset objects.
-    observations = [counts]
+
+    def check_derived_reads(observation, expected):
+        # Exclude asynchronous Git and Cell work. Account for every dataset
+        # operation so a write, listing or unexpected range always fails.
+        operations = {
+            k: v
+            for k, v in observation["operations"].items()
+            if k.startswith("dataset_")
+        }
+        assert operations == expected, observation
+
+    check_derived_reads(counts, {})
     for state in ("cold", "warm"):
         for kind in ("parquet", "lance"):
             name = f"{kind}_{state}"
-            observations.extend(results[name])
+            # Cold Parquet readers share the root, page, index and footer
+            # even when 32 clients request the same page at once.
+            expected = {"dataset_get": 4} if name == "parquet_cold" else {}
+            for sample in results[name]:
+                check_derived_reads(sample, expected)
             waves = results[name + "_waves"]
             assert Counter(w["clients"] for w in waves) == {1: 10, 8: 10, 32: 10}
             for wave in waves:
-                observations.append(wave["origin"])
+                check_derived_reads(wave["origin"], expected)
                 assert len(wave["samples"]) == wave["clients"]
                 assert set(wave["busy"]) <= {
                     "request",
@@ -942,10 +955,6 @@ def check_costs(results, shards):
                 if wave["clients"] <= (3 if kind == "lance" else 8):
                     assert not wave["busy"], wave
                 assert any(s["status"] == 200 for s in wave["samples"]), wave
-    for observation in observations:
-        assert not any(
-            key.startswith("dataset_") for key in observation["operations"]
-        ), observation
 
     assert counts["payload_range"] == client["range"]
     assert counts["payload_bytes"] == client["bytes"]
