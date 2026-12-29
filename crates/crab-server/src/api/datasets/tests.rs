@@ -3452,6 +3452,9 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
     .await;
     let path = format!("{root}/queries");
     for sql in [
+        "SELECT key FROM data ORDER BY key LIMIT 257",
+        "SELECT key FROM data ORDER BY key LIMIT 3 OFFSET 1",
+        "SELECT key FROM data ORDER BY key",
         "SELECT COUNT(*) FROM data GROUP BY label",
         "SELECT label, COUNT(*) FROM data GROUP BY label LIMIT 1",
     ] {
@@ -3464,6 +3467,14 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
         );
     }
     for (sql, expected) in [
+        (
+            "SELECT key, label FROM data WHERE key < 147 ORDER BY label ASC, key DESC LIMIT 3",
+            json!([{"key":"146","label":"even"},{"key":"144","label":"even"},{"key":"142","label":"even"}]),
+        ),
+        (
+            "SELECT key, description FROM data ORDER BY description NULLS LAST, key DESC LIMIT 2",
+            json!([{"key":"149","description":null},{"key":"148","description":null}]),
+        ),
         (
             "SELECT COUNT(*) AS n, SUM(key) AS total FROM data",
             json!([{"n":"150","total":"11175"}]),

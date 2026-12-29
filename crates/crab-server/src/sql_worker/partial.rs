@@ -81,6 +81,47 @@ pub(super) fn grouped_key(plan: &LogicalPlan) -> Option<usize> {
 // whose final values merge exactly, with no dependence on partition order.
 pub(super) fn reductions(plan: &LogicalPlan) -> Option<Vec<(String, super::scan_plan::Reduction)>> {
     use super::scan_plan::Reduction;
+    if let Some((limit, keys)) = super::top_n::order(plan) {
+        let schema = plan.schema();
+        if limit > 256
+            || schema.fields().len() > 32
+            || schema
+                .fields()
+                .iter()
+                .any(|f| !matches!(f.data_type(), DataType::Int64 | DataType::Utf8))
+        {
+            return None;
+        }
+        // Put keys first in sort priority order. Keep every other projected
+        // value attached to its candidate, including nulls and duplicate rows.
+        let mut fields = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for key in keys {
+            let Expr::Column(c) = key.expr else {
+                return None;
+            };
+            let field = schema.field_with_unqualified_name(&c.name).ok()?;
+            if !seen.insert(field.name()) {
+                return None;
+            }
+            let integer = field.data_type() == &DataType::Int64;
+            fields.push((
+                c.name,
+                Reduction::Order {
+                    limit,
+                    integer,
+                    asc: key.asc,
+                    nulls_first: key.nulls_first,
+                },
+            ));
+        }
+        for field in schema.fields() {
+            if seen.insert(field.name()) {
+                fields.push((field.name().clone(), Reduction::Project));
+            }
+        }
+        return (fields.len() == schema.fields().len()).then_some(fields);
+    }
     let LogicalPlan::Projection(project) = plan else {
         return None;
     };

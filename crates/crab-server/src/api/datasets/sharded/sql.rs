@@ -259,7 +259,7 @@ pub(in crate::api::datasets) async fn reductions(
     let plan = bind(&mut worker, sql, &root.schema, InputKind::Dataset).await?;
     if plan.reductions.is_empty() || plan.join {
         return Err(input(
-            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key",
+            "Background queries require COUNT or integer SUM, MIN or MAX, optionally grouped by one projected text or integer key, or projected text and integer columns with ORDER BY and LIMIT 1–256",
         ));
     }
     Ok(plan.reductions)
@@ -300,7 +300,10 @@ pub(in crate::api::datasets) async fn partition(
             })
             .collect()
     };
-    let batch = if ops.iter().any(|(_, op)| *op == Reduction::Group) {
+    let batch = if ops
+        .iter()
+        .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
+    {
         let rows = rows.iter().map(decode).collect::<Result<Vec<_>, _>>()?;
         if result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
             return Ok((next, None));
