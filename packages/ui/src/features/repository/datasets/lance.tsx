@@ -21,7 +21,16 @@ import {
   GitCommitIcon,
   UploadIcon,
 } from "@primer/octicons-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
+import { Input } from "@/components/ui/input";
+import {
+  RowActions,
+  RowDiff,
+  RowForm,
+  type Action,
+  type Change,
+  type Difference,
+} from "./lance-rows";
 import type { Index } from "./indexed-rows";
 import type { DatasetSplit } from "./model";
 import { PythonCode } from "./python-syntax";
@@ -130,7 +139,12 @@ function Example({ code }: { code: string }) {
 async function preview(file: File, { view, table, branch }: Target) {
   if (file.size > 6 * 1024 * 1024)
     throw new Error("Choose an update smaller than 6 MiB.");
-  const body: Proposal = JSON.parse(await file.text());
+  return inspect(JSON.parse(await file.text()), { view, table, branch });
+}
+function inspect(
+  body: Proposal,
+  { view, table, branch }: Pick<Target, "view" | "table" | "branch">,
+) {
   if (
     body?.scope?.repository !== view.repo.id ||
     body.branch !== branch ||
@@ -200,12 +214,20 @@ function PublishedCount({
   );
 }
 
-function Review(props: Target & { branch: string }) {
+type Draft = { proposal: ReturnType<typeof inspect>; diff: Difference[] };
+function Review(
+  props: Target & {
+    branch: string;
+    draft?: Draft;
+    back?: () => void;
+    published?: () => void;
+  },
+) {
   const { view, branch, table, csrf } = props;
   const { repo, rev } = view;
   const mutation = useMutation(csrf, repo);
-  const [proposal, setProposal] =
-    useState<Awaited<ReturnType<typeof preview>>>();
+  const [fileProposal, setProposal] = useState<ReturnType<typeof inspect>>();
+  const proposal = props.draft?.proposal ?? fileProposal;
   const [reading, setReading] = useState(false);
   const [error, setError] = useState("");
   const [commit, setCommit] = useState("");
@@ -240,9 +262,13 @@ function Review(props: Target & { branch: string }) {
       receipt.repository_id === repo.id &&
       receipt.branch === branch &&
       /^[0-9a-f]{40}$/.test(receipt.commit)
-    )
+    ) {
       setCommit(receipt.commit);
-    else setError("No matching receipt. Keep the same file for recovery.");
+      props.published?.();
+    } else
+      setError(
+        "No matching receipt. Retry the same update to check the result.",
+      );
   }
   if (commit)
     return (
@@ -329,52 +355,82 @@ function Review(props: Target & { branch: string }) {
               </span>
             </div>
           </div>
-          <div className="min-w-0 overflow-hidden rounded-lg border">
-            <div className="flex justify-between bg-muted/40 px-3 py-2 text-xs font-medium">
-              <span>{proposal.entries.length} new files</span>
-              <span>{formatBytes(proposal.total)}</span>
+          {props.draft ? (
+            <RowDiff diff={props.draft.diff} />
+          ) : (
+            <div className="min-w-0 overflow-hidden rounded-lg border">
+              <div className="flex justify-between bg-muted/40 px-3 py-2 text-xs font-medium">
+                <span>{proposal.entries.length} new files</span>
+                <span>{formatBytes(proposal.total)}</span>
+              </div>
+              <ul className="max-h-48 divide-y overflow-auto border-t text-xs">
+                {proposal.entries.map(({ path, size }) => (
+                  <li key={path} className="flex items-center gap-2 px-3 py-2">
+                    <FileIcon className="shrink-0 text-muted-foreground" />
+                    <details className="min-w-0">
+                      <summary className="cursor-pointer font-medium">
+                        {path.startsWith("data/")
+                          ? "Data fragment"
+                          : path.startsWith("_transactions/")
+                            ? "Transaction record"
+                            : path.startsWith("_deletions/")
+                              ? "Deleted rows"
+                              : "Version manifest"}
+                      </summary>
+                      <code className="break-all text-muted-foreground">
+                        {path}
+                      </code>
+                    </details>
+                    <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
+                      {formatBytes(size)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
             </div>
-            <ul className="max-h-48 divide-y overflow-auto border-t text-xs">
-              {proposal.entries.map(({ path, size }) => (
-                <li key={path} className="flex items-center gap-2 px-3 py-2">
-                  <FileIcon className="shrink-0 text-muted-foreground" />
-                  <details className="min-w-0">
-                    <summary className="cursor-pointer font-medium">
-                      {path.startsWith("data/")
-                        ? "Data fragment"
-                        : path.startsWith("_transactions/")
-                          ? "Transaction record"
-                          : path.startsWith("_deletions/")
-                            ? "Deleted rows"
-                            : "Version manifest"}
-                    </summary>
-                    <code className="break-all text-muted-foreground">
-                      {path}
-                    </code>
-                  </details>
-                  <span className="ml-auto shrink-0 tabular-nums text-muted-foreground">
-                    {formatBytes(size)}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-          <p className="text-sm">
-            Crab will validate the files and update{" "}
-            <strong>{view.split}</strong> in <code>crab-datasets.json</code>{" "}
-            together. Keep the JSON until publication is confirmed.
-          </p>
-          <div className="flex flex-wrap justify-end gap-2">
+          )}
+          {props.draft ? (
+            <p className="text-sm">
+              One commit will update this split. Updated rows move to the end
+              with appended rows.{" "}
+              <button
+                type="button"
+                className="underline"
+                onClick={() => {
+                  const url = URL.createObjectURL(
+                    new Blob([JSON.stringify(proposal.body)], {
+                      type: "application/json",
+                    }),
+                  );
+                  const link = document.createElement("a");
+                  link.href = url;
+                  link.download = "lance-" + proposal.body.request_id + ".json";
+                  link.click();
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }}
+              >
+                Save private recovery file
+              </button>
+            </p>
+          ) : (
+            <p className="text-sm">
+              Crab will validate the files and update{" "}
+              <strong>{view.split}</strong> in <code>crab-datasets.json</code>{" "}
+              together. Keep the JSON until publication is confirmed.
+            </p>
+          )}
+          <div className="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-popover py-1">
             <Button
               variant="ghost"
               disabled={mutation.pending}
               onClick={() => {
+                props.back?.();
                 setProposal(undefined);
                 setError("");
                 mutation.reset();
               }}
             >
-              Change file
+              {props.draft ? "Back to draft" : "Change file"}
             </Button>
             <Button
               disabled={mutation.pending || mutation.status === 409}
@@ -408,7 +464,7 @@ function Review(props: Target & { branch: string }) {
   );
 }
 
-export function LanceTools(props: Target) {
+function LanceTools(props: Target & { editor?: ReactNode }) {
   const { view, table, branch } = props;
   const writer = view.repo.access === "write" && !view.repo.archived;
   return (
@@ -452,11 +508,12 @@ export function LanceTools(props: Target) {
             <Example code={connection(view, table)} />
           </DialogContent>
         </Dialog>
+        {props.editor}
         {writer && branch && (
           <Dialog>
             <DialogTrigger asChild>
-              <Button size="sm">
-                <GitCommitIcon /> Review update
+              <Button size="sm" variant="outline">
+                <UploadIcon /> Review update
               </Button>
             </DialogTrigger>
             <DialogContent className="max-h-[90dvh] min-w-0 grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-lg sm:p-6">
@@ -473,5 +530,291 @@ export function LanceTools(props: Target) {
         )}
       </div>
     </section>
+  );
+}
+
+export function LanceWorkspace({
+  children,
+  index,
+  table,
+  ...target
+}: Omit<Target, "table"> & {
+  table?: Table;
+  index?: Index;
+  children: ReactNode;
+}) {
+  if (!table) return <>{children}</>;
+  const ready =
+    index?.state === "ready" && index.commit === target.view.rev
+      ? index
+      : undefined;
+  const {
+    branch,
+    view: { repo },
+  } = target;
+  if (
+    !branch ||
+    repo.archived ||
+    repo.access !== "write" ||
+    !ready?.columns?.length
+  )
+    return (
+      <>
+        <LanceTools {...target} table={table} />
+        {children}
+      </>
+    );
+  return (
+    <NativeEditor
+      {...target}
+      table={table}
+      branch={branch}
+      parentRows={ready.rows}
+      columns={ready.columns}
+    >
+      {children}
+    </NativeEditor>
+  );
+}
+
+function NativeEditor(
+  props: Target & {
+    branch: string;
+    parentRows: number;
+    columns: { name: string; type?: string }[];
+    children: ReactNode;
+  },
+) {
+  const { view, branch, table, columns, csrf, children, parentRows } = props;
+  const { repo, rev, config, split } = view;
+  const [open, setOpen] = useState(false);
+  const [action, setAction] = useState<Action>();
+  const [number, setNumber] = useState("1");
+  const [changes, setChanges] = useState<Change[]>([]);
+  const [draft, setDraft] = useState<Draft>();
+  const [error, setError] = useState("");
+  const [published, setPublished] = useState(false);
+  const mutation = useMutation(csrf, repo);
+  function start(next?: Action) {
+    setOpen(true);
+    setError("");
+    mutation.reset();
+    if (
+      next &&
+      next.op !== "append" &&
+      changes.some((c) => c.op !== "append" && c.row_idx === next.row_idx)
+    ) {
+      setError(
+        "This row already has a change. Remove that change before editing it again.",
+      );
+      return;
+    }
+    setAction(next);
+  }
+  async function prepare() {
+    setError("");
+    const result = await mutation.run<{
+      proposal: Proposal;
+      diff: Difference[];
+    }>(endpoint(repo, "datasets/lance/preview"), "POST", {
+      branch,
+      parent: { rev, config, split },
+      table_version: table.table_version,
+      changes,
+    });
+    if (!result) return;
+    try {
+      if (result.diff.length !== changes.length) throw new Error();
+      setDraft({
+        proposal: inspect(result.proposal, props),
+        diff: result.diff,
+      });
+    } catch {
+      setError(
+        "The preview did not match this draft. Review the changes and try again.",
+      );
+    }
+  }
+  const idx = Number(number) - 1;
+  const invalid = !Number.isSafeInteger(idx) || idx < 0 || idx >= parentRows;
+  const editor = (
+    <Dialog
+      open={open}
+      onOpenChange={(value) => {
+        if (!value) setAction(undefined);
+        if (!value && published) {
+          setDraft(undefined);
+          setChanges([]);
+          setPublished(false);
+        }
+        setOpen(value);
+      }}
+    >
+      <DialogTrigger asChild>
+        <Button size="sm">
+          {changes.length ? `Draft · ${changes.length}` : "Edit rows"}
+        </Button>
+      </DialogTrigger>
+      <DialogContent className="max-h-[90dvh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-2xl sm:p-6">
+        <DialogHeader>
+          <DialogTitle>
+            {published
+              ? "Published changes"
+              : draft
+                ? "Review row changes"
+                : action?.op === "append"
+                  ? "Append row"
+                  : action
+                    ? (action.op === "update" ? "Update" : "Delete") +
+                      " row " +
+                      (action.row_idx + 1)
+                    : "Edit LanceDB rows"}
+          </DialogTitle>
+          <DialogDescription className="break-all">
+            {table.path} · {config} / {split}
+            {!draft && (
+              <>
+                {" "}
+                · {branch.slice(11)} · Lance v{table.table_version}
+              </>
+            )}
+          </DialogDescription>
+        </DialogHeader>
+        {draft ? (
+          <Review
+            {...props}
+            draft={draft}
+            back={() => setDraft(undefined)}
+            published={() => setPublished(true)}
+          />
+        ) : action ? (
+          <>
+            <Button
+              size="sm"
+              variant="outline"
+              className="justify-self-start"
+              onClick={() => start()}
+            >
+              Back to draft
+            </Button>
+            <RowForm
+              columns={columns}
+              action={action}
+              view={view}
+              onSave={(change) => {
+                setChanges([...changes, change]);
+                start();
+              }}
+            />
+          </>
+        ) : (
+          <>
+            <fieldset
+              disabled={mutation.pending || changes.length >= 100}
+              className="flex min-w-0 flex-wrap items-end gap-2"
+            >
+              <Button variant="outline" onClick={() => start({ op: "append" })}>
+                Append row
+              </Button>
+              {parentRows > 0 && (
+                <>
+                  <label className="grid flex-1 gap-1 text-xs">
+                    Row number
+                    <Input
+                      className="min-w-20"
+                      type="number"
+                      min={1}
+                      max={parentRows}
+                      value={number}
+                      onChange={(e) => setNumber(e.target.value)}
+                    />
+                  </label>
+                  <Button
+                    variant="outline"
+                    disabled={invalid}
+                    onClick={() => start({ op: "update", row_idx: idx })}
+                  >
+                    Update row
+                  </Button>
+                  <Button
+                    variant="outline"
+                    disabled={invalid}
+                    onClick={() => start({ op: "delete", row_idx: idx })}
+                  >
+                    Delete row
+                  </Button>
+                </>
+              )}
+            </fieldset>
+            <div className="min-w-0 overflow-hidden rounded-lg border">
+              <div className="bg-muted/40 p-3 text-xs font-medium">
+                Draft · {changes.length} / 100 changes
+              </div>
+              {!changes.length && (
+                <p className="p-4 text-sm text-muted-foreground">
+                  Add a row or enter its number in this version. Your draft
+                  stays in this tab until you leave the snapshot or reload.
+                </p>
+              )}
+              {changes.map((change, i) => (
+                <div className="flex items-center gap-2 border-t p-2" key={i}>
+                  <strong className="shrink-0 text-xs">
+                    {change.op === "append"
+                      ? "Append"
+                      : (change.op === "delete" ? "Delete" : "Update") +
+                        " row " +
+                        (change.row_idx + 1)}
+                  </strong>
+                  {change.op !== "delete" && (
+                    <code
+                      className="truncate text-xs text-muted-foreground"
+                      title={change.values}
+                    >
+                      {change.values}
+                    </code>
+                  )}
+                  <Button
+                    className="ml-auto"
+                    variant="ghost"
+                    size="sm"
+                    disabled={mutation.pending}
+                    onClick={() => {
+                      setChanges(changes.filter((_, j) => i !== j));
+                      start();
+                    }}
+                  >
+                    Remove
+                  </Button>
+                </div>
+              ))}
+            </div>
+            {(mutation.error || error) && (
+              <p role="alert" className="notice">
+                {mutation.error || error}
+              </p>
+            )}
+            <div className="flex items-center justify-between gap-3">
+              <p className="text-xs text-muted-foreground">
+                Preview checks the data without moving the branch.
+              </p>
+              <Button
+                disabled={!changes.length || mutation.pending}
+                onClick={prepare}
+              >
+                {mutation.pending ? "Preparing…" : "Preview changes"}
+              </Button>
+            </div>
+          </>
+        )}
+      </DialogContent>
+    </Dialog>
+  );
+  return (
+    <RowActions.Provider
+      value={draft || changes.length >= 100 || mutation.pending ? null : start}
+    >
+      <LanceTools {...props} editor={editor} />
+      {children}
+    </RowActions.Provider>
   );
 }

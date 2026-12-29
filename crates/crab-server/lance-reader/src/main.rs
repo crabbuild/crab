@@ -19,6 +19,7 @@ use object_store::{
 };
 use serde_json::json;
 
+mod edit;
 mod partition;
 #[path = "../../src/sql_worker/policy.rs"]
 mod policy;
@@ -191,33 +192,13 @@ async fn main() -> Result<()> {
         let batch = partition::parquet()?;
         return emit(&batch, batch.num_rows());
     }
-    // Read SQL privately before the first object request. Never expose it in argv.
-    let query = if args.peek().is_some_and(|arg| arg == "--sql") {
-        let mut size = [0; 4];
-        io::stdin().read_exact(&mut size)?;
-        let size = u32::from_le_bytes(size) as usize;
-        if !(1..=16384).contains(&size) {
-            return Err("invalid SQL length".into());
-        }
-        let mut text = vec![0; size];
-        io::stdin().read_exact(&mut text)?;
-        Some(String::from_utf8(text)?)
-    } else {
-        None
+    // Read private inputs before the first object request. Never expose them in argv.
+    let payload = match args.peek().map(String::as_str) {
+        Some("--edit") => Some(read_input(1 << 20)?),
+        Some("--sql") => Some(read_input(16384)?),
+        _ => None,
     };
-    let registry = ObjectStoreRegistry::empty();
-    registry.insert("memory", Arc::new(MemoryStoreProvider));
-    let session = Session::new(0, 8 << 20, Arc::new(registry));
-    let params = ObjectStoreParams {
-        object_store_wrapper: Some(Arc::new(Pipe)),
-        ..Default::default()
-    };
-    let dataset = DatasetBuilder::from_uri("memory:///table")
-        .with_session(Arc::new(session))
-        .with_store_params(params)
-        .with_version(version)
-        .load()
-        .await?;
+    let dataset = open(Arc::new(Pipe), version).await?;
     let manifest = dataset.manifest();
     if manifest.version != version
         || manifest.branch.is_some()
@@ -261,7 +242,11 @@ async fn main() -> Result<()> {
         output.write_all(&result)?;
         return Ok(());
     }
-    if let Some(query) = query {
+    if let Some(input) = payload {
+        if args.peek().is_some_and(|mode| mode == "--edit") {
+            return edit::process(&dataset, rows, &input).await;
+        }
+        let query = String::from_utf8(input)?;
         let result = sql::query(dataset, &query).await?;
         let mut output = io::stdout().lock();
         writeln!(output, "{}", json!(["json", result.len(), rows]))?;
@@ -299,6 +284,34 @@ async fn main() -> Result<()> {
             .await?
     };
     emit(&batch, rows)
+}
+
+fn read_input(max: usize) -> Result<Vec<u8>> {
+    let mut size = [0; 4];
+    io::stdin().read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    if !(1..=max).contains(&size) {
+        return Err("invalid input length".into());
+    }
+    let mut bytes = vec![0; size];
+    io::stdin().read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+async fn open(store: Arc<dyn WrappingObjectStore>, version: u64) -> Result<lance::Dataset> {
+    let registry = ObjectStoreRegistry::empty();
+    registry.insert("memory", Arc::new(MemoryStoreProvider));
+    let session = Session::new(0, 8 << 20, Arc::new(registry));
+    let params = ObjectStoreParams {
+        object_store_wrapper: Some(store),
+        ..Default::default()
+    };
+    Ok(DatasetBuilder::from_uri("memory:///table")
+        .with_session(Arc::new(session))
+        .with_store_params(params)
+        .with_version(version)
+        .load()
+        .await?)
 }
 
 fn emit(batch: &arrow_array::RecordBatch, rows: usize) -> Result<()> {

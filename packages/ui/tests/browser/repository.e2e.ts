@@ -6916,6 +6916,148 @@ test("Data Studio pins Lance row links and finds nearest rows without Parquet ac
   expect(calls).not.toContain("jobs");
 });
 
+test("LanceDB edits live rows in one draft and publishes only the reviewed proposal", async ({
+  page,
+}) => {
+  const repository = "00000000-0000-4000-8000-000000000099";
+  const parent = { rev: oid, config: "default", split: "train" };
+  const lance = { format: "lance", path: "survey.lance", table_version: "3" };
+  const target = { parent, branch: "refs/heads/main", table_version: "3" };
+  const proposal = {
+    ...target,
+    scope: { repository, ownership_epoch: 1, placement_generation: 1 },
+    request_id: "00000000-0000-4000-8000-000000000111",
+    files: {
+      "data/new.lance": "AQID",
+      "_transactions/3-abc.txn": "BAUG",
+      "_versions/4.manifest": "BwgJ",
+    },
+  };
+  const changes = [
+    { op: "update", row_idx: 0, values: '{"scene":"Sunrise"}' },
+    { op: "delete", row_idx: 1 },
+    { op: "append", values: '{"scene":"Forest","id":9007199254740993}' },
+  ];
+  let previews = 0;
+  let commits = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.pathname.endsWith("/lance/preview")) {
+      expect(request.headers()["x-crab-repository-id"]).toBe(repository);
+      expect(request.postDataJSON()).toEqual({ ...target, changes });
+      previews++;
+      return route.fulfill({
+        json: {
+          proposal,
+          diff: [
+            {
+              row_idx: 0,
+              before: '{"scene":"Meadow","id":1}',
+              after: '{"scene":"Sunrise","id":1}',
+            },
+            { row_idx: 1, before: '{"scene":"Lake","id":2}' },
+            { after: changes[2].values },
+          ],
+        },
+      });
+    }
+    if (url.pathname.endsWith("/lance/commit")) {
+      expect(request.postDataJSON()).toEqual(proposal);
+      if (++commits === 1) return route.abort();
+      return route.fulfill({
+        status: 201,
+        json: {
+          repository_id: repository,
+          request_id: proposal.request_id,
+          branch: target.branch,
+          commit: pathOid,
+        },
+      });
+    }
+    if (url.pathname.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [
+            {
+              config: "default",
+              split: "train",
+              files: [],
+              viewer: true,
+              lance,
+            },
+          ],
+        },
+      });
+    if (url.pathname.endsWith("/index"))
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: url.searchParams.get("rev"),
+          rows: 2,
+          lance,
+          converted_parquet: false,
+          columns: [
+            { id: 1, name: "scene", type: "Utf8" },
+            { id: 2, name: "id", type: "Int64" },
+          ],
+        },
+      });
+    const rows = ["Meadow", "Lake"].map((scene, row_idx) => ({
+      row_idx,
+      row: { scene, id: row_idx + 1 },
+    }));
+    return route.fulfill({
+      json: {
+        commit: oid,
+        config: "default",
+        split: "train",
+        rows: rows.slice(Number(url.searchParams.get("offset"))),
+        next_offset: null,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main?config=default&split=train");
+  await page.getByRole("button", { name: "Edit rows" }).click();
+  const dialog = page.getByRole("dialog");
+  const click = (name: string) =>
+    dialog.getByRole("button", { name, exact: true }).click();
+  await click("Update row");
+  await dialog.getByLabel("scene", { exact: true }).fill("Sunrise");
+  await click("Queue update");
+  await click("Delete row");
+  await expect(dialog.getByRole("alert")).toContainText("already has a change");
+  await dialog.getByLabel("Row number").fill("2");
+  await click("Delete row");
+  await expect(dialog).toContainText("Lake");
+  await click("Queue deletion");
+  await click("Append row");
+  await dialog.getByLabel("scene", { exact: true }).fill("Forest");
+  await dialog.getByLabel("id", { exact: true }).fill("9007199254740993");
+  await click("Add to draft");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Draft · 3" }).click();
+  await click("Preview changes");
+  const diff = dialog.getByRole("region", { name: "Row changes" });
+  await expect(diff).toContainText("9007199254740993");
+  await expect(diff.locator("article").first()).toContainText("Meadow");
+  await expect(diff.locator("article").first()).toContainText("Sunrise");
+  await expect(diff.locator("article").first()).not.toContainText("id");
+  expect(commits).toBe(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await click("Publish one commit");
+  await expect(dialog.getByRole("alert")).toContainText("response was lost");
+  await click("Retry same update");
+  await expect(dialog.getByRole("status")).toContainText("Lance v4 published");
+  expect(previews).toBe(1);
+  expect(commits).toBe(2);
+});
+
 test("LanceDB reviews a matching update locally and retries the same request after a lost response", async ({
   page,
 }) => {

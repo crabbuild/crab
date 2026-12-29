@@ -231,6 +231,62 @@ def run(config):
     check_table(initial, "train", 1, [1, 2, 3])
     check_history()
 
+    # The first two physical rows were removed by earlier commits. Data Studio
+    # refers to the surviving rows by their live positions in this parent.
+    headers = {"x-crab-repository-id": config["repository"]}
+    parent = {"rev": expected[0], "config": "default", "split": "train"}
+
+    def preview(changes):
+        return browser.post(
+            api + "/datasets/lance/preview",
+            headers=headers,
+            json={
+                "parent": parent,
+                "branch": "refs/heads/survey",
+                "table_version": str(len(expected)),
+                "changes": changes,
+            },
+            timeout=35,
+        )
+
+    mixed = [
+        {"op": "update", "row_idx": 0, "values": '{"id":9007199254740993}'},
+        {"op": "delete", "row_idx": 1},
+        {"op": "append", "values": '{"id":12}'},
+    ]
+    for bad in [
+        [],
+        [mixed[0], {"op": "delete", "row_idx": 0}],
+        [{"op": "delete", "row_idx": 3}],
+        [{"op": "append", "values": '{"unknown":1}'}],
+        [{"op": "update", "row_idx": 0, "values": '{"id":3}'}],
+    ]:
+        response = preview(bad)
+        assert response.status_code in (400, 422), response.status_code
+    response = preview(mixed)
+    response.raise_for_status()
+    assert "no-store" in response.headers["Cache-Control"]
+    result = response.json()
+    assert result["diff"] == [
+        {"row_idx": 0, "before": '{"id":3}', "after": mixed[0]["values"]},
+        {"row_idx": 1, "before": json.dumps({"id": appended}, separators=(",", ":"))},
+        {"after": mixed[2]["values"]},
+    ]
+    check_history()
+    native = Path("native.json")
+    native.write_text(json.dumps(result["proposal"]))
+    for _ in range(2):
+        receipt = browser.post(
+            api + "/datasets/lance/commit",
+            headers=headers,
+            json=result["proposal"],
+            timeout=60,
+        )
+        receipt.raise_for_status()
+        assert receipt.json()["request_id"] == result["proposal"]["request_id"]
+    check_publication(receipt.json()["commit"], native, [9, 12, 9007199254740993])
+    check_table(parent["rev"], "train", len(expected) - 1, [3, appended, 9])
+
     blocked = prepare(lambda table: table.add([{"id": 6}]))
     browser.put(
         api + "/settings/branch-protections",

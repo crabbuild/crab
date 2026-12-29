@@ -88,10 +88,21 @@ pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
         return Err("transaction does not produce this manifest".into());
     }
     dataset.validate().await?;
+    Ok(serde_json::to_vec(&introduced(parent, dataset)?)?)
+}
+
+// Preview and validation must agree on exactly which immutable files travel
+// with the request. Mutable version hints and parent bytes stay out of Git.
+pub(super) fn introduced(parent: &Manifest, dataset: &Dataset) -> Result<BTreeSet<String>> {
+    let next = dataset.manifest();
     let mut added = dependencies(next);
     let existing = dependencies(parent);
     added.retain(|key| !existing.contains(key));
-    added.insert(path);
+    let name = next
+        .transaction_file
+        .as_ref()
+        .ok_or("missing transaction file")?;
+    added.insert(format!("_transactions/{name}"));
     let manifest = dataset
         .manifest_location()
         .path
@@ -99,5 +110,5 @@ pub(super) async fn validate(dataset: &Dataset) -> Result<Vec<u8>> {
         .strip_prefix("table/")
         .ok_or("unexpected manifest location")?;
     added.insert(manifest.to_owned());
-    Ok(serde_json::to_vec(&added)?)
+    Ok(added)
 }

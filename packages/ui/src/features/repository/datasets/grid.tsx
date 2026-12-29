@@ -8,7 +8,8 @@ import { Similar } from "./similar";
 import { EditRow, type EditTarget } from "./edit";
 import { DatasetValue, richCell } from "./media";
 import { classNameFor } from "./model";
-import { useRef, useState } from "react";
+import { useContext, useRef, useState } from "react";
+import { RowActions } from "./lance-rows";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -250,6 +251,7 @@ export function RowsTable({
   projection?: string;
   sqlSort?: (column: string, descending: boolean) => string;
 }) {
+  const editLance = useContext(RowActions);
   const [selected, setSelected] = useState(initial);
   const [staged, setStaged] = useState<CellEdit[]>([]);
   const [similarRow, setSimilarRow] = useState<number>();
@@ -550,6 +552,28 @@ export function RowsTable({
               label="Copy row link"
             />
           </div>
+          {editLance && (
+            <div className="flex gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  editLance({ op: "update", row_idx: current.row_idx })
+                }
+              >
+                Edit row
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  editLance({ op: "delete", row_idx: current.row_idx })
+                }
+              >
+                Delete row
+              </Button>
+            </div>
+          )}
           {edit && (
             <EditRow
               staged={staged}

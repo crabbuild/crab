@@ -49,6 +49,7 @@ impl Declaration {
 }
 
 pub(super) enum Scan<'a> {
+    Edit(&'a [u8]),
     Validate(&'a commit::Files),
     Seal(&'a [u8]),
     Unseal(&'a [u8]),

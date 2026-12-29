@@ -59,7 +59,7 @@ import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
 import { PublishDataset } from "./publish";
 import { DatasetOverview } from "./overview";
-import { LanceTools } from "./lance";
+import { LanceWorkspace } from "./lance";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
 import { IndexedRows, useSplitIndex } from "./indexed-rows";
@@ -655,22 +655,14 @@ function DatasetSplits({
         </div>
       )}
       {split ? (
-        <>
-          {split.viewer && split.lance && (
-            <LanceTools
-              key={key + branch}
-              view={{ account, repo, rev, config, split: split.split }}
-              table={split.lance}
-              parentRows={
-                indexState.state.data?.state === "ready" &&
-                indexState.state.data.commit === rev
-                  ? indexState.state.data.rows
-                  : undefined
-              }
-              branch={branch}
-              csrf={csrf}
-            />
-          )}
+        <LanceWorkspace
+          key={key + branch}
+          view={{ account, repo, rev, config, split: split.split }}
+          table={split.viewer ? split.lance : undefined}
+          branch={branch}
+          csrf={csrf}
+          index={indexState.state.data}
+        >
           {panel !== "python" && split.viewer && (
             <Lineage
               key={"lineage:" + key}
@@ -771,7 +763,7 @@ function DatasetSplits({
               seed={seed}
             />
           )}
-        </>
+        </LanceWorkspace>
       ) : (
         <p className="notice" role="alert">
           The requested configuration or split is absent from this revision.

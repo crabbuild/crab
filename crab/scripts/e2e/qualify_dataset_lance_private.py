@@ -423,6 +423,33 @@ def verify_native(browser, api, rev, writer, headers, cookie, repo_id):
             query="SELECT id,twice FROM data WHERE id > 4 ORDER BY id LIMIT 10",
         )["rows"] == [{"id": "7", "twice": "14"}, {"id": "8", "twice": "16"}]
     read("sql", 422, query="DROP TABLE data")
+    # Exercise an LFS-backed parent with an existing deletion and a column
+    # added in a separate file. Preview must leave publication to the writer.
+    measure("cold")
+    preview = browser.post(
+        endpoint + "lance/preview",
+        headers={**headers, "x-crab-repository-id": repo_id},
+        json={
+            "parent": selector,
+            "branch": "refs/heads/survey",
+            "table_version": "3",
+            "changes": [
+                {"op": "update", "row_idx": 2, "values": '{"label":"revised"}'},
+                {"op": "delete", "row_idx": 0},
+            ],
+        },
+        timeout=35,
+    )
+    preview.raise_for_status()
+    costs["preview"] = usage = measure()
+    assert usage["payload_get"] == 0
+    assert 0 < usage["payload_range"] <= 8
+    assert usage["payload_bytes"] <= 256 << 10
+    edit, deletion = preview.json()["diff"]
+    before = json.loads(edit["before"])
+    assert before["id"] == 1
+    assert json.loads(edit["after"]) == {**before, "label": "revised"}
+    assert json.loads(deletion["before"])["id"] == 8
     query, costs["search"] = verify_search(
         browser, endpoint, selector, headers, writer, repo_id
     )

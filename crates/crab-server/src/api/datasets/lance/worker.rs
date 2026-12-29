@@ -168,6 +168,10 @@ pub(in crate::api::datasets) async fn scan(
             command.arg("--sql");
             ("json", &[sql.as_bytes()])
         }
+        Scan::Edit(changes) => {
+            command.arg("--edit");
+            ("draft", &[changes])
+        }
         Scan::Validate(_) => {
             command.arg("--validate");
             ("files", &[])
@@ -231,6 +235,21 @@ pub(in crate::api::datasets) async fn scan(
             Batch(String, usize, u64),
         }
         match serde_json::from_slice(&line).map_err(Error::from)? {
+            Message::Size(op, code) if op == "invalid" && encoding == "draft" => {
+                return Err(super::input(match code.as_str() {
+                    "schema" => {
+                        "This table uses unsupported types or indexes. Edit an unindexed table with JSON-compatible columns."
+                    }
+                    "row" => "Choose each existing row only once at this revision.",
+                    "values" => {
+                        "Check column names, required values, data types and vector lengths. Each update must change a value."
+                    }
+                    "limit" => {
+                        "This edit exceeds the inline Lance limits. Try fewer or smaller rows."
+                    }
+                    _ => "Unable to prepare this Lance update.",
+                }));
+            }
             Message::Size(op, key) if op == "size" => {
                 let table = table.ok_or(Error::Invalid)?;
                 // The validator can read the proposed delta and its exact parent.

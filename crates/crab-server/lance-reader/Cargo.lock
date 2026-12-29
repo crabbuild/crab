@@ -731,7 +731,10 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
+ "arrow-json",
+ "arrow-schema",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "datafusion",
  "futures-util",
@@ -745,6 +748,7 @@ dependencies = [
  "parquet",
  "prost",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
 ]
