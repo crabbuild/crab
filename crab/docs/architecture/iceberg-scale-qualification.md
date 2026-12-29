@@ -874,6 +874,31 @@ servers. Neither establishes a handoff latency bound or uninterrupted
 service. Resolving an uncertain submission still requires a durable
 outcome or an explicit investigation before replay.
 
+### Durable producer trials
+
+Two more local debug runs used one journal per producer and the normal
+scheduled fourth rewrite. Both retained the four tagged rows, published
+each acknowledged row once and ended with zero uncertain submissions.
+
+| Trial | Seconds | Complete waves | Acknowledged | Branch rows | Peer / return (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Exact replay | 1,391.8 | 78 / 79 | 157 | 161 | 19.7 / 46.8 |
+| Rebuild after proven rejection | 1,382.6 | 95 / 95 | 190 | 194 | 21.4 / 57.6 |
+
+The first trial reported one definite conflict. In the second trial,
+all 64 waves in the scheduled phase completed. Their p50, p95 and p99
+durations were 10.3, 13.6 and 16.2 seconds. In the first complete wave
+after failback, the scans finished at 46.0 seconds and the first append
+at 50.2 seconds. These results establish recovery for those submissions.
+They do not establish faster failback.
+
+The [producer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+also interrupts submission on both sides of the REST request. Reopening
+must recover identical request bytes and the same key or find the
+original snapshot. A separate local run killed the Python producer
+process before transmission and after publication. Both restarts
+recovered the expected receipt with two rows in two snapshots.
+
 ## Evidence required before promotion
 
 - Run release builds on the target object store. Record versions, hardware,
