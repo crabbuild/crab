@@ -2783,7 +2783,44 @@ or DELETE. Range GETs are counted separately.
 | 0 | 92 | 1 | 2 | 0 | 0 | 124,799 |
 | 1,200 | 94 | 0 | 3 | 2 | 6,519 | 124,126 |
 
-This exercise used the ordinary status API. Running the full Crab checkout
+**2026-12-29, metered Develop.** The [single-session trial](../../../packages/agent-worker/README.md#verify-a-synthetic-develop-change)
+at `268adfb9a` used the embedded UI, an in-memory object store and a
+loopback model on macOS ARM64. These trials used Cellar `2f1bf7fbc`,
+Node 24.15.0 and Pi 1.4.0 with worker source SHA-256
+`689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae`.
+
+Chromium opened the issue at `2929f34f2563`. Six saved decisions included
+the issue read, two file reads, one edit and a proposal. Summed usage
+matched the session at 600 input and 300 output tokens and 540 simulated
+microdollars. The Rust regression failed on the base and the React form
+hid the error. Both the review and the published files passed for blank
+and valid input. After reload, the approval ID and digest matched the
+receipt. Deleting the conversation left one draft at `636fbecb85d1`. Git
+returned exactly the three reviewed files with the original parent and
+unchanged `main`. Only the known fixture bytes ran locally. This trial
+used no paid provider, guest or repository command.
+
+**Cold replay of read receipts.** With RustFS and object durability,
+`9068584e6` recovered a lost branch reply. The author saw the original
+file text, including CRLF, after reload. With three local peers and
+fleet durability, the same build refused the old profile after a lost
+draft reply. Restoring a fresh copy with `8349cc927` recovered the draft
+and the original generic tool receipts. Each run made seven loopback
+calls, blocked merge on a failing head check and released the session
+slot, source pin and private history.
+
+The restored checkpoint stayed below 128 reads including ranges and
+HEADs, 24 LISTs, 40 PUTs and 4 MiB received. Counts include concurrent
+maintenance. No trial issued POST or DELETE in that interval.
+
+| Peers | Unrelated folders | Draft head | Full GET | Range GET | HEAD | LIST | PUT | Sent bytes | Received bytes |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0 | `f4b4b0465211` | 95 | 0 | 0 | 2 | 0 | 0 | 125,676 |
+| 1 | 1,200 | `2775860ac828` | 95 | 0 | 0 | 3 | 0 | 0 | 126,065 |
+| 3 | 0 | `dbc2d4ec9497` | 122 | 1 | 2 | 7 | 1 | 72 | 143,727 |
+| 3 | 1,200 | `e79bb2bd8468` | 122 | 1 | 2 | 7 | 0 | 0 | 210,908 |
+
+The recovery trials used the ordinary status API. Running the full Crab checkout
 with an approved live model, signed guest commands, independent Actions
 checks and separate failure domains remains a release gate.
 
