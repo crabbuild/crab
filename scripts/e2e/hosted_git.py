@@ -486,10 +486,14 @@ state_key_file = "{root}/state"
                         scenario.kill()
             return
         if benchmark:
+            # Each restored root gets its own bucket-only proxy. A second
+            # restore must never route through the first bucket's guard.
+            storage_endpoint = env["AWS_ENDPOINT_URL"]
+
             def restrict_storage(destination):
                 address = f"127.0.0.1:{port()}"
                 endpoint = "http://" + address
-                route = destination_proxy(endpoint, env["AWS_ENDPOINT_URL"],
+                route = destination_proxy(endpoint, storage_endpoint,
                                           urllib.parse.urlsplit(destination).netloc)
                 proxy_file = root / "Restorefile"
                 proxy_file.write_text("{\n admin off\n auto_https off\n}\n" + route)

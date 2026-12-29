@@ -102,11 +102,18 @@ def repository_state(resource, root, management, change=None, *, discover=False)
 admission = partial(repository_state, "agent-admission")
 
 
-def prepare_discussions(root, listeners):
+def prepare_discussions(root, listeners, *, restoring_original=False):
     index = partial(repository_state, "discussion-index", root)
     management = listeners[0]
     status = index(management)
     if status["state"] == "outdated":
+        # The setup binary also serves writes after profile removal. Do
+        # not advance its index to a format it cannot open on that return.
+        if restoring_original:
+            raise RuntimeError(
+                f"Setup discussion index format {status['format']} is outdated. "
+                "Use --binary built with the same index format as --upgrade-from-peer."
+            )
         # Use the new server's private rebuild protocol. The old CLI
         # cannot deserialize preparation phases added by the new build.
         generation = str(uuid.uuid4())
@@ -128,7 +135,7 @@ def prepare_discussions(root, listeners):
 
 
 def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes,
-            initial, peer, model, interrupt, validation):
+            initial, peer, model, interrupt, validation, expect_profile_change):
     home, client = isolated_client(root, env)
 
     def costs(phase, before):
@@ -281,6 +288,8 @@ repository_spend_microusd = 2000
             config.write_text(original + profile)
 
     restart(initial, offline=enable)
+    if expect_profile_change:
+        prepare_discussions(root, listeners, restoring_original=True)
     caps = browser.request(API + "/capabilities")
     assert caps["model_execution"] == bool(model) and caps["source_preview"] != bool(model), caps["disabled_reason"]
     sessions = API + "/sessions"
@@ -435,13 +444,58 @@ repository_spend_microusd = 2000
         assert tomllib.loads(restored)["cells"]["data_dir"] == str(empty)
         config.write_text(restored)
 
-    def restore():
-        if interrupt:
+    def rejected(path, request, status):
+        try:
+            post(path, request)
+        except ValueError as error:
+            assert error.args == ("POST", path, status), error.args
+        else:
+            raise AssertionError(f"Expected HTTP {status} at {path}")
+
+    def concealed(reader, paths):
+        for path in paths:
+            try:
+                reader.request(path)
+            except ValueError as error:
+                assert error.args == ("GET", path, 404), error.args
+            else:
+                raise AssertionError("Private session remained visible")
+
+    def verify_drain(version, state, *, drained):
+        check = Path(__file__).resolve().parents[1] / "deploy/check_agent_drain.py"
+        result = subprocess.run([
+            sys.executable, check, REPO, "--repository", repo, "--owner-epoch", str(identity["owner_epoch"]),
+            "--version", str(version), "--ca", root / "peer-ca.crt", "--cert", root / "peer.crt",
+            "--key", root / "peer.key", *(arg for peer in listeners for arg in ("--peer", peer)),
+        ], cwd=home, env=client, capture_output=True, timeout=120)
+        assert result.returncode == (0 if drained else 1)
+        report = json.loads(result.stdout)
+        assert report["queue_drained"] is drained and set(report["peers"]) == set(listeners)
+        for row in report["peers"].values():
+            assert row["debited_microusd"] == state["debited_microusd"]
+            assert row["status"] == ("empty" if drained else "pending")
+            for key in ("sessions", "source_pins", "private_histories", "publishing", "open_reservations_microusd"):
+                assert row["pending"].get(key, 0) == state[key]
+
+    source = settings["storage"]["url"]
+    approved = {config: config.read_text() for config in configs}
+    # Backup reads always go through the counted fixture endpoint. The
+    # server itself gets a different bucket-only proxy at every restore.
+    backup_env = env.copy()
+
+    def restore(*, rollback=False):
+        if interrupt and not rollback:
             marker.unlink()
-        source = settings["storage"]["url"]
         before = traffic.counts.copy()
-        destination, proof, _ = copy_root(source, root, env, select_versions=True)
-        backup = costs("backup", before)
+        # The sealed-page audit below reads the inventory of the final
+        # serving copy. Keep the rejected candidate's evidence separate.
+        candidate = root / "candidate-backup"
+        artifacts = root
+        if expect_profile_change and not rollback:
+            candidate.mkdir()
+            artifacts = candidate
+        destination, proof, _ = copy_root(source, artifacts, backup_env, select_versions=True)
+        backup = costs("rollback_backup" if rollback else "backup", before)
         # Two bodies and two tag reads per object plus versioning status.
         # Allow bounded retries and pagination, but never a per-key HEAD scan.
         count = proof["objects"]
@@ -450,13 +504,22 @@ repository_spend_microusd = 2000
         assert 5 <= backup["LIST"] <= 10 and not backup["HEAD"] and not backup["DELETE"]
         # The whole RustFS instance is disposable. Never delete individual
         # objects while the replacement is still running.
-        for config in configs:
-            approved = config.read_text().replace(source, destination)
-            assert tomllib.loads(approved)["storage"]["url"] == destination != source
-            cold_config(config, "cold-", approved)
+        if rollback:
+            # Both copies must select exactly the same object versions.
+            inventory = "source-inventory.json"
+            assert json.loads((root / inventory).read_text()) == json.loads((candidate / inventory).read_text())
+        for config, original in approved.items():
+            restored = original.replace(source, destination)
+            assert tomllib.loads(restored)["storage"]["url"] == destination != source
+            cold_config(config, "rollback-" if rollback else "cold-", restored)
         print(json.dumps(proof), flush=True)
         return destination
 
+    lookup = API + "/submissions/" + body["request_id"]
+    profiles = API + "/admin/profiles"
+    if expect_profile_change:
+        catalog = browser.request(profiles)["catalog"]
+        calls = model.calls
     stopped = time.monotonic()
     # Only switch builds when all writers have stopped. The replacement
     # reads the copied root on empty disks, including subsequent restarts.
@@ -467,12 +530,51 @@ repository_spend_microusd = 2000
         before = traffic.counts.copy()
         prepare_discussions(root, listeners)
         costs("upgrade_preparation", before)
+    if expect_profile_change:
+        before = traffic.counts.copy()
+        # A ready replacement with the same ID must not inherit a grant.
+        assert browser.request(profiles)["catalog"] != catalog
+        caps = browser.request(API + "/capabilities")
+        assert caps["disabled_reason"] == "draining"
+        assert [p["id"] for p in caps["profiles"] if p["model_execution"]] == ["restore"]
+        assert browser.request(lookup)["session_id"] == accepted["session_id"]
+        assert bob.request(API + "/capabilities")["profiles"]
+        concealed(bob, [lookup, session])
+        rejected(sessions, body, 409)
+        assert browser.request(sessions) == []
+        concealed(browser, [session, session + "/events", session + "/changes"])
+        chromium("changed-profile", data=browser_task)
+        if interrupt:
+            rejected(session + "/publish/check", approval, 404)
+            rejected(session + "/publish", approval, 404)
+            assert published_tip(pending["branch"], interrupt == "draft") == tip
+        else:
+            answer = dict(request_id=str(uuid.uuid4()), revision=detail["revision"])
+            if not crash:
+                answer["choice"] = 0
+            rejected(session + "/resume", answer, 404)
+            assert not git("ls-remote", "origin", "refs/heads/agents/*")
+            assert not browser.request("/api/repos/" + REPO + "/pulls")["items"]
+        assert git("ls-remote", "origin", "refs/heads/main").split()[0] == moved
+        for address in listeners:
+            assert admission(root, address) == saved
+        # The author's list is empty, but the original grant still owns
+        # resources. The operator must not get clearance to retire it.
+        verify_drain(saved["admission"]["version"], saved["admission"], drained=False)
+        assert model.calls == calls
+        recovery_costs("changed_profile_refusals", before)
+        print(json.dumps(dict(phase="profile_refused", calls=calls, startup_ms=startup_ms,
+                              pending_publication=bool(interrupt))), flush=True)
+        # Never point the previous build at storage touched by its successor.
+        stopped = time.monotonic()
+        peer = initial
+        startup_ms = restart(peer, offline=partial(restore, rollback=True))
+        assert browser.request(profiles)["catalog"] == catalog and model.calls == calls
     for address in listeners:
         assert admission(root, address) == saved
     if interrupt:
         publication_metrics(root, listeners)
     assert browser.request(API + "/capabilities")["disabled_reason"] == "draining"
-    lookup = API + "/submissions/" + body["request_id"]
     assert browser.request(lookup)["session_id"] == accepted["session_id"]
     assert post(sessions, body) == accepted
     assert browser.request(session) == detail
@@ -480,15 +582,6 @@ repository_spend_microusd = 2000
     private = [lookup, session]
     if model:
         private.extend([session + "/events", session + "/changes"])
-
-    def concealed(reader, paths):
-        for path in paths:
-            try:
-                reader.request(path)
-            except ValueError as error:
-                assert error.args == ("GET", path, 404), error.args
-            else:
-                raise AssertionError("Private session remained visible")
 
     concealed(bob, private)
     assert git("ls-remote", "origin", "refs/heads/main").split()[0] == moved
@@ -520,14 +613,6 @@ repository_spend_microusd = 2000
     else:
         assert read("restored_read") == page
     recovery = time.monotonic() - stopped
-
-    def rejected(path, request, status):
-        try:
-            post(path, request)
-        except ValueError as error:
-            assert error.args == ("POST", path, status), error.args
-        else:
-            raise AssertionError(f"Expected HTTP {status} at {path}")
 
     if not model:
         rejected(session + "/context", tool, 429)
@@ -641,15 +726,7 @@ repository_spend_microusd = 2000
         version += 1
 
     # Require the same closed generation on every restored ingress before removing the profile.
-    check = Path(__file__).resolve().parents[1] / "deploy/check_agent_drain.py"
-    report = json.loads(run(
-        sys.executable, check, REPO, "--repository", repo, "--owner-epoch", str(identity["owner_epoch"]),
-        "--version", str(version), "--ca", root / "peer-ca.crt", "--cert", root / "peer.crt",
-        "--key", root / "peer.key", *(arg for peer in listeners for arg in ("--peer", peer)),
-    ))
-    assert report["queue_drained"] and set(report["peers"]) == set(listeners)
-    assert all(row["debited_microusd"] == current["admission"]["debited_microusd"]
-               for row in report["peers"].values())
+    verify_drain(version, current["admission"], drained=True)
 
     def disable():
         for config in configs:
@@ -676,7 +753,7 @@ repository_spend_microusd = 2000
     print(json.dumps(dict(nodes=nodes, durability=durability, folders=folders, head=head, moved=moved,
                           cold_start_ms=startup_ms, stop_to_verified_read_seconds=recovery,
                           mode=body["mode"], interrupted_after=interrupt, process_loss=crash,
-                          changed_peer=initial != peer,
+                          changed_peer=initial != peer, restored_original=expect_profile_change,
                           privacy="passed", metering="passed", admission="passed")), flush=True)
 
 
@@ -688,6 +765,8 @@ def main():
     parser.add_argument("--develop-peer", type=Path, help="crab-server lib test executable for offline Pi")
     parser.add_argument("--upgrade-from-peer", type=Path,
                         help="Use an earlier Develop test build through the stopped backup")
+    parser.add_argument("--expect-profile-change", action="store_true",
+                        help="Require refusal on the new build, then recover a fresh copy with the old build")
     fault = parser.add_mutually_exclusive_group()
     fault.add_argument("--interrupt-after", choices=("branch", "draft"),
                        help="Copy the stopped root after this owner commits but before the Agent saves its receipt")
@@ -696,6 +775,8 @@ def main():
     parser.add_argument("--validation", action="store_true",
                         help="Check a Rust and React issue through expiry (or deletion with --interrupt-after)")
     args = parser.parse_args()
+    if args.expect_profile_change and not args.upgrade_from_peer:
+        parser.error("--expect-profile-change requires --upgrade-from-peer")
     if args.validation and (not args.develop_peer or args.crash_during_model):
         parser.error("--validation requires --develop-peer without --crash-during-model")
     if (args.interrupt_after or args.crash_during_model) and not args.develop_peer:
@@ -735,7 +816,7 @@ def main():
         with counted_storage(root, env) as traffic, fixture as (initial, peer, model):
             trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes,
                             initial=initial, peer=peer, model=model, interrupt=args.interrupt_after,
-                            validation=args.validation)
+                            validation=args.validation, expect_profile_change=args.expect_profile_change)
             hosted_round_trip(root, env, server, nodes=nodes, observe=traffic.observe, benchmark=trial, **options)
 
     for folders in (0, 1200):

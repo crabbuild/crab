@@ -2420,6 +2420,63 @@ API confirmed the branch and draft survived profile removal. This covers
 a coordinated restart on one host. Mixed versions and signed releases
 remain unqualified.
 
+**2026-12-29, refusal after a profile change.** The [rollback drill](../../../crates/crab-server/CELLAR.md#recover-after-a-profile-change)
+changed the attachment code covered by the execution digest. The profile
+ID, Node 24.15.0, Pi 1.4.0, loopback provider and Cellar 0.4.1 at
+`2f1bf7fbc` stayed fixed. All processes ran on one macOS ARM64 host
+against local RustFS. One peer used object durability and three used
+fleet durability. These local builds used discussion index format 21.
+
+| Input | Revision | SHA-256 |
+| --- | --- | --- |
+| Original test peer | `e095353af` | `8f2dc55228bc78ed0d0b61cbeeff089a6ab819d73111165da9a4b77fb46b8a26` |
+| Replacement test peer | `fd97b08eb` | `61db057e20d846379ce87d6d3b30eedc8a31681df74044a4031ae0512a1820c2` |
+| Setup and disablement server | `45ba9e36b` | `f8a160aeca9a3b1d26d7c18ecf4ac3aeb3d562de639eb695822593dc28c946ee` |
+| Worker source | Both peers | `689b0ce797ea5bac6e8b4cbf13c5b0c2249f392c909bf05cb6305053a6cb6aae` |
+
+The replacement opened a cold copy. Only the author could look up the
+submission. Reusing its ID returned 409. Chromium hid private state and
+the API rejected further work without another model request. Every
+listener still reported a pending drain. A second copy of the same
+source versions let the original build recover from empty caches.
+Recovery time starts at replacement shutdown and includes the second copy.
+Traffic covers the refusal checks on the replacement, including sign-in,
+Git and concurrent maintenance. Range GETs are separate. Bytes are
+relative to the server.
+
+| State | Peers | Extra folders | Base | Recovery | Objects per copy | GET / range / HEAD / LIST / PUT / POST / DELETE | Sent / received bytes |
+| --- | ---: | ---: | --- | ---: | ---: | --- | --- |
+| Wait | 1 | 0 | `43534c509764` | 7.412 s | 293 | 262 / 0 / 2 / 13 / 14 / 0 / 1 | 21,930 / 207,652 |
+| Wait | 1 | 1,200 | `f28b3133b9cd` | 8.291 s | 280 | 273 / 5 / 3 / 17 / 15 / 0 / 1 | 22,911 / 233,899 |
+| Branch | 3 | 0 | `7332ed94dac0` | 9.472 s | 224 | 354 / 0 / 5 / 27 / 15 / 0 / 1 | 18,792 / 205,326 |
+| Branch | 3 | 1,200 | `60b0e0ab9105` | 9.626 s | 203 | 381 / 19 / 6 / 30 / 16 / 0 / 1 | 20,113 / 328,253 |
+| Draft | 3 | 0 | `fff81d96681f` | 8.861 s | 224 | 324 / 1 / 5 / 26 / 14 / 0 / 1 | 5,213 / 210,447 |
+| Draft | 3 | 1,200 | `5e7a524d158a` | 9.549 s | 239 | 408 / 32 / 12 / 35 / 24 / 0 / 1 | 7,437 / 1,306,329 |
+| Crash | 1 | 0 | `66c7a483f276` | 7.111 s | 262 | 242 / 0 / 3 / 18 / 14 / 0 / 1 | 21,870 / 130,304 |
+| Crash | 1 | 1,200 | `2610bb60ce30` | 5.560 s | 289 | 243 / 17 / 2 / 14 / 16 / 0 / 1 | 34,608 / 194,240 |
+
+The refusal checks peaked at 452 reads against a limit of 1,024. The
+restored checkpoint used at most 116 of 128 reads. Each of two separate
+copies of N objects used 4N + 1 GETs, five LISTs and N + 1 PUTs. Neither
+copy used range GET, HEAD, POST or DELETE. Each retained 913,201 to
+4,889,596 bytes and received 2,772,356 to 10,751,388 bytes including
+verification.
+
+The waiting and lost branch reply trials used five decisions each.
+The lost draft reply trials used seven. Each published one branch and
+one draft. The Rust and React regression failed at the base and passed
+on published heads `775f4f3976a6` and `fa748f231fb2`. A failing required
+check blocked both merges with 409 until the head passed. Neither was
+merged. Killing the server during decision three left 243 simulated
+microdollars debited, including 239 unconfirmed. Recovery made no
+fourth request and published nothing. Retirement cleared the holds,
+source pins and private pages without refunding the debit.
+
+A format 18 setup binary could not perform PR writes after the newer
+build prepared the index. The drill now stops on that mismatch before
+model work. Independent host loss, active sandbox recovery and upgrades
+from signed releases still need separate trials.
+
 1. Separate API and runner hosts on independent Linux machines. Exercise
    controller, runner, peer, network and object-store failure under concurrent
    Git traffic. Verify capacity after cold replay and repeated host loss.

@@ -931,6 +931,7 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Worker installation](#install-the-agent-worker-offline) | Signed fixtures, offline install, non-root Pi check and side-by-side restore on Debian 13 ARM64 | Approved release and coordinated server upgrade |
 | [Source preview restore](#restore-a-private-source-preview) | Versioned RustFS root, cold caches, two writers, one process with object durability and three with fleet durability on macOS ARM64 | Independent failure domains |
 | [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay, cleanup and a [stopped build change](#restore-develop-on-a-different-build) with a waiting session on one or three local processes | Active guest, release upgrades and independent hosts |
+| [Profile change](#recover-after-a-profile-change) | One or three local peers refused old grants, reported pending work and recovered a fresh copy with the original build | Signed upgrades, active sandbox and independent hosts |
 | [Process death during inference](#lose-a-model-response-during-develop) | One and three local processes killed after a saved edit, loopback provider, Chromium and a cold restore | Live provider, independent hosts and active sandbox |
 | [Conversation recovery](../../crab/docs/architecture/crab-agent.md#phase-1--repository-questions-and-durable-conversations) | Local peer handoff, interrupted tool read, damaged history, clarification across restart and a lost reply | Independent hosts and partitions |
 | [Browser tests](#offline-agent-browser-trial) | Signed Linux ARM64 fixture, Rust, React, Chromium and a guest-local screenshot | Representative Crab build, approved production image |
@@ -1637,6 +1638,41 @@ for a required workflow in a Linux guest.
 This checks the Agent state across a coordinated stop. The setup and
 disablement binary, CLI and worker stay fixed. A successful trial does
 not qualify a rolling deployment, a profile change or signed release media.
+
+### Recover after a profile change
+
+Use this rehearsal only on the disposable local fixture. For a deployment,
+[drain the pilot](#drain-the-agent-pilot) before changing an execution
+profile. An old grant cannot authorize a new tool set under the same ID.
+
+1. Follow [the stopped upgrade setup](#restore-develop-on-a-different-build)
+   with two builds that have different execution profile digests. Both must
+   support the fixture worker and the same local command protocol. Use
+   a setup `--binary` with the same discussion index format as the original
+   peer. It must still handle PR updates after profile removal.
+2. Add `--expect-profile-change` to the command with `--upgrade-from-peer`.
+   Repeat with `--interrupt-after branch` and `--interrupt-after draft` to
+   exercise an approval missing a receipt. Use `--crash-during-model`
+   separately to test a lost response and outstanding charge. Add
+   `--fleet` for three local peers.
+3. Check `profile_refused`. The new build must offer the fixture profile
+   under a different catalog fingerprint. The author can look up the
+   original submission ID. Resubmission returns 409. Private history,
+   workspace reads and further actions return 404. Chromium must show
+   lost access. The model count and public Git and PR state stay fixed.
+   Despite the empty conversation list, the [drain check](#drain-the-agent-pilot)
+   must report pending resources on every listener and exit 1.
+4. Check `rollback_backup` and `restored_original`. The drill stops the
+   replacement, copies the original versions into another bucket, and
+   verifies both inventories agree. The original build opens this fresh
+   copy with empty caches. It must recover the original question or approval,
+   verify one published branch and draft, then retire the session. After
+   process loss, expect no publication, no repeat request and the original
+   unconfirmed charge.
+
+Budget for two complete root copies plus the source. Each copy has its
+own storage request counters. The previous build never opens the root
+that the replacement wrote.
 
 ### Lose a model response during Develop
 

@@ -6,7 +6,7 @@ const { chromium, expect } = createRequire(
   new URL("../../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
 const [, , origin, id, step, interrupt] = process.argv;
-const task = ["start", "publish", "recover"].includes(step)
+const task = ["start", "publish", "recover", "changed-profile"].includes(step)
   ? JSON.parse(readFileSync(0, "utf8"))
   : null;
 const browser = await chromium.launch();
@@ -98,6 +98,19 @@ try {
       expect(step).toBe("disabled");
       await expect(agents).toHaveCount(0);
     }
+  } else if (step === "changed-profile") {
+    const notice = page.getByRole("alert");
+    await expect(notice).toContainText("expired or access was revoked", {
+      timeout: 30000,
+    });
+    await expect(
+      notice.getByRole("link", { name: "All conversations" }),
+    ).toBeVisible();
+    await expect(page.getByText(task.question, { exact: true })).toHaveCount(0);
+    await expect(page.getByText(task.title, { exact: true })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: /publish|draft|resume/i }),
+    ).toHaveCount(0);
   } else if (step === "interrupted") {
     const summary = page.locator("summary").filter({ hasText: "Limits" });
     const message = page.getByRole("alert").filter({

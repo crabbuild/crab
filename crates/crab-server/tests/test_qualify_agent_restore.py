@@ -26,6 +26,13 @@ class ValidationFixture(unittest.TestCase):
 
 
 class DiscussionPreparation(unittest.TestCase):
+    def test_outdated_setup_index_stops_rollback_drill_before_rebuild(self):
+        old = dict(state="outdated", generation="old", format=18)
+        with (patch("qualify_agent_restore.repository_state", return_value=old) as request,
+              self.assertRaisesRegex(RuntimeError, "Use --binary")):
+            prepare_discussions(None, ["first"], restoring_original=True)
+        request.assert_called_once_with("discussion-index", None, "first")
+
     def test_ready_index_is_read_only_and_must_agree_on_every_listener(self):
         ready = dict(state="ready", generation="current", revision=5)
         peers = {"first": ready, "second": ready}
@@ -83,6 +90,13 @@ echo "{version} $CRAB_RESTORE_MODEL_PORT $CRAB_RESTORE_CONFIG"
               redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit)):
             main()
         self.assertIn("requires distinct Develop test builds", errors.getvalue())
+
+    def test_profile_change_requires_a_previous_build(self):
+        args = ["qualify", "--binary", str(self.after), "--crab", str(self.after),
+                "--develop-peer", str(self.after), "--expect-profile-change"]
+        with (patch("sys.argv", args), redirect_stderr(StringIO()) as errors, self.assertRaises(SystemExit)):
+            main()
+        self.assertIn("--expect-profile-change requires --upgrade-from-peer", errors.getvalue())
 
 
 if __name__ == "__main__":
