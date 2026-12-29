@@ -3853,6 +3853,7 @@ dependencies = [
  "blake3",
  "bytes",
  "crab-types",
+ "crc32fast",
  "futures-util",
  "hyper 1.13.0",
  "object_store 0.14.2",

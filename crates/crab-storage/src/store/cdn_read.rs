@@ -166,12 +166,14 @@ impl Store {
 
     /// Use the canonical provider for strict origin proofs or target selection.
     ///
-    /// Every read reaches the origin: edge routes and retained reads are dropped.
+    /// Every read reaches the origin: edge routes, retained reads and local copies are
+    /// dropped.
     #[must_use]
     pub fn without_cdn_route(mut self) -> Self {
         self.cdn = None;
         self.capsule_control_cache = None;
         self.verified_reads = None;
+        self.local_blocks = None;
         self.capsule_reads = None;
         self
     }
@@ -282,7 +284,7 @@ impl Store {
             let unit = range.clone().unwrap_or(0..size);
             let origin = async {
                 let bytes = match &range {
-                    Some(range) => self.range_get(path, range.clone()).await?,
+                    Some(range) => self.range_get_immutable(path, range.clone()).await?,
                     None => self.get_immutable_bounded(path, size).await?,
                 };
                 let nonempty = !bytes.is_empty();

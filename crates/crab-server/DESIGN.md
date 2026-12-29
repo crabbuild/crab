@@ -495,6 +495,12 @@ These files live in the process's own folder below `sessions` in the data
 directory. The process holds a lock there while it runs. The next one to start
 deletes every folder whose lock is free, so a crash leaks no disk.
 
+The process also keeps [copies of immutable objects](../crab-storage/docs/transport.md#keep-copies-on-the-local-disk)
+in one file. A push looks up the objects that it builds on: a dictionary page, a
+closure page, an index page, then the object itself. The result of each read names the
+next one, so without copies a push would wait for object storage about seven times.
+The owner uploads most checkpoints and packs itself and keeps a copy at once.
+
 [Identical fetches](src/git/clones.rs) of one process share a pack. Its key names
 the wants, depth and filter, not the refs, so a push to another branch doesn't
 end the sharing.

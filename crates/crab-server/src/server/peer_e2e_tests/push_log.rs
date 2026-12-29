@@ -15,7 +15,7 @@ use crab_lfs::LfsLockManager;
 use crab_metadata::capsule_protocol::CapsuleRun;
 use crab_remote::checkpoint::publish_capsule_checkpoint;
 use crab_remote_git::OperationKind;
-use crab_storage::{Store, StoreLayout, VerifiedReadCache};
+use crab_storage::{LocalBlocks, Store, StoreLayout, VerifiedReadCache};
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
 use futures_util::future::join_all;
 use reqwest::{Method, StatusCode};
@@ -132,10 +132,13 @@ impl Fleet {
         name: &str,
         requests: &Arc<Requests>,
     ) -> Host {
-        // The server's own store also reuses verified reads of one bound target.
+        // The server's own store also reuses verified reads of one bound target, and
+        // keeps copies on its disk.
+        let blocks = LocalBlocks::new(tempfile::tempfile().unwrap(), 64 << 20);
         let store = Store::new(requests.clone())
             .with_target_identity([7; 32])
-            .with_verified_read_cache(VerifiedReadCache::new(1 << 20));
+            .with_verified_read_cache(VerifiedReadCache::new(1 << 20))
+            .with_local_blocks(blocks);
         Host::configured(
             self.local.path(),
             name,
@@ -1330,6 +1333,30 @@ fn import_history(path: &Path, files: usize, commits: usize) {
     input.write_all(stream.as_bytes()).unwrap();
     drop(input);
     assert!(import.wait().unwrap().success());
+}
+
+/// It asks for small parts of old metadata and objects, one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_finds_what_it_builds_on_at_its_owner() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.empty_repository(&host).await;
+    import_history(&path, 1_500, 600);
+    push(&path, &url(&host), ["main".to_owned()]).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    checkpoint(&repo).await;
+    success(&path, &["reset", "--hard"]).await;
+    std::fs::write(path.join("d3/f300"), "changed").unwrap();
+    success(&path, &["commit", "--all", "-m", "change"]).await;
+    requests.take();
+    push(&path, &url(&host), ["main".to_owned()]).await;
+    let mut reads = requests.take();
+    let is_immutable = |path: &str| path.starts_with(REPOSITORY) && !path.starts_with(REFS);
+    reads.retain(|(verb, path)| *verb == "GET" && is_immutable(path));
+    assert!(reads.is_empty(), "{reads:#?}");
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
 }
 
 /// Every ref must reach exactly the objects that Git finds from its tip.

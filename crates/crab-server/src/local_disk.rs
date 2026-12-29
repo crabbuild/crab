@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use crab_storage::LocalBlocks;
 use futures_util::FutureExt;
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -144,6 +145,8 @@ pub(crate) struct LocalStaging {
     /// Told whenever a response finds no space.
     shortage: Arc<Notify>,
     disk_reserve_bytes: u64,
+    /// Copies of repository data on the same disk. Their file grows up to its capacity.
+    blocks: Option<LocalBlocks>,
     restart_inventory: Option<Arc<RestartDiskInventory>>,
     /// Tells later processes that this one still uses its session.
     _owner: Option<Arc<File>>,
@@ -189,6 +192,7 @@ impl LocalStaging {
             clones: Weak::new(),
             shortage: Arc::default(),
             disk_reserve_bytes,
+            blocks: None,
             restart_inventory: None,
             _owner: None,
             #[cfg(test)]
@@ -233,6 +237,12 @@ impl LocalStaging {
     /// Let the packs that stay for later clients give way to every other use.
     pub(crate) fn with_clones(mut self, clones: &Arc<Clones>) -> Self {
         self.clones = Arc::downgrade(clones);
+        self
+    }
+
+    /// Leave the room that `blocks` still need. What they have written is gone already.
+    pub(crate) fn with_blocks(mut self, blocks: &LocalBlocks) -> Self {
+        self.blocks = Some(blocks.clone());
         self
     }
 
@@ -319,9 +329,11 @@ impl LocalStaging {
     /// slow clients download. The budget still bounds everything together.
     fn check_free_space(&self, growth: u64) -> Result<(), Error> {
         let admitted = self.budget.used().saturating_sub(self.responses.used());
+        let blocks = self.blocks.as_ref().map_or(0, LocalBlocks::room);
         let required = self
             .disk_reserve_bytes
-            .checked_add(admitted)
+            .checked_add(blocks)
+            .and_then(|required| required.checked_add(admitted))
             .and_then(|required| required.checked_add(growth))
             .ok_or(Error::TooLarge)?;
         if fs4::available_space(self.root.as_path())? < required {

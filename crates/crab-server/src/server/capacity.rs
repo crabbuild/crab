@@ -82,8 +82,16 @@ impl CellRuntimeBudget {
         (spare / 16).min(512 * MIB)
     }
 
+    /// Copies of repository data that pushes and fetches read in small pieces.
+    pub(super) fn block_cache_bytes(self) -> u64 {
+        let spare = self.local_disk_bytes - MIN_LOCAL_DISK_BYTES;
+        // Its index takes less than a hundredth of the memory that way.
+        (spare / 8).min(self.memory_limit_bytes.saturating_mul(4))
+    }
+
     pub(super) fn local_disk(self) -> crate::local_disk::DiskBudget {
-        crate::local_disk::DiskBudget::new(self.local_disk_bytes - self.lfs_cache_bytes())
+        let caches = self.lfs_cache_bytes() + self.block_cache_bytes();
+        crate::local_disk::DiskBudget::new(self.local_disk_bytes - caches)
     }
 
     pub(crate) fn pressure(self) -> cellar::sdk::PressureConfig {

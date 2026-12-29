@@ -85,6 +85,34 @@ Only matching, verified
 bodies enter retention. Strict origin reads, CDN routes and unbound targets
 bypass it. A receipt from retention cannot authorize a conditional write.
 
+### Keep copies on the local disk
+
+A Git push reads a page of a checkpoint to learn which page it needs next. Each of
+these small reads would wait for the origin, one after the other.
+[`Store::with_local_blocks`](../src/store/local_blocks.rs) attaches a bounded file with
+copies of immutable objects. Clones of the store share it.
+
+| Read or write | What the copies do |
+| --- | --- |
+| `range_get_immutable` of up to 1 MiB | Load whole blocks of 256 KiB, so later reads find the neighbours |
+| `range_get_immutable` of more | Answer only if they have all of it, and load nothing |
+| `put_direct_capsule` | Take a copy of the acknowledged body |
+| `retain_local_blocks` | The same for a body that the caller uploaded in another way |
+
+- Readers of the same blocks share one load. If the one that loads gives up, the next
+  one takes over.
+- Each reader pays its byte budget for its own range. A load counts as one request, and
+  its neighbours cost nobody's budget.
+- Every 4 KiB have a checksum in memory. A damaged part is read from the origin again.
+- `drop_local_blocks` forgets a range whose content failed the caller's check.
+  `verify_and_retain` does so by itself.
+- A read block stays longer than one that nobody came back to, so a scan doesn't drive
+  out what every push needs.
+
+The file starts empty in each process. A copy proves neither that the origin still has
+the object nor who may see it. CDN routes, routed or staged prefixes, pending objects
+and `without_cdn_route` stores never use one.
+
 Signed-range acceleration is used only when no object-store read wrapper is
 required. Routed reads, caller admission/cancellation, and lifecycle observers
 keep the canonical transport path; direct HTTP must not bypass their policy or
