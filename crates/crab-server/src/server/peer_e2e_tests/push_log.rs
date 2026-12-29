@@ -1968,6 +1968,36 @@ async fn a_push_without_access_ends_like_one_to_an_absent_repository() {
     fleet.accounts.unwrap().close().await;
 }
 
+/// The time would tell such a client which private repositories there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_without_access_never_waits_for_the_owner() {
+    let requests = Arc::new(Requests::default());
+    let mut fleet = Fleet::with_accounts(&requests).await;
+    // Every request needs a proof of its own.
+    fleet.options.limits.lease = Duration::ZERO;
+    let host = fleet.start("owner", &requests).await;
+    let token = fleet.token(&host).await;
+    host.create_repository("secret").await;
+    let host_url = host
+        .origin
+        .replacen("//", &format!("//crab:{}@", token.secret), 1);
+    let list = async |name: &str| {
+        let remote = format!("{host_url}/git/team/{name}.git");
+        let refs = post(&remote, "git-upload-pack", LIST);
+        let refs = tokio::time::timeout(Duration::from_secs(20), refs).await;
+        refs.expect("a refusal waits for the owner").status()
+    };
+    let cells = &host.cells.client;
+    cells.hold(Some(REPOSITORY_OWNER));
+    // This is the token's first request. Later ones find its check in memory.
+    let secret = list("secret").await;
+    let absent = list("absent").await;
+    cells.hold(None);
+    assert_eq!(secret, absent);
+    host.stop(ShutdownMode::Preserve).await;
+    fleet.accounts.unwrap().close().await;
+}
+
 /// Each of these checks waits for storage or a Cell.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_reads_grants_and_the_owner_while_it_checks_a_token() {

@@ -70,6 +70,7 @@ fn fixture(replies: Vec<IngressResponse>) -> (CellClient, Arc<Script>) {
         recent: Arc::default(),
         registry_reads: Arc::default(),
         sent: Arc::default(),
+        held: Default::default(),
     };
     (client, script)
 }
