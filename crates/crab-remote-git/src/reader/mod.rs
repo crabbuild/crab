@@ -174,6 +174,15 @@ struct PackedRangePlan {
     selected: HashMap<PackedEntryKey, (gix_hash::ObjectId, GitObjectLocator)>,
 }
 
+/// A part of a response that has room in memory and can be read.
+pub(crate) struct AdmittedPart {
+    locators: Vec<GitObjectLocator>,
+    cached: HashMap<PackedEntryKey, Bytes>,
+    is_retained: bool,
+    plan: PackedRangePlan,
+    room: crate::resident::RoomPermit,
+}
+
 struct DeltaReadState {
     max_object_bytes: u64,
     root_size_limit: Option<u64>,
@@ -1630,27 +1639,49 @@ impl RemoteGitReader {
         order_completed_objects(requested, &completed)
     }
 
-    /// Read one part of a pack in caller order, once it has room in memory.
-    ///
-    /// The caller keeps the returned room as long as the entries.
-    pub(crate) async fn read_packed_part(
-        self: &Arc<Self>,
+    /// Plan one part of a response, and wait until it has room in memory.
+    pub(crate) async fn admit_packed_part(
+        &self,
         requested: &[gix_hash::ObjectId],
-        locators: &[GitObjectLocator],
-        concurrency: usize,
-        budget: &OperationBudget,
+        locators: Vec<GitObjectLocator>,
         cancellation: &CancellationToken,
-    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
+    ) -> Result<AdmittedPart> {
         // Fetches of one repository send much of the same recent history. Its entries are
         // small and lie apart, so the ranges that hold them read many times as much.
-        let cached = self.runtime.cached_pack_entries(&self.identity, locators);
+        let cached = self.runtime.cached_pack_entries(&self.identity, &locators);
         let is_retained = cached.is_some();
         let cached = cached.unwrap_or_default();
-        let plan = self.plan_packed_ranges(requested, locators, &cached)?;
+        let plan = self.plan_packed_ranges(requested, &locators, &cached)?;
         // An entry keeps the whole range that it was read with.
         let bytes = plan.ranges.iter().map(|range| range.end - range.start);
         let room = self.runtime.packed_room.take(bytes.sum(), cancellation);
         let room = room.await?;
+        Ok(AdmittedPart {
+            locators,
+            cached,
+            is_retained,
+            plan,
+            room,
+        })
+    }
+
+    /// Read an admitted part in caller order.
+    ///
+    /// The caller keeps the returned room as long as the entries.
+    pub(crate) async fn read_admitted_part(
+        &self,
+        part: AdmittedPart,
+        concurrency: usize,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
+        let AdmittedPart {
+            locators,
+            cached,
+            is_retained,
+            plan,
+            room,
+        } = part;
         let mut entries = self
             .read_packed_ranges_at_origin(&plan, concurrency, budget, cancellation)
             .await?;
@@ -1668,14 +1699,14 @@ impl RemoteGitReader {
         // Pack generation already requests physical order. Keep a contiguous
         // verified range intact, but restore caller order after concurrent reads.
         if entries.len() == locators.len()
-            && entries.iter().zip(locators).all(|(entry, locator)| {
+            && entries.iter().zip(&locators).all(|(entry, locator)| {
                 entry.pack_id == locator.pack_id
                     && entry.pack_offset == locator.location.pack_offset
             })
         {
             return Ok((entries, room));
         }
-        let mut completed = HashMap::with_capacity(requested.len());
+        let mut completed = HashMap::with_capacity(locators.len());
         for entry in entries {
             completed.insert((entry.pack_id, entry.pack_offset), entry);
         }

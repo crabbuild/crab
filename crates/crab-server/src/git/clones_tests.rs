@@ -1,12 +1,14 @@
 use std::sync::Arc;
 
 use axum::{
-    body::{Body, to_bytes},
+    body::{Body, BodyDataStream, to_bytes},
     http::StatusCode,
     response::Response,
 };
 use crab_remote_git::PackSpace as _;
-use futures_util::future::join_all;
+use crab_storage::Store;
+use futures_util::{StreamExt as _, future::join_all};
+use object_store::path::Path;
 use tower::ServiceExt as _;
 
 use super::*;
@@ -17,7 +19,7 @@ use crate::{
         shallow_fetch_tests::{LARGE, eventually, large_history, serve, upload_pack},
     },
     server::{Server, http::router},
-    tests::{git::success, server as fixtures},
+    tests::{git::success, requests::Requests, server as fixtures},
 };
 
 /// Packet of Git clients, which asks for a reply that is multiplexed throughout.
@@ -39,22 +41,30 @@ async fn plain_clone(server: &Arc<Server>, tip: &str, depth: &str) -> Response {
 /// Read a whole reply and return its pack.
 async fn pack(reply: Response) -> Vec<u8> {
     assert_eq!(reply.status(), StatusCode::OK);
-    let body = to_bytes(reply.into_body(), usize::MAX).await.unwrap();
-    let mut data = Vec::new();
-    let mut rest: &[u8] = &body;
-    while !rest.is_empty() {
-        let length = std::str::from_utf8(&rest[..4]).unwrap();
-        let length = usize::from_str_radix(length, 16).unwrap().max(4);
-        let (packet, others) = rest.split_at(length);
-        match packet.get(4) {
-            Some(1) => data.extend(&packet[5..]),
-            Some(3) => panic!("{}", String::from_utf8_lossy(&packet[5..])),
-            _ => {}
-        }
-        rest = others;
-    }
+    pack_in(&to_bytes(reply.into_body(), usize::MAX).await.unwrap())
+}
+
+fn pack_in(reply: &[u8]) -> Vec<u8> {
+    let failure = channel(reply, 3);
+    assert!(failure.is_empty(), "{}", String::from_utf8_lossy(&failure));
+    let mut data = channel(reply, 1);
     let header = data.windows(4).position(|bytes| bytes == b"PACK").unwrap();
     data.split_off(header)
+}
+
+/// What the packets of one sideband channel carry together.
+fn channel(mut reply: &[u8], number: u8) -> Vec<u8> {
+    let mut data = Vec::new();
+    while !reply.is_empty() {
+        let length = std::str::from_utf8(&reply[..4]).unwrap();
+        let length = usize::from_str_radix(length, 16).unwrap().max(4);
+        let (packet, rest) = reply.split_at(length);
+        if packet.get(4) == Some(&number) {
+            data.extend(&packet[5..]);
+        }
+        reply = rest;
+    }
+    data
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -82,6 +92,137 @@ async fn identical_clones_share_one_pack() {
     }
     server.cancellation.cancel();
     server.shutdown_runtimes().await.unwrap();
+}
+
+/// A repository of three pushes. The files of two exceed one part of a response.
+struct Parts {
+    requests: Arc<Requests>,
+    server: Arc<Server>,
+    tip: String,
+    /// The pack of a clone.
+    pack: Vec<u8>,
+    /// The stored object that holds the end of this pack, and that its first part
+    /// does not need.
+    last: &'static str,
+}
+
+impl Parts {
+    async fn new() -> Self {
+        let requests = Arc::new(Requests::default());
+        let server = fixtures::fixture_with_cells(Store::new(requests.clone())).await;
+        let (url, stop, http) = serve(&server).await;
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path();
+        success(path, &["init", "-b", "main"]).await;
+        for name in ["first", "second", "third"] {
+            let mut content = vec![0; LARGE];
+            let mut random = blake3::Hasher::new();
+            random.update(name.as_bytes());
+            random.finalize_xof().fill(&mut content);
+            std::fs::write(path.join(name), content).unwrap();
+            success(path, &["add", name]).await;
+            success(path, &["commit", "-m", name]).await;
+            success(path, &["push", &url, "main"]).await;
+        }
+        let tip = success(path, &["rev-parse", "HEAD"]).await;
+        stop.cancel();
+        http.await.unwrap();
+        let repository = server.repositories.values()[0].clone();
+        repository.push_log.flushed().await;
+        repository.finish_maintenance().await.unwrap();
+
+        requests.take();
+        let pack = pack(clone(&server, &tip, "").await).await;
+        eventually(|| server.clones.drop_oldest()).await;
+        // A pack ends with its checksum.
+        let end = &pack[pack.len() - 84..pack.len() - 20];
+        let (bucket, mut last) = (requests.bucket(), None);
+        for (verb, path) in requests.take() {
+            if verb == "GET" && path.contains("/capsules/") {
+                let stored = Path::from(path.as_str());
+                let (stored, _) = bucket.get_with_etag(&stored).await.unwrap();
+                if stored.windows(end.len()).rev().any(|bytes| bytes == end) {
+                    last = Some(path);
+                    break;
+                }
+            }
+        }
+        Self {
+            requests,
+            server,
+            tip,
+            pack,
+            last: last.unwrap().leak(),
+        }
+    }
+
+    /// Ask for a clone, and read what only its first part can have so far.
+    async fn read_along(&self) -> (BodyDataStream, Vec<u8>) {
+        let reply = clone(&self.server, &self.tip, "").await;
+        let mut reply = reply.into_body().into_data_stream();
+        let mut read = Vec::new();
+        read_until(&mut reply, &mut read, LARGE).await;
+        (reply, read)
+    }
+
+    async fn close(self) {
+        self.server.cancellation.cancel();
+        self.server.shutdown_runtimes().await.unwrap();
+    }
+}
+
+/// Read until there are `bytes`, or until the reply ends.
+async fn read_until(reply: &mut BodyDataStream, read: &mut Vec<u8>, bytes: usize) {
+    let reading = async {
+        while read.len() < bytes
+            && let Some(chunk) = reply.next().await
+        {
+            read.extend_from_slice(&chunk.unwrap());
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), reading)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_reads_its_pack_while_the_rest_of_it_is_awaited() {
+    let parts = Parts::new().await;
+    parts.requests.hold_reads(parts.last);
+    let (first, _) = parts.read_along().await;
+    // Another client waits for the finished pack. Once the first one has left, it reads
+    // along with a pack of its own.
+    let next = clone(&parts.server, &parts.tip, "").await;
+    let mut next = next.into_body().into_data_stream();
+    drop(first);
+    let mut read = Vec::new();
+    read_until(&mut next, &mut read, LARGE).await;
+    parts.requests.release();
+    read_until(&mut next, &mut read, usize::MAX).await;
+    assert!(pack_in(&read) == parts.pack);
+    parts.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_reads_along_hears_that_its_pack_failed() {
+    let parts = Parts::new().await;
+    let (bucket, last) = (parts.requests.bucket(), Path::from(parts.last));
+    let (stored, _) = bucket.get_with_etag(&last).await.unwrap();
+    parts.requests.hold_reads(parts.last);
+    let (mut reply, mut read) = parts.read_along().await;
+    bucket.delete(&last).await.unwrap();
+    parts.requests.release();
+    read_until(&mut reply, &mut read, usize::MAX).await;
+    let failure = String::from_utf8(channel(&read, 3)).unwrap();
+    assert!(
+        failure.starts_with("Repository transfer failed"),
+        "{failure}"
+    );
+    // The next client starts over.
+    bucket.put(&last, stored).await.unwrap();
+    let again = pack(clone(&parts.server, &parts.tip, "").await).await;
+    assert!(again == parts.pack);
+    parts.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

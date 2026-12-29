@@ -61,16 +61,23 @@ this crate opens no stored manifest or ref journal.
 - A response pack holds `ResponseSpace` for its files until they are deleted, also
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source
-  packs and of their response in one step. Two responses that each held only
-  their sources would wait for each other. Run Git through `SourcePacks::build`,
+  packs and of their response, with all its parts, in one step. Two responses that each
+  held only their sources would wait for each other. Run Git through `SourcePacks::build`,
   which takes more space while Git writes and stops Git when none is left or its
   caller is gone.
   Sources: `crates/crab-remote-git/src/pack_space.rs` and `pack.rs`.
 - All reads of a process share `ResidentBudget`, and a read that finds no memory fails
   at once. Whatever a read keeps for later has to give way first, as the caches and the
-  spare delta bases do. Pack generation waits in a `Room` before it reads a part. Never
-  wait for a room while holding a permit of the same one.
-  Sources: `crates/crab-remote-git/src/resident.rs` and `reader/mod.rs`.
+  spare delta bases do. Pack generation waits in a `Room` before it reads a part. It
+  admits its parts in the order in which it writes them, and writing a part waits for no
+  more room of that kind. Nothing else may wait for a room while it holds a permit of the
+  same one.
+  Sources: `crates/crab-remote-git/src/resident.rs`, `reader/mod.rs` and
+  `OperationContext::read_packed_parts`.
+- A `GrowingPack` hands out bytes before the pack is checked as a whole. Never change
+  bytes that are already in its file, and end a reply as complete only after the call
+  that generates its pack has succeeded.
+  Sources: `crates/crab-remote-git/src/sideband.rs` and `pack.rs`.
 - Preserve complete-path byte ordering and exclusive continuation when seeking recursive blob pages; an S3-sized page must not traverse or hydrate the complete repository.
   Source: `crates/crab-remote-git/src/tree_listing.rs`.
 

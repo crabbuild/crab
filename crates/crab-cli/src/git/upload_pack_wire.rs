@@ -1819,6 +1819,7 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
                 thin_bases,
                 completed,
                 versions,
+                None,
                 cancellation,
             )
             .await

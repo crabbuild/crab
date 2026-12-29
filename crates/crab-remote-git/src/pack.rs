@@ -14,16 +14,20 @@ use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_metadata::git_object_locator::{GitObjectLocator, GitPackInventoryEntry};
 use crab_metadata::git_visibility::GitCatalogVisibilityIndex;
 use flate2::{Compression, write::ZlibEncoder};
+use futures_util::future::try_join;
 use futures_util::stream::{self, StreamExt as _};
 use gix_hash::ObjectId;
 use gix_pack::data::entry::Header;
 use sha1::{Digest, Sha1};
 use tempfile::NamedTempFile;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::pack_space::ResponseSpace;
+use crate::reader::PACK_FILE_BUFFER_BYTES;
 use crate::runtime::INLINE_BYTES;
+use crate::sideband::{self, GrowingPack, SIDEBAND_PAYLOAD};
 use crate::versions::{VersionPair, relate};
 use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRepository, Result};
 
@@ -34,11 +38,13 @@ use crate::{BudgetDimension, Error, OperationKind, RemoteGitObject, RemoteGitRep
 const GENERATION_PART_SHARE: usize = 8;
 // The descriptions of small entries take more memory than the entries themselves.
 pub(crate) const GENERATION_PART_OBJECTS: usize = 50_000;
-const SIDEBAND_PAYLOAD: usize = 65_515;
-// Packets read and written at once. A slow client holds both buffers until it has
-// the pack. Whole packets fill them, so no read or write ends inside one.
-const SIDEBAND_PACKETS: usize = 2;
-const SIDEBAND_BATCH: usize = SIDEBAND_PACKETS * (SIDEBAND_PAYLOAD + 5);
+/// Largest pack that a client gets only once all of it is written. A larger one consists
+/// of parts of this size.
+const STREAMED_PART_BYTES: u64 = 8 * 1024 * 1024;
+/// Parts of a response that are read while another one is written.
+const PARTS_AHEAD: usize = 4;
+/// Bytes of a pack beside its entries.
+const PACK_FRAME_BYTES: u64 = 12 + 20;
 pub const GENERATED_PACK_CACHE_VERSION: u32 = 4;
 // Request-cached shallow clones carry their boundary; this bounds about 24,000 commits.
 const GENERATED_PACK_DESCRIPTOR_MAX_BYTES: u64 = 1024 * 1024;
@@ -380,6 +386,11 @@ struct GeneratedPackDescriptor {
     shallow: Vec<ObjectId>,
 }
 
+/// Takes a large pack before all of it is written, so that a client can read along.
+///
+/// Never gets a small pack, or one that fails before its first part is written.
+pub type PackFollower<'a> = Box<dyn FnOnce(GrowingPack) + Send + 'a>;
+
 /// A temporary, checksummed Git pack generated from one pinned snapshot.
 #[derive(Clone)]
 pub struct GeneratedPack {
@@ -544,31 +555,8 @@ impl GeneratedPack {
         let file = tokio::fs::File::open(self.file.path())
             .await
             .map_err(io_error)?;
-        // Refill from disk in batches; Git's packet bound still controls each
-        // outgoing frame, not the size of a filesystem read.
-        let mut file =
-            tokio::io::BufReader::with_capacity(SIDEBAND_PACKETS * SIDEBAND_PAYLOAD, file);
-        // Batch packet prefixes and payloads for unbuffered CLI output while
-        // bounding queued HTTP bytes. Flush before callers append response framing.
-        let mut writer = tokio::io::BufWriter::with_capacity(SIDEBAND_BATCH, writer);
-        let mut chunk = vec![0u8; SIDEBAND_PAYLOAD];
-        loop {
-            if cancellation.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let read = tokio::io::AsyncReadExt::read(&mut file, &mut chunk)
-                .await
-                .map_err(io_error)?;
-            if read == 0 {
-                break;
-            }
-            write_packet(&mut writer, &chunk[..read], Some(1), cancellation).await?;
-        }
-        tokio::select! {
-            biased;
-            () = cancellation.cancelled() => Err(Error::Cancelled),
-            result = writer.flush() => result.map_err(io_error),
-        }
+        let is_complete = watch::Sender::new(true).subscribe();
+        sideband::send(file, is_complete, Duration::MAX, writer, cancellation).await
     }
 }
 
@@ -760,7 +748,7 @@ impl RemoteGitRepository {
         object_ids: &[ObjectId],
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
-        self.generate_pack_with_bases(object_ids, &[], None, &[], cancellation)
+        self.generate_pack_with_bases(object_ids, &[], None, &[], None, cancellation)
             .await
     }
 
@@ -826,7 +814,8 @@ impl RemoteGitRepository {
                 drop(sources);
                 let nothing = HashSet::new();
                 let bases = ThinBases::default();
-                copy_packed_entries(&operation, &[], &nothing, bases, &[], cancellation).await?
+                copy_packed_entries(&operation, &[], &nothing, bases, &[], None, cancellation)
+                    .await?
             } else {
                 adopt_repacked_pack(&operation, sources, repacked, cancellation).await?
             };
@@ -857,13 +846,15 @@ impl RemoteGitRepository {
     /// The client must have `thin_bases` under the pinned negotiation result, and the
     /// `completed` closures once it has `object_ids`. A delta with any other base
     /// outside the pack is sent as a whole object. `versions` tells which objects can
-    /// become deltas of others in the pack, starting with the newest ones.
+    /// become deltas of others in the pack, starting with the newest ones. A `follower`
+    /// can send a large pack while the rest of it is written.
     pub async fn generate_pack_with_bases(
         &self,
         object_ids: &[ObjectId],
         thin_bases: &[ObjectId],
         completed: Option<&CompletedClosures>,
         versions: &[VersionPair],
+        mut follower: Option<PackFollower<'_>>,
         cancellation: &CancellationToken,
     ) -> Result<GeneratedPack> {
         let mut thin_bases = ThinBases {
@@ -890,12 +881,27 @@ impl RemoteGitRepository {
         // reaches explicit locator-session closure with its semantic error.
         let result = async {
             let bases = &mut thin_bases;
-            let reused = try_reuse_exact_pack(self, &operation, &unique, bases, cancellation);
+            let reused = try_reuse_exact_pack(
+                self,
+                &operation,
+                &unique,
+                bases,
+                &mut follower,
+                cancellation,
+            );
             if let Some(pack) = reused.await? {
                 return Ok(pack);
             }
-            let (operation, bases) = (&operation, thin_bases);
-            copy_packed_entries(operation, &unique, &selected, bases, versions, cancellation).await
+            copy_packed_entries(
+                &operation,
+                &unique,
+                &selected,
+                thin_bases,
+                versions,
+                follower,
+                cancellation,
+            )
+            .await
         }
         .await;
         operation.finish(result).await
@@ -2103,7 +2109,7 @@ async fn download_cached_pack_to_path(
     let file = tokio::fs::File::create(destination)
         .await
         .map_err(io_error)?;
-    let mut file = tokio::io::BufWriter::with_capacity(crate::reader::PACK_FILE_BUFFER_BYTES, file);
+    let mut file = tokio::io::BufWriter::with_capacity(PACK_FILE_BUFFER_BYTES, file);
     let expected_hash = blake3::Hash::from_bytes(expected_content_hash)
         .to_hex()
         .to_string();
@@ -2296,6 +2302,7 @@ async fn try_reuse_exact_pack(
     operation: &crate::OperationContext,
     object_ids: &[ObjectId],
     thin_bases: &mut ThinBases<'_>,
+    follower: &mut Option<PackFollower<'_>>,
     cancellation: &CancellationToken,
 ) -> Result<Option<GeneratedPack>> {
     let inventories = repository.exact_pack_reuse_inventory(object_ids);
@@ -2329,9 +2336,29 @@ async fn try_reuse_exact_pack(
         let started = Instant::now();
         let file = space.file().map_err(io_error)?;
         let path = file.path().to_owned();
-        let verified_identity = operation
-            .download_pack_to_path(inventory.pack_id, inventory.pack_size, file.path(), None)
-            .await?;
+        let progress = watch::Sender::new(false);
+        if inventory.pack_size > STREAMED_PART_BYTES
+            && let Some(follow) = follower.take()
+        {
+            follow(GrowingPack::open(&file, &space, &progress)?);
+        }
+        let written = AtomicU64::new(0);
+        let grown = |bytes| {
+            // The file grows by one buffer at a time, and whoever reads along looks at it
+            // after each call.
+            let buffers = |bytes| bytes / PACK_FILE_BUFFER_BYTES as u64;
+            let before = written.fetch_add(bytes, Ordering::Relaxed);
+            if buffers(before + bytes) > buffers(before) {
+                progress.send_replace(false);
+            }
+        };
+        let download = operation.download_pack_to_path(
+            inventory.pack_id,
+            inventory.pack_size,
+            file.path(),
+            Some(&grown),
+        );
+        let verified_identity = download.await?;
         if verified_identity.git_sha1 != expected_checksum {
             return Err(Error::Corrupt {
                 stage: crate::CorruptionStage::PackEntry,
@@ -2352,6 +2379,7 @@ async fn try_reuse_exact_pack(
                 actual: inventory.object_count,
                 maximum: u32::MAX as u64,
             })?;
+        progress.send_replace(true);
         tracing::info!(
             target: "crab_remote_git::telemetry",
             telemetry_event = "pack_generation",
@@ -2428,6 +2456,7 @@ async fn copy_packed_entries(
     selected: &HashSet<ObjectId>,
     mut thin_bases: ThinBases<'_>,
     versions: &[VersionPair],
+    follower: Option<PackFollower<'_>>,
     cancellation: &CancellationToken,
 ) -> Result<GeneratedPack> {
     let started = Instant::now();
@@ -2437,72 +2466,84 @@ async fn copy_packed_entries(
         maximum: u32::MAX as u64,
     })?;
     let runtime = operation.runtime();
-    let space = operation.state().response_space(0, cancellation).await?;
+    let largest = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
+    let plan = plan_packed_entries(operation, object_ids, cancellation).await?;
+    let mut parts = generation_parts(&plan, largest).collect::<Vec<_>>();
+    // What builds on the objects of a part is known only if there is no other one.
+    let versions = if parts.len() == 1 { versions } else { &[] };
+    if versions.is_empty() {
+        parts = generation_parts(&plan, largest.min(STREAMED_PART_BYTES)).collect();
+    }
+    // Take the space of all parts in one step. Two large responses that each held only
+    // a part of theirs would wait for each other.
+    let copies = plan
+        .iter()
+        .map(|(_, locator)| longest_copy(locator.location.entry_len));
+    let expected = copies.fold(PACK_FRAME_BYTES, u64::saturating_add);
+    let space = operation.state().response_space(expected, cancellation);
+    let space = space.await?;
+    let mut follower = follower.filter(|_| expected > STREAMED_PART_BYTES);
     let mut writer = PackWriter::new(object_count, operation.max_response_bytes(), space)?;
     let mut stats = PackAssemblyStats::default();
     let mut chains = DeltaChains::default();
-    let part_bytes = (runtime.resident.maximum() / GENERATION_PART_SHARE) as u64;
-    let plan = plan_packed_entries(operation, object_ids, cancellation).await?;
-    let parts = generation_parts(&plan, part_bytes).collect::<Vec<_>>();
-    // What builds on the objects of a part is known only if there is no other one.
-    let versions = if parts.len() == 1 { versions } else { &[] };
-    for part in parts {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let (oids, locators): (Vec<_>, Vec<_>) = part.iter().copied().unzip();
-        let (entries, _packed_room) = operation.read_packed_part(&oids, &locators).await?;
-        // Ask about the bases of a whole part at once, since each question reads pages.
-        let bases = entries.iter().filter_map(|entry| entry.base_oid);
-        thin_bases
-            .learn(bases.filter(|base| !selected.contains(base)), cancellation)
-            .await?;
-        let mut materialize = entries
-            .iter()
-            .map(|entry| should_materialize_entry(entry, selected, &thin_bases.held, &mut chains))
-            .collect::<Vec<_>>();
-        let entries = Arc::new(entries);
-        let unfit = &materialize;
-        let related = relate(
-            operation,
-            &entries,
-            unfit,
-            versions,
-            part_bytes,
-            cancellation,
-        );
-        let related = related.await?;
-        for at in related.keys() {
-            materialize[*at] = false;
-        }
-        // A small delta can expand to a large object, so packed part bytes
-        // cannot bound materialization. Write each slice before expanding the
-        // next; every call sees the whole part for in-part delta bases.
-        let mut start = 0;
-        for slice in materialization_slices(&entries, &materialize, part_bytes)? {
-            let room = &runtime.expanded_room;
-            let _expanded_room = room.take(slice.bytes, cancellation).await?;
-            let range = start..slice.end;
-            start = slice.end;
-            let mut replaced = HashMap::new();
-            for (at, delta) in related.range(range.clone()) {
-                replaced.insert(entries[*at].oid, Replacement::Delta(delta.clone()));
-            }
-            if !slice.oids.is_empty() {
-                let objects = operation.materialize_packed_entries(entries.to_vec(), &slice.oids);
-                let objects = objects.await?.into_iter();
-                replaced.extend(objects.map(|object| (object.oid, Replacement::Object(object))));
-            }
-            let bytes = writer
-                .reserve(&entries[range.clone()], &replaced, cancellation)
+    let (queue, mut queued) = mpsc::channel(PARTS_AHEAD);
+    let read = operation.read_packed_parts(&parts, queue);
+    let write = async {
+        while let Some((entries, _packed_room)) = queued.recv().await {
+            // Ask about the bases of a whole part at once, since each question reads pages.
+            let bases = entries.iter().filter_map(|entry| entry.base_oid);
+            thin_bases
+                .learn(bases.filter(|base| !selected.contains(base)), cancellation)
                 .await?;
-            let (entries, cancelled) = (Arc::clone(&entries), cancellation.clone());
-            let write = move || writer.write_entries(&entries[range], replaced, &cancelled);
-            let written = runtime.run_sized(bytes, cancellation, write).await?;
-            writer = written.0;
-            stats.add(written.1);
+            let held = &thin_bases.held;
+            let mut materialize = entries
+                .iter()
+                .map(|entry| should_materialize_entry(entry, selected, held, &mut chains))
+                .collect::<Vec<_>>();
+            let entries = Arc::new(entries);
+            let unfit = &materialize;
+            let related = relate(operation, &entries, unfit, versions, largest, cancellation);
+            let related = related.await?;
+            for at in related.keys() {
+                materialize[*at] = false;
+            }
+            // A small delta can expand to a large object, so packed part bytes
+            // cannot bound materialization. Write each slice before expanding the
+            // next; every call sees the whole part for in-part delta bases.
+            let mut start = 0;
+            for slice in materialization_slices(&entries, &materialize, largest)? {
+                let room = &runtime.expanded_room;
+                let _expanded_room = room.take(slice.bytes, cancellation).await?;
+                let range = start..slice.end;
+                start = slice.end;
+                let mut replaced = HashMap::new();
+                for (at, delta) in related.range(range.clone()) {
+                    replaced.insert(entries[*at].oid, Replacement::Delta(delta.clone()));
+                }
+                if !slice.oids.is_empty() {
+                    let objects =
+                        operation.materialize_packed_entries(entries.to_vec(), &slice.oids);
+                    let objects = objects.await?.into_iter();
+                    replaced
+                        .extend(objects.map(|object| (object.oid, Replacement::Object(object))));
+                }
+                let bytes = writer
+                    .reserve(&entries[range.clone()], &replaced, cancellation)
+                    .await?;
+                let (entries, cancelled) = (Arc::clone(&entries), cancellation.clone());
+                let write = move || writer.write_entries(&entries[range], replaced, &cancelled);
+                let written = runtime.run_sized(bytes, cancellation, write).await?;
+                writer = written.0;
+                stats.add(written.1);
+            }
+            if let Some(follow) = follower.take() {
+                let (file, space) = (&writer.file, &writer.space);
+                follow(GrowingPack::open(file, space, &writer.progress)?);
+            }
         }
-    }
+        Ok(writer)
+    };
+    let ((), writer) = try_join(read, write).await?;
 
     let (bytes, finish_cancellation) = (writer.size, cancellation.clone());
     let finish = move || writer.finish(&finish_cancellation);
@@ -2586,6 +2627,11 @@ fn generation_parts(
         rest = tail;
         Some(part)
     })
+}
+
+/// Most bytes that a stored entry takes in a response, where a delta names its base by ID.
+const fn longest_copy(entry_len: u64) -> u64 {
+    entry_len.saturating_add(20)
 }
 
 /// Entries of a part that are written together.
@@ -2717,6 +2763,8 @@ impl PackAssemblyStats {
 struct PackWriter {
     file: NamedTempFile,
     space: ResponseSpace,
+    /// Tells whoever sends the file already that it has grown.
+    progress: watch::Sender<bool>,
     size: u64,
     hash: Sha1,
     content_hash: blake3::Hasher,
@@ -2753,6 +2801,7 @@ impl PackWriter {
         Ok(Self {
             file,
             space,
+            progress: watch::Sender::new(false),
             size,
             hash,
             content_hash,
@@ -2761,22 +2810,24 @@ impl PackWriter {
         })
     }
 
-    /// Take the disk space that writing `entries` needs at most, and return its size.
+    /// Hold the disk space that writing `entries` needs at most, and return its size.
     async fn reserve(
         &self,
         entries: &[crate::reader::RemoteGitPackedEntry],
         replaced: &HashMap<ObjectId, Replacement>,
         cancellation: &CancellationToken,
     ) -> Result<u64> {
-        // Beside its data, an entry has a header, perhaps a 20-byte base, and what
-        // zlib adds to data that it can't compress.
         let written = |entry: &crate::reader::RemoteGitPackedEntry| {
-            let data = match replaced.get(&entry.oid) {
-                Some(Replacement::Object(object)) => object.data.len(),
-                Some(Replacement::Delta(delta)) => delta.len(),
-                None => entry.bytes.len(),
-            };
-            (data + data / 1024 + 64) as u64
+            match replaced.get(&entry.oid) {
+                // Beside its data, an object has a header and what zlib adds to data that
+                // it can't compress.
+                Some(Replacement::Object(object)) => {
+                    let data = object.data.len() as u64;
+                    data + data / 1024 + 64
+                }
+                Some(Replacement::Delta(delta)) => delta.len() as u64,
+                None => longest_copy(entry.bytes.len() as u64),
+            }
         };
         let added = entries.iter().map(written).sum::<u64>();
         self.space
@@ -2845,6 +2896,7 @@ impl PackWriter {
         self.size = sink.written;
         output.flush().map_err(io_error)?;
         drop(output);
+        self.progress.send_replace(false);
         Ok((self, stats))
     }
 
@@ -2889,6 +2941,7 @@ impl PackWriter {
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        self.progress.send_replace(true);
         Ok(pack)
     }
 }
@@ -2951,41 +3004,6 @@ impl Write for HashingWriter<'_> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
-    }
-}
-
-async fn write_packet<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: &[u8],
-    band: Option<u8>,
-    cancellation: &CancellationToken,
-) -> Result<()> {
-    let payload_len = bytes.len() + band.map_or(0, |_| 1);
-    let length = payload_len + 4;
-    if length > 0xffff {
-        return Err(Error::LimitExceeded {
-            limit: "packet-line bytes",
-            actual: length as u64,
-            maximum: 0xffff,
-        });
-    }
-    write_all_cancellable(writer, format!("{length:04x}").as_bytes(), cancellation).await?;
-    if let Some(band) = band {
-        write_all_cancellable(writer, &[band], cancellation).await?;
-    }
-    write_all_cancellable(writer, bytes, cancellation).await?;
-    Ok(())
-}
-
-async fn write_all_cancellable<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    bytes: &[u8],
-    cancellation: &CancellationToken,
-) -> Result<()> {
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled() => Err(Error::Cancelled),
-        result = writer.write_all(bytes) => result.map_err(io_error),
     }
 }
 

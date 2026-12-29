@@ -2,8 +2,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::PackInventory;
+use crate::pack_space::{PackSpace, tests::Disk};
+use crate::sideband::{SIDEBAND_BATCH, tests::packets};
 use bytes::Bytes;
 use crab_xet::hash::MerkleHash;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use proptest::strategy::Strategy as _;
 
 #[tokio::test]
@@ -430,8 +433,6 @@ impl SourcePack {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_native_response_holds_the_disk_space_that_git_fills() {
-    use crate::pack_space::{PackSpace, tests::Disk};
-
     const BLOCK: usize = 64 * 1024;
     const COPIES: usize = 64;
     // The wanted blob repeats its base, which the response has to do without.
@@ -565,8 +566,8 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
         let operation = operation.await.unwrap();
         let selected = selection.iter().copied().collect::<HashSet<_>>();
         let bases = ThinBases::default();
-        let pack =
-            copy_packed_entries(&operation, &selection, &selected, bases, &[], &cancellation);
+        let cancel = &cancellation;
+        let pack = copy_packed_entries(&operation, &selection, &selected, bases, &[], None, cancel);
         let pack = pack.await;
         operation.finish(pack).await
     };
@@ -618,7 +619,8 @@ async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
         let operation = operation.await.unwrap();
         let selected = oids.iter().copied().collect::<HashSet<_>>();
         let bases = ThinBases::default();
-        let pack = copy_packed_entries(&operation, oids, &selected, bases, versions, &cancellation);
+        let cancel = &cancellation;
+        let pack = copy_packed_entries(&operation, oids, &selected, bases, versions, None, cancel);
         let pack = pack.await;
         let usage = operation.budget_usage().await;
         let pack = operation.finish(pack).await.unwrap();
@@ -732,8 +734,17 @@ async fn a_large_selection_copies_its_entries_and_reads_each_of_them_once() {
             .await
             .unwrap();
         let bases = ThinBases::default();
-        let result =
-            copy_packed_entries(&operation, &selected, &selection, bases, &[], &cancellation).await;
+        let follow: PackFollower<'_> = Box::new(|_| panic!("a small pack goes out complete"));
+        let result = copy_packed_entries(
+            &operation,
+            &selected,
+            &selection,
+            bases,
+            &[],
+            Some(follow),
+            &cancellation,
+        );
+        let result = result.await;
         let usage = operation.budget_usage().await;
         let result = operation.finish(result).await;
         runtime.shutdown().await;
@@ -750,6 +761,131 @@ async fn a_large_selection_copies_its_entries_and_reads_each_of_them_once() {
             selected
         );
     }
+}
+
+/// Two blobs that are too large for one part, and a small one.
+fn large_pack() -> (SourcePack, [ObjectId; 3]) {
+    let mut random = blake3::Hasher::new().finalize_xof();
+    let half = STREAMED_PART_BYTES as usize / 2;
+    let blobs = [half + 1, half + 1, 1].map(|size| {
+        let mut data = vec![0; size];
+        random.fill(&mut data);
+        data
+    });
+    let oids = blobs.each_ref().map(|data| blob_oid(data));
+    // Random data stays as large as it is, so do not try to compress it.
+    let entries = oids.iter().zip(&blobs).map(|(oid, data)| {
+        let level = Compression::none();
+        packed_entry_of(*oid, Header::Blob, data, None, level)
+    });
+    (SourcePack::new(entries.collect()), oids)
+}
+
+/// A response whose client read along.
+struct Streamed {
+    result: Result<GeneratedPack>,
+    wire: Vec<u8>,
+    /// Disk space that the response held when the client got its first bytes.
+    space: u64,
+}
+
+/// Send `oids` while their pack is generated from `stored` bytes of `source`.
+///
+/// The origin answers one request after the other, and each one after 12 seconds.
+async fn stream_pack(source: &SourcePack, stored: Vec<u8>, oids: &[ObjectId]) -> Streamed {
+    let config = ThrottleConfig {
+        wait_get_per_call: Duration::from_secs(12),
+        ..ThrottleConfig::default()
+    };
+    let origin = ThrottledStore::new(object_store::memory::InMemory::new(), config);
+    let store = crab_storage::Store::new(Arc::new(origin));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let id = source.inventory.pack_id;
+    let [index, reverse] = source.indexes();
+    for (path, bytes) in [
+        (layout.pack_path(&id), stored.into()),
+        (layout.pack_index_path(&id), index),
+        (layout.pack_reverse_index_path(&id), reverse),
+    ] {
+        store.put(&path, bytes).await.unwrap();
+    }
+    let options = crate::RuntimeOptions {
+        max_origin_concurrency: 1,
+        ..crate::RuntimeOptions::default()
+    };
+    let runtime = crate::RemoteGitRuntime::new(options, Arc::new(crate::NoopMetrics));
+    let runtime = Arc::new(runtime.unwrap());
+    let disk = Disk::new(u64::MAX);
+    let repository = source
+        .repository(store, HashMap::new(), runtime.clone(), Default::default())
+        .with_pack_space(Arc::clone(&disk) as Arc<dyn PackSpace>);
+
+    let cancel = CancellationToken::new();
+    let (started, growing) = tokio::sync::oneshot::channel();
+    let follow: PackFollower<'_> = Box::new(|pack| {
+        assert!(started.send((pack, disk.used())).is_ok());
+    });
+    let generate = repository.generate_pack_with_bases(oids, &[], None, &[], Some(follow), &cancel);
+    let send = async {
+        let (pack, space) = growing.await.unwrap();
+        let mut wire = Vec::new();
+        let sent = pack.write_sideband(&mut wire, Duration::from_secs(5), &cancel);
+        sent.await.unwrap();
+        (wire, space)
+    };
+    let (result, (wire, space)) = tokio::join!(generate, send);
+    runtime.shutdown().await;
+    Streamed {
+        result,
+        wire,
+        space,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_pack_goes_out_while_its_rest_is_read() {
+    let (source, oids) = large_pack();
+    let streamed = stream_pack(&source, source.bytes.clone(), &oids[..2]).await;
+    let pack = streamed.result.unwrap();
+    let packets = packets(&streamed.wire);
+    let before = packets.iter().take_while(|packet| !packet.is_empty());
+    let before = before.map(|packet| packet.len() as u64).sum::<u64>();
+    let second = source.locators[oids[1].as_bytes()].location.pack_offset;
+    let empty = packets.iter().filter(|packet| packet.is_empty()).count();
+    assert_eq!((before, empty), (second, 2));
+    assert!(packets.concat() == std::fs::read(pack.path()).unwrap());
+    assert_strict_pack(&pack);
+    // Two responses that each wait for the space of their rest would never end.
+    assert!(streamed.space >= pack.size());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_pack_that_fails_ends_with_what_was_right() {
+    let (source, oids) = large_pack();
+    let second = source.locators[oids[1].as_bytes()].location.pack_offset as usize;
+    let mut stored = source.bytes.clone();
+    stored[second + 100] ^= 1;
+    let streamed = stream_pack(&source, stored, &oids[..2]).await;
+    let error = streamed.result.map(|_| ()).unwrap_err();
+    assert!(matches!(error, Error::PackedEntryCrcMismatch { .. }));
+    // Both packs begin with the same entry, but have a different number of objects.
+    let sent = packets(&streamed.wire).concat();
+    assert!(sent[12..] == source.bytes[12..second]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_large_stored_pack_goes_out_while_it_is_downloaded() {
+    let (source, oids) = large_pack();
+    let streamed = stream_pack(&source, source.bytes.clone(), &oids).await;
+    streamed.result.unwrap();
+    let packets = packets(&streamed.wire);
+    // The client reads along from the start of the download.
+    let empty = packets
+        .iter()
+        .take_while(|packet| packet.is_empty())
+        .count();
+    assert_eq!(empty, 2);
+    assert!(packets.concat() == source.bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1129,20 +1265,10 @@ async fn generated_pack_sideband_preserves_framing_with_short_writes() {
         pack.write_sideband(&mut output, &CancellationToken::new())
             .await
             .expect("stream sideband pack");
-        let mut wire = output.bytes.as_slice();
-        let mut decoded = Vec::new();
-        while !wire.is_empty() {
-            let length = usize::from_str_radix(
-                std::str::from_utf8(&wire[..4]).expect("hex packet length"),
-                16,
-            )
-            .expect("valid packet length");
-            assert!((6..=SIDEBAND_PAYLOAD + 5).contains(&length));
-            assert_eq!(wire[4], 1, "only pack channel expected");
-            decoded.extend_from_slice(&wire[5..length]);
-            wire = &wire[length..];
-        }
-        assert_eq!(decoded, bytes, "maximum write {maximum_write}");
+        let packets = packets(&output.bytes);
+        let mut sizes = packets.iter().map(|packet| packet.len());
+        assert!(sizes.all(|size| (1..=SIDEBAND_PAYLOAD).contains(&size)));
+        assert_eq!(packets.concat(), bytes, "maximum write {maximum_write}");
     }
 }
 
@@ -1337,11 +1463,21 @@ fn valid_packed_entry(
     data: &[u8],
     base_oid: Option<ObjectId>,
 ) -> crate::reader::RemoteGitPackedEntry {
+    packed_entry_of(oid, header, data, base_oid, Compression::default())
+}
+
+fn packed_entry_of(
+    oid: ObjectId,
+    header: Header,
+    data: &[u8],
+    base_oid: Option<ObjectId>,
+    level: Compression,
+) -> crate::reader::RemoteGitPackedEntry {
     let mut bytes = Vec::new();
     let header_size = header
         .write_to(data.len() as u64, &mut bytes)
         .expect("write pack entry header");
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    let mut encoder = ZlibEncoder::new(Vec::new(), level);
     encoder.write_all(data).expect("compress pack entry");
     bytes.extend(encoder.finish().expect("finish pack entry compression"));
     crate::reader::RemoteGitPackedEntry {
@@ -1371,8 +1507,9 @@ async fn copies_that_build_on_each_other_keep_all_deltas_but_one() {
             .unwrap();
         let selected = oids.into_iter().collect::<HashSet<_>>();
         let bases = ThinBases::default();
+        let cancel = &cancellation;
         let result =
-            copy_packed_entries(&operation, &oids, &selected, bases, &[], &cancellation).await;
+            copy_packed_entries(&operation, &oids, &selected, bases, &[], None, cancel).await;
         let result = operation.finish(result).await;
         repository.state.runtime.shutdown().await;
         let pack = result.unwrap();

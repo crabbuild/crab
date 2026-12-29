@@ -240,11 +240,31 @@ in two cases:
 - Copies from different packs build on each other, and this link would close the
   circle.
 
-Per-entry CRCs and aggregate byte limits stay mandatory. The writer reads one
-part of the response at a time: at most 50,000 objects, and packed source bytes of
-at most one eighth of the resident envelope. A small delta can expand to a large
-object, so each part is written in slices. The whole objects of a slice and their
-immediate delta bases, sized from the delta headers, fit the same share.
+Per-entry CRCs and aggregate byte limits stay mandatory. A response is read and
+written in parts of at most 50,000 objects and 8 MiB of packed source bytes. Up to
+four parts wait for the writer. Each takes its memory after the one before it, so the
+part that is written next never waits for what a later one holds.
+
+A small delta can expand to a large object, so each part is written in slices. The
+whole objects of a slice and their immediate delta bases, sized from the delta
+headers, fit one eighth of the resident envelope. A part is never larger than that
+either.
+
+#### Send a large pack while it is written
+
+A caller can pass a `PackFollower`. It gets a response of more than 8 MiB as a
+`GrowingPack` once the first part is written, or before the download of a stored pack
+starts. Any failure until then is an ordinary error, and a small pack goes out only
+when it is finished.
+
+| Rule | Reason |
+| --- | --- |
+| A response takes the disk space of all its parts first | It cannot run out of space halfway |
+| Bytes in its file never change | The client may have them. The header names the final object count from the start |
+| A reply may end as complete only after the generation succeeded | Nobody has checked the pack as a whole before |
+
+If the generation fails, the stream ends between two packets, and the caller tells the
+client why. Git refuses a pack without its checksum.
 
 #### New deltas in a large fetch
 
@@ -252,9 +272,11 @@ A Git client that gets 100 objects or more keeps their pack. For each delta base
 the pack lacks, it appends a compressed copy, so a smaller thin pack can take the client
 longer. Small pushes also store some versions of a file or directory whole.
 
-A fetch plan names the versions that it meets at one path. Up to 50,000 objects, the
-response sends such a version as a delta of a newer one that it holds too. The first
-fetch after a push encodes these deltas. They stay in the pack byte cache.
+A fetch plan names the versions that it meets at one path. The response sends such a
+version as a delta of a newer one that it holds too. That needs all its objects in
+memory, so it happens only up to 50,000 objects and one eighth of the resident
+envelope. The first fetch after a push encodes these deltas. They stay in the pack byte
+cache.
 
 | Rule | Reason |
 | --- | --- |

@@ -940,10 +940,10 @@ async fn planned(
 /// Generate the planned pack for a client that accepts thin ones.
 async fn generate(repository: &RemoteGitRepository, plan: &PackPlan) -> GeneratedPack {
     let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
+    let (objects, versions) = (&plan.object_ids, &plan.versions);
     let cancel = CancellationToken::new();
-    let objects = &plan.object_ids;
     let pack =
-        repository.generate_pack_with_bases(objects, haves, completed, &plan.versions, &cancel);
+        repository.generate_pack_with_bases(objects, haves, completed, versions, None, &cancel);
     pack.await.unwrap()
 }
 

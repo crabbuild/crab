@@ -1797,24 +1797,27 @@ fn pack_index_resolves_oid_locations_and_ofs_bases_without_a_map() {
     assert_eq!(index.position_at_offset(250), None);
 }
 
+/// Read one part as a response does.
+async fn read_packed_part(
+    reader: &RemoteGitReader,
+    oids: &[gix_hash::ObjectId],
+    locators: &[GitObjectLocator],
+    budget: &OperationBudget,
+) -> Result<Vec<RemoteGitPackedEntry>> {
+    let cancellation = CancellationToken::new();
+    let part = reader.admit_packed_part(oids, locators.to_vec(), &cancellation);
+    let read = reader.read_admitted_part(part.await?, 1, budget, &cancellation);
+    read.await.map(|(entries, _room)| entries)
+}
+
 #[tokio::test]
 async fn packed_batch_rejects_conflicting_offset_identities() {
     let pack_id = MerkleHash::from_hex(&"11".repeat(32)).unwrap();
     let reader = Arc::new(reader_with_embedded_pack_sources(&[(pack_id, 2, 100, 64)]));
     let locator = source_locator(pack_id, 0, 12, 10);
     let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
-    let result = reader
-        .read_packed_part(
-            &[
-                gix_hash::ObjectId::from([1; 20]),
-                gix_hash::ObjectId::from([2; 20]),
-            ],
-            &[locator, locator],
-            1,
-            &budget,
-            &CancellationToken::new(),
-        )
-        .await;
+    let oids = [[1; 20], [2; 20]].map(gix_hash::ObjectId::from);
+    let result = read_packed_part(&reader, &oids, &[locator, locator], &budget).await;
     reader.runtime.shutdown().await;
     assert!(matches!(
         result,
@@ -1911,14 +1914,8 @@ async fn packed_batch_resolves_selected_ofs_base_without_reloading_index() {
         );
         let [base_oid, target_oid, _] = oids;
         let oids = order.map(|i| oids[i]);
-        let (entries, _room) = reader
-            .read_packed_part(
-                &oids,
-                &order.map(|i| locators[i]),
-                1,
-                &budget,
-                &CancellationToken::new(),
-            )
+        let locators = order.map(|i| locators[i]);
+        let entries = read_packed_part(&reader, &oids, &locators, &budget)
             .await
             .expect("one body read resolves the selected delta base");
         assert_eq!(
@@ -1944,14 +1941,7 @@ async fn packed_batches_read_each_shared_entry_once() {
     for count in [2, 2, 3] {
         let budget =
             OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
-        let (entries, _room) = reader
-            .read_packed_part(
-                &oids[..count],
-                &locators[..count],
-                1,
-                &budget,
-                &CancellationToken::new(),
-            )
+        let entries = read_packed_part(&reader, &oids[..count], &locators[..count], &budget)
             .await
             .unwrap();
         let read = entries.iter().map(|entry| (entry.oid, entry.base_oid));
@@ -1984,18 +1974,13 @@ async fn corrupt_cached_entry_is_discarded_before_retry() {
     let runtime = reader.runtime.clone();
     runtime.cache_pack_entries(&reader.identity, std::iter::once(entry));
     let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
-    let cancellation = CancellationToken::new();
-    let rejected = reader
-        .read_packed_part(&oids, &locators, 1, &budget, &cancellation)
-        .await;
-    let retried = reader
-        .read_packed_part(&oids, &locators, 1, &budget, &cancellation)
-        .await;
+    let rejected = read_packed_part(&reader, &oids, &locators, &budget).await;
+    let retried = read_packed_part(&reader, &oids, &locators, &budget).await;
     runtime.shutdown().await;
     assert_eq!(
         (
             matches!(rejected, Err(Error::PackedEntryCrcMismatch { .. })),
-            retried.unwrap().0.len()
+            retried.unwrap().len()
         ),
         (true, 3)
     );
