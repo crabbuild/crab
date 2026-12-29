@@ -5,6 +5,73 @@ const PULL: &str = "/api/repos/team/private/pulls/1";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
+async fn pi_undo_clears_the_diff_and_rejects_both_old_and_empty_approvals() {
+    let (h, _file, task, cleanup, store) = develop_fixture(false).await;
+    let repo = h.server.repositories.values()[0].clone();
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    input["mode"] = json!("develop");
+    input["prompt"] = json!("Repair and reconsider");
+    let head = input["expected_head"].clone();
+    let path = submit(&h, &alice, input).await;
+    assert!(
+        stream(&h, &alice, &path, 0)
+            .await
+            .contains("Ready for review.")
+    );
+    let changes = format!("{path}/changes");
+    let first = h.json(&changes, &alice).await;
+    assert_eq!(first["file_count"], 2);
+    store.reset();
+    let passed = browser(&h, "undo").await;
+    let requests = store.request_count();
+    let bytes = store.response_bytes();
+    eprintln!(
+        "Undo {requests} requests, {:?}, {} PUT, {} COPY, {} multipart starts, {bytes} bytes",
+        store.counts(),
+        store.put_requests(),
+        store.copy_requests(),
+        store.multipart_starts()
+    );
+    let latest = h.json(&changes, &alice).await;
+    assert_eq!(latest["workspace_revision"], 2);
+    assert_eq!(latest["files"], json!([]));
+    assert_eq!(latest["file_count"], 0);
+    assert!(latest["proposal"].is_null());
+    for review in [&first, &latest] {
+        let approval = json!({"request_id":Uuid::now_v7(),"revision":review["revision"],"digest":review["digest"]});
+        assert_eq!(
+            h.write(Method::POST, &format!("{path}/publish"), &alice, approval)
+                .await
+                .status(),
+            StatusCode::CONFLICT
+        );
+    }
+    let branch = format!("refs/heads/{}", first["branch"].as_str().unwrap());
+    assert!(repo.ref_oid(&branch).await.unwrap().is_none());
+    assert_eq!(
+        repo.ref_oid("refs/heads/main")
+            .await
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        head
+    );
+    assert!(
+        h.json(&format!("{REPO}/pulls"), &alice).await["items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert!(passed);
+    assert!(requests <= 4096 && bytes <= 16 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24, pinned Pi dependencies, built UI and Playwright Chromium"]
 async fn pi_restarts_stale_reviews_without_reusing_approval_or_overwriting_a_branch() {
     for occupied in [false, true] {
         let (h, _file, task, cleanup, store) = develop_fixture(false).await;

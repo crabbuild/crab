@@ -1992,6 +1992,53 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
         preview
     );
     let messages = body["messages"].as_array().unwrap();
+    if prompt == "Repair and reconsider" && count > 8 {
+        assert_eq!(messages[9]["content"], "Undo both edits");
+        let page = |i: usize| -> Value {
+            serde_json::from_str(messages[i]["content"].as_str().unwrap()).unwrap()
+        };
+        let decision = match count {
+            10 => call("current", "read_workspace", json!({"path":"asset"})),
+            12 => call("test", "read_workspace", json!({"path":"test.md"})),
+            14 => call(
+                "unchanged",
+                "edit_files",
+                json!({"revision":1,"edits":[
+                    {"path":"asset","expected":page(11)["version"],"text":page(11)["text"],"delete":false}
+                ]}),
+            ),
+            16 => {
+                assert_eq!(page(15)["omitted"], "unchanged_files");
+                assert_eq!(page(15)["revision"], 1);
+                call(
+                    "undo",
+                    "edit_files",
+                    json!({"revision":1,"edits":[
+                        {"path":"asset","expected":page(11)["version"],"text":page(3)["text"],"delete":false},
+                        {"path":"test.md","expected":page(13)["version"],"text":"","delete":true}
+                    ]}),
+                )
+            }
+            18 => {
+                assert_eq!(page(17)["file_count"], 0);
+                assert_eq!(page(17)["revision"], 2);
+                call(
+                    "empty",
+                    "propose_changes",
+                    json!({"revision":2,"title":"Empty","message":"Empty","body":""}),
+                )
+            }
+            20 => {
+                assert_eq!(page(19)["omitted"], "stale_or_empty_proposal");
+                json!({"role":"assistant","content":"Both files match the original commit."})
+            }
+            _ => panic!("unexpected undo request"),
+        };
+        let reason = if count == 20 { "stop" } else { "tool_calls" };
+        return Json(
+            json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
     let from_issue = prompt == "Repair the selected issue";
     let count = if from_issue {
         if count == 2 {

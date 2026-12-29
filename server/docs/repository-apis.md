@@ -811,6 +811,14 @@ advances the workspace by one revision. Pi must read that revision before
 another partial replacement. Expand **Exact contents** to verify line
 endings and surrounding text before approval.
 
+Each accepted edit or import reports `file_count`, the number of paths
+that still differ from the pinned commit. Restoring the exact original
+bytes or deleting a newly added file removes that path from the diff
+and frees its review space. A batch that leaves the workspace unchanged
+returns `unchanged_files` without advancing the revision. As with other
+refusals, the tool attempt still counts. A zero-file workspace cannot
+be proposed or published.
+
 The pilot limits ordinary UTF-8 files to 20 KiB each, eight operations per
 edit and 24 changed files. The encoded workspace manifest has a 24 KiB
 limit. Original and replacement text, paths and file metadata have a

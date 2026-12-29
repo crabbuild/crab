@@ -220,6 +220,61 @@ fn base() -> BTreeMap<String, Base> {
 }
 
 #[test]
+fn restoring_a_passage_keeps_only_the_other_changes_and_frees_review_space() {
+    let original = "α\r\n".repeat(3900);
+    let mut bases = base();
+    let file = bases.get_mut("a").unwrap();
+    file.oid = Some(
+        crab_git::pointer_intent::blob_id(original.as_bytes())
+            .unwrap()
+            .to_string(),
+    );
+    file.encoded_bytes = json!(original).to_string().len();
+    let mut edit = replace(&original, "", "short");
+    edit.find = None;
+    let mut saved = Workspace::default().apply(&[edit], &bases).unwrap();
+    saved.reads.insert("a".into(), "short".into());
+    bases.insert("b".into(), base().remove("a").unwrap());
+    let mut create = replace("", "", &"b".repeat(8192));
+    create.path = "b".into();
+    create.expected = "absent".into();
+    create.find = None;
+    let restored = saved
+        .apply(&[replace("short", "short", &original), create], &bases)
+        .unwrap();
+    assert_eq!(restored.revision, 2);
+    assert_eq!(
+        restored
+            .files
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["b"]
+    );
+    assert_eq!(restored.review_pages().unwrap()[0].range, 0..1);
+}
+
+#[test]
+fn import_distinguishes_an_empty_executable_from_a_deleted_file() {
+    let mut bases = base();
+    let file = bases.get_mut("a").unwrap();
+    file.oid = Some(crab_git::pointer_intent::blob_id(b"").unwrap().to_string());
+    file.encoded_bytes = 2;
+    file.mode = 0o100755;
+    let mut edit = replace("", "", "");
+    edit.find = None;
+    edit.delete = true;
+    let deleted = Workspace::default().apply(&[edit], &bases).unwrap();
+    assert!(deleted.files["a"].text.is_none());
+    let mut import = replace("", "", "");
+    import.find = None;
+    import.expected = "absent".into();
+    import.imported_mode = Some(0o100755);
+    let restored = deleted.apply(&[import], &bases).unwrap();
+    assert!(restored.files.is_empty());
+}
+
+#[test]
 fn disjoint_passages_use_original_offsets_and_one_manifest_revision() {
     let original = "αredblue\r\nend";
     let mut saved = Workspace::default();

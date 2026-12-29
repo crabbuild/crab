@@ -659,13 +659,11 @@ export default function Agents({
       </div>
     );
   const draining = caps.data?.disabled_reason === "draining";
-  const saved =
-    caughtUp &&
-    develop &&
-    changes.data?.revision === detail.revision &&
-    changes.data.files.length
+  const currentChanges =
+    caughtUp && develop && changes.data?.revision === detail.revision
       ? changes.data
       : undefined;
+  const saved = currentChanges?.files.length ? currentChanges : undefined;
   const reviewing = !!saved && !wide && showChanges;
   const split = !!saved && wide;
   const limits = profile.limits;
@@ -1139,6 +1137,13 @@ export default function Agents({
               </Button>
             </p>
           )}
+          {currentChanges &&
+            !saved &&
+            currentChanges.workspace_revision > 0 && (
+              <p role="status" className="text-sm text-muted-foreground">
+                All edits were undone. There are no changes to publish.
+              </p>
+            )}
           <div
             className={cn(
               "grid min-w-0 gap-2 text-xs text-muted-foreground",

@@ -131,6 +131,11 @@ in two responses. The browser discards incomplete or mismatched versions
 and keeps preview and approval unavailable until the full review loads.
 Use **Exact contents** to check both versions, including line endings.
 
+Before publishing, you can ask Develop to undo one or more edits in a
+follow-up. Restored files disappear from the diff. If all edits are
+undone, the review closes and the conversation stays open for follow-ups.
+The earlier approval checkbox no longer applies.
+
 Check **Offline commands** for results from the reviewed revision. An
 earlier pass becomes outdated after an edit or import. **View last
 outdated result** opens the original output in **Tool activity** without

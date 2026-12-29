@@ -78,7 +78,7 @@ pub(super) fn schemas(source: &Source, command_seconds: Option<u16>) -> Vec<Valu
                             "find":{"type":"string","minLength":1}},
                         "required":["path","expected","text","delete"]}}}),
                 json!(["revision","edits"])),
-            schema("propose_changes","Propose a commit and draft pull request for human review.",json!({"revision":version,"message":string,"title":string,"body":string}),json!(["revision","message","title","body"])),
+            schema("propose_changes","Propose a commit and draft pull request for human review. Only propose if the latest edit or import reports file_count > 0. Restoring original bytes removes a file from the diff.",json!({"revision":version,"message":string,"title":string,"body":string}),json!(["revision","message","title","body"])),
         ]);
     }
     if let Some(seconds) = command_seconds

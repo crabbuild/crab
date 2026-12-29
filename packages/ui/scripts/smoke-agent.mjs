@@ -122,6 +122,26 @@ try {
     await expect(
       page.getByText("I received a partial comparison.", { exact: true }),
     ).toBeVisible({ timeout: 30000 });
+  } else if (process.argv[3] === "undo") {
+    await page.getByRole("link", { name: /Repair and reconsider/ }).click();
+    const approval = page.getByLabel(/I reviewed/);
+    await approval.check();
+    const followUp = page.getByLabel("Follow-up", { exact: true });
+    await followUp.fill("Undo both edits");
+    await page.getByRole("button", { name: "Send request" }).click();
+    const empty = page.getByText(
+      "All edits were undone. There are no changes to publish.",
+    );
+    await expect(empty).toBeVisible();
+    await expect(approval).toHaveCount(0);
+    await page.reload();
+    await expect(empty).toBeVisible();
+    await expect(
+      page.getByRole("region", { name: "Review changes" }),
+    ).toHaveCount(0);
+    await expect(followUp).toBeEditable();
+    await expect(page.getByText(/already match the workspace/)).toBeVisible();
+    await expect(page.getByText(/Proposal skipped/)).toBeVisible();
   } else if (restart) {
     const writes = [];
     page.on("request", (request) => {
@@ -883,10 +903,12 @@ try {
     await idle.goto(page.url());
     await expect(idle.getByLabel("Follow-up", { exact: true })).toBeVisible();
   }
-  // Restart keeps both sessions for the fixture's independent HTTP checks.
+  // Some trials retain the conversation for independent HTTP checks.
   if (
     !restart &&
-    !["stop", "profiles", "preview", "pinned-preview"].includes(process.argv[3])
+    !["stop", "profiles", "preview", "pinned-preview", "undo"].includes(
+      process.argv[3],
+    )
   ) {
     await deleteConversation();
     await expect(page.getByText("No private conversations yet.")).toBeVisible();

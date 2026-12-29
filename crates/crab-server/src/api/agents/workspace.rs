@@ -42,6 +42,7 @@ enum EditRefusal {
     TextNotFound,
     AmbiguousText,
     ConflictingEdits,
+    UnchangedFiles,
     ReviewLimit,
     InvalidOrOverlappingEdits,
 }
@@ -450,7 +451,7 @@ impl Workspace {
                 }
                 _ => return Err(Error::Conflict),
             }
-            if receipt["digest"] != saved.digest()? {
+            if receipt["digest"] != saved.digest()? || receipt["file_count"] != saved.files.len() {
                 return Err(Error::Conflict);
             }
         }
@@ -504,6 +505,7 @@ impl Workspace {
         {
             return Err(EditRefusal::InvalidOrOverlappingEdits);
         }
+        let mut changed = false;
         for (path, base) in bases {
             let group: Vec<_> = edits.iter().filter(|e| &e.path == path).collect();
             let [edit, rest @ ..] = group.as_slice() else {
@@ -518,17 +520,33 @@ impl Workspace {
             {
                 return Err(EditRefusal::InvalidOrOverlappingEdits);
             }
-            if edit.delete && base.oid.is_none() {
-                self.files.remove(&edit.path);
-            } else {
+            // Normalize against the pinned blob on both execution and replay.
+            // A revert must free its review budget without another Git read.
+            let text = (!edit.delete).then_some(text);
+            let restored = match (&base.oid, &text) {
+                (Some(oid), Some(bytes)) => {
+                    let blob = crab_git::pointer_intent::blob_id(bytes.as_bytes())
+                        .map_err(|_| EditRefusal::InvalidReplacement)?;
+                    blob.to_string() == *oid
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if restored {
+                changed |= self.files.remove(path).is_some();
+            } else if self.files.get(path).is_none_or(|file| file.text != text) {
                 self.files.insert(
-                    edit.path.clone(),
+                    path.clone(),
                     File {
                         base: base.clone(),
-                        text: (!edit.delete).then_some(text),
+                        text,
                     },
                 );
+                changed = true;
             }
+        }
+        if !changed {
+            return Err(EditRefusal::UnchangedFiles);
         }
         if self.files.len() > 24
             || self.files.keys().any(|path| {
@@ -752,8 +770,8 @@ impl Workspace {
             return Ok(refused("invalid_manifest"));
         };
         let imported = matches!(tool, Tool::EditFiles { edits, .. } if edits.iter().any(|e| e.imported_mode.is_some()));
-        let mut page =
-            json!({"accepted":true,"revision":self.revision,"digest":digest,"bases":bases});
+        let mut page = json!({"accepted":true,"revision":self.revision,"digest":digest,
+            "file_count":self.files.len(),"bases":bases});
         if imported {
             page["imported"] = json!(bases.keys().collect::<Vec<_>>());
         }
