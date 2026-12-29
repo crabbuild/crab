@@ -12,7 +12,9 @@ async fn private_lance_qualification() {
     let origin = FixtureStore::new(scratch.path());
     let counter = Arc::new(CountingObjectStore::new(origin.clone()));
     let store = Store::new(counter.clone()).with_target_identity([7; 32]);
-    let h = Harness::new_with_store(false, false, store).await;
+    // Placement verification compares the catalog root and relative prefix
+    // with the installed layout. Use the same nonempty root as a deployment.
+    let h = Harness::new_with_store_and_prefix(false, false, store, "lance").await;
     h.initialize_directory().await;
     let cookie = h.login().await;
     let repo = h

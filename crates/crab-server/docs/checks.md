@@ -161,13 +161,14 @@ to verify a known regression and repair.
    form or send it as top-level `retrieval` alongside `configuration`
    on the repository's configure request. Require the connection ID on
    the destination branch. Restrict the job to a control checkout. Keep
-   the read token separate from the pipeline confirmation token. Prepare
-   both commits in an independent writer step before dispatch.
+   the read token separate from the pipeline confirmation token. For
+   prepared search, prepare both commits before dispatch.
 2. Pin `CRAB_ORIGIN` and `CRAB_RETRIEVAL_POLICY_SHA256` in the control job.
    The latter is the lowercase SHA-256 of the exact policy file bytes.
    The server checks the runner and policy digests and the ordered query
-   IDs, slices, split and k. It recomputes the overall and per-slice verdicts
-   from integer millionths of nDCG. Use at most six decimal places for
+   IDs, slices, split and k. The runner digest covers `retrieval_checks.py`
+   followed by `lance_release.py`. The server recomputes the overall and
+   per-slice verdicts from integer millionths of nDCG. Use at most six decimal places for
    thresholds. Scores and judgments still depend on the trusted runner.
    Rotate the connection and required ID when changing a pin. Shared
    organization connections cannot carry this repository-local policy.
@@ -220,7 +221,9 @@ python3 crates/crab-server/examples/ci/retrieval_checks.py \
   --base "$CRAB_BASE_SHA" --candidate "$CRAB_HEAD_SHA" --confirm
 ```
 
-Use `retrieval` for ordinary PRs. No prepared specifications are needed.
+Use `retrieval` for ordinary PRs. Generate the [connection pin](#require-retrieval-evidence)
+with `python3 crates/crab-server/examples/ci/retrieval_checks.py --print-pin .crab/retrieval.json`
+from the trusted checkout. No prepared specifications are needed.
 The two specification digests identify the native Git commit, split, table
 version, key, field and metric. Each query sends one POST with two bounded
 scans. A missing index, partial top-k, duplicate key, changed metric or
@@ -239,8 +242,10 @@ code, models and other tables. Only the suite's declared split receives
 a retrieval check. Require separate review for the rest of the tree.
 Do not use a repository with independent changes on its release branch.
 
-1. Configure a dedicated trusted pipeline with
-   `"policies":["retrieval_release"]`. Require its connection ID on
+1. Configure a dedicated repository pipeline with
+   `"policies":["retrieval_release"]` and the native suite pin above.
+   Use a separate connection for ordinary retrieval checks.
+   Require the release connection ID on
    the default branch and require review of the proposed tree. Enable
    **fast-forward only**. Use direct PR merges without a merge queue.
    Run the native command above with **`--release --confirm`**. Ordinary
