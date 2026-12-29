@@ -1087,13 +1087,68 @@ Matplotlib figures, Markdown with Mermaid diagrams, and inline Vega charts.
 For explicit rich output, pass a MIME bundle such as
 `display({"text/markdown": "## Results"}, raw=True)`.
 
+### Browse a pinned Lance table
+
+Choose a [native Lance split](repository-apis.md#native-lance-splits) in
+Data Studio. The LanceDB panel shows the table directory and exact version.
+Choose **Connect in Python** for a
+[read-only catalog example](repository-apis.md#read-only-lance-rest-catalog)
+bound to this commit, configuration and split.
+
+1. Open a row and select **Find similar**, or select a vector preview in the
+   table. The bars show signed components scaled within that row. Longer
+   vectors show the strongest component per group.
+2. Select **Find nearest rows**. Writers can first prepare an
+   [exact search index](repository-apis.md#exact-vector-search) from existing
+   embeddings. Results show the distance measure and rank. Lower distances
+   rank first.
+3. Open a match and copy its row link to share that exact snapshot.
+
+Use **Server SQL** for bounded queries or **Profile** for a full summary
+of a small split. Parquet download and Python import actions require a
+Parquet source or a prepared conversion.
+
+### Review a LanceDB update
+
+Open a writable branch and select an [eligible Lance split](repository-apis.md#publish-one-lancedb-transaction).
+The native editor needs no Python, checkout or Git token.
+
+1. Choose **Edit rows**. Use **Append row** for a new record or enter a
+   one-based row number and choose **Update row** or **Delete row**.
+   You can also start from **Edit row** or **Delete row** in the row inspector.
+2. Enter plain text, numbers, booleans or JSON arrays for list and vector
+   columns. Select **NULL** for a missing value in a nullable field.
+   Queue up to 100 changes. Each existing row can appear once. Use **Remove**
+   to undo a queued change. Closing the dialog retains queued changes while
+   you stay on this snapshot. Leaving or reloading can discard them.
+3. Choose **Preview changes**. Check the branch, Git parent, Lance version
+   and before/after values. Expand a vector to inspect every component.
+   Updates show changed fields only. Appends and deletions show entire rows.
+   The branch has not moved. **Back to draft** lets you revise the batch.
+4. For recovery across reloads, choose **Save private recovery file** before
+   publishing. Keep the file outside Git. Choose **Publish one commit**.
+   Data Studio stages data fragments over 900 KiB in Git LFS. If staging
+   fails, retry the same update. The branch stays unchanged until Crab
+   publishes the file pointers, table files and split version together.
+   Existing indexes remain in place. Updated rows move to the end alongside
+   appended rows.
+5. Check the receipt and use **View parent** or **Open published rows** to
+   inspect the exact commits. If the response is lost, choose **Retry same
+   update**. After a conflict, check the original outcome before replanning.
+
+**Review update** also accepts a saved recovery file or a proposal from the
+[Python writer](repository-apis.md#publish-one-lancedb-transaction). Open
+the original branch snapshot, select the JSON file and verify the target
+and file sizes. File import shows a file summary. Row-level review is
+available when preparing changes in the native editor.
+
 ### Use a dataset in Python
 
 Select a configuration and split in Data Studio. Open **Use with…**, choose
-Hugging Face Datasets, pandas, Polars, PyArrow, NumPy, PyTorch, TensorFlow, JAX,
-or Spark, then select **Copy Python**. For a README configuration on a server
-with a configured Hub URL, the Hugging Face example uses the repository ID,
-configuration, split and full commit hash.
+Hugging Face Datasets, pandas, Polars, PyArrow, LanceDB, NumPy, PyTorch,
+TensorFlow, JAX, or Spark, then select **Copy Python**.
+For a README configuration on a server with a configured Hub URL, the Hugging
+Face example uses the repository ID, configuration, split and full commit hash.
 
 For a version-1 split on a server with a Hub URL, choose **Dataset Viewer API**
 to preview the selected commit with the Python standard library. The example
@@ -1109,9 +1164,20 @@ Hugging Face Datasets, pandas, Polars, PyArrow, and NumPy also offer
 browser sample. Install `datasets` in **Dependencies** before running the
 Hugging Face example.
 
-Data Studio includes the ordered, commit-pinned Parquet URLs for small file
-lists. When the inventory spans multiple pages or its URLs are long, the same
-block discovers the files as it runs. Both use Hugging Face's
+For LanceDB, run the copied block in a fresh external Python 3.10+ environment.
+Allow disk space for the full split. The example reads the pinned inventory,
+streams Arrow batches in file order and creates a local `data` table in
+`crab-lancedb/`. All shards must share one Arrow schema. The example refuses
+an existing directory. Choose a new destination for a retry or another split.
+
+Check the printed row count and `source.json` for the repository, commit,
+configuration and split. If the table has fixed-size float32 vectors, call
+`similar(column, query)` with a listed column and a vector from the same model.
+This scans the local table. The copy remains on disk after access is revoked.
+
+For the other Parquet examples, Data Studio includes the ordered, commit-pinned
+URLs for small file lists. When the inventory spans multiple pages or its URLs
+are long, the same block discovers the files as it runs. Both use Hugging Face's
 `datasets.load_dataset`. For a private dataset, create a read token under
 **Git access** and enter it when prompted.
 

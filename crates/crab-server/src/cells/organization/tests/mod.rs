@@ -70,6 +70,7 @@ async fn dataset_admission_isolates_organizations_and_recovers_expired_claims() 
             placement_generation: 1,
         },
         split: Split {
+            search: None,
             commit: "a".repeat(40),
             config: "default".into(),
             split: "train".into(),

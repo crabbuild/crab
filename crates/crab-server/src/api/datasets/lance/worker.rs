@@ -1,0 +1,318 @@
+//! One sandboxed scan. Only the parent can resolve Git paths or open storage.
+use std::{collections::HashMap, path::Path as FsPath, process::Stdio};
+
+use bytes::Bytes;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+use super::*;
+use crate::api::datasets::index::Error;
+
+const MAX_RANGE: u64 = 4 << 20;
+const MAX_BYTES: u64 = 16 << 20;
+const MAX_IPC: usize = 8 << 20;
+
+#[cfg(target_os = "macos")]
+fn sandbox(exe: &FsPath, scratch: &FsPath) -> Result<Command, Problem> {
+    let path = |p: &FsPath| serde_json::to_string(p).map_err(Error::from);
+    let binary = path(exe)?;
+    let directory = path(scratch)?;
+    let profile = format!(
+        r#"(version 1)
+        (deny default)
+        (import "dyld-support.sb")
+        (allow process-exec (literal {binary}))
+        (allow sysctl-read)
+        (allow file-read* (literal "/dev/urandom") (literal {binary}))
+        (allow file-read* file-write* (subpath {directory}))"#
+    );
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.args(["-p", &profile]).arg(exe);
+    Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox(exe: &FsPath, _: &FsPath) -> Result<Command, Problem> {
+    // A reader predating the in-process seccomp filter must reject this
+    // invocation before requesting repository bytes.
+    let mut command = Command::new(exe);
+    command.arg("--sandbox");
+    Ok(command)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn sandbox(_: &FsPath, _: &FsPath) -> Result<Command, Problem> {
+    Err(Problem::Capability)
+}
+
+pub(super) fn relative<'a>(key: &'a str, version: &str) -> Result<&'a str, Problem> {
+    let path = key.strip_prefix("table/").ok_or(Error::Invalid)?;
+    let (dir, name) = path.split_once('/').ok_or(Error::Invalid)?;
+    if !name
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+    {
+        return Err(Error::Invalid.into());
+    }
+    let allowed = match dir {
+        "_versions" => {
+            let v = version.parse::<u64>().map_err(|_| Error::Invalid)?;
+            name == format!("{v}.manifest") || name == format!("{:020}.manifest", u64::MAX - v)
+        }
+        "data" => name.ends_with(".lance"),
+        "_deletions" => name.ends_with(".arrow") || name.ends_with(".bin"),
+        _ => false,
+    };
+    allowed.then_some(path).ok_or(Error::Invalid.into())
+}
+
+struct File {
+    source: sharded::Source,
+    tail: Option<Bytes>,
+}
+
+impl File {
+    async fn range(
+        &mut self,
+        reader: &sharded::Reader<'_>,
+        start: u64,
+        end: u64,
+        suffix: u64,
+        budget: &mut u64,
+    ) -> Result<Bytes, Problem> {
+        let size = self.source.size;
+        if end > size || start >= end || end - start > MAX_RANGE {
+            return Err(Error::Invalid.into());
+        }
+        // Coalesce nearby footer and column requests within this snapshot only.
+        let tail = size.saturating_sub(suffix);
+        if start < tail {
+            *budget = budget.checked_sub(end - start).ok_or(Problem::Budget)?;
+            return self.source.read(reader, start..end).await;
+        }
+        if self.tail.is_none() {
+            *budget = budget.checked_sub(size - tail).ok_or(Problem::Budget)?;
+            self.tail = Some(self.source.read(reader, tail..size).await?);
+        }
+        let bytes = self.tail.as_ref().ok_or(Error::Invalid)?;
+        Ok(bytes.slice((start - tail) as usize..(end - tail) as usize))
+    }
+}
+
+pub(in crate::api::datasets) async fn scan(
+    reader: &sharded::Reader<'_>,
+    table: Option<&Declaration>,
+    scan: Scan<'_>,
+) -> Result<(u64, Vec<u8>), Problem> {
+    #[cfg(test)]
+    let exe = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("lance-reader/target/debug/crab-lance-reader");
+    #[cfg(not(test))]
+    let exe = std::env::current_exe()
+        .map_err(Error::from)?
+        .with_file_name("crab-lance-reader");
+    let exe = tokio::fs::canonicalize(exe)
+        .await
+        .map_err(|_| Problem::Capability)?;
+    let staging = reader
+        .server
+        .local_staging
+        .create(8 << 20, reader.cancel)
+        .await
+        .map_err(Error::from)?;
+    let scratch = tokio::fs::canonicalize(staging.path())
+        .await
+        .map_err(Error::from)?;
+    let mut command = sandbox(&exe, &scratch)?;
+    command
+        .env_clear()
+        .env("RAYON_NUM_THREADS", "2")
+        .env("LANCE_CPU_THREADS", "2")
+        .env("LANCE_IO_THREADS", "2");
+    command.env("TMPDIR", &scratch);
+    let (offset, length, columns) = match scan {
+        Scan::Page(offset, length, columns) => (offset, length, columns),
+        Scan::Profile(ids) => (0, 0, ids),
+        _ => (0, 0, &[][..]),
+    };
+    command
+        .current_dir(&scratch)
+        .arg(table.map_or("1", |t| t.table_version.as_str()))
+        .arg(offset.to_string())
+        .arg(length.to_string());
+    let staged = match scan {
+        Scan::Validate(files) => Some(files),
+        _ => None,
+    };
+    let (encoding, args): (_, &[&[u8]]) = match scan {
+        Scan::Sql(sql) if sql.is_empty() || sql.len() > 16_384 => return Err(Problem::Budget),
+        Scan::Sql(sql) => {
+            command.arg("--sql");
+            ("json", &[sql.as_bytes()])
+        }
+        Scan::Edit(changes) => {
+            command.arg("--edit");
+            ("draft", &[changes])
+        }
+        Scan::Validate(_) => {
+            command.arg("--validate");
+            ("files", &[])
+        }
+        Scan::Profile(_) => {
+            command.arg("--profile");
+            ("ipc", &[])
+        }
+        Scan::Seal(batch) => {
+            command.arg("--seal");
+            ("lance", &[batch])
+        }
+        Scan::Unseal(file) => {
+            command.arg("--unseal");
+            ("ipc", &[file])
+        }
+        Scan::Parquet(fields, body) => {
+            command.arg("--parquet");
+            ("ipc", &[fields, body])
+        }
+        _ => ("ipc", &[]),
+    };
+    command.args(columns.iter().map(usize::to_string));
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(Error::from)?;
+    let mut output = BufReader::new(child.stdout.take().ok_or(Error::Invalid)?);
+    let mut input = child.stdin.take().ok_or(Error::Invalid)?;
+    for body in args {
+        if !(1..=MAX_IPC).contains(&body.len()) {
+            return Err(Problem::Budget);
+        }
+        input
+            .write_u32_le(body.len() as u32)
+            .await
+            .map_err(Error::from)?;
+        input.write_all(body).await.map_err(Error::from)?;
+    }
+    let response_limit = if encoding == "draft" {
+        16 << 20
+    } else {
+        MAX_IPC
+    };
+    let mut files = HashMap::new();
+    let mut remaining = MAX_BYTES;
+    let mut transferred = MAX_BYTES;
+    for _ in 0..128 {
+        let mut line = Vec::new();
+        let read = (&mut output).take(512);
+        tokio::select! {
+            _ = reader.cancel.cancelled() => return Err(Error::Cancelled.into()),
+            result = async { let mut read = read; read.read_until(b'\n', &mut line).await } => result.map_err(Error::from)?,
+        };
+        if !line.ends_with(b"\n") {
+            return Err(Error::Input("Missing or unsupported Lance table data").into());
+        }
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Message {
+            Size(String, String),
+            Read(String, String, u64, u64),
+            Batch(String, usize, u64),
+        }
+        match serde_json::from_slice(&line).map_err(Error::from)? {
+            Message::Size(op, code) if op == "invalid" && encoding == "draft" => {
+                return Err(super::input(match code.as_str() {
+                    "schema" => {
+                        "This table needs supported local indexes and JSON-compatible columns."
+                    }
+                    "row" => "Choose each existing row only once at this revision.",
+                    "values" => {
+                        "Check column names, required values, data types and vector lengths. Each update must change a value."
+                    }
+                    "limit" => {
+                        "This edit exceeds the Lance preview limits. Try fewer or smaller rows."
+                    }
+                    _ => "Unable to prepare this Lance update.",
+                }));
+            }
+            Message::Size(op, key) if op == "size" => {
+                let table = table.ok_or(Error::Invalid)?;
+                // The validator can read the proposed delta and its exact parent.
+                // Never let a staged key fall through to a different commit.
+                if let Some(file) = staged.and_then(|s| s.get(&key)) {
+                    input.write_u64_le(file.size()).await.map_err(Error::from)?;
+                    continue;
+                }
+                if staged.is_some()
+                    && key.starts_with("table/_versions/")
+                    && relative(&key, &table.table_version).is_ok()
+                {
+                    input.write_u64_le(0).await.map_err(Error::from)?;
+                    continue;
+                }
+                let version = if staged.is_some() {
+                    (table
+                        .table_version
+                        .parse::<u64>()
+                        .map_err(|_| Error::Invalid)?
+                        - 1)
+                    .to_string()
+                } else {
+                    table.table_version.clone()
+                };
+                let path = relative(&key, &version)?;
+                if !files.contains_key(&key) {
+                    let path = format!("{}/{path}", table.path);
+                    match sharded::Source::open(reader.data, &path).await {
+                        Ok(source) => {
+                            files.insert(key.clone(), File { source, tail: None });
+                        }
+                        // Lance probes both manifest naming schemes for an exact version.
+                        Err(problem) if missing_manifest(&problem) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                let size = files.get(&key).map_or(0, |f| f.source.size);
+                input.write_u64_le(size).await.map_err(Error::from)?;
+            }
+            Message::Read(op, key, start, end) if op == "read" => {
+                let size = end.checked_sub(start).ok_or(Error::Invalid)?;
+                transferred = transferred.checked_sub(size).ok_or(Problem::Budget)?;
+                if let Some(file) = staged.and_then(|s| s.get(&key)) {
+                    if size > MAX_RANGE {
+                        return Err(Error::Invalid.into());
+                    }
+                    let bytes = file.read(start, end).await?;
+                    input.write_all(&bytes).await.map_err(Error::from)?;
+                    continue;
+                }
+                let file = files.get_mut(&key).ok_or(Error::Invalid)?;
+                let suffix = if key.ends_with(".manifest") {
+                    128 << 10
+                } else {
+                    64 << 10
+                };
+                let bytes = file
+                    .range(reader, start, end, suffix, &mut remaining)
+                    .await?;
+                input.write_all(&bytes).await.map_err(Error::from)?;
+            }
+            Message::Batch(op, size, rows)
+                if op == encoding && (1..=response_limit).contains(&size) && rows < 1 << 53 =>
+            {
+                let mut bytes = vec![0; size];
+                output.read_exact(&mut bytes).await.map_err(Error::from)?;
+                if !child.wait().await.map_err(Error::from)?.success() {
+                    return Err(Error::Invalid.into());
+                }
+                return Ok((rows, bytes));
+            }
+            _ => return Err(Error::Invalid.into()),
+        }
+    }
+    Err(Problem::Budget)
+}

@@ -128,6 +128,15 @@ npm run build --prefix packages/ui
 cargo build -p crab-server --release --locked
 ```
 
+For [native Lance tables](docs/repository-apis.md#native-lance-splits),
+install the Protobuf compiler and development headers. Build the decoder
+separately and keep it beside the server.
+
+```sh
+cargo build --locked --release --manifest-path crates/crab-server/lance-reader/Cargo.toml
+install -m 755 crates/crab-server/lance-reader/target/release/crab-lance-reader target/release/
+```
+
 For [native Actions qualification](CELLAR.md#actions-executor-enrollment),
 build from a clean checkout with `GIT_SHA` set to the full server commit.
 

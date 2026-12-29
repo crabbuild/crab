@@ -52,7 +52,46 @@ impl Scope {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchSpec {
+    pub field: String,
+    pub dimension: u32,
+    pub metric: String,
+    pub model: String,
+    pub revision: String,
+    pub columns: Vec<String>,
+}
+
+impl SearchSpec {
+    pub(crate) fn valid(&self) -> bool {
+        let valid = |s: &str| {
+            !s.is_empty() && s.trim() == s && s.len() <= 128 && !s.chars().any(char::is_control)
+        };
+        valid(&self.field)
+            && valid(&self.model)
+            && valid(&self.revision)
+            && (1..=4096).contains(&self.dimension)
+            && matches!(self.metric.as_str(), "l2" | "cosine" | "dot")
+            && self.columns.len() <= 8
+            && self
+                .columns
+                .iter()
+                .enumerate()
+                .all(|(i, c)| valid(c) && *c != self.field && !self.columns[..i].contains(c))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct SearchWriter {
+    pub actor: crate::auth::Identity,
+    pub local: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Split {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<SearchSpec>,
     pub commit: String,
     pub config: String,
     pub split: String,
@@ -78,7 +117,12 @@ impl Target {
         {
             return Err(Error::Invalid("Invalid dataset split identity"));
         }
-        let hash = blake3::derive_key("Crab dataset preparation v1", &serde_json::to_vec(self)?);
+        let domain = match &split.search {
+            None => "Crab dataset preparation v1",
+            Some(spec) if spec.valid() => "Crab exact search v1 Lance 11 file 2.0",
+            Some(_) => return Err(Error::Invalid("Invalid dataset search specification")),
+        };
+        let hash = blake3::derive_key(domain, &serde_json::to_vec(self)?);
         Ok(format!(
             "{}/jobs/{}",
             self.scope.namespace(),
@@ -146,6 +190,10 @@ pub(crate) struct NativeFile {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum Receipt {
+    Search {
+        rows: u64,
+        root: Artifact,
+    },
     Ready {
         rows: u64,
         index: Artifact,
@@ -257,6 +305,8 @@ impl Progress {
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Claimed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<SearchWriter>,
     pub attempt: u32,
     pub progress: Option<Progress>,
     pub work_ms: u64,
@@ -307,6 +357,8 @@ pub(crate) struct Work {
 
 #[derive(Deserialize, Serialize)]
 struct Job {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    writer: Option<SearchWriter>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     assignments: Vec<Assignment>,
     target: Target,
@@ -460,6 +512,7 @@ fn job_id(key: &str) -> Result<&str> {
 
 fn new_job(target: Target) -> Job {
     Job {
+        writer: None,
         target,
         attempt: 0,
         retry_floor: 0,
@@ -553,6 +606,52 @@ impl Read for Get {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SearchIndex {
+    pub id: String,
+    pub spec: SearchSpec,
+    pub rows: u64,
+    pub root: Artifact,
+}
+
+pub(crate) struct GetSearch;
+
+impl Read for GetSearch {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 536;
+    type Input = (Target, Option<String>);
+    type Output = Option<SearchIndex>;
+
+    fn execute(context: &mut Transaction<'_>, (target, id): Self::Input) -> Result<Self::Output> {
+        target.scope.validate(context)?;
+        let latest = format!("{}/search", target.key()?);
+        let Some(id) = (match id {
+            Some(id) => Some(id),
+            None => context.document::<String>(&latest)?,
+        }) else {
+            return Ok(None);
+        };
+        let Some(mut job) = context.document::<Job>(&target.scope.job_key(&id)?)? else {
+            return Ok(None);
+        };
+        let Some(spec) = job.target.split.search.take() else {
+            return Ok(None);
+        };
+        if job.target != target {
+            return Ok(None);
+        }
+        match job.state {
+            State::Complete(Receipt::Search { rows, root }) => Ok(Some(SearchIndex {
+                id,
+                spec,
+                rows,
+                root,
+            })),
+            _ => Ok(None),
+        }
+    }
+}
+
 pub(crate) struct Admit;
 
 impl Mutation for Admit {
@@ -563,6 +662,9 @@ impl Mutation for Admit {
 
     fn execute(context: &mut Transaction<'_>, target: Target) -> Result<MutationResult<bool>> {
         target.scope.validate(context)?;
+        if target.split.search.is_some() {
+            return Err(Error::Invalid("Only a writer can request a search index"));
+        }
         let key = target.key()?;
         if load(context, &key)?.is_some() {
             return Ok(MutationResult::Rejected(true));
@@ -600,6 +702,7 @@ impl Read for GetJob {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum JobAction {
     Prepare(Split),
+    PrepareSearch(Split, SearchWriter),
     Cancel(String),
 }
 
@@ -660,8 +763,15 @@ impl Mutation for Control {
                 job.view(context, &key)?,
             )));
         }
+        let writer = match &input.action {
+            JobAction::PrepareSearch(_, writer) => Some(writer.clone()),
+            _ => None,
+        };
         let (key, job) = match input.action {
-            JobAction::Prepare(split) => {
+            JobAction::Prepare(split) | JobAction::PrepareSearch(split, _) => {
+                if split.search.is_some() != writer.is_some() {
+                    return Err(Error::Invalid("Search preparation requires a writer"));
+                }
                 let target = Target {
                     scope: input.scope,
                     split,
@@ -671,9 +781,11 @@ impl Mutation for Control {
                 if matches!(
                     job.state,
                     State::Cancelled | State::Complete(Receipt::Failed { .. })
-                ) && !job.schedule(context, &key)?
-                {
-                    return Ok(MutationResult::Rejected(JobOutcome::Busy));
+                ) {
+                    job.writer = writer;
+                    if !job.schedule(context, &key)? {
+                        return Ok(MutationResult::Rejected(JobOutcome::Busy));
+                    }
                 }
                 (key, job)
             }
@@ -820,6 +932,7 @@ impl Mutation for Claim {
         job.ticket = ticket;
         job.save(context, &key, State::Leased(expiry))?;
         Ok(MutationResult::Success(Some(Claimed {
+            writer: job.writer,
             attempt: job.attempt,
             progress: job.progress,
             work_ms,
@@ -957,6 +1070,10 @@ pub(crate) enum Update {
         total_shards: u32,
         ordinal: u32,
         page: CheckpointPage,
+    },
+    PublishSearch {
+        progress: Progress,
+        root: Artifact,
     },
     PublishColumnar {
         native: Vec<NativeFile>,
@@ -1145,7 +1262,10 @@ impl Mutation for Advance {
                 job.save(context, &key, State::Queued(context.now_ms()))?;
             }
             Update::Publish(receipt) => {
-                if matches!(receipt, Receipt::Sharded { .. } | Receipt::Columnar { .. }) {
+                if matches!(
+                    receipt,
+                    Receipt::Sharded { .. } | Receipt::Columnar { .. } | Receipt::Search { .. }
+                ) {
                     return Err(Error::Invalid(
                         "Dataset shard publication requires checkpoints",
                     ));
@@ -1186,6 +1306,28 @@ impl Mutation for Advance {
                 job.progress = Some(progress);
                 context.put_document(&document, &page)?;
                 context.put_document(&key, &job)?;
+            }
+            Update::PublishSearch { progress, root } => {
+                let mut source = job.target.clone();
+                if source.split.search.take().is_none()
+                    || job.writer.is_none()
+                    || job.progress != Some(progress)
+                    || progress.shards != progress.total_shards
+                    || progress.rows == 0
+                    || root.bytes == 0
+                {
+                    return Err(Error::Invalid("Dataset search has incomplete coverage"));
+                }
+                // Move the reader pointer only in the transaction that fences this lease.
+                context.put_document(&format!("{}/search", source.key()?), &job_id(&key)?)?;
+                job.complete(
+                    context,
+                    &key,
+                    Receipt::Search {
+                        rows: progress.rows,
+                        root,
+                    },
+                )?;
             }
             Update::PublishColumnar {
                 progress,

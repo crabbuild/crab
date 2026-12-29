@@ -111,7 +111,9 @@ impl ViewerError {
             Problem::Busy | Problem::Content(StatusCode::TOO_MANY_REQUESTS) => {
                 Reply::not_ready(BUSY_MESSAGE, BUSY_RETRY)
             }
-            Problem::ParquetPending => Reply::not_ready(PREPARING_MESSAGE, PREPARING_RETRY),
+            Problem::ParquetPending | Problem::SearchPending => {
+                Reply::not_ready(PREPARING_MESSAGE, PREPARING_RETRY)
+            }
             Problem::Manifest(_) | Problem::Layout(_) | Problem::Card(_) => {
                 Reply::new(StatusCode::NOT_IMPLEMENTED, "ConfigNamesError", message)
             }
@@ -134,7 +136,7 @@ impl ViewerError {
                 message,
             ),
             Problem::Timeout => Reply::new(StatusCode::GATEWAY_TIMEOUT, "ResponseTimeout", message),
-            Problem::Index(_) => Reply::unexpected(),
+            Problem::Index(_) | Problem::LanceConflict => Reply::unexpected(),
             Problem::Content(status) => by_status(status, None, message),
             // Access and API errors already apply the browser API's
             // "unreadable equals missing" status rules; reuse them so the

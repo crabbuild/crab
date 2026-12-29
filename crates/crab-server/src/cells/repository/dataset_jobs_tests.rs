@@ -52,6 +52,7 @@ async fn receipt_without_converted_sha256_reads_as_absent_and_is_prepared_again(
             placement_generation: 1,
         },
         split: Split {
+            search: None,
             commit: "a".repeat(40),
             config: "default".into(),
             split: "train".into(),
@@ -158,6 +159,7 @@ async fn preparation_claim_survives_restart_and_fences_the_expired_worker() {
             placement_generation: 1,
         },
         split: Split {
+            search: None,
             commit: "a".repeat(40),
             config: "default".into(),
             split: "train".into(),
@@ -407,6 +409,7 @@ async fn handoff_requires_new_progress_and_fences_previous_attempts() {
             placement_generation: 1,
         },
         split: Split {
+            search: None,
             commit: "b".repeat(40),
             config: "default".into(),
             split: "train".into(),
@@ -503,5 +506,164 @@ async fn handoff_requires_new_progress_and_fences_previous_attempts() {
             );
         }
     }
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_publication_requires_complete_coverage_and_a_live_lease() {
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let scope = Scope {
+        repository,
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let source = Target {
+        scope,
+        split: Split {
+            commit: "a".repeat(40),
+            config: "default".into(),
+            split: "train".into(),
+            search: None,
+        },
+    };
+    let mut target = source.clone();
+    target.split.search = Some(SearchSpec {
+        field: "embedding".into(),
+        dimension: 2,
+        metric: "cosine".into(),
+        model: "survey".into(),
+        revision: "1".into(),
+        columns: vec![],
+    });
+    assert_ne!(source.key().unwrap(), target.key().unwrap());
+    let writer = SearchWriter {
+        local: false,
+        actor: crate::auth::Identity {
+            issuer: "issuer".into(),
+            subject: "writer".into(),
+            name: "Writer".into(),
+        },
+    };
+    let command = JobCommand {
+        scope,
+        actor: [4; 32],
+        request: Uuid::now_v7(),
+        action: JobAction::PrepareSearch(target.split.clone(), writer),
+    };
+    let result = node
+        .client
+        .command::<Control>(repository, app::mutation_identity().unwrap(), command)
+        .await
+        .unwrap();
+    let JobOutcome::Applied(job) = result.output else {
+        panic!("missing job")
+    };
+    let claim = || {
+        node.client.command::<Claim>(
+            repository,
+            app::mutation_identity().unwrap(),
+            ClaimRequest {
+                target: target.clone(),
+                ticket: None,
+            },
+        )
+    };
+    let advance = |attempt, update| {
+        node.client.command::<Advance>(
+            repository,
+            app::mutation_identity().unwrap(),
+            LeaseUpdate {
+                target: target.clone(),
+                attempt,
+                update,
+            },
+        )
+    };
+    let first = claim().await.unwrap().output.unwrap();
+    let page = CheckpointPage {
+        artifact: Artifact {
+            digest: [2; 32],
+            bytes: 10,
+        },
+        shards: 1,
+        end: 2,
+    };
+    let mut progress = Progress::new(2).unwrap();
+    let checkpoint = |ordinal, page| Update::Checkpoint {
+        total_shards: 2,
+        ordinal,
+        page,
+    };
+    assert!(
+        advance(first.attempt, checkpoint(0, page.clone()))
+            .await
+            .unwrap()
+            .output
+    );
+    progress.append(&page).unwrap();
+    let publish = |progress| Update::PublishSearch {
+        progress,
+        root: Artifact {
+            digest: [5; 32],
+            bytes: 100,
+        },
+    };
+    assert!(advance(first.attempt, publish(progress)).await.is_err());
+    node.client
+        .command::<ExpireLease>(
+            repository,
+            app::mutation_identity().unwrap(),
+            target.clone(),
+        )
+        .await
+        .unwrap();
+    let second = claim().await.unwrap().output.unwrap();
+    assert_eq!(second.progress, Some(progress));
+    assert_eq!(second.writer.unwrap().actor.subject, "writer");
+    let page = CheckpointPage { end: 5, ..page };
+    assert!(
+        advance(second.attempt, checkpoint(1, page.clone()))
+            .await
+            .unwrap()
+            .output
+    );
+    progress.append(&page).unwrap();
+    assert!(
+        !advance(first.attempt, publish(progress))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        advance(second.attempt, publish(progress))
+            .await
+            .unwrap()
+            .output
+    );
+    assert!(
+        !advance(second.attempt, publish(progress))
+            .await
+            .unwrap()
+            .output
+    );
+    let binding = node
+        .client
+        .query::<GetSearch>(repository, None, (source.clone(), None))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!((binding.id, binding.rows), (job.id, 5));
+    assert!(
+        node.client
+            .query::<Get>(repository, None, source)
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }

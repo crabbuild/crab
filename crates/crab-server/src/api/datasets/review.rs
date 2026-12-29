@@ -207,6 +207,7 @@ async fn scan(
             Receipt::Ready { rows, .. }
             | Receipt::Columnar { rows, .. }
             | Receipt::Sharded { rows, .. } => *rows,
+            Receipt::Search { .. } => return Err(Problem::Capability),
             Receipt::Failed { .. } => {
                 return Err(input("Prepare the selected split before reviewing it"));
             }

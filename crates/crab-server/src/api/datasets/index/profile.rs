@@ -322,6 +322,7 @@ pub(in crate::api::datasets) async fn statistics(
             let partial = summary.fields.is_empty() && *rows > 0;
             Ok((summary.profile(), partial))
         }
+        Receipt::Search { .. } => Err(Problem::Capability),
         Receipt::Failed { message } => Err(Problem::Conversion(message.clone())),
     }
 }
@@ -339,7 +340,18 @@ pub(in crate::api::datasets) async fn read(
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
     let read = async {
-        let key = resolve(&server, &repo, &params, &cancel).await?;
+        let (key, data) = resolve_open(&server, &repo, &params, &cancel).await?;
+        if let Some(table) = data.lance(&key).cloned() {
+            let result = lance::profile(&server, &principal, &repo, &data, &table, &cancel).await;
+            data.operation.finish(Ok(())).await?;
+            let summary = result?;
+            app::membership(&server, &principal, &repo).await?;
+            return Ok(no_store(Json(json!({
+                "state":"ready","commit":key.commit.to_string(),"config":key.config,"split":key.split,
+                "rows":summary.rows,"truncated":false,"lance":table,"columns":summary.profile(),
+            }))));
+        }
+        data.operation.finish(Ok(())).await?;
         let state = observe(&server, &repo, &key).await?;
         app::membership(&server, &principal, &repo).await?;
         let (artifact, rows) = match state {

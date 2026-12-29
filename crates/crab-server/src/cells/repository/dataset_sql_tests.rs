@@ -14,6 +14,7 @@ fn plan(repository: Uuid) -> Plan {
                 placement_generation: 1,
             },
             split: Split {
+                search: None,
                 commit: "a".repeat(40),
                 config: "default".into(),
                 split: "train".into(),

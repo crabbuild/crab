@@ -201,15 +201,61 @@ async fn hugging_face_reads_a_private_git_and_lfs_split() {
     let h = Harness::new(false).await;
     let (commit, _) = publish(&h, "private").await;
     let token = dataset_read_token(&h).await;
-    let mut script = include_str!(concat!(
+    let example = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packages/ui/src/features/repository/datasets/python-example.py"
+    ));
+    let checks = r#"
+assert data.with_format("pandas")[:]["id"].tolist() == [1, 2, 3, 4]
+assert data.with_format("polars")[:]["id"].to_list() == [1, 2, 3, 4]
+assert data.with_format("torch")[:]["id"].tolist() == [1, 2, 3, 4]
+stream = load_dataset("parquet", data_files=files, split="train", storage_options=storage_options, streaming=True)
+assert [row["id"] for row in stream] == [1, 2, 3, 4]
+"#;
+    run_python_example(&h, &commit, &token, example, checks).await;
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires python with lancedb, pyarrow, requests and fsspec HTTP"]
+async fn lancedb_reopens_a_private_paginated_split_in_source_order() {
+    let h = Harness::new(false).await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let (first, catalog) = native_parquet(&repo.layout, &parquet(&[(2, "first")])).await;
+    let last = parquet(&[(1, "last")]);
+    let commit = publish_sharded(&repo.layout, "refs/heads/main", &first, &last, catalog).await;
+    let token = dataset_read_token(&h).await;
+    let example = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/ui/src/features/repository/datasets/python-lancedb.py"
+    ));
+    let checks = r#"
+reopened = lancedb.connect(destination).open_table("data")
+assert reopened.to_arrow().column("id").to_pylist() == [2, 1]
+assert json.loads((destination / "source.json").read_text()) == {
+    "repository": repository, "rev": os.environ["DATASET_TEST_COMMIT"],
+    "config": "default", "split": "train",
+}
+"#;
+    run_python_example(&h, &commit, &token, example, checks).await;
+    h.close().await;
+}
+
+async fn run_python_example(h: &Harness, commit: &str, token: &str, example: &str, checks: &str) {
+    let mut script = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../packages/ui/src/features/repository/datasets/python-source.py"
     ))
     .replace(
         "# Dataset selection",
         r#"
 from base64 import b64encode
 import os
+repository = {"owner": "team", "name": "private"}
 endpoint = os.environ["DATASET_TEST_SERVER"] + "/api/repos/team/private/datasets"
 params = {"rev": os.environ["DATASET_TEST_COMMIT"], "config": "default", "split": "train"}
 token = os.environ["DATASET_TEST_TOKEN"]
@@ -218,22 +264,16 @@ secret = b64encode(f"crab:{token}".encode()).decode("ascii")
 headers = {"Authorization": f"Basic {secret}"}
 "#,
     );
-    script.push_str(
-        r#"
-assert data.with_format("pandas")[:]["id"].tolist() == [1, 2, 3, 4]
-assert data.with_format("polars")[:]["id"].to_list() == [1, 2, 3, 4]
-assert data.with_format("torch")[:]["id"].tolist() == [1, 2, 3, 4]
-stream = load_dataset("parquet", data_files=files, split="train", storage_options=storage_options, streaming=True)
-assert [row["id"] for row in stream] == [1, 2, 3, 4]
-"#,
-    );
+    script.push_str(example);
+    script.push_str(checks);
     let scratch = tempfile::tempdir().unwrap();
     let result = tokio::process::Command::new("python")
         .args(["-B", "-c", &script])
+        .current_dir(scratch.path())
         .env("HF_HOME", scratch.path())
         .env("DATASET_TEST_SERVER", &h.origin)
-        .env("DATASET_TEST_COMMIT", &commit)
-        .env("DATASET_TEST_TOKEN", &token)
+        .env("DATASET_TEST_COMMIT", commit)
+        .env("DATASET_TEST_TOKEN", token)
         .output()
         .await
         .unwrap();
@@ -242,7 +282,6 @@ assert [row["id"] for row in stream] == [1, 2, 3, 4]
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    h.close().await;
 }
 
 struct ManagedPreparation {
@@ -1031,6 +1070,7 @@ async fn background_conversion_publishes_parquet_and_serves_indexed_rows() {
     let target = dataset_jobs::Target {
         scope: super::index::scope(&repo),
         split: dataset_jobs::Split {
+            search: None,
             commit: commit.to_string(),
             config: "default".into(),
             split: "train".into(),

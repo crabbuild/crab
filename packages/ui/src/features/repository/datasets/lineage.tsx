@@ -39,7 +39,8 @@ export function Lineage({
       config: split.config,
       split: split.split,
       definition: manifest.definition,
-      files: split.files,
+      files: split.lance ? undefined : split.files,
+      lance: split.lance,
       upstream_record: manifest.imported
         ? "huggingface-source.json"
         : undefined,
