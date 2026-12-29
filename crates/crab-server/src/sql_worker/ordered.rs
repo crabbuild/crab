@@ -1,7 +1,10 @@
 //! Merge already sorted Arrow runs without a second sort or a table scan.
-use super::{Expr, Query, Result, scan_plan, top_n};
+use super::{Budgeted, Expr, Query, Result, scan_plan, top_n};
 use datafusion::{
-    arrow::{compute::SortOptions, ipc::reader::StreamReader},
+    arrow::{
+        compute::SortOptions,
+        ipc::{reader::StreamReader, writer::StreamWriter},
+    },
     error::DataFusionError,
     execution::memory_pool::MemoryConsumer,
     physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column},
@@ -12,12 +15,20 @@ use datafusion::{
         stream::RecordBatchStreamAdapter,
     },
 };
-use std::{fs::File, path::Path, sync::Arc};
+use futures_util::TryStreamExt;
+use scan_plan::MERGE_FAN_IN;
+use std::{cell::Cell, fs::File, io::Seek, path::Path, sync::Arc};
 
-pub(super) fn merge(
+enum Run {
+    Checkpoint(usize),
+    Intermediate(File),
+}
+
+pub(super) async fn merge(
     query: &Query,
     partitions: usize,
     directory: &Path,
+    intermediate_bytes: usize,
 ) -> Result<SendableRecordBatchStream> {
     if !(2..=scan_plan::MAX_SLOTS).contains(&partitions)
         || !matches!(query.plans.as_slice(), [scan] if scan.ordered)
@@ -40,9 +51,46 @@ pub(super) fn merge(
         ));
     }
     let ordering = LexOrdering::new(keys).ok_or("missing sort keys")?;
-    let mut streams = Vec::<SendableRecordBatchStream>::with_capacity(partitions);
-    for slot in 0..partitions {
-        let file = File::open(directory.join(scan_plan::run_name(slot)))?;
+    let mut files: Vec<_> = (0..partitions).map(Run::Checkpoint).collect();
+    let remaining = Cell::new(intermediate_bytes);
+    while files.len() > MERGE_FAN_IN {
+        let mut pass = Vec::new();
+        let mut inputs = files.into_iter();
+        while inputs.len() > 1 {
+            let group = inputs.by_ref().take(MERGE_FAN_IN);
+            let mut stream = merge_group(query, &ordering, directory, group)?;
+            let output = Budgeted {
+                file: tempfile::tempfile_in(directory)?,
+                remaining: &remaining,
+            };
+            let mut writer = StreamWriter::try_new(output, &stream.schema())?;
+            while let Some(batch) = stream.try_next().await? {
+                writer.write(&batch)?;
+            }
+            let mut file = writer.into_inner()?.file;
+            file.rewind()?;
+            pass.push(Run::Intermediate(file));
+        }
+        // An unmatched input is already sorted. Carry it to the next pass.
+        pass.extend(inputs);
+        files = pass;
+    }
+    merge_group(query, &ordering, directory, files)
+}
+
+fn merge_group(
+    query: &Query,
+    ordering: &LexOrdering,
+    directory: &Path,
+    files: impl IntoIterator<Item = Run>,
+) -> Result<SendableRecordBatchStream> {
+    let schema = query.plan.schema();
+    let mut streams = Vec::<SendableRecordBatchStream>::with_capacity(MERGE_FAN_IN);
+    for run in files {
+        let file = match run {
+            Run::Checkpoint(slot) => File::open(directory.join(scan_plan::run_name(slot)))?,
+            Run::Intermediate(file) => file,
+        };
         let reader = StreamReader::try_new(file, None)?;
         if reader.schema().fields() != schema.as_arrow().fields() {
             return Err("ordered run schema".into());
@@ -60,7 +108,7 @@ pub(super) fn merge(
     Ok(StreamingMergeBuilder::new()
         .with_streams(streams)
         .with_schema(Arc::new(schema.as_arrow().clone()))
-        .with_expressions(&ordering)
+        .with_expressions(ordering)
         .with_metrics(BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0))
         .with_batch_size(scan_plan::PAGE_ROWS)
         .with_reservation(reservation)

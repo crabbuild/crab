@@ -7,7 +7,7 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
     query::{self, Logical, Prepared, Worker, busy, streaming::Partition},
-    scan_plan::{MAP_BYTES, MAX_SLOTS, Operation, WorkerFailure},
+    scan_plan::{JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, WorkerFailure},
     snapshot::Pinned,
 };
 use crate::{
@@ -167,6 +167,56 @@ fn complete(parts: Vec<Option<Part>>) -> Result<Vec<Part>, CatalogError> {
     parts.into_iter().collect::<Option<_>>().ok_or_else(busy)
 }
 
+// Derive the split from sealed maps on every host, including on replay.
+// Only the helper needs one additional bucket read. No new durable stage.
+pub(super) async fn join_split(
+    catalog: &Catalog,
+    attempt: Attempt,
+    job: &Job,
+    bucket: usize,
+    maps: &[Part],
+) -> Result<(Option<JoinSplit>, Vec<Part>), CatalogError> {
+    let mut rows = vec![[0u64; 2]; job.partitions];
+    let mut bytes = 0;
+    for part in maps {
+        let metrics: Vec<Metrics> = serde_json::from_str(&part.metrics).map_err(|_| busy())?;
+        if metrics.len() != 2 || metrics[0].bucket_rows.is_empty() {
+            return Ok((None, Vec::new()));
+        }
+        bytes += metrics[0].exchange_bytes;
+        for (side, metric) in metrics.into_iter().enumerate() {
+            if metric.bucket_rows.len() != rows.len() {
+                return Err(busy());
+            }
+            for (total, n) in rows.iter_mut().zip(metric.bucket_rows) {
+                total[side] += u64::from(n);
+            }
+        }
+    }
+    let Some((split, helper)) = placement::split_join(&rows, bytes) else {
+        return Ok((None, Vec::new()));
+    };
+    if bucket == split.hot {
+        return Ok((Some(split), Vec::new()));
+    }
+    if bucket != helper {
+        return Ok((None, Vec::new()));
+    }
+    let select = Select::Task(job.partitions + split.hot);
+    let stage = inspect(&catalog.server, &catalog.repository, attempt, select).await?;
+    if stage.job != *job {
+        return Err(busy());
+    }
+    let extra = complete(stage.parts)?;
+    tracing::debug!(
+        bucket,
+        hot = split.hot,
+        side = split.side,
+        "sharing skewed join bucket"
+    );
+    Ok((Some(split), extra))
+}
+
 async fn checkpoint(
     catalog: &Catalog,
     task: Task,
@@ -193,6 +243,15 @@ async fn checkpoint(
                 raw += size;
                 blocks.push(block);
                 bytes = &bytes[length..];
+            }
+            // Only ungrouped joins append the side counts. Bind them to the
+            // same first-writer-wins receipt as the actual shuffle blocks.
+            if metrics.len() == 2 && bytes.len() == job.partitions * 8 {
+                for metric in &mut metrics {
+                    for _ in 0..job.partitions {
+                        metric.bucket_rows.push(bytes::Buf::get_u32_le(&mut bytes));
+                    }
+                }
             }
             if !bytes.is_empty() {
                 return Err(busy());
@@ -270,7 +329,7 @@ async fn execute_scan(
             .send(&super::tree::canonical(&Operation::Stream)?)
             .await?;
         worker
-            .checkpoint_pages(catalog, request, job.part_limit(), &mut prepared.inputs)
+            .checkpoint_pages(catalog, request, job, &mut prepared.inputs)
             .await?
     } else {
         let operation = if job.exchange.is_some() {
@@ -413,7 +472,7 @@ async fn run_remote(
         let bucket = task.slot - job.partitions;
         let bytes = plan
             .worker
-            .reduce(&catalog, task.lease.request, &job, bucket, &maps)
+            .reduce(&catalog, task.lease, &job, bucket, &maps)
             .await?;
         Ok::<_, Failure>((Vec::new(), bytes))
     };
@@ -917,7 +976,7 @@ impl Assignment<'_, '_> {
         let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(statement, schemas).await?;
         worker
-            .reduce(self.catalog, task.lease.request, self.job, bucket, maps)
+            .reduce(self.catalog, task.lease, self.job, bucket, maps)
             .await
     }
 }

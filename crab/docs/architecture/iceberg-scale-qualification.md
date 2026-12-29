@@ -473,6 +473,31 @@ measure skew within a hash bucket or force DataFusion to exhaust its
 in-memory sort pool. See [external sorting](iceberg-query.md#distributed-external-sorting)
 for the run and staging limits.
 
+#### Hot joins and bounded merge passes
+
+The [native HTTP checks](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+used the same local setup. Each query required the expected number of
+peer acknowledgements and zero task replays.
+
+| Trial | Observed result |
+| --- | --- |
+| Two hosts, 798 copies of one key and two of another on each side | The 16-column join exceeded a single reducer's 64 MiB limit. Splitting the hot bucket produced 636,804 hot pairs and four cold pairs. The two reducers wrote ten chunks in total. Verification and merge used 20 shuffle GETs and no HEADs. |
+| Five hosts, five interleaved sorted runs | One four-way merge, one carried run and a final two-way merge returned all 25,000 IDs in order. Inline checkpoints and local intermediate files needed no shuffle GETs or HEADs. |
+| Two hosts, 150,000 rows per run, 60 projected integers | The download exceeded 128 MiB. All 300,000 IDs matched in ascending order. Aligning batches to 1,000 rows reduced each run from ten chunks to nine. Verification and merge fell from 40 to 36 shuffle GETs, with zero HEADs. |
+
+The [worker checks](../../../crates/crab-server/src/sql_worker/tests.rs)
+also forced a 160 MiB projected sort through the 128 MiB execution pool.
+DataFusion reported spill writes, all 327,680 rows matched and tracked
+disk usage returned to zero. A 16-run test checked null placement and
+rejected a one-byte intermediate budget. Replaying the join helper with
+either side split preserved the scalar result over odd-sized inputs.
+
+The join fixture has small inline maps. It does not measure the extra
+range GETs for an external hot bucket. Grouped joins and multiple hot
+buckets need separate qualification. The coordinator loss test exercises
+two runs and final publication. Termination during the intermediate
+pass and failure of the join helper remain separate drills.
+
 ### Repeat locally
 
 Build the debug server binary first. Use the [integrated fixture](iceberg-query.md#reproducing-the-integrated-check)

@@ -136,9 +136,38 @@ impl Workload {
     }
 }
 
+// The product bounds candidate pairs including hash collisions. Keep
+// balanced and small joins on the single-read path. Cap extra shuffle I/O
+// by the entire stage size even if all of its rows land in one bucket.
+pub(super) fn split_join(rows: &[[u64; 2]], bytes: usize) -> Option<(super::JoinSplit, usize)> {
+    if bytes > super::MAP_BYTES {
+        return None;
+    }
+    let pairs = |i: &usize| u128::from(rows[*i][0]) * u128::from(rows[*i][1]);
+    let hot = (0..rows.len()).max_by_key(pairs)?;
+    let helper = (0..rows.len()).min_by_key(pairs)?;
+    let peak = pairs(&hot);
+    let rest = (0..rows.len()).map(|i| pairs(&i)).sum::<u128>() - peak;
+    if peak < 65_536 || peak < 2 * rest {
+        return None;
+    }
+    let side = usize::from(rows[hot][1] > rows[hot][0]);
+    Some((super::JoinSplit { hot, side }, helper))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dominant_join_shares_only_with_the_lightest_reducer_within_budget() {
+        let rows = [[25, 20], [200, 1000], [20, 5]];
+        let (split, helper) = split_join(&rows, super::super::MAP_BYTES).unwrap();
+        assert_eq!((split.hot, split.side, helper), (1, 1, 2));
+        assert!(split_join(&rows, super::super::MAP_BYTES + 1).is_none());
+        assert!(split_join(&[[500, 500]; 2], 100).is_none());
+        assert!(split_join(&[[5, 50], [0, 0]], 100).is_none());
+    }
 
     #[test]
     fn large_files_in_one_stride_are_separated_and_join_load_carries_over() {
