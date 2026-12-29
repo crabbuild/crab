@@ -52,7 +52,7 @@ def verify(archive, names):
     # Inspect before Docker unpacks this layer. Registry build scripts can
     # leave files behind outside Cargo's own dependency directory.
     crates = "|".join(re.escape(name.replace("-", "_")) for name in names)
-    local = re.compile(rf"(?:lib)?(?:{crates})_[a-f0-9]{{16}}(?:\.|$)")
+    local = re.compile(rf"(?:lib)?(?:{crates})(?:_[a-f0-9]{{16}})?(?:\.|$)")
     files = set()
     with tarfile.open(archive, "r:") as bundle:
         for entry in bundle:
@@ -77,7 +77,7 @@ mkdir /tmp/job/manifests
 cd /tmp/job/manifests
 tar -xf -
 export CARGO_TARGET_DIR=/tmp/job/target
-cargo check --offline --locked -j1 -p crab-server >&2
+cargo "$1" --offline --locked -j1 -p crab-server >&2
 set --
 while read -r name; do set -- "$@" -p "$name"; done <members
 test "$#" -gt 0
@@ -90,6 +90,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Local toolchain image ID")
     parser.add_argument("output", type=Path, help="New target.tar in a private staging directory")
+    parser.add_argument("--binary", action="store_true", help="Prepare compiled dependencies for cargo build")
     args = parser.parse_args()
     if not re.fullmatch("sha256:[0-9a-f]{64}", args.image):
         parser.error("expected a local image ID")
@@ -102,7 +103,8 @@ def main():
                "--entrypoint=/usr/bin/env", args.image, "-i", "PATH=/usr/local/bin:/usr/bin:/bin",
                "HOME=/tmp/job", "TMPDIR=/tmp/job", "LANG=C.UTF-8", "CARGO_INCREMENTAL=0",
                "CARGO_PROFILE_DEV_DEBUG=0", "RAYON_NUM_THREADS=2", "GOMAXPROCS=2",
-               "/usr/bin/prlimit", "--nproc=100:100", "--", "/bin/sh", "-euc", PREPARE]
+               "/usr/bin/prlimit", "--nproc=100:100", "--", "/bin/sh", "-euc", PREPARE,
+               "prepare", "build" if args.binary else "check"]
     with tempfile.TemporaryDirectory(dir=args.output.parent) as stage:
         archive = Path(stage) / "target.tar"
         try:

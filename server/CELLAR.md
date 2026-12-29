@@ -1238,6 +1238,7 @@ of logs and release media. Remove it after the trial.
 
 Use the [private export](#check-the-committed-crab-tree) above on a
 disposable Linux daemon with a [16 GiB root overlay](#disk-space-for-jobs).
+Use a tree containing the reviewed [guest program](tests/agent_build.py).
 The build gets two CPUs, 4 GiB of memory, no swap and no network. Both
 passes share a 480-second command limit. The checkout probe runs first
 in its own guest. This measures the image and command budget independently
@@ -1311,6 +1312,31 @@ of signed enrollment, model calls and the live session deadline.
    failed process or incomplete receipt fails the trial. Verify zero
    remaining containers before removing the private export and staging area.
 
+#### Verify the linked server
+
+Use the same private staging area and base toolchain. Prepare compiled
+dependencies in a separate layer. The builder needs enough time and disk
+to link all dependencies. Keep the 480-second limit for the guest.
+From the repository root on the disposable host, run
+
+```sh
+mkdir "$stage/binary"
+python3 crates/crab-server/tests/prepare_agent_build.py "$image" "$stage/binary/target.tar" --binary
+cp crates/crab-server/tests/AgentCheck.Dockerfile "$stage/binary/Dockerfile"
+docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
+  -t crab-agent-build-probe "$stage/binary"
+prepared=$(docker image inspect --format '{{.Id}}' crab-agent-build-probe)
+python3 crates/crab-server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build binary
+```
+
+The guest rejects a preinstalled server, installs the locked UI packages
+offline, verifies the assets and runs a single locked offline Cargo build.
+It runs the new server with the example config and `cells runtime` to
+compare the embedded manifest digest and the parentless checkout commit.
+Expect five receipts in order, `install`, `cold`, `assets`, `build` and
+`runtime`. Only counts, timings and exit codes enter the report.
+This direct check isolates failures before signed dispatch.
+
 #### Exercise the signed command path
 
 For the full signed trial on a disposable Linux host, build the embedded
@@ -1350,6 +1376,28 @@ python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario revo
 python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario loss
 python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario browser
 python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario required
+```
+
+For the full build, use the [prepared binary layer](#verify-the-linked-server)
+and a clean, reviewed Git checkout of the revision used to compile
+`BINARY`. This trial pushes the entire committed tree to a private local
+repository, without its history. Keep the 16 GiB runsc overlay. Run from
+the repository root after the other trials have released the daemon.
+
+```sh
+python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario build
+```
+
+Expect one signed guest, a matching tree ID before the build, the same
+five validated receipts at revision zero, two loopback model calls and
+no branch change. The 750-second monitor includes native receive, startup,
+command execution and cleanup. It never extends the guest command limit.
+To exercise the refusal path without Docker, run the following with the
+same UI and Pi dependencies. Expect an interrupted command without an
+exit code, an unchanged main branch and no Agent branch.
+
+```sh
+cargo test -p crab-server --locked --lib qualify_committed_build_without_executor -- --ignored --test-threads=1
 ```
 
 Run these trials serially. The repair trial requires three distinct guests.

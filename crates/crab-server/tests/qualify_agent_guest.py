@@ -46,58 +46,14 @@ print("verified", files, "files and", links, "links")
 """
 
 
-# A prepared image may contain registry dependencies. Require a fresh
-# server build script receipt bound to the UI produced by this command.
-BUILD = r"""
-import hashlib, json, os, subprocess, sys, time
-from pathlib import Path
-os.chdir("packages/ui")
-os.environ.update(RAYON_NUM_THREADS="2", GOMAXPROCS="2", npm_config_offline="true",
-                  CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0")
-def run(stage, *args):
-    start = time.monotonic()
-    result = subprocess.run(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print(stage, round(time.monotonic() - start, 3), result.returncode, flush=True)
-    if result.returncode:
-        raise SystemExit(1)
-assert not Path("node_modules").exists() and not Path("dist").exists()
-run("install", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
-manifest = Path("dist/.crab-ui-build.json")
-for stage in (("cold", "warm") if sys.argv[1] == "ui" else ("cold",)):
-    manifest.unlink(missing_ok=True)
-    run(stage, "npm", "run", "build")
-    data = json.loads(manifest.read_bytes())
-    assert data["schema"] == 1 and "index.html" in data["assets"]
-    assets = {p.relative_to("dist").as_posix(): p for p in Path("dist").rglob("*")
-              if p.is_file() and p != manifest}
-    assert {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in assets.items()} == data["assets"]
-    print("assets", len(assets), sum(p.stat().st_size for p in assets.values()), flush=True)
-if sys.argv[1] == "server":
-    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
-    os.chdir("../..")
-    target = Path.home() / "target"
-    os.environ["CARGO_TARGET_DIR"] = str(target)
-    receipt = "debug/build/crab-server-*/output"
-    assert not any(target.glob(receipt))
-    for stage in ("check", "recheck"):
-        run(stage, "cargo", "check", "--offline", "--locked", "-j1", "-p", "crab-server")
-        path, = target.glob(receipt)
-        assert "cargo:rustc-env=CRAB_UI_MANIFEST_SHA256=" + digest in path.read_text().splitlines()
-"""
-
-
 def build_command(target):
-    program = shlex.quote(f"exec({BUILD!r})")
-    command = f"python3 -I -S -c {program} {shlex.quote(target)}"
-    if not command.isprintable() or len(command.encode()) > 2048:
-        raise SystemExit("build command exceeds the command tool limit")
-    return command
+    return f"python3 -I -S crates/crab-server/tests/agent_build.py {shlex.quote(target)}"
 
 
 def build_report(target, status, output):
     # Never echo toolchain output or repository text, even on failure.
     lines = output["log"].splitlines()
-    repeat = ("warm", "assets") if target == "ui" else ("check", "recheck")
+    repeat = {"ui": ("warm", "assets"), "server": ("check", "recheck"), "binary": ("build", "runtime")}[target]
     stages = ("install", "cold", "assets", *repeat)
     verified = []
     for stage, line in zip(stages, lines):
@@ -119,8 +75,8 @@ def main():
     parser.add_argument("image", help="Local image ID (sha256:...) with Python 3, git and prlimit")
     parser.add_argument("--long-command", action="store_true", help="Verify execution beyond the default 30 seconds")
     parser.add_argument("--checkout", type=Path, help="Crab Server's exported checkout directory")
-    parser.add_argument("--build", choices=("ui", "server"),
-                        help="Build the exported UI, then repeat it or check crab-server twice")
+    parser.add_argument("--build", choices=("ui", "server", "binary"),
+                        help="Build the exported UI, then repeat it, check crab-server twice or verify the built binary")
     parser.add_argument("--docker", nargs=argparse.REMAINDER, default=["docker"])
     args = parser.parse_args()
     if not __debug__:

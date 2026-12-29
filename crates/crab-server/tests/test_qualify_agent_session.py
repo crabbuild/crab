@@ -5,6 +5,17 @@ from unittest.mock import patch
 from qualify_agent_session import CASES, lifecycle
 
 
+class CommittedBuild(unittest.TestCase):
+    def test_build_requires_one_agent_guest_without_retries(self):
+        _, guest_class, count = CASES["build"]
+        events = "a start 1 AgentSandbox\na destroy 2 AgentSandbox\n"
+        with patch("subprocess.check_output", return_value=events), patch("builtins.print"):
+            lifecycle("0", {"a": (1, 2, 3)}, guest_class, count)
+        retry = events + "b start 3 AgentSandbox\nb destroy 4 AgentSandbox\n"
+        with patch("subprocess.check_output", return_value=retry), self.assertRaises(SystemExit):
+            lifecycle("0", {"a": (1, 2, 3), "b": (4, 5, 6)}, guest_class, count)
+
+
 class RequiredWorkflow(unittest.TestCase):
     events = """a start 1 ActionSandbox
 a destroy 2 ActionSandbox

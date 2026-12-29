@@ -1933,7 +1933,7 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
             json!({"choices":[{"message":decision,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
         );
     }
-    if prompt == "Offline test" {
+    if prompt == "Offline test" || prompt.starts_with("Build Crab tree ") {
         let command = body["tools"]
             .as_array()
             .unwrap()
@@ -1951,7 +1951,7 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                 call(
                     "test",
                     "run_command",
-                    json!({"revision":0,"command":"npm test"}),
+                    json!({"revision":0,"command":if prompt == "Offline test" { "npm test".to_owned() } else { build_command(prompt) }}),
                 ),
                 "tool_calls",
             ),
@@ -2928,15 +2928,70 @@ async fn pi_organization_budget_stops_the_other_repository_before_dispatch() {
     drop(key);
 }
 
+async fn committed_build(h: &Harness, pin: &str) -> Value {
+    let (commit, tree) = git::push_crab_tree(h, pin).await;
+    h.server.repositories.values()[0]
+        .finish_maintenance()
+        .await
+        .unwrap();
+    json!({"request_id":Uuid::now_v7(),"profile":"team","branch":"refs/heads/main",
+        "expected_head":commit,"mode":"develop","prompt":format!("Build Crab tree {tree}")})
+}
+
+fn build_command(prompt: &str) -> String {
+    let tree = prompt.strip_prefix("Build Crab tree ").unwrap();
+    assert!(tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()));
+    format!(
+        "test \"$(git rev-parse HEAD^{{tree}})\" = {tree} && python3 -I -S crates/crab-server/tests/agent_build.py binary"
+    )
+}
+
+fn verified_build(output: &str) -> bool {
+    let time = r"[0-9]{1,3}\.[0-9]{1,3} 0\n";
+    let assets = r"assets [1-9][0-9]{0,9} [1-9][0-9]{0,10}\n";
+    regex::Regex::new(&format!(
+        r"\Ainstall {time}cold {time}{assets}build {time}runtime {time}\z"
+    ))
+    .unwrap()
+    .is_match(output)
+}
+
+#[test]
+fn signed_build_requires_a_complete_numeric_receipt() {
+    let output = "install 1.0 0\ncold 2.15 0\nassets 2 15\nbuild 322.0 0\nruntime 0.1 0\n";
+    assert!(verified_build(output));
+    assert!(!verified_build(&output.replace("322.0 0", "322.0 101")));
+    assert!(!verified_build(&format!("{output}extra")));
+    assert!(!verified_build(output.split("runtime").next().unwrap()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "pushes the committed Crab tree through native receive and requires pinned Pi"]
+async fn qualify_committed_build_without_executor() {
+    offline_command(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires Node 24 and pinned Pi dependencies"]
 async fn pi_never_runs_a_command_locally_when_the_execution_host_is_missing() {
+    offline_command(false).await;
+}
+
+async fn offline_command(build: bool) {
     let (h, _file, task, cleanup, _) = develop_fixture(true).await;
+    let (input, command) = if build {
+        let pin = git::crab_revision().await;
+        let input = committed_build(&h, &pin).await;
+        let command = build_command(input["prompt"].as_str().unwrap());
+        (input, command)
+    } else {
+        let mut input = request(&h).await;
+        input["mode"] = json!("develop");
+        input["prompt"] = json!("Offline test");
+        (input, "npm test".to_owned())
+    };
     let alice = h.login().await;
-    let mut input = request(&h).await;
-    input["mode"] = json!("develop");
-    input["prompt"] = json!("Offline test");
-    let path = submit(&h, &alice, input).await;
+    let path = submit(&h, &alice, input.clone()).await;
     let events = stream(&h, &alice, &path, 0).await;
     assert!(events.contains("No confirmed result."), "{events}");
     let saved = h.json(&format!("{path}/events?after=0"), &alice).await;
@@ -2944,7 +2999,7 @@ async fn pi_never_runs_a_command_locally_when_the_execution_host_is_missing() {
     assert!(
         events
             .iter()
-            .any(|r| r["type"] == "command_call" && r["command"] == "npm test")
+            .any(|r| r["type"] == "command_call" && r["command"] == command)
     );
     let result = events
         .iter()
@@ -2952,6 +3007,17 @@ async fn pi_never_runs_a_command_locally_when_the_execution_host_is_missing() {
         .unwrap();
     assert_eq!(result["omitted"], "command_interrupted");
     assert!(result["exit"].is_null());
+    let refs = h.server.repositories.values()[0]
+        .open_ref_view()
+        .await
+        .unwrap();
+    assert_eq!(refs.refs()["refs/heads/main"], input["expected_head"]);
+    assert!(
+        !refs
+            .refs()
+            .keys()
+            .any(|k| k.starts_with("refs/heads/agents/"))
+    );
     h.close().await;
     cleanup.await.unwrap().unwrap();
     task.abort();
@@ -3031,12 +3097,20 @@ async fn signed_agent_sandbox_reconstructs_after_each_command() {
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trial {
+    Build,
     Repair,
     Browser,
     Import,
     Cancel,
     Revoke,
     Lost,
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires the dedicated signed AgentSandbox build image and a reviewed checkout"]
+async fn signed_agent_sandbox_builds_the_committed_crab_tree() {
+    signed_session(Trial::Build).await;
 }
 
 #[cfg(target_os = "linux")]
@@ -3236,6 +3310,14 @@ async fn signed_session(trial: Trial) {
             "touch started && sleep 28".to_owned()
         };
         let message = match messages.len() {
+            n if trial == Trial::Build => match n {
+                2 => {
+                    let command = build_command(messages[1]["content"].as_str().unwrap());
+                    call("run_command", json!({"revision":0,"command":command}))
+                }
+                4 => json!({"role":"assistant","content":"Build command returned."}),
+                _ => panic!("unexpected build decision"),
+            },
             n if trial == Trial::Browser => match n {
                 2 => call(
                     "run_command",
@@ -3346,14 +3428,21 @@ async fn signed_session(trial: Trial) {
     let dir = tempfile::tempdir().unwrap();
     let release = SigningKey::from_bytes(&rand::random());
     let signer = SigningKey::from_bytes(&rand::random());
+    let pin = if trial == Trial::Build {
+        git::crab_revision().await
+    } else {
+        "a".repeat(40)
+    };
     let config = crate::AgentExecutorConfig {
-        server_source: "a".repeat(40),
+        server_source: pin.clone(),
         release_key: public(&release),
         catalog: dir.path().join("catalog.json"),
         catalog_signature: dir.path().join("catalog.sig"),
         signing_key: dir.path().join("key.der"),
     };
-    let runner = if trial == Trial::Browser {
+    let runner = if trial == Trial::Build {
+        "crab-agent-build-probe"
+    } else if trial == Trial::Browser {
         "crab-agent-browser-probe"
     } else {
         "crab-agent-probe"
@@ -3377,7 +3466,11 @@ async fn signed_session(trial: Trial) {
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;
     exec.browser_preview = trial == Trial::Browser;
-    exec.command_seconds = (trial == Trial::Repair).then_some(90);
+    exec.command_seconds = match trial {
+        Trial::Repair => Some(90),
+        Trial::Build => Some(480),
+        _ => None,
+    };
     profile.max_input_tokens = 64000;
     let digest = format!("{:x}", Sha256::digest(&catalog));
     let approval = format!("label=cellule.user.approval={digest}");
@@ -3408,7 +3501,9 @@ async fn signed_session(trial: Trial) {
         h.source_work.take().unwrap(),
     ));
     let alice = h.login().await;
-    let mut input = if trial == Trial::Browser {
+    let mut input = if trial == Trial::Build {
+        committed_build(&h, &pin).await
+    } else if trial == Trial::Browser {
         let issue = json!({"request_id":Uuid::now_v7(),"title":"Show failed checks","body":"One failed check should use the singular."});
         h.write(
             Method::POST,
@@ -3451,7 +3546,12 @@ async fn signed_session(trial: Trial) {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         return;
     }
-    let detail = tokio::time::timeout(Duration::from_secs(320), async {
+    let (deadline, poll) = if trial == Trial::Build {
+        (620, 10)
+    } else {
+        (320, 2)
+    };
+    let detail = tokio::time::timeout(Duration::from_secs(deadline), async {
         loop {
             let current = h.json(&path, &alice).await;
             if !matches!(
@@ -3460,7 +3560,7 @@ async fn signed_session(trial: Trial) {
             ) {
                 break current;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            tokio::time::sleep(Duration::from_secs(poll)).await;
         }
     })
     .await
@@ -3544,10 +3644,34 @@ async fn signed_session(trial: Trial) {
     eprintln!("{trial:?} {:?}, {cost:?}", started.elapsed());
     let repo = h.server.repositories.values()[0].clone();
     let head = repo.ref_oid("refs/heads/main").await.unwrap();
+    if trial == Trial::Build {
+        let refs = repo.open_ref_view().await.unwrap();
+        assert!(
+            !refs
+                .refs()
+                .keys()
+                .any(|k| k.starts_with("refs/heads/agents/"))
+        );
+    }
     h.close().await;
     cleanup.await.unwrap().unwrap();
     task.abort();
     assert_eq!(head.as_deref(), input["expected_head"].as_str());
+    if trial == Trial::Build {
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(detail["status"], "completed");
+        let rows = events["events"].as_array().unwrap();
+        let result = rows.iter().find(|r| r["type"] == "command_result").unwrap();
+        assert_eq!(result["exit"], 0);
+        assert!(
+            result["omitted"].is_null()
+                && result["timeout"] == false
+                && result["truncated"] == false
+        );
+        let output = result["output"].as_str().unwrap();
+        assert!(verified_build(output));
+        eprintln!("Build at {pin}\n{output}");
+    }
     if trial == Trial::Lost {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(detail["status"], "interrupted", "{events}");
@@ -3566,7 +3690,9 @@ async fn signed_session(trial: Trial) {
         .filter(|e| e["type"] == "command_result")
         .map(|e| json!([e["revision"], e["exit"]]))
         .collect();
-    let expected = if trial == Trial::Browser {
+    let expected = if trial == Trial::Build {
+        json!([[0, 0]])
+    } else if trial == Trial::Browser {
         json!([[0, 7], [1, 0]])
     } else if trial == Trial::Import {
         json!([[0, 0], [1, 0]])

@@ -456,6 +456,40 @@ pub(crate) async fn bare_with_alternates(source: &Path, local: &Path) {
     .unwrap();
 }
 
+pub(crate) async fn pushed(h: &super::http::Harness, path: &Path, refs: &[&str]) {
+    let alice = h.login().await;
+    let body = serde_json::json!({"owner":"team","repository":"private","access":"write"});
+    let token = h
+        .write(reqwest::Method::POST, "/api/git-token", &alice, body)
+        .await
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    let remote = format!("{}/git/team/private.git", h.origin);
+    let push = [&["push", &remote], refs].concat();
+    let token = token["token"].as_str().unwrap();
+    assert!(with_http_token(path, token, &push).await);
+}
+
+pub(crate) async fn crab_revision() -> String {
+    success(Path::new("."), &["rev-parse", "HEAD"]).await
+}
+
+pub(crate) async fn push_crab_tree(h: &super::http::Harness, pin: &str) -> (String, String) {
+    let input = Path::new(".");
+    let tree = success(input, &["rev-parse", &format!("{pin}^{{tree}}")]).await;
+    // Push only the frozen tree through native receive. No working files,
+    // prior commits or source repository configuration enter the guest.
+    let tmp = tempfile::tempdir().unwrap();
+    let local = tmp.path().join("crab.git");
+    bare_with_alternates(input, &local).await;
+    success(&local, &["config", "pack.threads", "1"]).await;
+    let commit = success(&local, &["commit-tree", &tree, "-m", pin]).await;
+    success(&local, &["update-ref", "refs/heads/main", &commit]).await;
+    pushed(h, &local, &["main"]).await;
+    (commit, tree)
+}
+
 /// Publishes a real main/feature pair through native HTTP Git receive.
 pub(crate) async fn push_review_branches(path: &Path, url: &str) -> String {
     success(

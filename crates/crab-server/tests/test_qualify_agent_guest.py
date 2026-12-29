@@ -4,6 +4,7 @@ import io
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -16,10 +17,19 @@ from qualify_agent_guest import build_command, build_report
 
 
 class BuildTrial(unittest.TestCase):
-    def trial(self, target, corrupt=False, stale=False):
+    def trial(self, target, corrupt=False, stale=False, runtime='valid'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "packages/ui").mkdir(parents=True)
+            guest = root / "crates/crab-server/tests/agent_build.py"
+            guest.parent.mkdir(parents=True)
+            shutil.copyfile(Path(__file__).with_name("agent_build.py"), guest)
+            git = root / "git"
+            git.write_text("#!/bin/sh\ntest \"$*\" = 'rev-parse HEAD' && echo " + "a" * 40 + "\n")
+            if runtime == "cached":
+                cached = root / "target/debug/crab-server"
+                cached.parent.mkdir(parents=True)
+                cached.touch()
             fixture = b'{"schema":1,"assets":{"index.html":"2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"}}'
             (root / "packages/ui/fixture").write_bytes(fixture)
             digest = hashlib.sha256(fixture).hexdigest()
@@ -38,32 +48,55 @@ if test "$CORRUPT" = yes; then printf y >dist/index.html; fi
             cargo.write_text("""#!/bin/sh
 set -eu
 test -f packages/ui/dist/.crab-ui-build.json
-test "$*" = "check --offline --locked -j1 -p crab-server"
+test "$*" = "$CARGO_ACTION --offline --locked -j1 -p crab-server"
 echo checked >>checks
 output="$CARGO_TARGET_DIR/debug/build/crab-server-test"
 mkdir -p "$output"
 echo "cargo:rustc-env=CRAB_UI_MANIFEST_SHA256=$MANIFEST" >"$output/output"
+if test "$1" = build; then
+    exe="$CARGO_TARGET_DIR/debug/crab-server"
+    cat >"$exe" <<'SH'
+#!/bin/sh
+set -eu
+test "$*" = "--config crates/crab-server/deploy/server.example.toml cells runtime"
+if test "$RUNTIME" = source; then GIT_SHA=wrong; fi
+if test "$RUNTIME" = digest; then MANIFEST=wrong; fi
+printf '{"runtime":"cellar","build":{"source_revision":"%s","ui_manifest_sha256":"%s"}}' "$GIT_SHA" "$MANIFEST"
+SH
+    chmod +x "$exe"
+fi
 """)
-            for tool in (npm, cargo):
+            for tool in (npm, cargo, git):
                 tool.chmod(0o755)
             result = subprocess.run(shlex.split(build_command(target)), cwd=root, timeout=10,
                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": directory,
+                                         "CARGO_ACTION": "build" if target == "binary" else "check",
+                                         "RUNTIME": runtime,
                                          "MANIFEST": "stale" if stale else digest,
                                          "CORRUPT": "yes" if corrupt else "no"},
                                     text=True, capture_output=True)
             checks = root / "checks"
-            count = 1 if stale else 2
+            count = 1 if stale or target == "binary" else 2
             self.assertEqual(checks.read_text().splitlines() if checks.exists() else [],
-                             ["checked"] * (count if target == "server" and not corrupt else 0))
+                             ["checked"] * (count if target != "ui" and not corrupt and runtime != "cached" else 0))
             return result.returncode, dict(log=result.stdout, timeout=False, truncated=False)
 
     def test_each_trial_requires_its_own_complete_sequence(self):
-        for target in ("server", "ui"):
+        for target in ("server", "ui", "binary"):
             with self.subTest(target=target):
                 status, output = self.trial(target)
                 self.assertEqual(build_report(target, status, output), output["log"].strip())
                 with self.assertRaises(SystemExit):
                     build_report("ui" if target == "server" else "server", status, output)
+
+    def test_binary_must_be_fresh_and_match_both_checkout_and_ui(self):
+        for runtime in ("cached", "digest", "source"):
+            with self.subTest(runtime=runtime):
+                status, output = self.trial("binary", runtime=runtime)
+                self.assertNotEqual(status, 0)
+                self.assertNotIn("runtime", output["log"])
+                with self.assertRaises(SystemExit):
+                    build_report("binary", status, output)
 
     def test_changed_asset_blocks_the_server_check(self):
         status, output = self.trial("server", corrupt=True)
@@ -113,6 +146,8 @@ class RegistryLayer(unittest.TestCase):
             archive = Path(directory) / "target.tar"
             for name in ("target/debug/deps/libcrab_server-0123456789abcdef.rmeta",
                          "target/debug/build/crab-server-0123456789abcdef/output",
+                         "target/debug/crab-server", "target/debug/crab-server.d",
+                         "target/debug/libcrab_server.rlib",
                          "target/../other", "/other", "target/link"):
                 with self.subTest(name=name):
                     with tarfile.open(archive, "w") as bundle:

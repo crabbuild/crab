@@ -1,6 +1,5 @@
 use super::*;
 use crate::tests::{auth_state::DelayedAuth, git, http::Harness};
-use reqwest::Method;
 use serde_json::Value;
 
 #[test]
@@ -79,21 +78,6 @@ fn a_checkout_selects_the_branch_unless_it_asks_for_the_commit() {
     }
 }
 
-async fn pushed(h: &Harness, path: &std::path::Path, refs: &[&str]) {
-    let alice = h.login().await;
-    let body = json!({"owner":"team","repository":"private","access":"write"});
-    let token = h
-        .write(Method::POST, "/api/git-token", &alice, body)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    let remote = format!("{}/git/team/private.git", h.origin);
-    let push = [&["push", &remote], refs].concat();
-    let token = token["token"].as_str().unwrap();
-    assert!(git::with_http_token(path, token, &push).await);
-}
-
 // As in a job, where Git can ask nobody for a missing object.
 async fn checked_out(checkout: &Checkout) -> tempfile::TempDir {
     let job = tempfile::tempdir().unwrap();
@@ -137,7 +121,7 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     }
     git::success(path, &["commit", "-m", "versions", "packages"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
 
     let repo = h.server.repositories.values()[0].clone();
     let mut source = Source {
@@ -188,20 +172,10 @@ async fn agent_checkout_exports_the_crab_tree_for_the_guest() {
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
     directory.create(&export).unwrap();
-    let input = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let pin = git::success(input, &["rev-parse", "HEAD"]).await;
-    let tree = git::success(input, &["rev-parse", &format!("{pin}^{{tree}}")]).await;
-    // Push only the frozen tree through native receive. No working files,
-    // prior commits or source repository configuration enter the guest.
-    let tmp = tempfile::tempdir().unwrap();
-    let local = tmp.path().join("crab.git");
-    git::bare_with_alternates(input, &local).await;
-    git::success(&local, &["config", "pack.threads", "1"]).await;
-    let commit = git::success(&local, &["commit-tree", &tree, "-m", &pin]).await;
-    git::success(&local, &["update-ref", "refs/heads/main", &commit]).await;
+    let pin = git::crab_revision().await;
     let store = Arc::new(DelayedAuth::default());
     let h = Harness::new_with_store(false, false, crab_storage::Store::new(store.clone())).await;
-    pushed(&h, &local, &["main"]).await;
+    let (commit, tree) = git::push_crab_tree(&h, &pin).await;
     let repo = h.server.repositories.values()[0].clone();
     // Join the push's background index writes before measuring checkout.
     repo.finish_maintenance().await.unwrap();
@@ -256,7 +230,7 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     // The run belongs to a commit that its branch has left behind since.
     git::success(path, &["branch", "-f", "next", "main"]).await;
     git::success(path, &["branch", "-f", "main", "main~1"]).await;
-    pushed(&h, path, &["main", "topic", "next", "v1"]).await;
+    git::pushed(&h, path, &["main", "topic", "next", "v1"]).await;
 
     let repo = h.server.repositories.values()[0].clone();
     let mut found = Vec::new();
@@ -306,7 +280,7 @@ async fn the_repository_of_a_shared_action_must_let_the_job_read_it() {
     std::fs::write(path.join("action.yml"), "runs:").unwrap();
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "action"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
     let repo = h.server.repositories.values()[0].clone();
     let source = Source {
         repository: repo.id,
@@ -369,7 +343,7 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     std::fs::write(path.join("noise"), noise.collect::<Vec<_>>()).unwrap();
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "noise"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
     let repo = h.server.repositories.values()[0].clone();
     let source = Source {
         repository: repo.id,
