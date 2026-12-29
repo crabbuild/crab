@@ -1913,7 +1913,7 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
 async fn many_branches_at_old_commits_read_their_history_together() {
     const COMMITS: usize = 1_200;
     const BRANCHES: usize = 100;
-    let mut developer = Developer::new(7);
+    let developer = Developer::new(7);
     let directory = developer.directory.path().to_owned();
     let (_, commits) = history(&directory, 1_000, 1, COMMITS);
     let reads = Arc::new(Reads::default());
