@@ -492,6 +492,12 @@ disk usage returned to zero. A 16-run test checked null placement and
 rejected a one-byte intermediate budget. Replaying the join helper with
 either side split preserved the scalar result over odd-sized inputs.
 
+The three-minute mixed workload above timed out on its first attempt.
+On retry with RustFS coordination, the two tenants completed 42 and 39
+queries with zero task replays. Query p99 was 7,082 and 15,410 ms on
+the shared Mac. The 27 ordered queries used top-one limits. Measure
+external sort throughput separately on dedicated hosts.
+
 The join fixture has small inline maps. It does not measure the extra
 range GETs for an external hot bucket. Grouped joins and multiple hot
 buckets need separate qualification. The coordinator loss test exercises
