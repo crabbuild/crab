@@ -6916,6 +6916,131 @@ test("Data Studio pins Lance row links and finds nearest rows without Parquet ac
   expect(calls).not.toContain("jobs");
 });
 
+test("LanceDB reviews a matching update locally and retries the same request after a lost response", async ({
+  page,
+}) => {
+  const lance = { format: "lance", path: "survey.lance", table_version: "3" };
+  const selector = { config: "default", split: "train" };
+  const repository = "00000000-0000-4000-8000-000000000099";
+  const request_id = "00000000-0000-4000-8000-000000000111";
+  const branch = "refs/heads/main";
+  const proposal = {
+    scope: { repository, ownership_epoch: 1, placement_generation: 1 },
+    parent: { rev: oid, ...selector },
+    branch,
+    request_id,
+    table_version: "3",
+    files: {
+      "data/sample.lance": "AQID",
+      "_transactions/3-abc.txn": "BAUG",
+      "_versions/4.manifest": "BwgJ",
+    },
+  };
+  let attempts = 0;
+  await page.route("**/api/repos/team/project/datasets/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/lance/commit")) {
+      expect(route.request().method()).toBe("POST");
+      expect(route.request().postDataJSON()).toEqual(proposal);
+      expect(route.request().headers()["x-crab-repository-id"]).toBe(
+        repository,
+      );
+      attempts++;
+      if (attempts === 1) return route.abort();
+      if (attempts === 2)
+        return route.fulfill({
+          status: 201,
+          json: {
+            repository_id: repository,
+            request_id,
+            branch,
+            commit: pathOid,
+          },
+        });
+      return route.fulfill({
+        status: 409,
+        json: { error: { code: "conflict", message: "The branch moved." } },
+      });
+    }
+    if (path.endsWith("/splits"))
+      return route.fulfill({
+        json: {
+          commit: oid,
+          card: null,
+          splits: [{ ...selector, files: [], viewer: true, lance }],
+        },
+      });
+    if (path.endsWith("/index")) {
+      const published =
+        new URL(route.request().url()).searchParams.get("rev") === pathOid;
+      return route.fulfill({
+        json: {
+          state: "ready",
+          commit: published ? pathOid : oid,
+          rows: published ? 3 : 1,
+          lance,
+          converted_parquet: false,
+          columns: [{ id: 1, name: "scene" }],
+        },
+      });
+    }
+    return route.fulfill({
+      json: {
+        commit: oid,
+        ...selector,
+        rows: [{ row_idx: 0, row: { scene: "Glacier lake" } }],
+        next_offset: null,
+      },
+    });
+  });
+  await page.goto("/team/project/datasets/main?config=default&split=train");
+  await page.getByRole("button", { name: "Connect in Python" }).click();
+  const code = page.getByLabel("Python example");
+  await expect(code).toContainText(repository + "/" + oid);
+  await expect(code).toContainText("version=3");
+  await page.keyboard.press("Escape");
+  const review = page.getByRole("button", { name: "Review update" });
+  await review.click();
+  const file = page.getByLabel("Choose a staged update");
+  const choose = (body: object) =>
+    file.setInputFiles({
+      name: "update.json",
+      mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify(body)),
+    });
+  await choose({ ...proposal, branch: "refs/heads/elsewhere" });
+  const dialog = page.getByRole("dialog", { name: "Review LanceDB update" });
+  await expect(dialog.getByRole("alert")).toContainText("different repository");
+  await choose(proposal);
+  await expect(dialog).toContainText("3 new files");
+  expect(attempts).toBe(0);
+  const publish = dialog.getByRole("button", { name: "Publish one commit" });
+  await publish.click();
+  await expect(dialog.getByRole("alert")).toContainText("response was lost");
+  await dialog.getByRole("button", { name: "Retry same update" }).click();
+  await expect(dialog.getByRole("status")).toContainText("Lance v4 published");
+  await expect(dialog.getByText("+2 net")).toBeVisible();
+  await expect(
+    dialog.getByRole("link", { name: "Open published rows" }),
+  ).toHaveAttribute("href", new RegExp(pathOid));
+  expect(attempts).toBe(2);
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await review.click();
+  await choose(proposal);
+  await publish.click();
+  await expect(dialog.getByRole("alert")).toContainText("The branch moved.");
+  await expect(
+    dialog.getByRole("button", { name: "Retry same update" }),
+  ).toBeDisabled();
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  await expectNoAccessibilityViolations(page);
+});
+
 function fulfillParquet(route: Route, bytes: Buffer) {
   const range = /^bytes=(\d+)-(\d*)$/.exec(
     route.request().headers().range ?? "",

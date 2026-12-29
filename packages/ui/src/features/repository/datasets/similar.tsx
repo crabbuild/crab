@@ -9,6 +9,7 @@ import type {
   SearchSpec,
 } from "@/lib/contracts";
 import { useRef, useState } from "react";
+import { ArrowRightIcon, SearchIcon } from "@primer/octicons-react";
 import type { DatasetRow } from "./chart-data";
 import { preparationPoll } from "./preparation";
 import { pinned, type StudioView } from "./views";
@@ -26,16 +27,18 @@ type Results = {
 };
 
 export function Similar({
+  initialOpen,
   view,
   current,
   csrf,
 }: {
+  initialOpen: boolean;
   view: StudioView;
   current: DatasetRow;
   csrf: string;
 }) {
   const { repo, rev, config, split } = view;
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(initialOpen);
   const [job, setJob] = useState<string>();
   const [results, setResults] = useState<Results>();
   const mutation = useMutation(csrf, repo);
@@ -116,8 +119,9 @@ export function Similar({
   }
   return (
     <details
+      open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
-      className="space-y-2 text-sm"
+      className="space-y-2 rounded-lg border bg-muted/20 p-2.5 text-sm"
     >
       <summary className="cursor-pointer font-medium">Find similar</summary>
       {open && (
@@ -132,30 +136,60 @@ export function Similar({
                 {spec.field} · {spec.model} @ {spec.revision} · {spec.dimension}{" "}
                 dimensions · {binding.rows.toLocaleString()} rows
               </p>
-              <Button size="sm" disabled={mutation.pending} onClick={retrieve}>
-                Find nearest rows
+              <Button
+                className="w-full"
+                size="sm"
+                disabled={mutation.pending}
+                onClick={retrieve}
+              >
+                <SearchIcon />{" "}
+                {mutation.pending ? "Searching…" : "Find nearest rows"}
               </Button>
               {results?.spec === binding.spec && (
-                <div className="space-y-1">
-                  <p>
-                    Exact ·{" "}
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground" role="status">
+                    {results.rows.length} matches · Exact ·{" "}
                     {spec.metric === "dot"
                       ? "negative dot product"
                       : spec.metric === "l2"
                         ? "squared L2 distance"
                         : "cosine distance"}
                   </p>
-                  {results.rows.length === 0 && <p>No other rows match.</p>}
-                  {results.rows.map((hit) => (
-                    <Link
-                      key={hit.row_idx}
-                      href={pinned(view, { row: String(hit.row_idx + 1) })}
-                      className="block truncate text-primary underline"
-                    >
-                      Row {hit.row_idx + 1} · {hit.distance.toPrecision(5)}{" "}
-                      {Object.values(hit.row).join(" ")}
-                    </Link>
-                  ))}
+                  {results.rows.length === 0 ? (
+                    <p>No other rows match.</p>
+                  ) : (
+                    <ol className="divide-y overflow-hidden rounded-md border bg-background">
+                      {results.rows.map((hit, rank) => (
+                        <li key={hit.row_idx}>
+                          <Link
+                            href={pinned(view, {
+                              row: String(hit.row_idx + 1),
+                            })}
+                            className="group flex items-center gap-2 p-2 text-xs hover:bg-info/5 focus-visible:ring-2 focus-visible:ring-inset"
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="grid size-5 shrink-0 place-items-center rounded bg-info/10 font-mono text-info"
+                            >
+                              {rank + 1}
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="font-medium">
+                                Row {hit.row_idx + 1} ·{" "}
+                                <span className="font-mono text-muted-foreground">
+                                  {hit.distance.toPrecision(5)}
+                                </span>
+                              </span>
+                              <span className="block truncate text-muted-foreground">
+                                {Object.values(hit.row).join(" · ")}
+                              </span>
+                            </span>
+                            <ArrowRightIcon className="text-muted-foreground group-hover:text-info" />
+                          </Link>
+                        </li>
+                      ))}
+                    </ol>
+                  )}
                 </div>
               )}
             </>

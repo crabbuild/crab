@@ -182,6 +182,41 @@ lookups returned three rows at version 1 and four at version 2. A mismatched
 version returned 404, disabled S3 access returned 403 and token revocation
 returned 401.
 
+### Review and publish in Data Studio
+
+The [browser workflow](../../../crates/crab-server/docs/browser.md#review-a-lancedb-update)
+connects an exact table version to a Git parent and an accepted commit.
+These captures use a disposable private Crab repository and synthetic
+24-dimensional embeddings. The fixture exercises ranking and navigation.
+Its distances say nothing about semantic relevance.
+
+![Data Studio with the first embedding selected and its nearest rows ranked by cosine distance](lance/search.png)
+
+Select a vector preview to open **Find similar**. Select a result to
+open its pinned row. For a write, stage one edit in Python and inspect
+the proposed immutable files in the [desktop review](lance/review.png)
+or [mobile review](lance/mobile.png). The server validates file contents
+on submission. The preview shows file and version changes. Row-level diffs remain a follow-up.
+
+![Receipt showing one Git commit, 19 to 21 rows and links to both snapshots](lance/success.png)
+
+The browser published a two-row append on the survey branch. Fetching
+the branch confirmed the sole parent, and opening the receipt showed both
+added rows. In one local fixture window around the POST, counters recorded
+52 full GETs, 5 range GETs, 17 HEADs, 10 LISTs, 27 PUTs, 2 DELETEs and
+70,215 read bytes including metadata. This window includes concurrent
+activity. It excludes the subsequent count check, which uses at most one
+additional index request when the original row count is known.
+
+**Usability gate.** Compare with the [LanceDB Console](https://docs.lancedb.com/enterprise/v1-16-1/enterprise/console)
+on matched tasks before claiming better usability. Measure completion rate,
+elapsed time, wrong-version errors and assistance needed to locate a
+neighbor, share a reproducible row, publish a change and recover a lost
+response. Use the same fixture, account permissions and experience levels.
+Record unavailable actions separately. The
+[browser tests](../../../packages/ui/tests/browser/repository.e2e.ts)
+cover interaction and error handling. User preference needs separate study.
+
 ### Private transaction results
 
 The [transaction qualification](../../scripts/e2e/qualify_lance_commit.py)

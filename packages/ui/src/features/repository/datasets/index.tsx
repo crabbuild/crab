@@ -59,6 +59,7 @@ import { queryFormat } from "../files/previews/data/query";
 import { RevisionPicker } from "../refs/picker";
 import { PublishDataset } from "./publish";
 import { DatasetOverview } from "./overview";
+import { LanceTools } from "./lance";
 import { Lineage } from "./lineage";
 import { loadManifest } from "./manifest";
 import { IndexedRows, useSplitIndex } from "./indexed-rows";
@@ -510,13 +511,11 @@ function DatasetSplits({
               {config} / {split.split}
             </span>
           )}
-          {split && (
+          {split && !split.lance && (
             <span className="font-mono text-xs text-muted-foreground max-sm:max-w-16 max-sm:self-end max-sm:py-1.5">
-              {split.lance
-                ? `Lance v${split.lance.table_version}`
-                : split.sharded
-                  ? "Sharded Parquet"
-                  : formatCount(split.files.length, "file")}
+              {split.sharded
+                ? "Sharded Parquet"
+                : formatCount(split.files.length, "file")}
             </span>
           )}
           {split?.viewer && (
@@ -657,6 +656,21 @@ function DatasetSplits({
       )}
       {split ? (
         <>
+          {split.viewer && split.lance && (
+            <LanceTools
+              key={key + branch}
+              view={{ account, repo, rev, config, split: split.split }}
+              table={split.lance}
+              parentRows={
+                indexState.state.data?.state === "ready" &&
+                indexState.state.data.commit === rev
+                  ? indexState.state.data.rows
+                  : undefined
+              }
+              branch={branch}
+              csrf={csrf}
+            />
+          )}
           {panel !== "python" && split.viewer && (
             <Lineage
               key={"lineage:" + key}

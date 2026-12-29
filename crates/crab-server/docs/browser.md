@@ -1090,14 +1090,40 @@ For explicit rich output, pass a MIME bundle such as
 ### Browse a pinned Lance table
 
 Choose a [native Lance split](repository-apis.md#native-lance-splits) in
-Data Studio. The version beside the selector identifies its table manifest.
-Open a row to copy a commit-pinned link. Select **Find similar** to explore
-an [exact search index](repository-apis.md#exact-vector-search). Writers can
-prepare an index from existing embeddings in the same panel.
+Data Studio. The LanceDB panel shows the table directory and exact version.
+Choose **Connect in Python** for a
+[read-only catalog example](repository-apis.md#read-only-lance-rest-catalog)
+bound to this commit, configuration and split.
+
+1. Open a row and select **Find similar**, or select a vector preview in the
+   table. The bars show signed components scaled within that row. Longer
+   vectors show the strongest component per group.
+2. Select **Find nearest rows**. Writers can first prepare an
+   [exact search index](repository-apis.md#exact-vector-search) from existing
+   embeddings. Results show the distance measure and rank. Lower distances
+   rank first.
+3. Open a match and copy its row link to share that exact snapshot.
 
 Use **Server SQL** for bounded queries or **Profile** for a full summary
 of a small split. Parquet download and Python import actions require a
 Parquet source or a prepared conversion.
+
+### Review a LanceDB update
+
+1. Open the target **branch** in Data Studio with write access. Select
+   **Review update** and expand **Stage an append in Python** or follow
+   the [writer guide](repository-apis.md#publish-one-lancedb-transaction)
+   for an update or deletion.
+2. Choose the JSON saved by the writer. Keep this private file outside Git.
+   The browser checks the target locally. Confirm the branch, parent commit,
+   version change and file sizes. Expand a file role to see its path.
+3. Choose **Publish one commit**. Crab validates the Lance transaction,
+   applies the current repository rules and advances the split and its
+   immutable files together. If the response is lost, retry with the same
+   JSON. If the branch moved, check the original outcome before replanning.
+4. Use **View parent** or **Open published rows** to inspect the exact
+   commits. When the original count is available the receipt also checks
+   the new count. A net count cannot identify which records changed.
 
 ### Use a dataset in Python
 
