@@ -194,6 +194,12 @@ export function Logs({
                       attempt: String(attempt),
                       job,
                       cursor: String(page.cursor),
+                      ...(page.cursor === initialCursor && selectedLine
+                        ? {
+                            from_line: String(selectedLine),
+                            through_line: String(selectedLine),
+                          }
+                        : {}),
                     })}
                   >
                     Investigate failure

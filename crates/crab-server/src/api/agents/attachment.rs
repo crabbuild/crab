@@ -1,6 +1,7 @@
 //! Selected context is bound to one repository, tip and authorized source.
 //! The provider cannot choose a review thread or log page.
 use super::*;
+use crate::cells::agents::LogRange;
 use crate::{
     api::{actions, reactions, read_admission},
     cells::repository::{
@@ -258,6 +259,7 @@ impl Writer<'_> {
                 job,
                 cursor,
                 comparison,
+                range,
             } => {
                 let entry = actions::load_attempt(cell, repo, *run, Some(*attempt)).await?;
                 if entry.phase() != "failure"
@@ -287,15 +289,21 @@ impl Writer<'_> {
                     _ => return Err(Error::NotFound),
                 }
                 let log = actions::log_page(cell, repo, entry.run, job.clone(), *cursor).await?;
-                let mut page = failed_step(&log, deadline)?;
+                let mut page = failed_step(&log, deadline, *range)?;
                 if let Some(pair) = comparison {
                     page["comparison"] = json!(pair);
                 }
-                page["label"] = json!(format!("Failed job {job} · attempt {attempt}"));
+                let mut label = format!("Failed job {job} · attempt {attempt}");
                 let job = tools::segment(job);
-                page["url"] = json!(format!(
+                let mut url = format!(
                     "{root}/actions/runs/{run}?attempt={attempt}&job={job}&cursor={cursor}"
-                ));
+                );
+                if let Some(LogRange { start, end }) = range {
+                    label.push_str(&format!(" · lines {start}–{end}"));
+                    url.push_str(&format!("#L{start}"));
+                }
+                page["label"] = json!(label);
+                page["url"] = json!(url);
                 page
             }
         };
@@ -307,7 +315,7 @@ impl Writer<'_> {
     }
 }
 
-fn failed_step(log: &Value, deadline: i64) -> Result<Value> {
+fn failed_step(log: &Value, deadline: i64, range: Option<LogRange>) -> Result<Value> {
     // A private checkpoint must never extend Actions log retention. Use only
     // rendered lines from the checked log reader, never the stored chunk.
     if log["complete"] != true
@@ -331,6 +339,16 @@ fn failed_step(log: &Value, deadline: i64) -> Result<Value> {
     if !disclosure::text(&text) {
         return Err(Error::NotFound);
     }
+    let partial = step["partial"] == true || log["eof"] != true || log["cursor"] != 0;
+    if let Some(range) = range {
+        // Screen the entire rendered page above. Annotations refer to the
+        // page, so none can be attributed to a particular selected line.
+        let (lines, truncated) = log_lines(step, range)?;
+        return Ok(
+            json!({"step":step["index"],"exit":exit,"range":range,"lines":lines,
+            "annotations":[],"truncated":partial || truncated}),
+        );
+    }
     let (text, _, truncated) = tools::excerpt(&text, 1, 100);
     let annotations: Vec<_> = log["annotations"]
         .as_object()
@@ -344,8 +362,44 @@ fn failed_step(log: &Value, deadline: i64) -> Result<Value> {
         .collect();
     Ok(
         json!({"step":step["index"],"exit":exit,"lines":text,"annotations":annotations,
-       "truncated":truncated || step["partial"]==true || log["eof"]!=true || log["cursor"]!=0}),
+       "truncated":truncated || partial}),
     )
+}
+
+fn log_lines(step: &Value, range: LogRange) -> Result<(String, bool)> {
+    if !range.valid() {
+        return Err(Error::Invalid("Select 1 to 100 log lines"));
+    }
+    // Match linesOf in the Actions viewer. Stable sorting keeps stdout
+    // before stderr on ties, including server-inserted and redacted lines.
+    let mut lines = Vec::new();
+    for stream in ["stdout", "stderr"] {
+        let output = &step[stream];
+        let values = output["lines"].as_array().ok_or(Error::NotFound)?;
+        let times = output["times_ms"].as_array().ok_or(Error::NotFound)?;
+        if times.len() != values.len() {
+            return Err(Error::NotFound);
+        }
+        for (time, line) in times.iter().zip(values) {
+            lines.push((
+                time.as_u64().ok_or(Error::NotFound)?,
+                line.as_str().ok_or(Error::NotFound)?,
+            ));
+        }
+    }
+    lines.sort_by_key(|&(time, _)| time);
+    let ordered: Vec<_> = lines.into_iter().map(|(_, line)| line).collect();
+    if !disclosure::text(&ordered.join("\n")) {
+        return Err(Error::NotFound);
+    }
+    let selected = ordered
+        .get(range.start - 1..range.end)
+        .ok_or(Error::Invalid("Selected lines are outside this log page"))?;
+    let text = selected.join("\n");
+    if text.len() > 4096 {
+        return Err(Error::Invalid("Selected log lines exceed 4 KiB"));
+    }
+    Ok((text, selected.len() != ordered.len()))
 }
 
 #[cfg(test)]
@@ -356,14 +410,75 @@ mod tests {
     fn only_complete_unexpired_rendered_failure_pages_can_be_attached() {
         let mut page = json!({"complete":true,"expires_ms":5000,"cursor":0,"eof":true,"annotations":{"selected":0,"other":1},
            "step":{"index":1,"exit":1,"stdout":{"lines":["[redacted]"]},"stderr":{"lines":["failure"]}}});
-        let selected = failed_step(&page, 4000).unwrap();
+        let selected = failed_step(&page, 4000, None).unwrap();
         assert_eq!(selected["lines"], "failure\n[redacted]");
         assert_eq!(selected["annotations"], json!(["selected"]));
-        assert!(failed_step(&page, 5001).is_err());
+        assert!(failed_step(&page, 5001, None).is_err());
         page["step"]["exit"] = json!(0);
-        assert!(failed_step(&page, 4000).is_err());
+        assert!(failed_step(&page, 4000, None).is_err());
         page["step"]["exit"] = json!(1);
         page["step"]["stdout"]["lines"] = json!(["password=fixture-only"]);
-        assert!(failed_step(&page, 4000).is_err());
+        assert!(failed_step(&page, 4000, None).is_err());
+    }
+
+    #[test]
+    fn selected_lines_follow_actions_numbering_and_exclude_page_annotations() {
+        let mut page = json!({"complete":true,"expires_ms":5000,"cursor":0,"eof":true,
+            "annotations":{"other output":0},"step":{"index":1,"exit":7,
+            "stdout":{"lines":["first","[redacted]","last"],"times_ms":[1,3,4]},
+            "stderr":{"lines":["error","detail"],"times_ms":[2,3]}}});
+        let range = Some(LogRange { start: 2, end: 4 });
+        let selected = failed_step(&page, 4000, range).unwrap();
+        assert_eq!(
+            selected,
+            json!({"step":1,"exit":7,"range":{"start":2,"end":4},
+            "lines":"error\n[redacted]\ndetail","annotations":[],"truncated":true})
+        );
+        assert!(failed_step(&page, 5001, range).is_err());
+        page["step"]["stdout"]["lines"][0] = json!("password=fixture-only");
+        assert!(failed_step(&page, 4000, range).is_err());
+    }
+
+    #[test]
+    fn only_omitting_a_log_range_selects_the_page() {
+        let mut input =
+            json!({"kind":"failure","run":Uuid::now_v7(),"attempt":1,"job":"test","cursor":0});
+        let page: Selection = serde_json::from_value(input.clone()).unwrap();
+        assert_eq!(serde_json::to_value(page).unwrap(), input);
+        input["range"] = json!({"start":101,"end":200});
+        let selected: Selection = serde_json::from_value(input.clone()).unwrap();
+        assert!(selected.valid());
+        assert_eq!(serde_json::to_value(selected).unwrap(), input);
+        for range in [
+            Value::Null,
+            json!({"start":1}),
+            json!({"start":2,"end":2,"lines":"other"}),
+        ] {
+            input["range"] = range;
+            assert!(serde_json::from_value::<Selection>(input.clone()).is_err());
+        }
+    }
+
+    #[test]
+    fn out_of_page_or_oversized_log_ranges_never_return_partial_output() {
+        let step = json!({"stdout":{"lines":["a".repeat(4096),"é".repeat(2049)],"times_ms":[0,1]},
+            "stderr":{"lines":[],"times_ms":[]}});
+        for (start, end) in [
+            (0, 1),
+            (2, 1),
+            (1, 101),
+            (2, 3),
+            (2, 2),
+            (usize::MAX, usize::MAX),
+        ] {
+            assert!(log_lines(&step, LogRange { start, end }).is_err());
+        }
+        assert_eq!(
+            log_lines(&step, LogRange { start: 1, end: 1 })
+                .unwrap()
+                .0
+                .len(),
+            4096
+        );
     }
 }

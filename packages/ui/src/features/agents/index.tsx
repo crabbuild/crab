@@ -263,18 +263,30 @@ export default function Agents({
     { revision: detail?.revision },
   );
   const file = !id && selection.get("from_file");
-  const [start, setStart] = useState(Number(selection.get("from_line") ?? 1));
-  const [end, setEnd] = useState(Number(selection.get("through_line") ?? 1));
+  const comparison = !id && selection.get("from_comparison");
+  const review = !id && selection.get("from_pull");
+  const run = !id && selection.get("from_run");
+  const [limitLog, setLimitLog] = useState(
+    selection.has("from_line") || selection.has("through_line"),
+  );
+  const initialLine = run && limitLog ? 0 : 1;
+  const [start, setStart] = useState(
+    Number(selection.get("from_line") ?? initialLine),
+  );
+  const [end, setEnd] = useState(
+    Number(selection.get("through_line") ?? initialLine),
+  );
+  const logRange =
+    run && !file && !comparison && !review && limitLog
+      ? { start, end }
+      : undefined;
   const invalidRange =
-    !!file &&
+    (!!file || !!logRange) &&
     (!Number.isSafeInteger(start) ||
       !Number.isSafeInteger(end) ||
       start < 1 ||
       end < start ||
       end - start >= 100);
-  const comparison = !id && selection.get("from_comparison");
-  const review = !id && selection.get("from_pull");
-  const run = !id && selection.get("from_run");
   const attachment = file
     ? { kind: "file", path: file, start, end }
     : comparison
@@ -298,6 +310,7 @@ export default function Agents({
               attempt: Number(selection.get("attempt")),
               job: selection.get("job"),
               cursor: Number(selection.get("cursor")),
+              range: logRange,
               comparison: selection.has("failed_pull")
                 ? {
                     pull: Number(selection.get("failed_pull")),
@@ -365,6 +378,7 @@ export default function Agents({
         })
       : null,
     head,
+    logRange,
   );
   const promptIssue = promptError(
     prompt,
@@ -990,27 +1004,47 @@ export default function Agents({
           </p>
         )}
         {attachment?.kind === "failure" && (
-          <p className="text-sm [overflow-wrap:anywhere]">
-            Share rendered output and annotations from failed job{" "}
-            {attachment.job}, run {attachment.run}, attempt {attachment.attempt}
-            , page {attachment.cursor}. Redactions remain in place.
-            {attachment.comparison && (
-              <>
-                {" "}
-                PR #{attachment.comparison.pull} tested merge{" "}
-                {attachment.comparison.tested} against base{" "}
-                {attachment.comparison.base}. The agent starts from the PR head.
-              </>
+          <>
+            <p className="text-sm [overflow-wrap:anywhere]">
+              Failed job {attachment.job}, run {attachment.run}, attempt{" "}
+              {attachment.attempt}, page {attachment.cursor}. Redactions remain
+              in place.
+              {attachment.comparison && (
+                <>
+                  {" "}
+                  PR #{attachment.comparison.pull} tested merge{" "}
+                  {attachment.comparison.tested} against base{" "}
+                  {attachment.comparison.base}. The agent starts from the PR
+                  head.
+                </>
+              )}
+            </p>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-1"
+                checked={limitLog}
+                disabled={busy || !!pending}
+                onChange={(event) => setLimitLog(event.target.checked)}
+              />
+              Share selected log lines only
+            </label>
+            {!limitLog && (
+              <p className="text-sm text-muted-foreground">
+                Share rendered output from this page and up to four annotations.
+                Crab includes stderr first and stops at 100 lines or 4 KiB.
+              </p>
             )}
-          </p>
+          </>
         )}
-        {file && (
+        {(file || logRange) && (
           <fieldset
             disabled={busy || !!pending}
             className="flex flex-wrap items-center gap-3 text-sm"
           >
             <legend className="mb-2 font-mono [overflow-wrap:anywhere]">
-              {file}
+              {file ||
+                "Use the line numbers on this Actions page. Page annotations are excluded."}
             </legend>
             <label>
               From line{" "}

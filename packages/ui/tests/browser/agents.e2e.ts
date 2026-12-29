@@ -533,14 +533,26 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
   await rejectSubmission(page, root);
   await page.route(
     (url) => url.pathname === root + "/selection",
-    (route) =>
-      route.fulfill({
+    (route) => {
+      const { range } = route.request().postDataJSON().selection;
+      if (range?.end > 2) return route.fulfill({ status: 400, json: {} });
+      if (range?.start === 2 && range.end === 2)
+        return route.fulfill({
+          json: {
+            commit: lifecycle.head,
+            lines: "[redacted]",
+            annotations: [],
+            range,
+          },
+        });
+      return route.fulfill({
         json: {
           commit: lifecycle.head,
           lines: "missing validation\n[redacted]",
           annotations: ["src/code.ts:7"],
         },
-      }),
+      });
+    },
   );
   const link = page.getByRole("link", { name: "Investigate failure" });
   await page.goto(
@@ -552,15 +564,39 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
   await expect(link).toHaveCount(0);
   queued = false;
   await page.reload();
+  await page.getByRole("link", { name: "Link to line 2" }).click();
   await link.click();
   await expect(page.getByText(/PR #1 tested merge/)).toContainText(tested);
   const preview = page.getByRole("region", { name: "Selected source" });
-  await expect(preview.locator("code")).toContainText("[redacted]");
-  await expect(preview.locator("code")).toContainText("src/code.ts:7");
+  const limit = page.getByLabel("Share selected log lines only");
+  await expect(limit).toBeChecked();
+  await expect(preview.locator("code")).toHaveText("[redacted]");
+  await expect(preview).not.toContainText("src/code.ts:7");
   expect(page.url()).not.toContain("validation");
   await page
     .getByLabel("Question", { exact: true })
     .fill("Explain this failure");
+  const send = page.getByRole("button", { name: "Send question" });
+  await limit.uncheck();
+  await expect(preview.locator("code")).toContainText("src/code.ts:7");
+  await limit.check();
+  await expect(send).toBeDisabled();
+  const end = page.getByLabel("Through line");
+  await end.fill("1");
+  await expect(preview).toHaveCount(0);
+  await expect(send).toBeDisabled();
+  await end.fill("3");
+  await expect(page.getByRole("alert")).toContainText("4 KiB");
+  await expect(send).toBeDisabled();
+  await end.fill("2");
+  await page.getByLabel("From line").fill("1");
+  // A page-wide response cannot satisfy a narrower preview request.
+  await expect(page.getByRole("alert")).toContainText(
+    "selection is unavailable",
+  );
+  await expect(send).toBeDisabled();
+  await page.getByLabel("From line").fill("2");
+  await expect(preview.locator("code")).toHaveText("[redacted]");
   const request = page.waitForRequest(
     (r) =>
       r.method() === "POST" && new URL(r.url()).pathname === root + "/sessions",
@@ -575,6 +611,7 @@ test("investigating a PR failure binds the rendered attempt to its visible head"
     attempt: 2,
     job: "verify",
     cursor: 1,
+    range: { start: 2, end: 2 },
     comparison: { pull: 1, base, tested },
   });
   await expect(page.getByRole("alert")).toContainText(

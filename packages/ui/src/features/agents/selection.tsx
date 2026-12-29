@@ -3,6 +3,8 @@ import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
 import { useRequestLifetime } from "@/lib/request-lifetime";
 
+type LogRange = { start: number; end: number };
+
 interface Page {
   commit?: string;
   omitted?: string;
@@ -11,6 +13,7 @@ interface Page {
   changes?: { path: string; kind: string }[];
   body?: string;
   lines?: string;
+  range?: LogRange;
   annotations?: string[];
 }
 
@@ -41,6 +44,7 @@ export function useSelectedSource(
   csrf: string,
   body: string | null,
   head?: string,
+  range?: LogRange,
 ) {
   const [result, setResult] = useState<{ page?: Page; error?: string }>();
   const [attempt, refresh] = useState(0);
@@ -50,6 +54,8 @@ export function useSelectedSource(
     reset: () => setResult(undefined),
   });
   const url = endpoint(repo, "agents/selection");
+  const start = range?.start;
+  const end = range?.end;
   useEffect(() => {
     if (!body) return;
     const controller = new AbortController();
@@ -71,7 +77,9 @@ export function useSelectedSource(
             error:
               response.status === 409
                 ? "The source changed. Reopen it to select the current version."
-                : unavailable(),
+                : response.status === 400 && start !== undefined
+                  ? "Choose lines on this log page that fit within 4 KiB."
+                  : unavailable(),
           });
           return;
         }
@@ -79,6 +87,11 @@ export function useSelectedSource(
         if (
           page.omitted ||
           page.commit !== head ||
+          (start !== undefined &&
+            (page.range?.start !== start ||
+              page.range.end !== end ||
+              typeof page.lines !== "string" ||
+              page.annotations?.length)) ||
           typeof excerpt(page) !== "string"
         )
           setResult({ error: unavailable(page.omitted) });
@@ -104,7 +117,7 @@ export function useSelectedSource(
       controller.abort();
       document.removeEventListener("visibilitychange", visibility);
     };
-  }, [body, capture, csrf, head, repo.id, url]);
+  }, [body, capture, csrf, end, head, repo.id, start, url]);
 
   if (!body) return { blocked: false, preview: null };
   const page = result?.page;

@@ -632,6 +632,19 @@ The default is false. Paths, comments and output can contain sensitive data.
 | **Ask about review** | Published, unresolved, visible comment on an open same-repository PR. Both branch tips and the comment version must match. Excludes suggestions, replies and pending reviews. |
 | **Investigate failure** | One completed nonzero-exit log page from a failed branch or PR attempt. Only rendered lines and up to four matching annotations. The log must outlive the entire agent session. |
 
+To share just the error, click its line number in Actions before choosing
+**Investigate failure**. You can also check **Share selected log lines only**
+in the composer. Adjust **From line** and **Through line** and check the
+preview. Numbering starts at 1 on each page and includes redacted lines.
+Crab checks the entire rendered page for sensitive content before sharing
+the selected output. Ranges exclude page annotations.
+
+For the API, supply both inclusive endpoints in `range`. Crab rejects a
+null, incomplete or out-of-page range and selections over 100 lines or
+4 KiB. Omit `range` for the page excerpt, which puts stderr first and
+can truncate output at either limit. Preview and initial attachment each
+read at most one stored log chunk (32 KiB), independent of job length.
+
 To preview any of these four sources, send `POST /selection` with
 `profile`, `branch`, `expected_head` and `selection`. Use the same writer
 session, CSRF token and repository ID as for `POST /sessions`. Preview
@@ -656,6 +669,7 @@ versions in these examples with the values from the source.
   {"kind":"review","pull":3,"thread":2,"version":1,"base":"1111111111111111111111111111111111111111"},
   {"kind":"failure","run":"00000000-0000-4000-8000-000000000002","attempt":1,"job":"test","cursor":0},
   {"kind":"failure","run":"00000000-0000-4000-8000-000000000003","attempt":1,"job":"verify","cursor":1,
+   "range":{"start":7,"end":9},
    "comparison":{"pull":3,"base":"1111111111111111111111111111111111111111","tested":"2222222222222222222222222222222222222222"}}
 ]
 ```

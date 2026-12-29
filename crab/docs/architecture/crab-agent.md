@@ -633,7 +633,7 @@ the wire.
 | `GET /admin/profiles` | Current admin selection, eligible operator options, catalog fingerprint and selection revision |
 | `POST /admin/profiles` | Select an operator-approved subset at the observed revision and revoke grants for removed profiles atomically |
 | `GET /issues/{number}?version=…` | Writer-only preview of the selected issue title and bounded body available to `read_issue` |
-| `POST /selection` | Writer-only preview of a file range, PR comparison, published review or rendered failed job page at the displayed branch tip |
+| `POST /selection` | Writer-only preview of a file range, PR comparison, published review or rendered failed job page or line range at the displayed branch tip |
 | `POST /sessions` | Capture input and return the durable reservation, session ID and state |
 | `GET /submissions/{request_id}` | Recover an author-scoped admission after a lost response |
 | `GET /sessions` | Author's repository sessions by descending activity with an opaque cursor |
@@ -1712,7 +1712,12 @@ Git operation resolves the merge base and compares trees under the existing
 read limits. Before each model request and initial publication approval,
 Crab checks the open PR and both tips in a targeted ref view. Replaying
 the saved path list avoids a second tree comparison. The log reader
-fetches at most one stored chunk on initial attachment. The saved text
+fetches at most one stored chunk per preview or initial attachment.
+Explicit log ranges use the line numbers on the selected Actions page,
+ordered by timestamp with stdout first on ties. Both paths screen the
+complete rendered page. A range carries only the selected lines and
+their coordinates, with no page annotations. Reject selections over
+100 lines or 4 KiB before saving a partial range. The saved text
 must expire before the underlying log. The [HTML preview](../../../packages/ui/docs/previews.md#preview-agent-changes)
 shows a saved document with scripts disabled by default.
 
@@ -1825,8 +1830,9 @@ For **Investigate failure** on a PR, the browser shows the tested merge
 and starts the session on the visible head. The attachment binds the
 attempt to that merge, PR number and both tips. The required workflow
 trial substitutes the head for the tested merge and expects rejection.
-It then follows the real check link and checks that Chromium and Pi see
-the same rendered lines, including the redaction marker. Merge queue
+It then follows the real check link, checks the redaction marker in
+the page preview and selects only the error line. The loopback provider
+checks that Pi receives that line without the marker or annotations. Merge queue
 candidates and forks are excluded.
 
 The [offline browser trial](../../../crates/crab-server/CELLAR.md#offline-agent-browser-trial)

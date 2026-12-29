@@ -2101,7 +2101,10 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
                 let page: Value = serde_json::from_str(page).unwrap();
                 assert_eq!(page["exit"], 7);
                 assert_eq!(page["comparison"]["pull"], 1);
-                assert_eq!(page["lines"], "missing validation\n[redacted]");
+                assert_eq!(page["range"], json!({"start":1,"end":1}));
+                assert_eq!(page["lines"], "missing validation");
+                assert_eq!(page["annotations"], json!([]));
+                assert!(!prompt.contains("[redacted]"));
                 assert_eq!(file["text"], "repaired\n");
                 json!([{"path":"asset","expected":file["version"],"text":"validated\n","delete":false}])
             } else {

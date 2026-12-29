@@ -77,6 +77,9 @@ try {
     const preview = page.getByRole("region", { name: "Selected source" });
     await expect(preview.locator("code")).toContainText("[redacted]");
     await expect(preview).not.toContainText("withheld output");
+    await page.getByLabel("Share selected log lines only").check();
+    await expect(preview.locator("code")).toHaveText("missing validation");
+    await expect(preview).not.toContainText("[redacted]");
   } else if (process.argv[3] === "file") {
     await page.goto("/team/private/blob/main/asset");
     await expect(

@@ -80,6 +80,27 @@ impl FileRange {
     }
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LogRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl LogRange {
+    pub(crate) fn valid(self) -> bool {
+        self.start > 0 && self.end >= self.start && self.end - self.start < 100
+    }
+
+    // Only omission selects the page. A malformed or null range must
+    // never broaden disclosure to include other lines and annotations.
+    fn present<'de, D: serde::Deserializer<'de>>(
+        input: D,
+    ) -> std::result::Result<Option<Self>, D::Error> {
+        Self::deserialize(input).map(Some)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Selection {
@@ -105,6 +126,12 @@ pub(crate) enum Selection {
         cursor: usize,
         #[serde(skip_serializing_if = "Option::is_none")]
         comparison: Option<TestedPull>,
+        #[serde(
+            default,
+            deserialize_with = "LogRange::present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        range: Option<LogRange>,
     },
 }
 
@@ -139,6 +166,7 @@ impl Selection {
                 attempt,
                 job,
                 comparison,
+                range,
                 ..
             } => {
                 !run.is_nil()
@@ -146,6 +174,7 @@ impl Selection {
                     && !job.is_empty()
                     && job.len() <= 128
                     && !job.chars().any(char::is_control)
+                    && range.is_none_or(LogRange::valid)
                     && comparison
                         .as_ref()
                         .is_none_or(|c| c.pull > 0 && hex(&c.base, 40) && hex(&c.tested, 40))
