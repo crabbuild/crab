@@ -961,7 +961,7 @@ impl Logical {
         let mut hash = blake3::Hasher::new();
         // Page-bound mappers and reducers also need the bucket protocol
         // version. They do not reconstruct the coordinator's physical plan.
-        hash.update(b"paired-join-merge-v7");
+        hash.update(b"grouped-join-merge-v8");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {
@@ -1028,7 +1028,7 @@ pub(crate) struct Worker {
     stdin: ChildStdin,
     stdout: ChildStdout,
     // Retain the private spill directory and its budget through child exit.
-    _scratch: Option<crate::local_disk::StagingDirectory>,
+    scratch: Option<crate::local_disk::StagingDirectory>,
 }
 
 const MAX_RESULT: u64 = 4 << 20;
@@ -1088,7 +1088,7 @@ impl Worker {
             child,
             stdin,
             stdout,
-            _scratch: scratch,
+            scratch,
         })
     }
 

@@ -1,5 +1,5 @@
 //! Repartition projected live rows by key before evaluating SQL.
-//! Groups stay together. Ungrouped joins can share a hot bucket by row ordinal.
+//! Split rows by stable ordinal and recombine additive groups before publication.
 use super::{
     Budgeted, Bytes, DataType, Expr, ExprSchemable, LogicalPlan, MAX_RESULT, Operation, Query,
     Result, ScanPlan, execute, logical, partial, scan_plan::MAP_BYTES,
@@ -31,7 +31,14 @@ use std::{
 #[derive(Debug)]
 struct Input {
     schema: SchemaRef,
-    file: tempfile::NamedTempFile,
+    source: Source,
+}
+
+#[derive(Debug)]
+enum Source {
+    Map(tempfile::NamedTempFile),
+    Buffered(Bytes),
+    Run(usize),
 }
 
 impl PartitionStream for Input {
@@ -40,11 +47,20 @@ impl PartitionStream for Input {
     }
 
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
-        let reader = self
-            .file
-            .reopen()
-            .map_err(DataFusionError::from)
-            .and_then(|file| StreamReader::try_new(file, None).map_err(DataFusionError::from));
+        let input: io::Result<Box<dyn Read + Send>> = match &self.source {
+            Source::Map(file) => file.reopen().map(|f| Box::new(f) as _),
+            Source::Buffered(bytes) => Ok(Box::new(Cursor::new(bytes.clone()))),
+            Source::Run(slot) => {
+                std::fs::File::open(super::scan_plan::run_name(*slot)).map(|f| Box::new(f) as _)
+            }
+        };
+        let reader = input.map_err(DataFusionError::from).and_then(|file| {
+            let reader = StreamReader::try_new(file, None)?;
+            if reader.schema().fields() != self.schema.fields() {
+                return Err(DataFusionError::Execution("partial group schema".into()));
+            }
+            Ok(reader)
+        });
         let rows = match reader {
             Ok(reader) => {
                 futures_util::stream::iter(reader.map(|b| b.map_err(DataFusionError::from)))
@@ -95,8 +111,10 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
             {
                 a.exchange = Some(x.clone());
                 b.exchange = Some(y.clone());
-                // Each reducer evaluates a complete join for its keys. Only
-                // additive global aggregates can then merge across reducers.
+                // A split group needs the projected key and mergeable states.
+                // Both maps still shuffle raw rows until the join is evaluated.
+                a.grouped_key = partial::grouped_key(plan);
+                b.grouped_key = a.grouped_key;
                 a.additive = partial::eligible(plan, true);
                 b.additive = a.additive;
             }
@@ -105,8 +123,6 @@ pub(super) fn plan(plan: &LogicalPlan, scans: &mut [ScanPlan]) {
     }
 }
 
-// Only plain inner joins and additive scalar projections can be split.
-// A grouped join needs all pairs for a key on one reducer.
 fn splittable(query: &Query) -> bool {
     if query.plans.len() != 2 {
         return false;
@@ -118,6 +134,7 @@ fn splittable(query: &Query) -> bool {
         project.input.as_ref(),
         LogicalPlan::Join(_) | LogicalPlan::Filter(_)
     ) || query.plans.iter().all(ScanPlan::scalar)
+        || ScanPlan::join_group(&query.plans).is_some()
 }
 
 pub(super) async fn run(
@@ -133,6 +150,9 @@ pub(super) async fn run(
     let parts = match operation {
         Operation::Merge { partitions } if independent || exchange => partitions,
         Operation::Map { partitions, .. } if exchange => partitions,
+        Operation::MergeGroups { partitions, .. } if exchange && query.plans.len() == 2 => {
+            partitions
+        }
         Operation::Reduce {
             partitions,
             bucket,
@@ -160,7 +180,33 @@ pub(super) async fn run(
         }
         return concatenate(parts, next);
     }
-    let grouped = query.plans.first().and_then(|scan| scan.grouped_key);
+    if let Operation::MergeGroups { stream, .. } = operation {
+        let key = ScanPlan::join_group(&query.plans).ok_or("non-additive join group")?;
+        let schema = Arc::new(
+            super::widen_aggregates(query.plan.clone(), query.dataset)?
+                .schema()
+                .as_arrow()
+                .clone(),
+        );
+        let inputs = (0..parts)
+            .map(|slot| {
+                let source = if stream {
+                    Source::Run(slot)
+                } else {
+                    Source::Buffered(next()?)
+                };
+                Ok(Arc::new(Input {
+                    schema: schema.clone(),
+                    source,
+                }) as Arc<dyn PartitionStream>)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return combine_groups(query, key, schema, inputs, stream).await;
+    }
+    let grouped = match query.plans.as_slice() {
+        [scan] => scan.grouped_key,
+        _ => None,
+    };
     if let Operation::Reduce {
         stream: paged,
         bucket,
@@ -232,47 +278,15 @@ pub(super) async fn run(
             let file = writer.into_inner()?.file;
             let input = Input {
                 schema: schema.clone(),
-                file,
+                source: Source::Map(file),
             };
+            if let Some(key) = grouped {
+                return combine_groups(query, key, schema, vec![Arc::new(input)], paged).await;
+            }
             let table = Arc::new(StreamingTable::try_new(
                 schema.clone(),
                 vec![Arc::new(input)],
             )?);
-            if let Some(key) = grouped {
-                // The mapper already evaluated filters and widened integer
-                // sums. Replaying the SQL here would count partial rows.
-                let column = |i| {
-                    Expr::Column(datafusion::common::Column::new_unqualified(
-                        schema.field(i).name(),
-                    ))
-                };
-                let sums = (0..schema.fields().len())
-                    .filter(|&i| i != key)
-                    .map(|i| datafusion::functions_aggregate::expr_fn::sum(column(i)))
-                    .collect();
-                let stream = query
-                    .ctx
-                    .read_table(table)?
-                    .aggregate(vec![column(key)], sums)?
-                    .execute_stream()
-                    .await?;
-                let result = schema.clone();
-                let reordered = stream.and_then(move |batch| {
-                    let mut columns = batch.columns().to_vec();
-                    let group = columns.remove(0);
-                    columns.insert(key, group);
-                    futures_util::future::ready(
-                        RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
-                    )
-                });
-                let rows = Box::pin(RecordBatchStreamAdapter::new(schema, reordered));
-                let lineage = super::lineage::metadata(&query.plan);
-                return if paged {
-                    super::stream::send_rows(rows, lineage).await
-                } else {
-                    super::encode(rows, lineage).await
-                };
-            }
             query.ctx.register_table(name.as_str(), table)?;
         }
         // Rebind the original query so all filters run against the shuffled rows.
@@ -385,6 +399,49 @@ pub(super) async fn run(
         output.extend_from_slice(&count.to_le_bytes());
     }
     Ok(output)
+}
+
+// These rows already include filters and widened integer sums. Applying
+// the SQL again would count partials or repeat the join.
+async fn combine_groups(
+    query: Query,
+    key: usize,
+    schema: SchemaRef,
+    inputs: Vec<Arc<dyn PartitionStream>>,
+    paged: bool,
+) -> Result<Vec<u8>> {
+    let table = Arc::new(StreamingTable::try_new(schema.clone(), inputs)?);
+    let column = |i| {
+        Expr::Column(datafusion::common::Column::new_unqualified(
+            schema.field(i).name(),
+        ))
+    };
+    let sums = (0..schema.fields().len())
+        .filter(|&i| i != key)
+        .map(|i| datafusion::functions_aggregate::expr_fn::sum(column(i)))
+        .collect();
+    let stream = query
+        .ctx
+        .read_table(table)?
+        .aggregate(vec![column(key)], sums)?
+        .execute_stream()
+        .await?;
+    let result = schema.clone();
+    let reordered = stream.and_then(move |batch| {
+        let mut columns = batch.columns().to_vec();
+        let group = columns.remove(0);
+        columns.insert(key, group);
+        futures_util::future::ready(
+            RecordBatch::try_new(result.clone(), columns).map_err(Into::into),
+        )
+    });
+    let rows = Box::pin(RecordBatchStreamAdapter::new(schema, reordered));
+    let lineage = super::lineage::metadata(&query.plan);
+    if paged {
+        super::stream::send_rows(rows, lineage).await
+    } else {
+        super::encode(rows, lineage).await
+    }
 }
 
 fn unpack(frame: Bytes) -> Result<Bytes> {

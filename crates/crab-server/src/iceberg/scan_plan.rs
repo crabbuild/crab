@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 // Both ends are built from this module. Reject a different wire version
 // before sending SQL, schemas or data to a child.
-pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x06";
+pub(crate) const WORKER_HELLO: &[u8; 8] = b"CRABSQL\x07";
 
 // Only these fixed codes cross the process boundary. DataFusion errors
 // can contain SQL literals, file names and row values.
@@ -62,6 +62,8 @@ pub(crate) const FULL_GROUP_BYTES: usize = 128 << 20;
 pub(crate) const BOUNDS: u8 = 4;
 pub(crate) const DONE: u8 = 255;
 pub(crate) const PAGE: u8 = 254;
+pub(crate) const MERGE_PROGRESS: u8 = 253;
+pub(crate) const MERGE_READY: u8 = 252;
 pub(crate) const PAGE_ROWS: usize = 1000;
 pub(crate) const FRAME_BYTES: usize = 4 << 20;
 pub(crate) const MAX_PAGES: usize = 4096;
@@ -85,8 +87,8 @@ pub(crate) struct ScanPlan {
     pub averages: Vec<usize>,
     pub reductions: Vec<(String, Reduction)>,
     pub exchange: Option<String>,
-    // The partial IPC schema differs from raw rows. Include the key index
-    // in the persisted plan fingerprint so attempts cannot mix encodings.
+    // Single-table maps emit partials. Joins only emit them after
+    // reduction. Bind the projected key position in both fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grouped_key: Option<usize>,
     // Ordered candidates must never be mistaken for concatenable rows.
@@ -97,6 +99,13 @@ pub(crate) struct ScanPlan {
 }
 
 impl ScanPlan {
+    pub(crate) fn join_group(plans: &[Self]) -> Option<usize> {
+        match plans {
+            [a, b] if a.grouped_key == b.grouped_key => a.grouped_key,
+            _ => None,
+        }
+    }
+
     pub(crate) fn independent(&self) -> bool {
         self.exchange.is_none() && (self.scalar() || self.top_n.is_some() || self.ordered)
     }
@@ -189,6 +198,10 @@ pub(crate) enum Operation {
         stream: bool,
         partitions: usize,
         bucket: usize,
+    },
+    MergeGroups {
+        partitions: usize,
+        stream: bool,
     },
     MergeSorted {
         partitions: usize,

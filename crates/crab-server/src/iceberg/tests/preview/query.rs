@@ -3579,6 +3579,51 @@ async fn distributed_join_shares_two_hot_buckets_while_a_peer_is_busy() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts four native hosts and combines two split join groups"]
+async fn distributed_hot_join_recombines_two_groups_and_keeps_both_helpers_keys() {
+    use datafusion::arrow::{
+        array::{Decimal128Array, Int64Array},
+        ipc::reader::StreamReader,
+    };
+    let provider = Arc::new(crate::iceberg::dependencies::versions::Provider::shuffle());
+    let store = crab_storage::Store::new(provider.clone());
+    crate::server::peer_e2e_tests::query_cluster_on(&[2 << 30; 3], store, false, async |h, _| {
+        let (h, s3, key, alice, path) = tables(h).await;
+        // Keys 0, 1, 2 and 9 occupy four distinct buckets. The larger
+        // side is different for each hot key. Both helpers have cold work.
+        for (name, zeros) in [("first", 100), ("second", 80)] {
+            let mut ids = vec![0; zeros];
+            ids.resize(180, 1);
+            ids.extend([2, 9]);
+            let files = vec![parquet_rows(&ids); 4];
+            publish_files(&h, &s3, &key, &format!("{path}/{name}"), files, 182, 1).await;
+        }
+        let inputs = json!([{"alias":"t","namespace":["analytics"],"table":"first"},
+                            {"alias":"u","namespace":["analytics"],"table":"second"}]);
+        let sql = "SELECT count(*) AS n, t.id AS k, sum(u.id) AS total FROM t JOIN u ON t.id=u.id GROUP BY t.id";
+        let run = background_query(&h, &alice, sql, inputs, 3, 3).await;
+        assert_eq!(h.server.iceberg.group_splits.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(provider.take_requests(), (0, 0));
+        let id = run["id"].as_str().unwrap();
+        let bytes = h.http.get(format!("{}/api/repos/team/private/tables/queries?result={id}", h.origin))
+            .header("cookie", &alice).send().await.unwrap().error_for_status().unwrap().bytes().await.unwrap();
+        let mut actual = Vec::new();
+        for batch in StreamReader::try_new(bytes.as_ref(), None).unwrap() {
+            let batch = batch.unwrap();
+            let values = |i| batch.column(i).as_any().downcast_ref::<Int64Array>().unwrap();
+            let sums = batch.column(2).as_any().downcast_ref::<Decimal128Array>().unwrap();
+            for ((k,n),sum) in values(1).iter().zip(values(0)).zip(sums) {
+                actual.push((k.unwrap(), n.unwrap(), sum.unwrap()));
+            }
+        }
+        actual.sort();
+        assert_eq!(actual, [(0,128000,0),(1,128000,128000),(2,16,32),(9,16,144)]);
+        h.close().await;
+    }).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "starts five native hosts and sorts private Arrow checkpoints"]
 async fn distributed_external_sort_merges_five_runs_and_expands_narrow_slots() {
     use datafusion::arrow::{array::Int64Array, ipc::reader::StreamReader};
@@ -3631,7 +3676,12 @@ async fn distributed_external_sort_merges_five_runs_and_expands_narrow_slots() {
                         .try_acquire_owned()
                         .unwrap()
                 });
+                // Kill the child during its first intermediate write. Replay
+                // must use the same verified inputs without extra shuffle GETs.
+                let interrupt = &h.server.iceberg.interrupt_merge;
+                interrupt.store(width == 5, std::sync::atomic::Ordering::Release);
                 let run = background_query(&h, &alice, &sql, inputs, width - 1, 0).await;
+                assert!(!interrupt.load(std::sync::atomic::Ordering::Acquire));
                 drop(busy);
                 let id = run["id"].as_str().unwrap();
                 // The five inline runs use no shuffle storage for intermediate passes.

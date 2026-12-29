@@ -184,8 +184,20 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
             partitions,
             std::path::Path::new("."),
             intermediate_bytes,
+            || {
+                let mut out = std::io::stdout().lock();
+                out.write_all(&[scan_plan::MERGE_PROGRESS])?;
+                out.flush()?;
+                receive(0)?;
+                Ok(())
+            },
         )
         .await?;
+        if partitions > scan_plan::MERGE_FAN_IN {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&[scan_plan::MERGE_READY])?;
+            out.flush()?;
+        }
         return stream::send_rows(stream, lineage::metadata(&query.plan)).await;
     }
     if matches!(operation, Operation::Execute) {
