@@ -96,7 +96,7 @@ async fn completed_maintenance_expires_and_observes_ref_only_changes() {
 }
 
 #[tokio::test]
-async fn wide_raw_byte_tree_preserves_cell_attribution_across_batches() {
+async fn wide_raw_byte_tree_keeps_its_attribution_across_pages() {
     let server = fixture().await;
     let repo = repository(&server);
     let (history, paths) = crate::tests::git::wide_history(1025);

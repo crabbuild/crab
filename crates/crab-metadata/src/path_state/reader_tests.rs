@@ -3,11 +3,15 @@ use super::super::{
     upload_path_state,
 };
 use super::*;
+use crate::split_commit_graph::SplitCommitGraph;
 use bytes::Bytes;
 use object_store::{ObjectStoreExt, memory::InMemory};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
-pub(super) async fn fixture() -> (
+async fn fixture() -> (
     Store,
     StoreLayout<Store>,
     SplitCommitGraph,
@@ -192,6 +196,29 @@ async fn required_corrupt_or_missing_pages_never_become_a_lookup_miss() {
                 .is_err()
         );
     }
+}
+
+#[tokio::test]
+async fn cache_identity_includes_the_page_kind() {
+    let (store, layout, graph, write) = fixture().await;
+    let reader = PathStateReader::load(
+        &store,
+        &layout,
+        &write.descriptor_hash,
+        CommitGraphView::Materialized(&graph),
+        DEFAULT_MAX_PATH_STATE_BYTES,
+    )
+    .await
+    .unwrap();
+    let layer = &reader.descriptor.layers[1];
+    let (path, records) = (&reader.paths[1], &layer.pages.records);
+    let fetch = |kind| {
+        reader
+            .cache
+            .fetch(&store, path, 1, 0..layer.bytes, records, kind)
+    };
+    fetch(Kind::Records).await.unwrap();
+    assert!(fetch(Kind::Nodes).await.is_err());
 }
 
 #[tokio::test]

@@ -24,7 +24,7 @@ Renaming a repository can leave its storage prefix unchanged.
 | --- | --- |
 | Git refs, commits, trees and blobs | The consistent repository view, including its root, ref heads, transaction records, capsules, checkpoints and referenced packs |
 | Large file contents | The referenced LFS objects or Crab shards and xorbs. Shared objects can live outside the repository prefix |
-| Git browse history and attribution | A verified Git snapshot. Background maintenance can rebuild the [derived projection](browse-projection.md) |
+| Git browse history and attribution | A verified Git snapshot. Background maintenance can rebuild the [browse indexes](browser.md#browse-indexing) |
 | Repository identity, grants, pending decisions, issues and reviews | Durable [Cellar state](../CELLAR.md#object-storage-layout), including the catalog. Git history alone cannot reproduce these records |
 
 For a replacement node with `cells.durability = "object"`, preserve the

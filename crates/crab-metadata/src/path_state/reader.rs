@@ -1,16 +1,13 @@
-//! Lazy lookups bound to an authenticated descriptor; full scans remain maintenance operations.
+//! Lazy lookups bound to an authenticated descriptor.
 use crab_storage::{Store, StoreLayout};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use super::{
     PathStateDescriptor, PathStateNodeRef, PathStateRecord, PathStateSummary, Result, codec,
     corrupt, corruption, validate_path,
 };
-use crate::pages::{self as paged, Kind, Page, PageRef, PageWork};
-use crate::split_commit_graph::{CommitGraphLayerRef, CommitGraphView, SplitCommitGraph};
-
-mod scan;
-pub use scan::{PathStateItem, PathStateScan};
+use crate::pages::{self as paged, Kind, PageRef, PageWork};
+use crate::split_commit_graph::{CommitGraphLayerRef, CommitGraphView};
 
 /// Verified path attribution with bounded, shared immutable-page caching.
 #[derive(Debug)]
@@ -58,12 +55,6 @@ impl PathStateReader {
             max_bytes,
             cache: paged::PageCache::default(),
         })
-    }
-
-    /// Return the authenticated descriptor this reader is bound to.
-    #[must_use]
-    pub fn descriptor(&self) -> &PathStateDescriptor {
-        &self.descriptor
     }
 
     /// Resolve raw paths using the captured graph and an operation-admitted store for the same origin.
@@ -440,4 +431,5 @@ fn matches_graph(descriptor: &PathStateDescriptor, graph: CommitGraphView<'_>) -
 }
 
 #[cfg(test)]
+#[path = "reader_tests.rs"]
 mod tests;

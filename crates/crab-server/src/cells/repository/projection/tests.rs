@@ -60,150 +60,47 @@ async fn apply(
         .unwrap()
 }
 
-/// Every test layer holds `NODES` nodes and one commit at its position. A
-/// layer outlasts one collection step, so collection is observable mid-layer.
-const NODES: u32 = COLLECTION_BATCH as u32 + 1;
-
-fn keys(hashes: &[u8]) -> Vec<u8> {
-    let keys = hashes
-        .iter()
-        .enumerate()
-        .map(|(position, hash)| LayerKey {
-            hash: format!("{hash:02x}").repeat(32),
-            base_ordinal: position as u32,
-            commit_count: 1,
-            node_count: NODES,
-        })
-        .collect::<Vec<_>>();
-    serde_json::to_vec(&keys).unwrap()
-}
-
-async fn begin(cell: &RepositoryCell, n: u64, hashes: &[u8]) -> (u64, Vec<LayerSlot>) {
-    let ProjectionAck::Building { epoch_id, layers } =
-        apply(cell, &source(n), OP_BEGIN, 0, keys(hashes)).await
-    else {
-        panic!("projection source {n} is already ready")
-    };
-    (epoch_id, layers)
-}
-
-/// Rows of the layer at `position`: files `file-N` under the last node, which
-/// also links `parent` to the previous layer's root.
-fn rows(layers: &[LayerSlot], position: usize, hash: u8) -> LayerBatch {
-    let layer_id = layers[position].layer_id;
-    let root = NODES - 1;
-    let mut edges = (0..root)
-        .map(|node| EdgeRow {
-            node: root,
-            component: format!("file-{node}").into_bytes(),
-            child_layer: layer_id,
-            child_node: node,
-        })
-        .collect::<Vec<_>>();
-    if let Some(parent) = position.checked_sub(1) {
-        edges.push(EdgeRow {
-            node: root,
-            component: b"parent".to_vec(),
-            child_layer: layers[parent].layer_id,
-            child_node: root,
-        });
-    }
-    LayerBatch {
-        layer_id,
-        nodes: (0..NODES)
-            .map(|node| NodeRow {
-                node,
-                last_change_ordinal: Some(position as u32),
-            })
-            .collect(),
-        seal: Some(LayerSeal {
-            commits: 1,
-            nodes: NODES,
-            edges: edges.len() as u64,
-        }),
-        edges,
-        commits: vec![CommitRow {
-            ordinal: position as u32,
-            oid: vec![hash; 20],
-            author_name: format!("Layer {hash}").into_bytes(),
-            author_time: 0,
-            message_preview: vec![],
-            root_layer: layer_id,
-            root_node: root,
-        }],
-    }
-}
-
-/// Split a layer into import batches; the last carries its commit and seal.
-fn split(layer: &LayerBatch) -> Vec<LayerBatch> {
-    let mut nodes = layer.nodes.chunks(MAX_BATCH_ROWS);
-    let mut edges = layer.edges.chunks(MAX_BATCH_EDGES);
-    let parts = nodes.len().max(edges.len());
-    (1..=parts)
-        .map(|part| {
-            let last = part == parts;
-            LayerBatch {
-                layer_id: layer.layer_id,
-                nodes: nodes.next().unwrap_or_default().to_vec(),
-                edges: edges.next().unwrap_or_default().to_vec(),
-                commits: if last { layer.commits.clone() } else { vec![] },
-                seal: layer.seal.filter(|_| last),
-            }
+fn refs(count: usize) -> Vec<RefRow> {
+    (0..count)
+        .map(|n| RefRow {
+            name: format!("refs/heads/branch-{n:05}").into_bytes(),
+            target_oid: vec![7; 20],
+            peeled_oid: None,
         })
         .collect()
 }
 
-async fn import(
-    cell: &RepositoryCell,
-    n: u64,
-    epoch: u64,
-    layers: &[LayerSlot],
-    position: usize,
-    hash: u8,
-) {
-    for batch in split(&rows(layers, position, hash)) {
-        apply(
-            cell,
-            &source(n),
-            OP_LAYER,
-            epoch,
-            serde_json::to_vec(&batch).unwrap(),
-        )
-        .await;
-    }
+async fn begin(cell: &RepositoryCell, n: u64) -> u64 {
+    let ProjectionAck::Building { epoch_id } = apply(cell, &source(n), OP_BEGIN, 0, vec![]).await
+    else {
+        panic!("projection source {n} is already ready")
+    };
+    epoch_id
 }
 
-/// Build and promote source `n` over the layer chain `hashes`.
-async fn build(cell: &RepositoryCell, n: u64, hashes: &[u8]) -> (u64, Vec<LayerSlot>) {
-    let (epoch, layers) = begin(cell, n, hashes).await;
-    for (position, slot) in layers.iter().enumerate() {
-        if !slot.ready {
-            import(cell, n, epoch, &layers, position, hashes[position]).await;
-        }
+/// Build and promote source `n` with some branches. Returns its epoch.
+async fn build(cell: &RepositoryCell, n: u64, branches: usize) -> u64 {
+    let epoch = begin(cell, n).await;
+    for rows in refs(branches).chunks(MAX_BATCH_ROWS) {
+        let rows = serde_json::to_vec(rows).unwrap();
+        apply(cell, &source(n), OP_REFS, epoch, rows).await;
     }
     apply(cell, &source(n), OP_PROMOTE, epoch, vec![]).await;
-    (epoch, layers)
+    epoch
 }
 
-async fn attribute(cell: &RepositoryCell, n: u64, hash: u8, paths: &[&str]) -> Vec<Vec<u8>> {
-    let query = AttributionQuery {
-        source_token: source(n).source_token,
-        commit_oid: vec![hash; 20],
-        paths: paths.iter().map(|path| path.as_bytes().to_vec()).collect(),
+/// Run one collection step and return whether retired rows remain.
+async fn collect_once(cell: &RepositoryCell, n: u64) -> bool {
+    let ProjectionAck::Collected { pending } = apply(cell, &source(n), OP_COLLECT, 0, vec![]).await
+    else {
+        panic!("collection returned another acknowledgement")
     };
-    let reply = cell
-        .client
-        .query::<GetProjectionAttribution>(&cell.target, None, serde_json::to_vec(&query).unwrap())
-        .await
-        .unwrap()
-        .output;
-    let reply: AttributionResponse = serde_json::from_slice(&reply).unwrap();
-    assert_eq!(reply.state, "ready");
-    reply.items.into_iter().map(|item| item.author).collect()
+    pending
 }
 
-type Epochs = Vec<(u64, String, Vec<u64>)>;
-type Layers = Vec<(u64, String, [u64; 3])>;
+/// Id, state and number of refs of each epoch.
+type Epochs = Vec<(u64, String, u64)>;
+type Tables = Vec<String>;
 
 pub(crate) struct Inspect;
 
@@ -211,61 +108,33 @@ impl Read for Inspect {
     const CLASS: &'static str = super::super::CLASS;
     const ID: u32 = 65_501;
     type Input = ();
-    type Output = (Epochs, Layers);
+    type Output = (Epochs, Tables);
 
     fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
-        let id = |row: &[SqlValue]| optional_u64(row, 0).map(Option::unwrap);
-        let mut epochs = vec![];
-        for row in context
-            .query(
-                "SELECT epoch_id,state FROM git_projection_epochs ORDER BY epoch_id",
-                &[],
-            )?
+        let epochs = context.query(
+            "SELECT epoch_id,state,(SELECT COUNT(*) FROM git_projection_refs r WHERE r.epoch_id=e.epoch_id) FROM git_projection_epochs e ORDER BY epoch_id",
+            &[],
+        )?;
+        let number = |row: &[SqlValue], column| optional_u64(row, column).map(Option::unwrap);
+        let epochs = epochs
             .rows
-        {
-            let epoch = id(&row)?;
-            let members = context
-                .query(
-                    "SELECT layer_id FROM git_projection_epoch_layers WHERE epoch_id=? ORDER BY position",
-                    &[integer(epoch)?],
-                )?
-                .rows
-                .iter()
-                .map(|row| id(row))
-                .collect::<Result<_>>()?;
-            epochs.push((epoch, result_text(&row, 1)?, members));
-        }
-        let mut layers = vec![];
-        for row in context
-            .query(
-                "SELECT layer_id,state FROM git_projection_layers ORDER BY layer_id",
-                &[],
-            )?
+            .iter()
+            .map(|row| Ok((number(row, 0)?, result_text(row, 1)?, number(row, 2)?)))
+            .collect::<Result<_>>()?;
+        let tables = context.query(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'git_*' ORDER BY name",
+            &[],
+        )?;
+        let tables = tables
             .rows
-        {
-            let layer = id(&row)?;
-            let mut counts = [0; 3];
-            for (count, table) in counts.iter_mut().zip([
-                "git_projection_commits",
-                "git_projection_nodes",
-                "git_projection_edges",
-            ]) {
-                *count = result_u64(
-                    &[context.query(
-                        &format!("SELECT COUNT(*) FROM {table} WHERE layer_id=?"),
-                        &[integer(layer)?],
-                    )?],
-                    0,
-                    0,
-                )?;
-            }
-            layers.push((layer, result_text(&row, 1)?, counts));
-        }
-        Ok((epochs, layers))
+            .iter()
+            .map(|row| result_text(row, 0))
+            .collect::<Result<_>>()?;
+        Ok((epochs, tables))
     }
 }
 
-pub(crate) async fn inspect(cell: &RepositoryCell) -> (Epochs, Layers) {
+async fn inspect(cell: &RepositoryCell) -> (Epochs, Tables) {
     cell.client
         .query::<Inspect>(&cell.target, None, ())
         .await
@@ -273,8 +142,30 @@ pub(crate) async fn inspect(cell: &RepositoryCell) -> (Epochs, Layers) {
         .output
 }
 
-fn rows_held(state: &(Epochs, Layers)) -> u64 {
-    state.1.iter().flat_map(|layer| layer.2).sum()
+fn refs_held(epochs: &Epochs) -> u64 {
+    epochs.iter().map(|epoch| epoch.2).sum()
+}
+
+/// Tables of the current layout.
+const CURRENT: [&str; 3] = [
+    "git_projection_epochs",
+    "git_projection_refs",
+    "git_projection_state",
+];
+
+/// Add what released versions copied into the first epoch of a Cell.
+pub(crate) struct Released;
+
+impl Mutation for Released {
+    const CLASS: &'static str = super::super::CLASS;
+    const ID: u32 = 65_507;
+    type Input = ();
+    type Output = ();
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<MutationResult<()>> {
+        context.install_schema(include_str!("tests/released.sql"))?;
+        Ok(MutationResult::Success(()))
+    }
 }
 
 async fn project(cell: &RepositoryCell) -> Uuid {
@@ -332,139 +223,30 @@ async fn start(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn epochs_share_layers_and_import_only_new_ones() {
+async fn a_refused_promotion_keeps_none_of_its_refs() {
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let repository = Uuid::now_v7();
     let (started, cell) = start(directory.path(), address, repository).await;
-    let (_, first) = build(&cell, 1, &[0xa]).await;
-    let (_, second) = begin(&cell, 2, &[0xa, 0xb]).await;
+    let epoch = begin(&cell, 1).await;
+    let source = source(1);
+    let promote = |branches| {
+        let rows = serde_json::to_vec(&refs(branches)).unwrap();
+        submit(&cell, &source, OP_PROMOTE_WITH_REFS, epoch, rows)
+    };
+    assert!(promote(MAX_BATCH_ROWS + 1).await.is_err());
+    assert_eq!(inspect(&cell).await.0, [(epoch, "building".into(), 0)]);
+    promote(MAX_BATCH_ROWS).await.unwrap();
     assert_eq!(
-        second[0],
-        LayerSlot {
-            ready: true,
-            ..first[0]
-        }
-    );
-    assert!(!second[1].ready);
-    let (epoch, _) = build(&cell, 2, &[0xa, 0xb]).await;
-    let (epochs, layers) = inspect(&cell).await;
-    assert_eq!(
-        epochs.last().unwrap().2,
-        vec![first[0].layer_id, second[1].layer_id]
-    );
-    assert_eq!(
-        layers,
-        vec![
-            (
-                first[0].layer_id,
-                "ready".into(),
-                [1, NODES.into(), u64::from(NODES) - 1]
-            ),
-            (
-                second[1].layer_id,
-                "ready".into(),
-                [1, NODES.into(), NODES.into()]
-            ),
-        ]
-    );
-    assert_eq!(epochs.last().unwrap().0, epoch);
-    // A newer layer's root reaches unchanged files through the shared layer.
-    assert_eq!(
-        attribute(&cell, 2, 0xb, &["file-7", "parent/file-5"]).await,
-        vec![b"Layer 11".to_vec(), b"Layer 10".to_vec()]
+        inspect(&cell).await.0,
+        [(epoch, "ready".into(), MAX_BATCH_ROWS as u64)]
     );
     started.node.shutdown(ShutdownMode::Preserve).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn layer_imports_reject_foreign_references_and_incomplete_seals() {
-    let directory = tempfile::tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let repository = Uuid::now_v7();
-    let (started, cell) = start(directory.path(), address, repository).await;
-    let (epoch, layers) = begin(&cell, 1, &[0xa, 0xb]).await;
-    let send = |batch: LayerBatch| {
-        let cell = &cell;
-        async move {
-            submit(
-                cell,
-                &source(1),
-                OP_LAYER,
-                epoch,
-                serde_json::to_vec(&batch).unwrap(),
-            )
-            .await
-        }
-    };
-    let mut first = rows(&layers, 0, 0xa);
-    let later = LayerBatch {
-        nodes: vec![],
-        edges: vec![EdgeRow {
-            child_layer: layers[1].layer_id,
-            ..first.edges[0].clone()
-        }],
-        commits: vec![],
-        seal: None,
-        ..first.clone()
-    };
-    assert!(send(later).await.is_err(), "an edge reached a later layer");
-    let missing = first.nodes.pop().unwrap();
-    let mut parts = split(&first);
-    let sealed = parts.pop().unwrap();
-    for part in parts {
-        send(part).await.unwrap();
-    }
-    assert!(send(sealed.clone()).await.is_err(), "a node was missing");
-    let mut child = split(&rows(&layers, 1, 0xb));
-    let child_sealed = child.pop().unwrap();
-    for part in child {
-        send(part).await.unwrap();
-    }
-    assert!(
-        send(child_sealed.clone()).await.is_err(),
-        "the parent was unsealed"
-    );
-    let refs = [RefRow {
-        name: b"refs/heads/main".to_vec(),
-        target_oid: vec![7; 20],
-        peeled_oid: None,
-    }];
-    let source_identity = source(1);
-    let promote = |rows| submit(&cell, &source_identity, OP_PROMOTE_WITH_REFS, epoch, rows);
-    assert!(
-        promote(serde_json::to_vec(&refs).unwrap()).await.is_err(),
-        "layers were unsealed"
-    );
-    // A rejected seal rolls back its whole batch, so the retry resends it
-    // after the missing node.
-    send(LayerBatch {
-        nodes: vec![missing],
-        edges: vec![],
-        commits: vec![],
-        seal: None,
-        ..sealed.clone()
-    })
-    .await
-    .unwrap();
-    send(sealed).await.unwrap();
-    send(child_sealed).await.unwrap();
-    assert!(
-        promote(serde_json::to_vec(&vec![refs[0].clone(); MAX_BATCH_ROWS + 1]).unwrap())
-            .await
-            .is_err()
-    );
-    assert!(matches!(
-        promote(serde_json::to_vec(&refs).unwrap()).await.unwrap(),
-        ProjectionAck::Ready { .. }
-    ));
-    started.node.shutdown(ShutdownMode::Preserve).await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn collection_is_bounded_resumable_and_never_revives_a_collecting_layer() {
+async fn collection_is_bounded_resumable_and_never_revives_a_collecting_epoch() {
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -472,38 +254,23 @@ async fn collection_is_bounded_resumable_and_never_revives_a_collecting_layer() 
     let (started, cell) = start(directory.path(), address, repository).await;
     let project = project(&cell).await;
     let before = planning(&cell, project).await;
-    let (_, retired) = build(&cell, 1, &[0xa]).await;
-    let (_, extended) = build(&cell, 2, &[0xa, 0xb]).await;
-    // A compacted chain replaces both layers; the two newest epochs stay.
-    build(&cell, 3, &[0xc]).await;
-    build(&cell, 4, &[0xc, 0xd]).await;
-    let collecting = loop {
-        let previous = inspect(&cell).await;
-        let ProjectionAck::Collected { pending } =
-            apply(&cell, &source(4), OP_COLLECT, 0, vec![]).await
-        else {
-            panic!("collection returned another acknowledgement")
-        };
-        assert!(pending);
-        let now = inspect(&cell).await;
-        assert!(rows_held(&previous) - rows_held(&now) <= COLLECTION_BATCH as u64);
-        assert_eq!(planning(&cell, project).await, before);
-        if let Some(layer) = now.1.iter().find(|layer| layer.1 == "collecting")
-            && layer.0 == retired[0].layer_id
-            && layer.2[2] < u64::from(NODES) - 1
-        {
-            // Children leave first: the extension is gone before its base starts.
-            assert!(now.1.iter().all(|row| row.0 != extended[1].layer_id));
-            break layer.0;
-        }
-    };
-    // Returning to the retired chain imports a fresh layer instead of
-    // reviving partially reclaimed rows.
-    let (returned, layers) = begin(&cell, 1, &[0xa]).await;
-    assert_ne!(layers[0].layer_id, collecting);
-    assert!(!layers[0].ready);
-    import(&cell, 1, returned, &layers, 0, 0xa).await;
-    apply(&cell, &source(1), OP_PROMOTE, returned, vec![]).await;
+    let retired = build(&cell, 1, 2 * COLLECTION_BATCH).await;
+    let kept = build(&cell, 2, 1).await;
+    // This promotion takes the first step on the epoch that leaves the kept set.
+    let newest = build(&cell, 3, 1).await;
+    let held = (2 * COLLECTION_BATCH) as u64;
+    assert_eq!(
+        inspect(&cell).await.0,
+        [
+            (retired, "collecting".into(), held - COLLECTION_BATCH as u64),
+            (kept, "ready".into(), 1),
+            (newest, "ready".into(), 1),
+        ]
+    );
+    // Returning to the retired source builds another epoch instead of reviving
+    // the one that lacks some of its refs.
+    let returned = build(&cell, 1, 3).await;
+    assert_ne!(returned, retired);
     let checkpoint = inspect(&cell).await;
     let NodeOutcome::Stopped(report) = started.node.shutdown(ShutdownMode::Preserve).await.unwrap()
     else {
@@ -514,45 +281,66 @@ async fn collection_is_bounded_resumable_and_never_revives_a_collecting_layer() 
     let cell = restored.client.repository(repository).unwrap();
     assert_eq!(inspect(&cell).await, checkpoint);
     loop {
-        let previous = inspect(&cell).await;
-        let ProjectionAck::Collected { pending } =
-            apply(&cell, &source(1), OP_COLLECT, 0, vec![]).await
-        else {
-            panic!("collection returned another acknowledgement")
-        };
-        assert!(rows_held(&previous) - rows_held(&inspect(&cell).await) <= COLLECTION_BATCH as u64);
-        assert_eq!(planning(&cell, project).await, before);
+        let previous = refs_held(&inspect(&cell).await.0);
+        let pending = collect_once(&cell, 1).await;
+        let now = refs_held(&inspect(&cell).await.0);
+        assert!(previous - now <= COLLECTION_BATCH as u64);
         if !pending {
             break;
         }
     }
-    let (epochs, layers) = inspect(&cell).await;
     assert_eq!(
-        epochs
-            .iter()
-            .map(|epoch| epoch.1.as_str())
-            .collect::<Vec<_>>(),
-        ["ready", "ready"]
+        inspect(&cell).await.0,
+        [(newest, "ready".into(), 1), (returned, "ready".into(), 3)]
     );
-    assert_eq!(layers.len(), 3);
-    assert!(
-        layers
-            .iter()
-            .all(|layer| layer.1 == "ready" && layer.0 != collecting)
-    );
-    assert!(
-        !cell
-            .client
-            .query::<GetProjectionState>(&cell.target, None, ProjectionState)
-            .await
-            .unwrap()
-            .output
-            .collection_pending
-    );
+    assert_eq!(planning(&cell, project).await, before);
+    restored
+        .node
+        .shutdown(ShutdownMode::Preserve)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn collection_drops_what_released_versions_copied_one_table_at_a_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let repository = Uuid::now_v7();
+    let (started, cell) = start(directory.path(), address, repository).await;
+    let project = project(&cell).await;
+    let before = planning(&cell, project).await;
+    build(&cell, 1, 1).await;
+    cell.client
+        .command::<Released>(&cell.target, identity(), ())
+        .await
+        .unwrap();
+    let released = inspect(&cell).await.1.len();
+    assert_eq!(released, CURRENT.len() + 9);
+    let kept = build(&cell, 2, 1).await;
+    let newest = build(&cell, 3, 1).await;
+    // Every promotion takes one step. Other nodes can go on from there.
+    let checkpoint = inspect(&cell).await;
+    assert_eq!(checkpoint.1.len(), released - 2);
+    started.node.shutdown(ShutdownMode::Preserve).await.unwrap();
+    let restored = crate::cells::runtime::test_node(directory.path(), address).await;
+    let cell = restored.client.repository(repository).unwrap();
+    assert_eq!(inspect(&cell).await, checkpoint);
+    loop {
+        let previous = inspect(&cell).await.1.len();
+        let pending = collect_once(&cell, 3).await;
+        assert!(previous - inspect(&cell).await.1.len() <= 1);
+        if !pending {
+            break;
+        }
+    }
+    let (epochs, tables) = inspect(&cell).await;
+    assert_eq!(tables, CURRENT);
     assert_eq!(
-        attribute(&cell, 1, 0xa, &["file-1"]).await,
-        vec![b"Layer 10".to_vec()]
+        epochs,
+        [(kept, "ready".into(), 1), (newest, "ready".into(), 1)]
     );
+    assert_eq!(planning(&cell, project).await, before);
     restored
         .node
         .shutdown(ShutdownMode::Preserve)
@@ -578,11 +366,6 @@ impl Mutation for Historical {
         for table in [
             "git_projection_state",
             "git_projection_refs",
-            "git_projection_epoch_layers",
-            "git_projection_edges",
-            "git_projection_nodes",
-            "git_projection_commits",
-            "git_projection_layers",
             "git_projection_epochs",
         ] {
             context.query(&format!("DROP TABLE {table}"), &[])?;
@@ -733,7 +516,7 @@ async fn explicit_projection_rebuild_resumes_without_changing_project_data() {
         assert_eq!(planning(&cell, project).await, before);
     }
     assert_eq!(planning(&cell, project).await, before);
-    build(&cell, 1, &[0xa]).await;
+    build(&cell, 1, 1).await;
     assert!(
         cell.client
             .query::<GetProjectionState>(&cell.target, None, ProjectionState)

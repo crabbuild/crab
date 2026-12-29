@@ -1484,10 +1484,9 @@ A busy repository can therefore show pending browse indexes for longer.
 Foreground checkpoints and publication fencing are independent of this timer.
 
 The three-minute maintenance budget applies only to catalog-only publication.
-When Cell-backed Git browsing is enabled, the worker keeps one immutable
-projection rebuild alive until it completes; cancelling and restarting a large
-repository would otherwise discard its staged epoch and repeat all origin
-reads. Parent cancellation still propagates to the worker, which awaits the
+A pass that also builds the browse indexes runs until it completes. With such a
+limit, a large repository would repeat most of its origin reads on every
+attempt. Parent cancellation still propagates to the worker, which awaits the
 cooperative cleanup before the server closes its runtimes.
 
 A disconnected reader does not own the job. The server drains it during shutdown before closing the remote-read runtime.

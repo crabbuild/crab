@@ -327,10 +327,11 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
   [Ref policy composition](../src/repository/settings.rs)
 - **Derived reads.** Issue and PR lists use the discussion index, including
   SQLite FTS5. Successful domain changes flush dirty discussion entries in the
-  same transaction. Git browsing uses a separate projection of a verified Git
-  snapshot. Git publishing can finish before that projection is ready, and
-  affected browse reads return `202` with retry guidance. [Search dispatcher](../src/cells/repository/dispatch.rs),
-  [Search schema](../src/cells/repository/search/index/schema.sql), [Git browse projection](browser.md#browse-indexing)
+  same transaction. Filters on the current tip of a pull request join that index
+  with a copy of the refs of a verified Git snapshot. Git publishing can finish
+  before that copy is ready, and such a filter then returns `503` until it is.
+  Browsing reads Git history from object storage. [Search dispatcher](../src/cells/repository/dispatch.rs),
+  [Search schema](../src/cells/repository/search/index/schema.sql), [Git browse projection](browse-projection.md)
 
 ## Follow an issue write and read
 
