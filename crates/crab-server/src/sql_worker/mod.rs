@@ -188,6 +188,10 @@ async fn serve(sql: String, aliases: Vec<String>, kind: InputKind) -> Result<Vec
         .await?;
         return stream::send_rows(stream, lineage::metadata(&query.plan)).await;
     }
+    if matches!(operation, Operation::DatasetSlice) && query.dataset {
+        let (stream, _) = rows(query).await?;
+        return dataset_rows(stream, 100_000).await;
+    }
     if matches!(operation, Operation::Execute) {
         return execute(query).await;
     }
@@ -425,7 +429,7 @@ async fn execute(query: Query) -> Result<Vec<u8>> {
     let dataset = query.dataset;
     let (stream, lineage) = rows(query).await?;
     if dataset {
-        return dataset_rows(stream).await;
+        return dataset_rows(stream, 10_000).await;
     }
     encode(stream, lineage).await
 }

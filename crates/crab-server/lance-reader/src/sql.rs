@@ -41,5 +41,5 @@ pub(super) async fn query(dataset: lance::Dataset, sql: &str) -> Result<Vec<u8>>
         .await?
         .execute_stream()
         .await?;
-    policy::dataset_rows(stream).await
+    policy::dataset_rows(stream, 10_000).await
 }

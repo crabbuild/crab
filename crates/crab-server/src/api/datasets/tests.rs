@@ -31,24 +31,39 @@ const SHARDED_SCHEMA: &[u8] = br#"{"version":1,"equality":1,"fields":[
 ]}"#;
 
 fn parquet(rows: &[(i64, &str)]) -> Vec<u8> {
+    parquet_groups(rows, 1)
+}
+
+fn parquet_groups(rows: &[(i64, &str)], size: usize) -> Vec<u8> {
     let schema = Arc::new(
         parse_message_type("message rows { REQUIRED INT64 id; REQUIRED BINARY text (UTF8); }")
             .unwrap(),
     );
     let properties = Arc::new(WriterProperties::builder().build());
     let mut writer = SerializedFileWriter::new(Vec::new(), schema, properties).unwrap();
-    for row in rows {
+    for batch in rows.chunks(size) {
         let mut group = writer.next_row_group().unwrap();
         let mut column = group.next_column().unwrap().unwrap();
         column
             .typed::<Int64Type>()
-            .write_batch(&[row.0], None, None)
+            .write_batch(
+                &batch.iter().map(|row| row.0).collect::<Vec<_>>(),
+                None,
+                None,
+            )
             .unwrap();
         column.close().unwrap();
         let mut column = group.next_column().unwrap().unwrap();
         column
             .typed::<ByteArrayType>()
-            .write_batch(&[ByteArray::from(row.1)], None, None)
+            .write_batch(
+                &batch
+                    .iter()
+                    .map(|row| ByteArray::from(row.1))
+                    .collect::<Vec<_>>(),
+                None,
+                None,
+            )
             .unwrap();
         column.close().unwrap();
         group.close().unwrap();
@@ -3739,4 +3754,119 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
     assert!(response.headers().get("content-disposition").is_none());
     h.close().await;
     worker.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "build the debug crab-server binary first"]
+async fn spilled_query_previews_and_exports_every_merged_group() {
+    let rows = spilled_result(
+        "SELECT COUNT(*) AS n, key, SUM(key) AS total FROM data GROUP BY key",
+        12_000,
+    )
+    .await;
+    let mut keys = std::collections::BTreeSet::new();
+    for row in rows {
+        let key = row["key"].as_str().unwrap().parse::<i64>().unwrap();
+        assert_eq!(
+            row,
+            json!({"key":key.to_string(),"n":"2","total":(2*key).to_string()})
+        );
+        assert!(keys.insert(key));
+    }
+    assert!(keys.into_iter().eq(0..12_000));
+}
+
+async fn spilled_result(sql: &str, count: usize) -> Vec<Value> {
+    use reqwest::{Method, StatusCode};
+    let counter = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
+    h.initialize_directory().await;
+    let cookie = h.login().await;
+    let repo = h
+        .server
+        .repositories
+        .get(&("team".into(), "private".into()))
+        .unwrap();
+    let shard =
+        |label| parquet_groups(&(0..12_000).map(|i| (i, label)).collect::<Vec<_>>(), 12_000);
+    let (a, mut catalog) = native_parquet(&repo.layout, &shard("a")).await;
+    let (b, second) = native_parquet(&repo.layout, &shard("b")).await;
+    catalog.apply(&second).unwrap();
+    let rev = publish_sharded(&repo.layout, "refs/heads/main", &a, &b, catalog).await;
+    let worker = tokio::spawn(super::run(h.server.clone()));
+    let root = "/api/repos/team/private/datasets";
+    ready(
+        &h,
+        root,
+        &format!("rev={rev}&config=default&split=train"),
+        &cookie,
+    )
+    .await;
+    let path = format!("{root}/queries");
+
+    let id = uuid::Uuid::now_v7();
+    let request = json!({"request_id":id,"rev":rev,"config":"default","split":"train","query":sql});
+    assert_eq!(
+        h.write(Method::POST, &path, &cookie, request)
+            .await
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let view = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+        loop {
+            let view = h.json(&format!("{path}/{id}"), &cookie).await;
+            if view["state"] != "running" {
+                break view;
+            }
+            assert!(view["rows"].is_null());
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view["state"], "complete", "{view}");
+    assert_eq!(view["result_rows"], count);
+    assert_eq!(view["rows"].as_array().unwrap().len(), 256);
+    counter.reset();
+    let again = h.json(&format!("{path}/{id}"), &cookie).await;
+    assert_eq!(again["rows"], view["rows"]);
+    let reads = counter
+        .requests()
+        .into_iter()
+        .filter(|r| r.location.contains("sql-results/v1/"))
+        .map(|r| r.kind)
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [crab_storage::test_support::ObjectReadKind::Range]);
+    counter.reset();
+    let download = h
+        .http
+        .get(format!("{}{path}/{id}/export?format=jsonl", h.origin))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let rows = serde_json::Deserializer::from_slice(&download)
+        .into_iter::<Value>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), count);
+    assert_eq!(view["rows"].as_array().unwrap(), &rows[..256]);
+    assert_eq!(
+        counter
+            .requests()
+            .iter()
+            .filter(|r| r.location.contains("sql-results/v1/"))
+            .count(),
+        1
+    );
+    h.close().await;
+    worker.await.unwrap().unwrap();
+    rows
 }

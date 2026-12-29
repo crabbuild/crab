@@ -129,10 +129,14 @@ pub(super) fn deadline(cx: &Transaction<'_>) -> Result<Option<i64>> {
 }
 
 fn arm(cx: &Transaction<'_>, lease: Uuid, charge: &Charge) -> Result<()> {
+    write_charge(cx, lease, charge)?;
+    schedule(cx)
+}
+
+fn write_charge(cx: &Transaction<'_>, lease: Uuid, charge: &Charge) -> Result<()> {
     let at = charge.at;
     cx.put_document(&key(lease), charge)?;
-    cx.put_document(&index(at, lease), &Due { at, lease })?;
-    schedule(cx)
+    cx.put_document(&index(at, lease), &Due { at, lease })
 }
 
 pub(super) fn reserve(
@@ -225,20 +229,28 @@ pub(super) fn seal_parts(
     schedule(cx)
 }
 
-pub(super) fn retire(cx: &Transaction<'_>, run: Uuid, lease: Uuid) -> Result<()> {
-    let Some(mut charge) = cx.document::<Charge>(&key(lease))? else {
-        return Ok(());
-    };
-    if charge.run != run || charge.at == 0 {
-        return Err(Error::Unavailable);
+pub(super) fn retire(
+    cx: &Transaction<'_>,
+    run: Uuid,
+    leases: impl IntoIterator<Item = Uuid>,
+) -> Result<()> {
+    for lease in leases {
+        let Some(mut charge) = cx.document::<Charge>(&key(lease))? else {
+            continue;
+        };
+        if charge.run != run || charge.at == 0 {
+            return Err(Error::Unavailable);
+        }
+        if charge.deleting {
+            continue;
+        }
+        cx.delete_document(&index(charge.at, lease))?;
+        charge.at = cx.now_ms();
+        charge.deleting = true;
+        write_charge(cx, lease, &charge)?;
     }
-    if charge.deleting {
-        return Ok(());
-    }
-    cx.delete_document(&index(charge.at, lease))?;
-    charge.at = cx.now_ms();
-    charge.deleting = true;
-    arm(cx, lease, &charge)
+    // Recompute the repository alarm once for the whole spill set.
+    schedule(cx)
 }
 
 pub(super) fn discard(cx: &Transaction<'_>, manifest: Manifest) -> Result<()> {

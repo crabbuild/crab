@@ -152,7 +152,7 @@ pub(crate) async fn put_dataset(
     run: Uuid,
     lease: Uuid,
     key: &[u8; 32],
-    data: Vec<u8>,
+    frames: Vec<Vec<u8>>,
 ) -> Result<(), CatalogError> {
     let path = path(repo, run, lease, 0);
     let owner = format!("dataset/{}", repo.id);
@@ -163,7 +163,7 @@ pub(crate) async fn put_dataset(
         &owner,
         (run, lease),
         0,
-        vec![data],
+        frames,
     )
     .await?;
     Ok(())
@@ -175,21 +175,38 @@ pub(crate) async fn read_dataset(
     lease: Uuid,
     key: &[u8; 32],
     bytes: usize,
+    preview: Option<usize>,
+    first_only: bool,
 ) -> Result<Vec<u8>, CatalogError> {
     let path = path(repo, run, lease, 0);
-    let data = repo
-        .store
-        .get_immutable_bounded(&path, bytes as u64)
-        .await
-        .map_err(super::super::storage_failure)?;
+    let bytes = if first_only {
+        preview.unwrap_or(bytes)
+    } else {
+        bytes
+    };
+    let data = if first_only && preview.is_some() {
+        repo.store.range_get(&path, 0..bytes as u64).await
+    } else {
+        repo.store.get_immutable_bounded(&path, bytes as u64).await
+    }
+    .map_err(super::super::storage_failure)?;
     if data.len() != bytes {
         return Err(busy());
     }
     let cipher = XChaCha20Poly1305::new(key.into());
-    let aad = context(&format!("dataset/{}", repo.id), run, lease, 0);
-    tokio::task::spawn_blocking(move || open(&cipher, &aad, &data))
-        .await
-        .map_err(|_| busy())?
+    let owner = format!("dataset/{}", repo.id);
+    tokio::task::spawn_blocking(move || {
+        let (prefix, suffix) = data
+            .split_at_checked(preview.unwrap_or(bytes))
+            .ok_or_else(busy)?;
+        let mut output = open(&cipher, &context(&owner, run, lease, 0), prefix)?;
+        if !suffix.is_empty() {
+            output.extend(open(&cipher, &context(&owner, run, lease, 1), suffix)?);
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| busy())?
 }
 
 pub(super) async fn fetch(

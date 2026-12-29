@@ -13241,7 +13241,7 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   const job = crypto.randomUUID();
   const grouped =
     "SELECT label AS category, COUNT(*) AS background_count FROM data GROUP BY label";
-  await expect(studio.getByText(/256 groups/)).toBeVisible();
+  await expect(studio.getByText(/100,000 groups/)).toBeVisible();
   await expect(
     studio.getByText(/ORDER BY keys and use LIMIT 1–256/),
   ).toBeVisible();
@@ -13274,11 +13274,11 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
           commit: oid,
           state: "complete",
           checkpoints: 3,
-          result_rows: 2,
+          result_rows: 1234,
           expires: Date.now() + 86400000,
           completed_lanes: 3,
           total_lanes: 3,
-          source_rows: 2,
+          source_rows: 2500,
           rows: [
             { category: "group-alpha", background_count: "1" },
             { category: "group-beta", background_count: "1" },
@@ -13291,8 +13291,9 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     studio.getByRole("columnheader", { name: "background_count" }),
   ).toBeVisible();
   await expect(studio.getByText("group-beta")).toBeVisible();
+  await expect(studio.getByText(/Preview of 2 rows/)).toBeVisible();
   await expect(
-    studio.getByText(/Private result · 2 rows · Expires/),
+    studio.getByText(/Private result · 1,234 rows · Expires/),
   ).toBeVisible();
   await expect(studio.getByText("Background · Full split")).toBeVisible();
   await expect(
