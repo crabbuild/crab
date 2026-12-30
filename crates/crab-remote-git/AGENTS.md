@@ -68,9 +68,10 @@ this crate opens no stored manifest or ref journal.
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source
   packs and of their response, with all its parts, in one step. Two responses that each
-  held only their sources would wait for each other. Run Git through `SourcePacks::build`,
-  which takes more space while Git writes and stops Git when none is left or its
-  caller is gone.
+  held only their sources would wait for each other. Only objects that have to go out
+  whole take more later, because nobody knows them before. Run Git through
+  `SourcePacks::build`, which takes more space while Git writes and stops Git when none
+  is left or its caller is gone.
   Sources: `crates/crab-remote-git/src/pack_space.rs` and `pack.rs`.
 - All reads of a process share `ResidentBudget`, and a read that finds no memory fails
   at once. Whatever a read keeps for later has to give way first, as the caches and the

@@ -515,8 +515,8 @@ end the sharing.
 A client whose own request builds a pack of more than 8 MiB gets it
 [while the rest is written](../crab-remote-git/REFERENCE.md#send-a-large-pack-while-it-is-written).
 If the build fails halfway, the reply ends with the reason. Clients that share the pack
-wait until it is finished. If the first client leaves, the next one starts over and then
-reads along itself.
+wait until it is finished. If the first client leaves or stops reading, the next one
+starts over and then reads along itself.
 
 A reply starts after two seconds even if its pack is not there yet. Stock Git
 then gets empty packets until it is. Clients without `sideband-all`, such as

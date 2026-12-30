@@ -277,7 +277,8 @@ when it is finished.
 
 | Rule | Reason |
 | --- | --- |
-| A response takes the disk space of all its parts first | It cannot run out of space halfway |
+| A response takes the disk space of all its stored entries first | Two large responses with a part of theirs would wait for each other |
+| It takes more only for an object that has to go out whole | Nobody knows these before their entries are read. If nothing is free for 30 seconds, the reply ends with that reason |
 | Bytes in its file never change | The client may have them. The header names the final object count from the start |
 | A reply may end as complete only after the generation succeeded | Nobody has checked the pack as a whole before |
 
