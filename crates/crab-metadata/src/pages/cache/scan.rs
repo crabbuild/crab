@@ -43,7 +43,7 @@ impl PageCache {
             .checked_sub(source.start)
             .ok_or_else(|| corruption("invalid page source range"))?;
         let mut counts = vec![0; roots.len()];
-        let level = roots.iter().map(|root| PageRef::clone(root)).enumerate();
+        let level = roots.iter().copied().cloned().enumerate();
         let mut level = level.collect::<Vec<_>>();
         while !level.is_empty() {
             for (_, reference) in &level {

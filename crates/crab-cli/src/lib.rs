@@ -1,3 +1,6 @@
+// With the default limit, Rust 1.97 can't compile the nested async functions of a remote
+// read. `main.rs` sets the same limit.
+#![recursion_limit = "512"]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
