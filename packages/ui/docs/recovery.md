@@ -66,6 +66,12 @@ including after access loss. Export unreadable records before explicit discard.
 | Issue created with unfinished settings | Check the current type and project membership. Retry only missing settings against the created issue. |
 | Transferred issue | Export or discard remaining selections. Recovery cannot apply them to a moved target. |
 
+Every comparison link has a pull request draft of its own, named after the
+branches in the link. Opening one never shows the branches or text of another.
+A draft starts with the first edit, not with the template that the page fills
+in or with branches picked only to compare. Reload and Back keep picked
+branches. **Open saved draft** returns to the link.
+
 The header modal and full form share the account and repository record.
 **Create more** waits for confirmed creation and completion or explicit
 discard of remaining settings. Reload asks for review before retrying.

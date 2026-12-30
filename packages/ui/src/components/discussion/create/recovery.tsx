@@ -100,6 +100,7 @@ function SavedCreation({
   if (raw === null) return null;
   const source = record;
   const origin = record?.draft.pull?.origin;
+  const link = record?.draft.pull?.link;
   const resumeHref =
     record &&
     (record.kind === "issues"
@@ -113,18 +114,21 @@ function SavedCreation({
         ? repoHref(origin, {
             view: "fork-compare",
             repository_id: origin.id,
-            rev: record.draft.pull?.heads[origin.id],
+            rev: link?.head,
           })
         : repoHref(record.repo, {
             view: "pulls",
             pull: "new",
+            base: link?.base,
+            head: link?.head,
+            stack_base: link?.head ? undefined : link?.base,
             repository_id: record.repo.id,
           }));
   return (
     <div className="mt-3 flex flex-col gap-2 rounded-md border p-2.5 text-sm">
       <p className="min-w-0 break-words">
         {source
-          ? `${source.repo.owner}/${source.repo.name}: ${source.draft.title || "Untitled draft"}`
+          ? `${source.repo.owner}/${source.repo.name}: ${source.draft.title || (link?.head ? `Untitled draft for ${link.head}` : "Untitled draft")}`
           : "A saved discussion record could not be read. Its original bytes are retained."}
       </p>
       <div className="flex flex-wrap items-center gap-1.5">

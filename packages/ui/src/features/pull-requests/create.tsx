@@ -11,6 +11,10 @@ import {
   selection,
   type MetadataDraft,
 } from "@/components/discussion/create/metadata";
+import type {
+  ComparisonLink,
+  Draft,
+} from "@/components/discussion/create/storage";
 import { useCreateSubmission } from "@/components/discussion/create/submission";
 import {
   DropdownMenu,
@@ -58,8 +62,13 @@ import { useEffect, useRef } from "react";
 import type { PullRequest } from "./model";
 import { CreationRecoveryNotice } from "@/components/discussion/create/recovery-notice";
 import { branch } from "./presentation";
-import { HeadForkPicker, type HeadFork } from "./head-fork-picker";
+import { HeadForkPicker } from "./head-fork-picker";
 import { PullTemplatePicker, type PullTemplates } from "./templates";
+
+type Comparison = Pick<
+  NonNullable<Draft["pull"]>,
+  "sourceRepository" | "base" | "fork" | "heads"
+>;
 
 function branchTitle(head: string) {
   const words = branch(head).split("/").pop()?.replace(/[-_]+/g, " ").trim();
@@ -112,6 +121,19 @@ export function NewPull({
           "")
         : (branches.find((ref) => ref.name !== initialBase)?.name ??
           initialBase)));
+  const link: ComparisonLink | undefined = fork
+    ? {
+        source: fork.repo.id,
+        head: fork.requestedHead && branch(fork.requestedHead),
+      }
+    : stackBase
+      ? { base: stackBase }
+      : route?.base && route.head
+        ? { base: branch(route.base), head: branch(route.head) }
+        : undefined;
+  // The history entry keeps branches that were picked only to compare. Reload and
+  // Back show them again, and the link still opens on its own branches.
+  const picked: Comparison | undefined = history.state?.comparison;
   const run = useWalkthrough();
   const creation = useCreateSubmission<PullRequest>({
     repo,
@@ -122,6 +144,7 @@ export function NewPull({
       body: "",
       metadata: { labels: [], assignees: [], milestone: null },
       pull: {
+        link,
         sourceRepository: fork?.repo.id ?? repo.id,
         origin: fork
           ? { id: fork.repo.id, owner: fork.repo.owner, name: fork.repo.name }
@@ -133,6 +156,7 @@ export function NewPull({
         },
         description: url.searchParams.get("body"),
         draft: false,
+        ...picked,
       },
     },
     onCreated: (created) => {
@@ -159,27 +183,36 @@ export function NewPull({
       | Partial<typeof pullDraft>
       | ((value: typeof pullDraft) => Partial<typeof pullDraft>),
   ) =>
-    creation.updateDraft((current) => {
-      const pull = current.pull!;
-      const patch = typeof update === "function" ? update(pull) : update;
-      return { ...current, pull: { ...pull, ...patch } };
-    });
-  const setBase = (base: string) => patchPull({ base, expected: undefined });
-  const setSelectedFork = (fork: HeadFork | undefined) =>
-    patchPull({
-      fork: fork ?? null,
-      sourceRepository: fork?.id ?? repo.id,
-      expected: undefined,
-    });
+    creation.updateDraft(
+      (current) => {
+        const pull = current.pull!;
+        const patch = typeof update === "function" ? update(pull) : update;
+        return { ...current, pull: { ...pull, ...patch } };
+      },
+      { startsDraft: false },
+    );
+  const compare = (change: Partial<Comparison>) => {
+    const { sourceRepository, base, fork, heads } = { ...pullDraft, ...change };
+    const comparison: Comparison = { sourceRepository, base, fork, heads };
+    patchPull({ ...comparison, expected: undefined });
+    history.replaceState({ ...history.state, comparison }, "");
+  };
   const setTitle = (title: string) =>
     creation.updateDraft((current) => ({ ...current, title }));
-  const setDescription = (body: string) =>
+  const setDescription = (body: string, options?: { startsDraft: boolean }) =>
+    creation.updateDraft(
+      (current) => ({
+        ...current,
+        body,
+        pull: { ...current.pull!, description: body },
+      }),
+      options,
+    );
+  const setDraft = (draft: boolean) =>
     creation.updateDraft((current) => ({
       ...current,
-      body,
-      pull: { ...current.pull!, description: body },
+      pull: { ...current.pull!, draft },
     }));
-  const setDraft = (draft: boolean) => patchPull({ draft });
   const setMetadata = (metadata: MetadataDraft) =>
     creation.updateDraft((current) => ({ ...current, metadata }));
   const forkRefs = useRequest<Refs>(
@@ -280,7 +313,7 @@ export function NewPull({
   const awaitingDescription = description === undefined && templates.loading;
   useEffect(() => {
     if (!creation.locked && description === undefined && templates.data)
-      setDescription(initialTemplate?.body ?? "");
+      setDescription(initialTemplate?.body ?? "", { startsDraft: false });
   }, [templates.data, description, creation.locked]);
   const attempt = creation.attempt;
   const diff = useRef<HTMLDivElement>(null);
@@ -337,7 +370,12 @@ export function NewPull({
               repo={repo}
               selected={selectedFork}
               disabled={creation.locked}
-              onSelect={setSelectedFork}
+              onSelect={(fork) =>
+                compare({
+                  fork: fork ?? null,
+                  sourceRepository: fork?.id ?? repo.id,
+                })
+              }
             />
           )}
       </div>
@@ -398,7 +436,7 @@ export function NewPull({
                 id="pull-base"
                 disabled={creation.locked}
                 value={base}
-                onValueChange={(nextValue) => setBase(nextValue)}
+                onValueChange={(base) => compare({ base })}
                 options={[
                   ...(!base ? [{ value: "", label: "Choose a branch" }] : []),
                   ...branches.map((ref) => ({
@@ -428,11 +466,10 @@ export function NewPull({
                 title="Swap base and compare branches"
                 disabled={creation.locked || !comparable}
                 onClick={() =>
-                  patchPull((current) => ({
+                  compare({
                     base: head,
-                    heads: { ...current.heads, [headRepo.id]: base },
-                    expected: undefined,
-                  }))
+                    heads: { ...selectedHeads, [headRepo.id]: base },
+                  })
                 }
               >
                 <ArrowLeftRightIcon />
@@ -446,11 +483,8 @@ export function NewPull({
                 id={isFork ? "fork-compare-head" : "pull-head"}
                 disabled={creation.locked || !headRefs}
                 value={head}
-                onValueChange={(nextValue) =>
-                  patchPull((current) => ({
-                    heads: { ...current.heads, [headRepo.id]: nextValue },
-                    expected: undefined,
-                  }))
+                onValueChange={(head) =>
+                  compare({ heads: { ...selectedHeads, [headRepo.id]: head } })
                 }
                 options={[
                   ...(!head ? [{ value: "", label: "Choose a branch" }] : []),

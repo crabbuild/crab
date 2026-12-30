@@ -131,7 +131,7 @@ async fn native_browser_uses_pull_templates_and_preserves_the_edited_description
         .await;
     wait_for_body(RELEASE).await;
     browser
-        .run(&["select", "#pull-template", "PULL_REQUEST_TEMPLATE/fix.md"])
+        .choose_select("#pull-template", "PULL_REQUEST_TEMPLATE/fix.md")
         .await;
     wait_for_body(RELEASE).await;
     let click = async |name| {
@@ -146,7 +146,7 @@ async fn native_browser_uses_pull_templates_and_preserves_the_edited_description
         .run(&["fill", "#discussion-description", edited])
         .await;
     browser
-        .run(&["select", "#pull-base", "refs/heads/stable"])
+        .choose_select("#pull-base", "refs/heads/stable")
         .await;
     wait_for_body(edited).await;
     browser.run(&["wait", "--fn", "Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === 'Create pull request' && !button.disabled)"]).await;

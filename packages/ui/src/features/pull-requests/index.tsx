@@ -40,7 +40,7 @@ export function PullRequests({
       </div>
     ) : (
       <NewPull
-        key={url.pathname}
+        key={`${url.pathname}?${url.searchParams.get("stack_base") ?? ""}`}
         repo={repo}
         refs={refs}
         url={url}
