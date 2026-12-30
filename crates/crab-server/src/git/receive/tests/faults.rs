@@ -905,15 +905,20 @@ async fn commit_issue_closure_recovers_from_a_committed_default_ref_receipt() {
     assert!(with_http_token(path, token, &["push", &remote, "topic"]).await);
     let issue = format!("{ROOT}/issues/1");
     assert_eq!(h.json(&issue, &alice).await["state"], "open");
-
-    backing.committed.store(false, Ordering::SeqCst);
-    backing.fail_plan_io.store(true, Ordering::SeqCst);
-    let _acknowledged = with_http_token(path, token, &["push", &remote, "topic:main"]).await;
     let repo = h
         .server
         .repositories
         .get(&("team".into(), "private".into()))
         .unwrap();
+    // The writes that the last pushes left must not hit the fault.
+    repo.push_log.flushed().await;
+
+    backing.committed.store(false, Ordering::SeqCst);
+    backing.fail_plan_io.store(true, Ordering::SeqCst);
+    // The push log closes issues together with its refs. It takes no ref with such a
+    // long name, so this push publishes directly and only its receipt says so.
+    let long = format!("topic:refs/heads/{}", "n".repeat(126));
+    let _acknowledged = with_http_token(path, token, &["push", &remote, "topic:main", &long]).await;
     assert_eq!(
         repo.ref_oid("refs/heads/main").await.unwrap().as_deref(),
         Some(tip.as_str())

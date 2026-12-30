@@ -221,9 +221,9 @@ async fn native_browser_queue_publishes_tested_commits_in_admission_order() {
         .choose_select("#merge-queue-branch", "refs/heads/integration")
         .await;
     for number in [2, 1] {
-        let move_button = format!("[aria-label='Move pull request #{number} to front']");
-        browser.run(&["wait", &move_button]).await;
-        browser.run(&["click", &move_button]).await;
+        browser
+            .menu_item(&format!("Queue actions for #{number}"), "Move to front")
+            .await;
         click("Confirm move to front").await;
         browser
             .run(&["wait", "--fn", "!document.querySelector('[role=dialog]')"])
@@ -233,11 +233,9 @@ async fn native_browser_queue_publishes_tested_commits_in_admission_order() {
         assert_eq!(order["items"][0]["can_prioritize"], false);
     }
     browser
-        .run(&["wait", "[aria-label='Remove pull request #2 from queue']"])
+        .menu_item("Queue actions for #2", "Remove from queue")
         .await;
-    browser
-        .run(&["click", "[aria-label='Remove pull request #2 from queue']"])
-        .await;
+    click("Remove from queue").await;
     browser
         .run(&[
             "wait",
@@ -355,7 +353,7 @@ async fn native_browser_queue_publishes_tested_commits_in_admission_order() {
         .run(&[
             "wait",
             "--text",
-            "A required check failed on the merge candidate.",
+            "Removed from the merge queue because a required candidate check failed.",
         ])
         .await;
     assert_eq!(h.json(&second, &writer).await["state"], "open");

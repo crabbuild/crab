@@ -177,16 +177,15 @@ async fn native_browser_manages_quiet_discussion_subscriptions() {
     browser
         .run(&["wait", "--text", "Quiet followed discussion"])
         .await;
-    browser
-        .run(&["select", "select:has(option[value=oldest])", "oldest"])
-        .await;
-    browser
-        .run(&[
-            "select",
-            "select:has(option[value=participation])",
-            "participation",
-        ])
-        .await;
+    for (filter, value) in [
+        ("Sort subscriptions", "oldest"),
+        ("Subscription reason", "participation"),
+    ] {
+        click("combobox", filter).await;
+        let option = format!("[role=option][data-value=\"{value}\"]");
+        browser.run(&["wait", &option]).await;
+        browser.run(&["click", &option]).await;
+    }
     browser
         .run(&["wait", "--text", "Quiet followed discussion"])
         .await;
@@ -194,9 +193,8 @@ async fn native_browser_manages_quiet_discussion_subscriptions() {
     assert!(url.contains("sort=oldest") && url.contains("reason=participation"));
     let settings = "Notification settings for team/private issue #1";
     click("button", settings).await;
-    browser.run(&["wait", "[role=dialog] select"]).await;
     browser
-        .run(&["select", "[role=dialog] select", "state_changes"])
+        .choose_select("[role=dialog] [role=combobox]", "state_changes")
         .await;
     click("button", "Save preference").await;
     browser
@@ -212,9 +210,8 @@ async fn native_browser_manages_quiet_discussion_subscriptions() {
         .run(&["wait", "--text", "Quiet followed discussion"])
         .await;
     click("button", settings).await;
-    browser.run(&["wait", "[role=dialog] select"]).await;
     browser
-        .run(&["select", "[role=dialog] select", "unsubscribed"])
+        .choose_select("[role=dialog] [role=combobox]", "unsubscribed")
         .await;
     click("button", "Save preference").await;
     browser

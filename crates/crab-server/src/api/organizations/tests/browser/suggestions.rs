@@ -196,6 +196,8 @@ pub(super) async fn apply_to_fork(
     browser
         .run(&["wait", "--text", "Resume suggestion commit"])
         .await;
+    // A click while the reloaded page is still arriving misses.
+    browser.run(&["wait", "--load", "networkidle"]).await;
     browser
         .run(&[
             "find",

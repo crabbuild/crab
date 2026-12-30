@@ -305,7 +305,12 @@ async fn embedded_browser_hides_reveals_and_restores_an_issue_comment() {
     browser.run(&["reload"]).await;
     click("Show comment").await;
     browser.run(&["wait", "--text", BODY]).await;
-    click("Comment #1 actions").await;
+    // The button shows an icon only, so its name is no page text.
+    let actions = "button[aria-label='Comment #1 actions']";
+    browser.run(&["wait", actions]).await;
+    browser.run(&["click", actions]).await;
+    // Only an open menu can show that "Unhide comment" is missing.
+    browser.run(&["wait", "[role=menu]"]).await;
     assert!(!browser.run(&["snapshot"]).await.contains("Unhide comment"));
     browser.run(&["press", "Escape"]).await;
 

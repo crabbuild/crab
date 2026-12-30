@@ -227,6 +227,11 @@ async fn embedded_browser_stars_watches_and_opens_security_settings() {
         .run(&["open", &format!("{}/team/private/issues", h.origin)])
         .await;
     browser.sign_in().await;
+    // Star and Watch are on the Code tab only.
+    browser.run(&["wait", "nav[aria-label='Repository']"]).await;
+    browser
+        .run(&["find", "role", "link", "click", "--name", "Code", "--exact"])
+        .await;
     browser
         .run(&["wait", "[aria-label='Star repository']:not([disabled])"])
         .await;
@@ -308,6 +313,12 @@ async fn embedded_browser_stars_watches_and_opens_security_settings() {
             ])
             .await;
     }
+    browser
+        .run(&["find", "role", "link", "click", "--name", "Code", "--exact"])
+        .await;
+    browser
+        .run(&["wait", "[aria-label='Unstar repository']:not([disabled])"])
+        .await;
     browser
         .run(&[
             "find",

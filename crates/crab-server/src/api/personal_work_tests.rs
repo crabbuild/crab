@@ -447,13 +447,16 @@ async fn browser_opens_personal_work_from_multiple_repositories() {
     let browser = Browser::new("my-work");
     browser.run(&["open", &h.origin]).await;
     browser.sign_in().await;
-    browser.run(&["wait", "a[aria-label='My work']"]).await;
-    browser.run(&["click", "a[aria-label='My work']"]).await;
-    browser.run(&["wait", "nav[aria-label='Work type']"]).await;
+    browser.run(&["wait", "a[href='/-/work']"]).await;
     browser
         .run(&[
-            "find", "role", "link", "click", "--name", "Issues", "--exact",
+            "find", "role", "link", "click", "--name", "My work", "--exact",
         ])
+        .await;
+    browser.run(&["wait", "nav[aria-label='Work type']"]).await;
+    // The header has an "Issues" link too, so name the work type tab.
+    browser
+        .run(&["click", "nav[aria-label='Work type'] a[href*='kind=issue']"])
         .await;
     browser
         .run(&["wait", "--text", "Fix the Private docs"])

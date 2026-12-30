@@ -283,6 +283,34 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
     .await
     .error_for_status()
     .unwrap();
+    // Every repository starts with a built-in "bug" (#1). Recreate the destination's, so that
+    // its number differs from the source's and shows which one the template resolved.
+    repository_write(
+        &h,
+        Method::DELETE,
+        &format!("{target}/labels/1"),
+        &admin,
+        application_id,
+        json!({"version":1}),
+    )
+    .await
+    .error_for_status()
+    .unwrap();
+    let bug: Value = repository_write(
+        &h,
+        Method::POST,
+        &format!("{target}/labels"),
+        &admin,
+        application_id,
+        json!({"request_id":Uuid::now_v7(),"name":"bug","color":"c0442b"}),
+    )
+    .await
+    .error_for_status()
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let bug_id = bug["id"].as_u64().unwrap();
     let access = async |repo: &str, id, visible| {
         let path = format!("{repo}/members");
         let acl = h.json(&path, &admin).await;
@@ -316,7 +344,7 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
     let inherited = h.json(&templates, &reader).await;
     assert_eq!(inherited["source"], json!({"owner":owner,"name":".github"}));
     assert_eq!(inherited["blank_allowed"], false);
-    assert_eq!(inherited["items"][0]["labels"][0]["id"], 2);
+    assert_eq!(inherited["items"][0]["labels"][0]["id"], bug_id);
     let inherited_pull = h.json(&pull_templates, &reader).await;
     assert_eq!(inherited_pull["source"]["id"], defaults_id.to_string());
     assert_eq!(
@@ -352,7 +380,7 @@ async fn native_browser_inherits_issue_templates_and_rechecks_source_access() {
 
     let issues = format!("{target}/issues");
     let mut request = json!({"request_id":Uuid::now_v7(),"title":"Retry after revocation","body":"",
-        "metadata":{"label_ids":[2]},"template_grant":inherited["items"][0]["grant"]});
+        "metadata":{"label_ids":[bug_id]},"template_grant":inherited["items"][0]["grant"]});
     let create_issue = async |request| -> reqwest::Response {
         repository_write(&h, Method::POST, &issues, &reader, application_id, request).await
     };

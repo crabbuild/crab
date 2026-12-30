@@ -188,15 +188,20 @@ async fn native_browser_creates_project_issues_in_the_default_and_explicit_repos
         (&default, "Routed by the project default"),
         (&first, "Routed by an explicit choice"),
     ] {
-        let add_work = ".workspace-project-header > div:last-child > button:last-child";
         browser
             .run(&[
                 "wait",
                 "--fn",
-                &format!("document.querySelector('{add_work}')?.textContent.trim() === 'Add work'"),
+                "Array.from(document.querySelectorAll('button')).some(button => button.textContent.trim() === 'Add work')",
             ])
             .await;
-        browser.run(&["click", add_work]).await;
+        browser
+            .run(&[
+                "find", "role", "button", "click", "--name", "Add work", "--exact",
+            ])
+            .await;
+        // The dialog grows when its list of work arrives; a click before that misses.
+        browser.run(&["wait", "--load", "networkidle"]).await;
         browser
             .run(&[
                 "find",

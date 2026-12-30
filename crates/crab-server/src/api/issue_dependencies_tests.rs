@@ -417,6 +417,12 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
         ])
         .await;
     click("Add dependency").await;
+    // The popover stays open and lists the new blocker.
+    browser
+        .run(&["wait", "[aria-label='Remove dependency #2']"])
+        .await;
+    let close = "[aria-label='Close issue dependencies']";
+    browser.run(&["click", close]).await;
     let closed = "!document.querySelector('[role=dialog]')";
     browser.run(&["wait", "--fn", closed]).await;
     let blocked_badge = "Array.from(document.querySelectorAll('[data-slot=badge]')).some(e => e.textContent.trim() === 'Blocked')";
@@ -441,16 +447,14 @@ async fn browser_adds_a_blocker_and_removes_it_from_the_other_issue() {
     let remove = "[aria-label='Remove dependency #1']";
     browser.run(&["wait", remove]).await;
     browser.run(&["click", remove]).await;
-    // The detail refresh unmounts the popover. Reopen it to check the saved edge list.
+    let no_blocking =
+        "document.querySelector('section[aria-label=Blocking]')?.innerText.includes('No issues.')";
+    browser.run(&["wait", "--fn", no_blocking]).await;
+    // Reopen the popover so the edge list is read again from the server.
+    browser.run(&["click", close]).await;
     browser.run(&["wait", "--fn", closed]).await;
     click("Issue dependencies").await;
-    browser
-        .run(&[
-            "wait",
-            "--fn",
-            "document.querySelector('section[aria-label=Blocking]')?.innerText.includes('No issues.')",
-        ])
-        .await;
+    browser.run(&["wait", "--fn", no_blocking]).await;
     assert_eq!(h.json(BLOCKING, &bob).await["items"], json!([]));
     assert_eq!(h.json(BLOCKED, &bob).await["items"], json!([]));
     for page in [&list, &project_page] {

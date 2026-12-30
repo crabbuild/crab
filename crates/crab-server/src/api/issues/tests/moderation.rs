@@ -206,14 +206,7 @@ async fn native_browser_moderator_edits_another_authors_issue_and_comment() {
         .menu_item("Comment #1 actions", "Edit comment")
         .await;
     browser
-        .run(&[
-            "find",
-            "label",
-            "Edit comment",
-            "fill",
-            "Corrected browser comment",
-            "--exact",
-        ])
+        .replace_text("#edit-comment-1", "Corrected browser comment")
         .await;
     click("Save comment").await;
     browser

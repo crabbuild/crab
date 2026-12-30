@@ -222,7 +222,9 @@ async fn native_browser_subscribes_to_issues_and_opens_a_delivered_comment() {
             "--exact",
         ])
         .await;
-    browser.run(&["wait", "--text", "Comment Created"]).await;
+    browser
+        .run(&["wait", "--text", "Comment · Comment posted"])
+        .await;
     browser
         .run(&[
             "find",

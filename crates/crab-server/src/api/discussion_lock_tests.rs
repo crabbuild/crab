@@ -376,15 +376,10 @@ async fn moderator_can_lock_and_unlock_from_the_browser() {
             "Filter by conversation lock",
         ])
         .await;
+    browser.run(&["wait", "[role=option]"]).await;
     browser
         .run(&[
-            "find",
-            "role",
-            "menuitemradio",
-            "click",
-            "--name",
-            "Locked",
-            "--exact",
+            "find", "role", "option", "click", "--name", "Locked", "--exact",
         ])
         .await;
     browser

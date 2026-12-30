@@ -346,7 +346,10 @@ async fn native_browser_confirms_the_organization_project_default_and_affected_c
     browser
         .run(&[
             "open",
-            &format!("{}/-/organizations/{organization}?tab=settings", h.origin),
+            &format!(
+                "{}/-/organizations/{organization}?tab=project-policy",
+                h.origin
+            ),
         ])
         .await;
     browser.sign_in().await;
@@ -518,12 +521,19 @@ async fn native_browser_grants_an_organization_team_project_write_access() {
             "--exact",
         ])
         .await;
+    let linked = format!("a[href$='/projects/{project}']");
     browser
-        .run(&["wait", "--fn", "document.querySelector('a.workspace-project-link')?.textContent.includes('Release triage')"])
+        .run(&[
+            "wait",
+            "--fn",
+            &format!(
+                r#"document.querySelector("{linked}")?.textContent.includes('Release triage')"#
+            ),
+        ])
         .await;
     assert_eq!(h.json(&path, &alice).await["grants"][0]["role"], "read");
     browser.run(&["reload"]).await;
-    browser.run(&["wait", "a.workspace-project-link"]).await;
+    browser.run(&["wait", &linked]).await;
     drop(browser);
     h.close().await;
 }

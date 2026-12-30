@@ -387,16 +387,9 @@ async fn native_browser_reads_the_merged_history_after_source_deletion() {
     browser.sign_in().await;
     browser.run(&["wait", "--text", "1 changed file"]).await;
     browser.run(&["wait", "[data-thread-number='1']"]).await;
+    // The conversation is shown in the diff itself.
     browser
-        .run(&[
-            "find",
-            "role",
-            "button",
-            "click",
-            "--name",
-            "Open review thread #1",
-            "--exact",
-        ])
+        .run(&["wait", "[aria-label='Review thread #1']"])
         .await;
     browser
         .run(&[
@@ -465,10 +458,19 @@ async fn native_browser_reads_the_merged_history_after_source_deletion() {
         .await;
     browser.run(&["wait", "--text", "1 changed file"]).await;
     let rendered_addition = r#"document.querySelector('[data-change-path="README.md"] diffs-container')?.shadowRoot?.querySelector('[data-line][data-line-type="change-addition"]')?.textContent?.includes('finished feature') === true"#;
+    // A commit opens Markdown as a preview, so ask for the diff, also after the reload.
+    let markdown_view = "[aria-label='Markdown view']";
+    let raw_diff = [
+        "find", "role", "button", "click", "--name", "Raw diff", "--exact",
+    ];
+    browser.run(&["wait", markdown_view]).await;
+    browser.run(&raw_diff).await;
     browser.run(&["wait", "--fn", rendered_addition]).await;
     browser.run(&["set", "viewport", "390", "844"]).await;
     browser.run(&["reload"]).await;
     browser.run(&["wait", "--text", "1 changed file"]).await;
+    browser.run(&["wait", markdown_view]).await;
+    browser.run(&raw_diff).await;
     browser.run(&["wait", "--fn", rendered_addition]).await;
     browser
         .run(&[

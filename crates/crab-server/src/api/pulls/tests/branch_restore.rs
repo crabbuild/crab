@@ -759,7 +759,7 @@ async fn native_browser_deletes_restores_and_reopens_the_pull_branch() {
         .run(&[
             "wait",
             "--fn",
-            "document.querySelector('.pull-state.open') !== null",
+            "document.querySelector('.pull-state')?.textContent.trim() === 'Open'",
         ])
         .await;
     let fresh = tempfile::tempdir().unwrap();
