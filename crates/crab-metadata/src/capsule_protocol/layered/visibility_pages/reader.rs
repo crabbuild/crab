@@ -157,14 +157,16 @@ impl LayeredVisibilityReader {
         .collect()
     }
 
-    /// Return authenticated ref presence without loading closures or transitions.
-    pub async fn refs_present(&self, store: &Store, names: &[&str]) -> Result<Vec<bool>> {
-        Ok(self
-            .ref_rows(store, names, &mut self.work())
-            .await?
-            .into_iter()
-            .map(|row| row.is_some())
-            .collect())
+    /// Count the objects in each ref's closure without loading closures or transitions.
+    /// An absent ref has no count.
+    pub async fn object_counts(&self, store: &Store, names: &[&str]) -> Result<Vec<Option<u64>>> {
+        let rows = self.ref_rows(store, names, &mut self.work()).await?;
+        let count = |row: RefRow| {
+            let shared = row.shared.map(|set| set.count);
+            let count = shared.or(row.objects.map(|root| root.count));
+            u64::from(count.unwrap_or_default())
+        };
+        Ok(rows.into_iter().map(|row| row.map(count)).collect())
     }
 
     async fn dictionary(

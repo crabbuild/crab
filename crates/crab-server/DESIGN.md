@@ -672,6 +672,8 @@ A committed locator hit proves that bytes exist. It does not prove that a ref au
 
 The injected `GraphSource` can stop traversal only when the generation-bound catalog proves that the object belongs to a complete committed ref closure. Unknown objects are read and traversed within graph limits.
 
+Git leaves out only commits that the client has and the server lists. A client that has not fetched for a while can therefore send its whole history again. The receiver asks for proofs of these commits and trees, and checks the links of a tree only if there is none.
+
 | Graph resource | Limit |
 | --- | ---: |
 | Ref updates | 1,024 |
@@ -707,7 +709,7 @@ The index must name every quarantined object, except for bases that the reposito
 supplied and the stored form does not need. Preparation writes the version 2 index
 after normalized validation and verifies it through the locator.
 
-An empty deletion-only request needs no pack. Partial output and sidecars remain private and disappear with their temporary owner.
+An empty deletion-only request needs no pack. A push whose new tips the repository already has needs none either, so the server drops the one that the client sent. Partial output and sidecars remain private and disappear with their temporary owner.
 
 Peak temporary disk can contain the receive body, incoming spool, inflated entries,
 prepared pack and index sidecars at the same time. Decoded objects join them for a
@@ -742,12 +744,14 @@ Which known closure is close to what the walk found?
   └─ None                       → list the full closure
 ```
 
+A push can bring many refs that find none. Nothing tells how the closures of one checkpoint differ, for example, so this happens to refs that were deleted and come back. Only the first of them lists its full closure. Each later one lists the difference to the one before it, unless its own closure is shorter.
+
 | Push | Stored evidence |
 | --- | --- |
 | Fast-forward | New objects |
 | Branch or tag at an existing tip | Nothing but the tip |
 | New branch, amend or rebase | New objects, and those that the known closure has beyond it |
-| Several tags or branches along one history | That history once, then the steps from one ref to the next |
+| Several tags or branches along one history, also if they were deleted before | That history once, then the steps from one ref to the next |
 | History that no ref shares | Every reachable object |
 
 The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.

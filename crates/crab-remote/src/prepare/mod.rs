@@ -757,8 +757,14 @@ impl Prepared {
     }
 
     /// Bind locally validated Crab and LFS content to pointer dependencies.
+    ///
+    /// A push that stores no object brings only commits that the repository has. These
+    /// got their content when they were pushed first, so this leaves it out.
     pub fn attach_content(mut self, content: PreparedContent) -> Result<Self> {
         validate_pointer_blob_claims(&content.files)?;
+        if self.pack.is_none() {
+            return Ok(self);
+        }
         let files = content
             .files
             .iter()
@@ -1056,6 +1062,8 @@ struct Source<'a> {
     proof: Arc<CapturedVisibility>,
     /// Each new tip that is planned, and the commit beneath it. Both map to that tip.
     pushed: BTreeMap<ObjectId, Known>,
+    /// The last new tip that no known closure was near to, and all that it reaches.
+    listed: Option<(ObjectId, Vec<ObjectId>)>,
     missed_recalls: usize,
     base: &'a BTreeMap<String, ObjectId>,
     /// One ref for each tip.
@@ -1236,6 +1244,10 @@ impl GraphSource for Source<'_> {
         Ok(may_hold)
     }
 
+    fn holds(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {
+        Ok(self.visible(oids)?)
+    }
+
     fn read(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
         // A locator hit alone cannot authorize a dangling object.
         if self.visible(&[*oid])?.contains(&false) {
@@ -1368,6 +1380,13 @@ pub async fn prepare_capsule_with_commit_observer(
                         )?
                     }
                 }
+            };
+            // A client that knows no current ref sends what the repository has already. Refs
+            // at such commits need none of it, and nothing should store it once more.
+            let tips = updates.iter().filter_map(|update| update.new);
+            let incoming = match source.visible(&tips.collect::<Vec<_>>())?.contains(&false) {
+                true => incoming,
+                false => IncomingPack::empty(&space),
             };
             let (plan, visibility, lenders, history) = plan_refs(
                 &incoming,
@@ -1599,6 +1618,7 @@ async fn with_source<T: Send + 'static>(
             literals,
             proof,
             pushed: BTreeMap::new(),
+            listed: None,
             missed_recalls: 0,
             base: &base,
             tips,

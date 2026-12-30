@@ -57,16 +57,26 @@ pub(super) struct Tip<'a> {
 impl Tip<'_> {
     /// Describe a tip that builds on no known closure by all `objects` it reaches.
     pub(super) fn list(&self, objects: Vec<ObjectId>) -> Described {
+        let closure = Description::all(objects);
         Described {
-            edit: self.replacement(&objects),
+            edit: self.edit(&closure),
             lender: None,
-            closure: Description::all(objects),
+            closure,
         }
     }
 
-    fn replacement(&self, objects: &[ObjectId]) -> GitVisibilityEdit {
-        let old = self.update.old.map(|oid| oid.to_string());
-        GitVisibilityEdit::from_replacement_objects(old, self.new.to_string(), hex(objects))
+    fn edit(&self, closure: &Description) -> GitVisibilityEdit {
+        let (old, new) = (self.update.old, self.new.to_string());
+        let gained = hex(&closure.changes.gained);
+        let Some(base) = closure.base else {
+            let old = old.map(|oid| oid.to_string());
+            return GitVisibilityEdit::from_replacement_objects(old, new, gained);
+        };
+        let (base, lost) = (base.tip, hex(&closure.changes.lost));
+        GitVisibilityEdit {
+            borrows: old != Some(base),
+            ..GitVisibilityEdit::from_delta_objects(Some(base.to_string()), new, gained, lost)
+        }
     }
 }
 
@@ -113,9 +123,27 @@ struct Changes {
 }
 
 impl Changes {
+    /// Tell how to get from one sorted list to another one.
+    fn between(old: &[ObjectId], new: &[ObjectId]) -> Self {
+        Self {
+            gained: without(new, old),
+            lost: without(old, new),
+        }
+    }
+
     fn len(&self) -> usize {
         self.gained.len() + self.lost.len()
     }
+}
+
+/// List the `objects` that `others` lacks. Both lists are sorted.
+fn without(objects: &[ObjectId], others: &[ObjectId]) -> Vec<ObjectId> {
+    let mut others = others.iter().peekable();
+    let is_new = |oid: &&ObjectId| {
+        while others.next_if(|other| other < oid).is_some() {}
+        others.peek() != Some(oid)
+    };
+    objects.iter().filter(is_new).copied().collect()
 }
 
 fn hex(oids: &[ObjectId]) -> Vec<String> {
@@ -169,7 +197,8 @@ impl Source<'_> {
     ///
     /// A ref changes little of what it had, so refs that had a tip come first. Then
     /// follow those on the known line, and the others from the oldest commit to the
-    /// newest. Any order is correct.
+    /// newest. Recorded tips go by the size of their closures instead, which takes no
+    /// read. Any order is correct.
     pub(super) fn in_order<'u, R: Received>(
         &mut self,
         received: &mut ReceivedGraph<'_, R>,
@@ -201,7 +230,8 @@ impl Source<'_> {
         let mut ordered = Vec::with_capacity(tips.len());
         for mut tip in tips {
             let mut commit = Some(tip.new);
-            if self.recorded(&tip.new).is_none() {
+            let recorded = self.recorded(&tip.new);
+            if recorded.is_none() {
                 let peeled = received.peel(tip.new, self, limits, cancelled)?;
                 commit = peeled.commit;
                 tip.peeled = Some(peeled);
@@ -216,8 +246,9 @@ impl Source<'_> {
                 Some(commit) => Some(received.written(commit, self, limits, cancelled)?),
                 None => None,
             };
+            let size = recorded.map(|known| self.proof.size_hint(known.closure));
             let is_new = tip.update.old.and(self.known(&tip.update.name)).is_none();
-            ordered.push(((is_new, place.is_none(), along, written), tip));
+            ordered.push(((is_new, place.is_none(), along, written, size), tip));
         }
         ordered.sort_by_key(|(key, _)| *key);
         Ok(ordered.into_iter().map(|(_, tip)| tip).collect())
@@ -314,6 +345,11 @@ impl Source<'_> {
         kept: Option<Known>,
         limits: GraphLimits,
     ) -> Result<Vec<Known>> {
+        // The walk starts at the commit beneath a tag, and of a tag that was deleted only
+        // its own closure is known.
+        if let Some(known) = self.recorded(&new) {
+            return Ok(vec![known]);
+        }
         let cancel = self.reads.cancel;
         let cancelled = || cancel.is_cancelled();
         let is_known = |oid: &ObjectId| self.pushed.contains_key(oid) || self.is_brought(oid);
@@ -574,27 +610,19 @@ impl Source<'_> {
         let best = bases
             .into_iter()
             .min_by_key(|(_, changes, _)| changes.len());
-        let (edit, lender, mut closure) = match best {
+        let (mut closure, lender) = match best {
             // Another ref can disappear before this evidence is read, so nothing
             // here may depend on it.
             None => {
                 let objects = self.everything(&added, limits.max_graph_steps)?;
-                (tip.replacement(&objects), None, Description::all(objects))
+                (self.since_last_list(tip.new, objects), None)
             }
             Some((base, changes, lender)) => {
-                let edit = GitVisibilityEdit {
-                    borrows: tip.update.old != Some(base.tip),
-                    ..GitVisibilityEdit::from_delta_objects(
-                        Some(base.tip.to_string()),
-                        tip.new.to_string(),
-                        hex(&changes.gained),
-                        hex(&changes.lost),
-                    )
-                };
                 let base = Some(base);
-                (edit, lender, Description { base, changes })
+                (Description { base, changes }, lender)
             }
         };
+        let edit = tip.edit(&closure);
         // Whatever the evidence builds on, later tips of this push see how near this one
         // is to them if it stays next to its prior.
         if let [prior] = self.priors[..] {
@@ -608,6 +636,25 @@ impl Source<'_> {
             lender,
             closure,
         })
+    }
+
+    /// Describe all `objects` that `new` reaches by the last such list of this push.
+    ///
+    /// Nothing tells how the closures of one checkpoint differ, and other ones can lie
+    /// too far apart to compare them. Refs share most of their history, so a complete
+    /// list for each of many refs would take gigabytes.
+    fn since_last_list(&mut self, new: ObjectId, objects: Vec<ObjectId>) -> Description {
+        let last = self.listed.replace((new, objects.clone()));
+        if let Some((last, held)) = last
+            && let Some(base) = self.pushed.get(&last)
+        {
+            let changes = Changes::between(&held, &objects);
+            if changes.len() < objects.len() {
+                let base = Some(*base);
+                return Description { base, changes };
+            }
+        }
+        Description::all(objects)
     }
 
     /// Add `base` to the closures that `added` and the priors can be described by,

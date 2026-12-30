@@ -1295,6 +1295,12 @@ impl GitVisibilityIndex {
         self.refs.contains_key(name)
     }
 
+    /// Count the objects in one ref closure, or return `None` if the ref is absent.
+    #[cfg(feature = "storage")]
+    pub(crate) fn object_count(&self, name: &str) -> Option<u64> {
+        self.refs.get(name).map(GitVisibilityClosure::len)
+    }
+
     /// Return whether one ref closure contains an object.
     #[must_use]
     pub fn contains_in_ref(&self, name: &str, oid: &GitVisibilityOid) -> bool {
