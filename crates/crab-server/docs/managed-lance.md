@@ -201,11 +201,30 @@ shows the headers and payloads. Commit-pinned Git catalogs stay read-only.
    A table with no rows still returns the schema. Earlier versions remain
    readable with current select rights.
 
-Each nonempty version is a self-describing Lance file up to 1 MiB. An
-empty version retains the schema as IPC. The Repository Cell atomically
-stores the bytes, head and receipt. Each edit rewrites one bounded version
-and consumes its retained size from the shared 256 MiB quota. This path
-adds Cell replication and backup bytes and no direct data-bucket calls.
-There is no pruning or multi-file import here. Use the Git-backed snapshot
-flow for large appends. Private Namespace versions do not advance Git refs
-or automatically rebuild a prepared search index.
+A head references up to eight immutable Lance segments totaling at most
+1 MiB. Describe returns the count in `crab.segments`. Append writes a delta.
+Append to a full segment list, update and delete materialize a fresh snapshot.
+An empty version retains its IPC schema. The Repository Cell commits segment,
+head and receipt together. Each new segment counts once toward the shared
+256 MiB quota. These writes incur Cell replication and backup costs and
+zero direct data-bucket operations. Private versions do not advance Git refs
+or schedule preparation of a Git-backed index.
+
+### Retain private versions
+
+1. As a repository administrator, POST `{"keep": 2}` to
+   `/api/repos/{owner}/{name}/datasets/lance/managed/tables/{table}/retention`.
+   Supply the table UUID, CSRF and repository identity headers. Inspect
+   `head`, the half-open range `first` to `until`, detached files and bytes.
+   A pass considers at most 32 versions and protects the latest `keep`
+   versions and snapshots superseded less than 24 hours ago.
+2. **Deletion permanently removes historical reads.** To confirm a nonempty
+   range, repeat the POST with the same `keep` and the entire preview object
+   as `confirm`. A changed inventory or empty range returns 409. Preview
+   again after a conflict.
+3. Verify the returned inventory and read the retained versions. Shared
+   segments stay until the last retained reference disappears. Replaying
+   a write returns its receipt. It never restores retired data.
+
+This operation cannot remove Git objects, published search roots or pending
+Git uploads. Retain prepared objects referenced by live or rollback releases.
