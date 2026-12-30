@@ -13,37 +13,16 @@ import uuid
 import zlib
 
 
-# Run the byte comparison in the guest before executing the repository tests.
-# Reading paths directly avoids Git clean filters and line-ending conversion.
-VERIFY = r"""
-import hashlib, os, stat, subprocess, sys
-from pathlib import Path
-def git(*args):
-    return subprocess.check_output(["git", *args])
-assert git("rev-parse", "HEAD^{tree}").decode().strip() == sys.argv[1]
-files = links = 0
-for entry in git("ls-tree", "-rz", "HEAD").split(b"\0"):
-    if not entry:
-        continue
-    header, raw = entry.split(b"\t", 1)
-    mode, kind, oid = header.split()
-    path = Path(raw.decode())
-    actual = path.lstat().st_mode
-    if kind == b"commit":
-        assert stat.S_ISDIR(actual) and not any(path.iterdir())
-        continue
-    if mode == b"120000":
-        assert stat.S_ISLNK(actual)
-        data = os.readlink(raw)
-        links += 1
-    else:
-        assert actual == int(mode, 8)
-        data = path.read_bytes()
-        files += 1
-    blob = b"blob %d\0" % len(data) + data
-    assert hashlib.sha1(blob).hexdigest().encode() == oid
-print("verified", files, "files and", links, "links")
-"""
+def checkout_command(tree):
+    # Supply the verifier independently of the exported checkout. The command
+    # tool admits one printable line, even for a multi-line verifier.
+    verify = Path(__file__).with_name("verify_agent_tree.py").read_text()
+    program = shlex.quote(f"exec({verify!r})")
+    command = (f'test "$(git rev-parse HEAD^{{tree}})" = {tree} && '
+               f"python3 -I -S -c {program} {tree} && "
+               "python3 -B -S crates/crab-server/tests/test_qualify_agent_session.py")
+    assert command.isprintable() and len(command.encode()) <= 2048
+    return command
 
 
 def build_command(target):
@@ -231,13 +210,8 @@ def main():
             path = args.checkout / "source.pack"
             assert path.stat().st_size <= 256 << 20
             pack = path.read_bytes()
-            # The command tool admits one line, even for a multi-line verifier.
-            program = shlex.quote(f"exec({VERIFY!r})")
-            command = (f"python3 -I -S -c {program} {tree} && "
-                       "python3 -B -S crates/crab-server/tests/test_qualify_agent_session.py")
-            assert command.isprintable() and len(command.encode()) <= 2048
             expected = 0 if capacity >= 512 << 20 else 125
-            output = run(command, {}, expected, seconds=30, refused="checkout_space")
+            output = run(checkout_command(tree), {}, expected, seconds=30, refused="checkout_space")
             if expected == 0:
                 assert output["log"].startswith("verified ") and output["log"].rstrip().endswith("OK")
                 print(output["log"].splitlines()[0])

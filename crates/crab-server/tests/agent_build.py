@@ -27,7 +27,11 @@ def issue_regression(target):
         for path in (rust, react):
             oid = subprocess.check_output(["git", "hash-object", "-w", "--no-filters", path], text=True)
             subprocess.run(["git", "update-index", "--cacheinfo", "100644", oid.strip(), path], check=True)
-        assert subprocess.check_output(["git", "write-tree"], text=True).strip() == target
+        # The index still describes unedited paths even if their files changed.
+        # Check the actual build inputs before any installation or compilation.
+        verifier = Path(__file__).with_name("verify_agent_tree.py")
+        subprocess.run([sys.executable, "-I", "-S", verifier, target], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     # The broken tree lacks the regression tests. Run an independent assertion
     # on both revisions and include the restored unit tests on the second.

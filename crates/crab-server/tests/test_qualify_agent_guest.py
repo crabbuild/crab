@@ -14,10 +14,25 @@ import unittest
 from contextlib import chdir
 
 from prepare_agent_build import manifests, verify
-from qualify_agent_guest import build_command, build_report
+from qualify_agent_guest import build_command, build_report, checkout_command
 
 
 class BuildTrial(unittest.TestCase):
+    def test_checkout_verifier_fits_and_checks_the_exported_revision(self):
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1"], check=True)
+            suite = Path("crates/crab-server/tests/test_qualify_agent_session.py")
+            suite.parent.mkdir(parents=True)
+            suite.write_text('print("checked")\n')
+            subprocess.run(["git", "add", "--", suite], check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "commit", "-qm", "fixture"], check=True)
+            tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+            for pin, status in ((tree, 0), ("0" * 40, 1)):
+                result = subprocess.run(["/bin/sh", "-ec", checkout_command(pin)], text=True, capture_output=True)
+                self.assertEqual(result.returncode, status)
+                self.assertEqual(result.stdout, "verified 1 files and 0 links\nchecked\n" if not status else "")
+
     def issue_inputs(self, root):
         driver = Path(__file__).resolve().with_name("agent_build.py")
         with chdir(root):
@@ -26,7 +41,8 @@ class BuildTrial(unittest.TestCase):
 
             def probe(*args):
                 trial = subprocess.run([sys.executable, "-I", "-S", driver, *args],
-                                       text=True, capture_output=True, timeout=30)
+                                       text=True, capture_output=True, timeout=30,
+                                       env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"})
                 self.assertEqual(trial.stderr, "")
                 return trial.returncode, trial.stdout
 
@@ -36,7 +52,11 @@ class BuildTrial(unittest.TestCase):
             for path in (rust, ui):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(driver.parents[3] / path, path)
-            git("add", "--", rust, ui)
+            other = Path("other.rs")
+            other.write_bytes(b"// original\r\n")
+            link = Path("source")
+            link.symlink_to(other)
+            git("add", "-f", ".")
             tree = git("write-tree")
             fixed = rust.read_text()
             rust.write_text(fixed.split("#[cfg(test)]")[0].replace(
@@ -50,6 +70,27 @@ class BuildTrial(unittest.TestCase):
             self.assertEqual(probe("regression"), (1, ""))
             self.assertEqual(probe("repair", tree, "a" * 40), (1, ""))
             shutil.copyfile(driver.parents[3] / ui, ui)
+            # Each failure leaves the same reviewed index. No build program
+            # should start or log private bytes from a different checkout.
+            def refused():
+                self.assertEqual(probe("repair", tree, "a" * 40), (1, ""))
+                self.assertEqual(git("write-tree"), tree)
+
+            other.write_bytes(b"// original\n")
+            refused()
+            other.write_bytes(b"// original\r\n")
+            other.chmod(0o755)
+            refused()
+            other.chmod(0o644)
+            link.unlink()
+            link.symlink_to(ui)
+            refused()
+            link.unlink()
+            link.symlink_to(other)
+            extra = Path("extra.rs")
+            extra.touch()
+            refused()
+            extra.unlink()
             return [tree, "a" * 40]
 
     def test_repair_requires_the_original_failure_and_both_restored_files(self):
@@ -64,9 +105,9 @@ class BuildTrial(unittest.TestCase):
             (root / "packages/ui").mkdir(parents=True)
             guest = root / "crates/crab-server/tests/agent_build.py"
             guest.parent.mkdir(parents=True)
-            shutil.copyfile(Path(__file__).with_name("agent_build.py"), guest)
-            extra = self.issue_inputs(root) if target == "repair" else []
-            if not extra:
+            for name in ("agent_build.py", "verify_agent_tree.py"):
+                shutil.copyfile(Path(__file__).with_name(name), guest.with_name(name))
+            if target != "repair":
                 git = root / "git"
                 git.write_text("#!/bin/sh\ntest \"$*\" = 'rev-parse HEAD' && echo " + "a" * 40 + "\n")
                 git.chmod(0o755)
@@ -113,6 +154,7 @@ fi
 """)
             for tool in (npm, cargo):
                 tool.chmod(0o755)
+            extra = self.issue_inputs(root) if target == "repair" else []
             binary = target in ("binary", "repair")
             result = subprocess.run([*shlex.split(build_command(target)), *extra], cwd=root, timeout=30,
                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": directory,

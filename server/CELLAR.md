@@ -1647,9 +1647,12 @@ python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario issu
 
 Expect seven tool calls and two distinct guests. The first must report
 `excerpt clipped` and exit 7 at revision zero. A compiler failure stops the
-trial. The second checks the repaired tree against the original Git tree,
-runs the excerpt tests and UI suite, builds the embedded UI and links
-Crab Server. Its runtime must report the pinned source and built UI digest.
+trial. The second [checks the guest files](tests/verify_agent_tree.py)
+against the original Git tree before running any build tools. Unexpected
+files, changed bytes, modes or link targets stop the trial even when the
+index matches. It then runs the excerpt tests and UI suite, builds the
+embedded UI and links Crab Server. Its runtime must report the pinned
+source and built UI digest.
 Each command has 480 seconds within the same ten-minute worker turn.
 
 Chromium checks both command receipts before approving the change. The
