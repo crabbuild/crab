@@ -35,8 +35,14 @@ impl Pin {
             .iter()
             .map(|q| (&q.id, &q.slice))
             .collect::<Vec<_>>();
-        let Ok(bytes) = serde_json::to_vec(&(&report.config, &report.split, report.k, roster))
-        else {
+        let encoded = match report.nprobes {
+            None => serde_json::to_vec(&(&report.config, &report.split, report.k, roster)),
+            Some(n @ 1..=15) if report.release.is_none() => {
+                serde_json::to_vec(&(&report.config, &report.split, report.k, roster, n))
+            }
+            Some(_) => return false,
+        };
+        let Ok(bytes) = encoded else {
             return false;
         };
         if self.policy_sha256 != report.policy_sha256
@@ -179,7 +185,9 @@ pub(crate) struct Retrieval {
     pub(crate) report_sha256: String,
     pub(crate) config: String,
     pub(crate) split: String,
-    k: u16,
+    pub(crate) k: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nprobes: Option<u8>,
     passed: bool,
     queries: Vec<Judgment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -326,6 +334,19 @@ mod tests {
         assert!(!pin.accepts(&report));
         report.passed = false;
         assert!(pin.accepts(&report));
+        report.nprobes = Some(1);
+        assert!(!pin.accepts(&report));
+        let routed = Pin {
+            roster_sha256: format!(
+                "{:x}",
+                Sha256::digest(br#"["default","train",1,[["q1","en"],["q2","zh"]],1]"#)
+            ),
+            ..pin.clone()
+        };
+        assert!(routed.accepts(&report));
+        report.nprobes = Some(2);
+        assert!(!routed.accepts(&report));
+        report.nprobes = None;
         report.queries.pop();
         report.passed = true;
         assert!(!pin.accepts(&report));

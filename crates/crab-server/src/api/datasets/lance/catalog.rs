@@ -29,6 +29,15 @@ fn operation(method: &Method, path: &str) -> bool {
         )
 }
 
+pub(crate) fn managed_write(method: &Method, tail: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            tail.split('/').collect::<Vec<_>>().as_slice(),
+            ["datasets","lance",repo,"managed","v1","table",table,"create"|"insert"|"update"|"delete"]
+                if uuid::Uuid::parse_str(repo).is_ok() && !table.is_empty()
+        )
+}
+
 pub(crate) fn catalog_read(method: &Method, tail: &str) -> bool {
     let Some(rest) = tail.strip_prefix("datasets/lance/") else {
         return false;
@@ -37,6 +46,11 @@ pub(crate) fn catalog_read(method: &Method, tail: &str) -> bool {
         return false;
     };
     operation(method, path)
+        || (*method == Method::GET
+            && matches!(
+                rest.split('/').collect::<Vec<_>>().as_slice(),
+                [repo,"managed","v1","table",table,"rows"|"count_rows"] if uuid::Uuid::parse_str(repo).is_ok() && !table.is_empty()
+            ))
 }
 
 #[derive(Deserialize)]
@@ -146,7 +160,7 @@ async fn read(
     Ok(read_admission::retain(no_store(Json(response)), admission))
 }
 
-fn supported(value: &str) -> bool {
+pub(super) fn supported(value: &str) -> bool {
     value
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))

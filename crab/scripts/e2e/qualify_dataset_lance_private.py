@@ -380,6 +380,15 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
     assert selected["lists_read"] == 1 and selected["indexed_rows"] == 3
     cold = measure()["operations"]
     assert cold["dataset_range"] == 1 and cold["dataset_get"] == 1
+    measure("memory-cold")
+    warm = post(
+        "retrieve",
+        {**params, "spec": initial, "query": vector, "k": 1, "nprobes": 1},
+        200,
+    )
+    assert warm["rows"] == selected["rows"]
+    cached = measure()["operations"]
+    assert cached.get("dataset_range", 0) == 0, cached
     measure("cold")
     full = post(
         "retrieve",
@@ -442,6 +451,75 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
         )
         assert [hit["distance"] for hit in hits] == expected
     post("retrieve", {**search, "query": {**vector, "vector": [0.0, 0.0]}}, 400)
+
+    # Expanding the directory must leave a one-probe lookup at one root,
+    # one routing page and one vector range, with original split ordinals.
+    for count in (6, 12):
+        for row in range(len(files), count):
+            name = f"extra-{row}.parquet"
+            shard(name, row + 100)
+            files.append(name)
+        path.write_text(json.dumps(doc))
+        params["rev"] = push(headers["Origin"], writer)
+        binding, _ = prepare()
+        route = {
+            **params,
+            "spec": binding,
+            "query": {**vector, "vector": [count + 99, 1]},
+            "k": 1,
+        }
+        measure("cold")
+        hit = post("retrieve", {**route, "nprobes": 1}, 200)
+        cost = measure()["operations"]
+        assert cost["dataset_range"] == 1 and cost["dataset_get"] == 2, cost
+        assert hit["rows"] == post("retrieve", route, 200)["rows"]
+        assert hit["rows"][0]["row_idx"] == count - 1
+    del files[2:]
+
+    # BM25 must use corpus-wide statistics while applying filters before top-k.
+    pq.write_table(
+        pa.table(
+            {
+                "id": [1, 2, 3, 4],
+                "label": ["red crab", "red crab", "blue crab", "blue shell"],
+                "vector": pa.array(
+                    [[0, 1], [1, 1], [2, 1], [3, 1]], type=pa.list_(pa.float32(), 2)
+                ),
+            }
+        ),
+        "terms.parquet",
+    )
+    splits = doc["configurations"][0]["splits"]
+    splits.append({"name": "terms", "files": ["terms.parquet"]})
+    path.write_text(json.dumps(doc))
+    params["rev"] = push(headers["Origin"], writer)
+    params["split"] = "terms"
+    binding, _ = prepare({**spec, "columns": ["id", "label"]})
+    text = {"column": "label", "query": "red"}
+    req = {**params, "spec": binding, "k": 4, "columns": ["id"], "query": text}
+    lexical = post("retrieve", req, 200)
+    assert lexical["mode"] == "bm25" and [h["row_idx"] for h in lexical["rows"]] == [
+        0,
+        1,
+    ]
+    empty = post("retrieve", {**req, "query": {**text, "query": "absent"}}, 200)
+    assert empty["rows"] == [] and empty["lists_read"] == 0
+    filtered = post(
+        "retrieve",
+        {**req, "conditions": [{"column": "id", "op": "ge", "value": 2}]},
+        200,
+    )
+    assert [h["row"] for h in filtered["rows"]] == [{"id": 2}]
+    combined = {
+        **req,
+        "query": vector,
+        "text": {"column": "label", "query": "blue shell", "reranker": "phrase-v1"},
+    }
+    fused = post("retrieve", combined, 200)
+    assert fused["mode"] == "rrf-60-v1" and fused["rows"][0]["row"] == {"id": 4}
+    post("retrieve", {**combined, "text": {**text, "reranker": "unreviewed"}}, 400)
+    post("retrieve", {**req, "query": {**text, "column": "id"}}, 400)
+    splits.pop()
 
     # v1 includes the distractor at [5, 1]. Reinstating v3 restores the
     # judged nearest document even though the candidate commit has changed.
@@ -857,6 +935,7 @@ def run():
             api + "/datasets/",
             {**headers, "x-crab-repository-id": config["id"]},
             rev,
+            measure,
         )
         evidence["managed"]["origin"] = measure()
         operations = evidence["managed"]["origin"]["operations"]

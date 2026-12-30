@@ -92,10 +92,25 @@ for the authorization boundary.
 | `version`, `manifest_sha256` | Positive parent version as a number and lowercase SHA-256 of the manifest file |
 | `files` | Empty object for read-only attachment. For an append, map each new relative path to an ordered array of `{"bytes":n,"sha256":"<hex>"}` parts. Each part is 4 MiB except the last in each file. |
 
+## Table permissions
+
+Administrators read `GET /managed/tables/{table_uuid}/grants` and PUT the
+same document with a replacement `grants` array. Each element has an
+`identity` with `issuer` and `subject` and a nonempty array of `rights`
+drawn from `select`, `insert`, `update` and `delete`. Keep `scope`, `table`
+and `revision` unchanged. A concurrent replacement returns 409. Read the
+latest policy before retrying. Each accepted change records its actor
+and revision in the Repository Cell.
+
+A table grant covers all versions of that UUID. An empty list revokes
+table rights. Separate snapshot grants still apply. Membership and token
+ceilings always apply. Table grants do not authorize Git publication,
+storage access or administration. Reissue grants after a move or transfer.
+
 ## Recovery and permissions
 
 - Reader access requires repository read permission and an explicit
-  snapshot grant or current administrator access. The initiating admin
+  snapshot grant, table select grant or current administrator access. The initiating admin
   replaces grants with `{"action":"readers","readers":[{"issuer":"…","subject":"…"}]}`.
   An empty list revokes all explicit readers. The preview exposes up to
   eight grants and 100 rows per request. It offers no raw object, export,
@@ -126,11 +141,14 @@ for the authorization boundary.
   the digest before deleting anything. `{"action":"reclaim","digest":"<digest>"}`
   removes only that intent's part keys. Retry the same cleanup after an
   interruption. Published, attached and uncertain entries cannot be swept.
-- Capacity is bounded at 32 entries including retained IDs, 120 KiB of
-  ledger metadata and 256 MiB of reserved or retained parts per repository.
-  Each plan admits at most 32 parts. These are preview ceilings. There
-  is no automatic retention policy for receipts or abandoned publication
-  attempts.
+- Administrators can page through `GET /managed?after=0`. Pass the returned
+  `next` as `after` until null. Each page holds up to 32 request IDs in
+  reservation order. IDs remain available for replay after reclaim.
+- A repository can reserve or retain 256 MiB. Each plan admits up to 32
+  parts and each overlay up to 32 ancestors. The first successful write
+  converts the old single ledger into indexed records atomically. Drain
+  old writers before upgrading. Restoring the pre-upgrade backup is
+  required before running a version that reads only the single ledger.
 
 ## Storage budget
 
@@ -143,11 +161,70 @@ limit. It never lists the bucket. Parent reads and ordinary Git
 publication add their existing costs. Reclaim uses at most one DELETE
 per planned part per attempt.
 
-Reconciliation adds one bounded ledger query per installed scope per server
-startup or scope change. At a new placement, each Git proof needs two
+Startup and scope changes page through 32 intents per Cell query. A failed
+pass retries after 15 seconds. Each server polls one queue page per settled
+repository every 15 seconds (5,760 Cell queries per day when idle). No
+object GET or LIST is needed for an empty queue on an active Cell. At a new placement, each Git proof needs two
 GETs for a terminal receipt and commit marker. A missing terminal receipt
 adds one GET for the intent. A missing marker adds one GET for the
 coordinator. Verification adds one GET per retained part, up to 256 MiB
-per repository. A 64 MiB file with two small dependencies adds 18 GETs. A failed
-pass is eligible again after five minutes. Verified entries skip further
-part GETs. An idle reconciled scope issues no further recovery requests.
+per repository. A 64 MiB file with two small dependencies adds 18 GETs. Verified entries skip further part GETs. An uncertain publication stays in
+the queue until its proof arrives, even on the original placement.
+
+## Write private tables with Lance Namespace
+
+Set the REST client's URI to
+`/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/managed`
+on the Crab Server origin. Pass a two-component table ID (configuration,
+split). The [Python qualification](../../../crab/scripts/e2e/managed_namespace.py)
+shows the headers and payloads. Commit-pinned Git catalogs stay read-only.
+
+1. Use administrator browser headers for create. For later calls, a
+   repository write token needs the matching table grant. A repository
+   read token also needs select. The table UUID is the create request UUID,
+   returned in `properties["crab.table"]`.
+2. Set `x-crab-request-id` to a fresh UUID and `x-crab-expected-version` to
+   0 for create or the current version for each mutation. Retry the exact
+   operation with the same credentials and ID after a timeout. A changed
+   command or stale version returns 409. Reopen the table before rebasing.
+3. Send one Arrow IPC stream or file batch to create or append. The limit
+   is 1 MiB of input and 16,384 rows across up to 64 fields. Use boolean,
+   int32, int64, float32, float64, UTF-8 or fixed-length float32 vectors.
+   Append requires the same field order and types.
+4. Update or delete with one comparison, such as `id = 2`. Use an integer,
+   boolean or single-quoted string without spaces. Update accepts up to
+   16 distinct literal assignments. Complex expressions are unsupported.
+5. Describe the head or an explicit version. Use `count_table_rows` only
+   for the unfiltered head. The qualified client omits predicates and
+   versions from its count requests. Read a complete bounded Arrow
+   stream from `GET /v1/table/{config}%24{split}/rows?version={version}`.
+   A table with no rows still returns the schema. Earlier versions remain
+   readable with current select rights.
+
+A head references up to eight immutable Lance segments totaling at most
+1 MiB. Describe returns the count in `crab.segments`. Append writes a delta.
+Append to a full segment list, update and delete materialize a fresh snapshot.
+An empty version retains its IPC schema. The Repository Cell commits segment,
+head and receipt together. Each new segment counts once toward the shared
+256 MiB quota. These writes incur Cell replication and backup costs and
+zero direct data-bucket operations. Private versions do not advance Git refs
+or schedule preparation of a Git-backed index.
+
+### Retain private versions
+
+1. As a repository administrator, POST `{"keep": 2}` to
+   `/api/repos/{owner}/{name}/datasets/lance/managed/tables/{table}/retention`.
+   Supply the table UUID, CSRF and repository identity headers. Inspect
+   `head`, the half-open range `first` to `until`, detached files and bytes.
+   A pass considers at most 32 versions and protects the latest `keep`
+   versions and snapshots superseded less than 24 hours ago.
+2. **Deletion permanently removes historical reads.** To confirm a nonempty
+   range, repeat the POST with the same `keep` and the entire preview object
+   as `confirm`. A changed inventory or empty range returns 409. Preview
+   again after a conflict.
+3. Verify the returned inventory and read the retained versions. Shared
+   segments stay until the last retained reference disappears. Replaying
+   a write returns its receipt. It never restores retired data.
+
+This operation cannot remove Git objects, published search roots or pending
+Git uploads. Retain prepared objects referenced by live or rollback releases.

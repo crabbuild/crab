@@ -13,11 +13,14 @@ use crate::{
     cells::{
         directory::IdentityKey,
         repository::lance::{
-            Action, Ancestors, Change, Entry, Inspect, PART_BYTES, Plan, State as Stage,
+            Action, Ancestors, Change, Entry, Inspect, PART_BYTES, Permissions, Plan, Policy,
+            ReplaceGrants, Right, State as Stage,
         },
     },
 };
 
+mod mutation;
+mod namespace;
 mod overlay;
 mod recovery;
 pub(super) use overlay::Overlay;
@@ -27,10 +30,22 @@ pub(in crate::api::datasets) use recovery::reconcile;
 pub(crate) use recovery::recover_lance_publications;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    Router::new()
+    namespace::routes()
+        .route(
+            "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/retention",
+            post(retention_plan).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
+            "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/grants",
+            get(grants)
+                .put(replace_grants)
+                .layer(DefaultBodyLimit::max(32 << 10)),
+        )
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed",
-            post(reserve).layer(DefaultBodyLimit::max(32 << 10)),
+            get(history)
+                .post(reserve)
+                .layer(DefaultBodyLimit::max(32 << 10)),
         )
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed/{id}",
@@ -84,14 +99,33 @@ impl Access {
             issuer: identity.issuer,
             subject: identity.subject,
         };
-        let allowed = current.principal.can_admin(self.repo.id)
-            || (current.principal.can_read(self.repo.id)
-                && reading.is_some_and(|entry| entry.readers.contains(&key)));
+        let allowed = if current.principal.can_admin(self.repo.id) {
+            true
+        } else if let Some(entry) = reading.filter(|_| current.principal.can_read(self.repo.id)) {
+            entry.readers.contains(&key)
+                || self
+                    .policy(entry.plan.table)
+                    .await?
+                    .allows(&key, Right::Select)
+        } else {
+            false
+        };
         tracing::info!(repository = %self.repo.id, request = %self.id, actor = %key.subject, read = reading.is_some(), allowed, "managed Lance authorization");
         if !allowed {
             return Err(app::Error::Forbidden.into());
         }
         Ok(key)
+    }
+
+    async fn policy(&self, table: Uuid) -> Result<Policy, Problem> {
+        let cell = app::repository_cell(&self.server, &self.repo)?;
+        Ok(cell
+            .client
+            .query::<Permissions>(cell.target, None, (index::scope(&self.repo), table))
+            .await
+            .map_err(app::Error::Cell)?
+            .output
+            .ok_or(app::Error::NotFound)?)
     }
 
     async fn inspect(&self) -> Result<(Entry, bool), Problem> {
@@ -262,6 +296,97 @@ pub(super) async fn manifest_hash(
     found.ok_or(Problem::LanceConflict)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Cursor {
+    #[serde(default)]
+    after: u64,
+}
+
+async fn retention_plan(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+    Json(request): Json<crate::cells::repository::lance::retention::Request>,
+) -> Result<Response, Problem> {
+    use crate::cells::repository::lance::retention::Retire;
+    let access = Access::new(server, principal, address)?;
+    let actor = access.actor(None).await?;
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let receipt = cell
+        .client
+        .command::<Retire>(
+            cell.target,
+            app::mutation_identity()?,
+            (index::scope(&access.repo), access.id, actor, request),
+        )
+        .await
+        .map_err(app::Error::Cell)?
+        .output
+        .ok_or(Problem::LanceConflict)?;
+    Ok(no_store(Json(receipt)))
+}
+
+async fn grants(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+) -> Result<Response, Problem> {
+    let access = Access::new(server, principal, address)?;
+    access.actor(None).await?;
+    let policy = access.policy(access.id).await?;
+    access.actor(None).await?;
+    Ok(no_store(Json(policy)))
+}
+
+async fn replace_grants(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+    Json(policy): Json<Policy>,
+) -> Result<Response, Problem> {
+    let access = Access::new(server, principal, address)?;
+    let actor = access.actor(None).await?;
+    if policy.scope != index::scope(&access.repo) || policy.table != access.id {
+        return Err(Problem::LanceConflict);
+    }
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let saved = cell
+        .client
+        .command::<ReplaceGrants>(cell.target, app::mutation_identity()?, (actor, policy))
+        .await
+        .map_err(app::Error::Cell)?
+        .output
+        .ok_or(Problem::LanceConflict)?;
+    tracing::info!(repository = %access.repo.id, table = %access.id, revision = saved.revision, "replaced managed Lance grants");
+    access.actor(None).await?;
+    Ok(no_store(Json(saved)))
+}
+
+async fn history(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path((owner, name)): Path<(String, String)>,
+    Query(cursor): Query<Cursor>,
+) -> Result<Response, Problem> {
+    use crate::cells::repository::lance::History;
+    let access = Access::new(server, principal, (owner, name, Uuid::nil()))?;
+    access.actor(None).await?;
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let page = cell
+        .client
+        .query::<History>(
+            cell.target,
+            None,
+            (index::scope(&access.repo), cursor.after),
+        )
+        .await
+        .map_err(app::Error::Cell)?
+        .output;
+    access.actor(None).await?;
+    Ok(no_store(Json(page)))
+}
+
 async fn reserve(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
@@ -399,7 +524,19 @@ async fn control(
             )
             .await;
             match result {
-                Ok(commit) => Action::Receipt(commit),
+                Ok(commit) => {
+                    // Qualification interrupts only the hand-off after real Git receive.
+                    #[cfg(test)]
+                    if access
+                        .server
+                        .dataset_indexes
+                        .interrupt_lance_receipt
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(Problem::Timeout);
+                    }
+                    Action::Receipt(commit)
+                }
                 Err(error) => return Ok(no_store(error.into_response())),
             }
         }

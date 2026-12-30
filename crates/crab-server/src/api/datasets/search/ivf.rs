@@ -42,14 +42,18 @@ pub(super) struct Posting {
     pub center: Vec<f32>,
     pub rows: Vec<u16>,
     pub block: Artifact,
+    #[serde(default)]
+    pub fields: hybrid::Fields,
     // Complete low-cardinality tuples allow pruning before the GET. If the
     // summary would exceed its budget, evaluate filters on the probed list.
     pub tuples: Option<Vec<Value>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Partition {
+    #[serde(skip)]
+    pub start: Option<usize>,
     pub file: Artifact,
     pub lists: Vec<Posting>,
 }
@@ -81,6 +85,10 @@ impl Partition {
             }
             remaining = remaining
                 .checked_sub(list.block.bytes)
+                .ok_or(Error::Invalid)?;
+            list.fields.validate(self.file.bytes - remaining)?;
+            remaining = remaining
+                .checked_sub(list.fields.size())
                 .ok_or(Error::Invalid)?;
             for &row in &list.rows {
                 let slot = seen.get_mut(usize::from(row)).ok_or(Error::Invalid)?;
@@ -122,7 +130,11 @@ pub(super) fn restore(
         .filter(|_| size <= MAX_ROOT as usize)
         .ok_or(Error::Invalid)?;
     let lists = serde_json::from_slice(&data[start..]).map_err(Error::from)?;
-    let part = Partition { file, lists };
+    let part = Partition {
+        start: None,
+        file,
+        lists,
+    };
     part.validate(spec)?;
     let mut offset = 0;
     for list in &part.lists {
@@ -132,6 +144,16 @@ pub(super) fn restore(
             return Err(Error::Invalid.into());
         }
         offset = end;
+        for (start, a) in list.fields.pages.values() {
+            let end = offset + a.bytes as usize;
+            if *start != offset as u64
+                || blake3::hash(data.get(offset..end).ok_or(Error::Invalid)?).as_bytes()
+                    != &a.digest
+            {
+                return Err(Error::Invalid.into());
+            }
+            offset = end;
+        }
     }
     if offset != start {
         return Err(Error::Invalid.into());
@@ -161,15 +183,20 @@ pub(super) fn routes<'a>(
     spec: &SearchSpec,
     rows: u64,
 ) -> Result<Vec<Route<'a>>, Error> {
-    if !(1..=MAX_PARTS).contains(&partitions.len()) || rows > MAX_ROWS as u64 {
+    if !(1..=MAX_PARTS).contains(&partitions.len()) || rows > (MAX_PARTS * MAX_ROWS) as u64 {
         return Err(Error::Invalid);
     }
     let mut start = 0;
-    let mut bytes = 0;
+    let sparse = partitions[0].start.is_some();
     let mut routes = Vec::new();
     for part in partitions {
         part.validate(spec)?;
-        bytes += part.file.bytes;
+        if sparse != part.start.is_some()
+            || part.start.is_some_and(|s| s < start || s > rows as usize)
+        {
+            return Err(Error::Invalid);
+        }
+        start = part.start.unwrap_or(start);
         let mut offset = 0;
         for list in &part.lists {
             routes.push(Route {
@@ -178,11 +205,11 @@ pub(super) fn routes<'a>(
                 list,
                 start,
             });
-            offset += list.block.bytes;
+            offset += list.block.bytes + list.fields.size();
         }
         start += part.rows();
     }
-    if start as u64 != rows || bytes > MAX_TOTAL {
+    if start as u64 > rows || (!sparse && start as u64 != rows) {
         return Err(Error::Invalid);
     }
     Ok(routes)

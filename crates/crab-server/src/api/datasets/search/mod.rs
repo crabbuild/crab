@@ -13,12 +13,16 @@ use serde_json::Value;
 use sharded::store;
 
 mod build;
+mod directory;
+mod hybrid;
 mod ivf;
+mod peers;
 mod remote;
 pub(super) use build::build;
-pub(super) use remote::query_table;
+pub(crate) use peers::scoring_router;
+pub(super) use remote::{predicate, query_table};
 
-const MAX_PARTS: usize = 32;
+const MAX_PARTS: usize = 1024;
 const MAX_ROWS: usize = 16_384;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_TOTAL: u64 = 16 << 20;
@@ -44,6 +48,7 @@ struct Request {
     split: String,
     spec: String,
     query: QueryInput,
+    text: Option<hybrid::Text>,
     k: usize,
     #[serde(default)]
     conditions: Vec<rows::Predicate>,
@@ -64,6 +69,7 @@ enum QueryInput {
         version: Option<u64>,
         offset: usize,
     },
+    Text(hybrid::Text),
     Row {
         row_idx: u64,
     },
@@ -114,7 +120,7 @@ async fn load(
         file.slice(start..end)
     } else {
         cache
-            .read_part(reader.repo, route.file, route.offset, block)
+            .read_part(reader.repo, reader.server, route.file, route.offset, block)
             .await?
     };
     let (rows, ipc) = scan(reader, None, Scan::Unseal(&bytes)).await?;
@@ -193,6 +199,14 @@ async fn execute(
     } else {
         "application/json"
     };
+    if request.lexical().is_some()
+        && (request.release.is_some()
+            || request.unique_key.is_some()
+            || request.nprobes.is_some()
+            || (request.text.is_some() && !matches!(request.query, QueryInput::Vector { .. })))
+    {
+        return Err(input("Text search requires an unpinned, complete profile"));
+    }
     if !(1..=100).contains(&request.k)
         || request.conditions.len() > 8
         || request
@@ -237,8 +251,24 @@ async fn execute(
                 .await?
                 .ok_or(Problem::SearchPending)?;
             if let Some(id) = release {
-                let manifest = active(&server, &repo, id).await?;
-                if manifest.data.commit != request.rev
+                let pointer = lance::resolve_release(&server, &repo, &principal, Some(id))
+                    .await?
+                    .ok_or(Problem::LanceConflict)?;
+                let manifest = pointer
+                    .members()
+                    .find(|m| m.data.config == request.config && m.data.split == request.split)
+                    .ok_or(Problem::LanceConflict)?;
+                // The runner scores unfiltered top-k vectors. A row seed excludes
+                // itself and a smaller probe budget can change the winning hit.
+                let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
+                if usize::from(manifest.k) != request.k
+                    || manifest.nprobes.map(usize::from) != probes
+                    || !request.conditions.is_empty()
+                    || matches!(
+                        request.query,
+                        QueryInput::Row { .. } | QueryInput::Namespace { offset: 1.., .. }
+                    )
+                    || manifest.data.commit != request.rev
                     || manifest.data.config != request.config
                     || manifest.data.split != request.split
                     || manifest.data.spec != item.id
@@ -264,18 +294,31 @@ async fn execute(
                 .sharded
                 .read(&repo, &item.root, MAX_ROOT)
                 .await?;
-            let partitions = tokio::task::spawn_blocking(move || {
-                serde_json::from_slice::<Vec<ivf::Partition>>(&root)
+            let spec = item.spec.clone();
+            let directory = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                directory::Root::decode(&root, &spec, item.rows)
             })
             .await
-            .map_err(Error::from)?
-            .map_err(Error::from)?;
-            let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT);
+            .map_err(Error::from)??;
+            let mut partitions = directory.open(&reader, &request).await?;
+            let lexical =
+                hybrid::prepare(&reader, &mut partitions, &request, &item.spec, item.rows).await?;
+            let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT)
+                && request.lexical().is_none()
+                && request.conditions.is_empty();
             let mut request = request;
-            let selected = select(&mut request, &item.spec, &partitions, item.rows, |route| {
-                load(&reader, route, &item.spec, exhaustive)
-            })
+            let mut selected = select(
+                &mut request,
+                &item.spec,
+                &partitions,
+                item.rows,
+                lexical,
+                |route| load(&reader, route, &item.spec, exhaustive),
+            )
             .await?;
+            if !selected.query.is_empty() {
+                selected.scores = peers::dispatch(&server, &selected, &item.spec.metric).await;
+            }
             let repository = repo.id;
             tokio::task::spawn_blocking(move || rank(repository, request, item.spec, selected))
                 .await
@@ -284,7 +327,9 @@ async fn execute(
         .await;
         data.operation.finish(Ok(())).await?;
         if let Some(id) = release {
-            active(&server, &repo, id).await?;
+            lance::resolve_release(&server, &repo, &principal, Some(id))
+                .await?
+                .ok_or(Problem::LanceConflict)?;
         }
         app::membership(&server, &principal, &repo).await?;
         result
@@ -295,23 +340,6 @@ async fn execute(
         no_store(([(header::CONTENT_TYPE, content_type)], result)),
         admission,
     ))
-}
-
-async fn active(
-    server: &Server,
-    repo: &Repository,
-    id: uuid::Uuid,
-) -> Result<crate::cells::repository::lance_releases::Manifest, Problem> {
-    use crate::cells::repository::lance_releases::Serving;
-    let cell = app::repository_cell(server, repo)?;
-    lance::current_placement(server, repo).await?;
-    let current = cell
-        .client
-        .query::<Serving>(cell.target, None, (index::scope(repo), id))
-        .await
-        .map_err(app::Error::Cell)?
-        .output;
-    current.ok_or(Problem::LanceConflict)
 }
 
 fn project(batch: &RecordBatch, spec: &SearchSpec) -> Result<Vec<u8>, Error> {
@@ -413,6 +441,8 @@ struct Candidates {
     batches: Vec<RecordBatch>,
     records: Vec<Value>,
     lists_read: usize,
+    scores: Vec<Option<Vec<f64>>>,
+    lexical: std::collections::HashMap<usize, f64>,
 }
 
 async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
@@ -420,6 +450,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
     spec: &SearchSpec,
     partitions: &'a [ivf::Partition],
     total: u64,
+    lexical: std::collections::HashMap<usize, f64>,
     mut fetch: impl FnMut(ivf::Route<'a>) -> F,
 ) -> Result<Candidates, Problem> {
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
@@ -440,6 +471,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
     let first = *routes.first().ok_or(Error::Invalid)?;
     let mut seed = None;
     let (query, exclude) = match &request.query {
+        QueryInput::Text(_) => (vec![], None),
         QueryInput::Namespace {
             vector,
             column,
@@ -483,11 +515,25 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         predicates: std::mem::take(&mut request.conditions),
         sort: None,
     };
+    routes.retain(|r| {
+        r.indices().enumerate().any(|(i, ordinal)| {
+            r.list.fields.matches.as_ref().is_none_or(|mask| mask[i])
+                && (!query.is_empty() || lexical.contains_key(&ordinal))
+        })
+    });
     let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
     if let Some(limit) = probes {
         ivf::order(&mut routes, &query, &spec.metric, exclude, &selection);
         // Sparse filters must never turn a one-probe request into a full scan.
         routes.truncate(limit);
+    }
+    if routes
+        .iter()
+        .map(|route| route.list.block.bytes)
+        .sum::<u64>()
+        > MAX_TOTAL
+    {
+        return Err(Problem::Budget);
     }
     // An empty Namespace result must retain the exact Arrow schema.
     if routes.is_empty() && matches!(request.query, QueryInput::Namespace { .. }) {
@@ -500,6 +546,8 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         ordinals: vec![],
         batches: vec![],
         records: vec![],
+        scores: vec![],
+        lexical,
         lists_read: usize::from(seed.is_some()),
     };
     let mut decoded = 0;
@@ -539,6 +587,8 @@ fn rank(
         batches,
         records,
         lists_read,
+        scores,
+        lexical,
     } = selected;
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
     // Exact judgment queries include every list, even outside the filter.
@@ -553,26 +603,34 @@ fn rank(
     };
     let mut hits = Vec::new();
     let mut rows = records.into_iter().enumerate();
-    for batch in &batches {
+    for (leaf, batch) in batches.iter().enumerate() {
         for offset in 0..batch.num_rows() {
-            let (i, mut row) = rows.next().ok_or(Error::Invalid)?;
+            let (i, row) = rows.next().ok_or(Error::Invalid)?;
             if Some(ordinals[i]) == exclude || !rows::matches_row(&row, &selection) {
                 continue;
             }
-            row.as_object_mut()
-                .ok_or(Error::Invalid)?
-                .retain(|name, _| columns.contains(name));
-            hits.push((
-                distance(&spec.metric, &query, vector(batch, offset)?),
-                i,
-                row,
-            ));
+            if query.is_empty() {
+                if let Some(score) = lexical.get(&ordinals[i]) {
+                    hits.push((-*score, i, row));
+                }
+                continue;
+            }
+            // Failed or incomplete peer work is retried once, locally, from the
+            // same verified batch. Never merge a partial list.
+            let score = match scores.get(leaf).and_then(Option::as_ref) {
+                Some(values) => *values.get(offset).ok_or(Error::Invalid)?,
+                None => distance(&spec.metric, &query, vector(batch, offset)?),
+            };
+            hits.push((score, i, row));
         }
     }
     // Arrow projection uses compact positions. JSON, exclusion and ties use
     // the original split ordinals even after a subset of lists was loaded.
     hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(ordinals[a.1].cmp(&ordinals[b.1])));
 
+    if let Some(text) = request.lexical() {
+        hybrid::fuse(&mut hits, &ordinals, &lexical, text, request.text.is_some());
+    }
     let candidates = hits.len();
     if let QueryInput::Namespace { offset, .. } = request.query {
         let start = offset.min(hits.len());
@@ -580,6 +638,11 @@ fn rank(
         return remote::encode(columns, &batches, &hits[start..end]);
     }
     hits.truncate(request.k);
+    for (_, _, row) in &mut hits {
+        row.as_object_mut()
+            .ok_or(Error::Invalid)?
+            .retain(|name, _| columns.contains(name));
+    }
     let rows: Vec<_> = hits
         .into_iter()
         .map(|(distance, i, row)| json!({"row_idx":ordinals[i],"distance":distance,"row":row}))
@@ -588,6 +651,15 @@ fn rank(
         "commit":request.rev, "config":request.config, "split":request.split,
         "spec":request.spec, "mode":"exact", "search":spec, "rows":rows
     });
+    if let Some(text) = request.lexical() {
+        result["mode"] = json!(if request.text.is_some() {
+            "rrf-60-v1"
+        } else {
+            "bm25"
+        });
+        result["reranker"] = json!(text.reranker);
+        result["lists_read"] = json!(lists_read);
+    }
     if let Some(probes) = request.nprobes {
         result["mode"] = json!("ivf_flat");
         result["nprobes"] = json!(probes);

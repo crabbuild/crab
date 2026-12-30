@@ -12,7 +12,19 @@ const CACHE_BYTES: u64 = 32 * 1024 * 1024;
 
 pub(in crate::api::datasets) struct Cache {
     metrics: crate::metrics::Metrics,
+    disk: Mutex<VecDeque<Arc<Posting>>>,
     entries: Mutex<VecDeque<CacheEntry>>,
+}
+
+struct Posting {
+    repo: Uuid,
+    epoch: u32,
+    placement: crab_remote_git::RepositoryIdentity,
+    organization: Option<Uuid>,
+    personal: Option<String>,
+    bytes: u64,
+    digest: [u8; 32],
+    dir: crate::local_disk::StagingDirectory,
 }
 
 struct CacheEntry {
@@ -33,6 +45,7 @@ impl Cache {
     pub(in crate::api::datasets) fn new(metrics: crate::metrics::Metrics) -> Self {
         Self {
             metrics,
+            disk: Default::default(),
             entries: Default::default(),
         }
     }
@@ -43,6 +56,12 @@ impl Cache {
 
     #[cfg(test)]
     pub(in crate::api::datasets) async fn evict_for_qualification(&self) {
+        self.disk.lock().await.clear();
+        self.evict_memory().await;
+    }
+
+    #[cfg(test)]
+    pub(in crate::api::datasets) async fn evict_memory(&self) {
         self.entries.lock().await.clear();
     }
 
@@ -77,6 +96,7 @@ impl Cache {
     pub(in crate::api::datasets) async fn read_part(
         &self,
         repo: &Repository,
+        server: &Server,
         file: &Artifact,
         offset: u64,
         part: &Artifact,
@@ -87,14 +107,92 @@ impl Cache {
         }
         let key = CacheKey::Derived(part.digest, part.bytes);
         self.load(repo, key, async {
+            if let Some(body) = self.posting(repo, part).await {
+                return Ok(body);
+            }
             let path = object_path(repo, file);
             let body = self.store(repo).range_get(&path, offset..end).await?;
             if body.len() as u64 != part.bytes || blake3::hash(&body).as_bytes() != &part.digest {
                 return Err(Error::Invalid);
             }
+            self.remember(server, repo, part, &body).await;
             Ok(body)
         })
         .await
+    }
+
+    async fn posting(&self, repo: &Repository, part: &Artifact) -> Option<Bytes> {
+        use tokio::io::AsyncReadExt;
+        let entry = {
+            let mut disk = self.disk.lock().await;
+            let i = disk.iter().position(|entry| {
+                entry.repo == repo.id
+                    && entry.epoch == repo.ownership_epoch
+                    && entry.placement == repo.identity
+                    && entry.digest == part.digest
+                    && entry.bytes == part.bytes
+            })?;
+            let entry = disk.remove(i)?;
+            disk.push_front(entry.clone());
+            entry
+        };
+        let mut data = Vec::with_capacity(part.bytes as usize);
+        let file = tokio::fs::File::open(entry.dir.path().join("block"))
+            .await
+            .ok()?;
+        file.take(part.bytes + 1)
+            .read_to_end(&mut data)
+            .await
+            .ok()?;
+        if data.len() as u64 == part.bytes && blake3::hash(&data).as_bytes() == &part.digest {
+            return Some(data.into());
+        }
+        self.disk
+            .lock()
+            .await
+            .retain(|item| !Arc::ptr_eq(item, &entry));
+        None
+    }
+
+    async fn remember(&self, server: &Server, repo: &Repository, part: &Artifact, body: &Bytes) {
+        let staging = &server.local_staging;
+        // Never queue an optional fill behind Git or sandbox staging.
+        if staging.available_bytes() < (256 << 20) + part.bytes {
+            return;
+        }
+        let Ok(dir) = staging.create(part.bytes, &server.cancellation).await else {
+            return;
+        };
+        if tokio::fs::write(dir.path().join("block"), body)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let entry = Arc::new(Posting {
+            repo: repo.id,
+            epoch: repo.ownership_epoch,
+            placement: repo.identity.clone(),
+            organization: repo.organization,
+            personal: repo.personal_namespace.clone(),
+            bytes: part.bytes,
+            digest: part.digest,
+            dir,
+        });
+        let mut disk = self.disk.lock().await;
+        disk.push_front(entry);
+        let (mut tenant, mut total) = (0, 0);
+        disk.retain(|item| {
+            if item.organization == repo.organization && item.personal == repo.personal_namespace {
+                tenant += item.bytes;
+                if tenant > CACHE_BYTES {
+                    return false;
+                }
+            }
+            total += item.bytes;
+            total <= 4 * CACHE_BYTES
+        });
+        disk.truncate(1024);
     }
 
     pub(super) async fn load<E: From<Error>>(

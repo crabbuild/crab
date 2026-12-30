@@ -72,6 +72,7 @@ pub(in crate::api::datasets) async fn query_table(
         return Err(input("Expected one release ID"));
     }
     let request = Request {
+        text: None,
         release,
         rev: selector.rev,
         config: selector.config,
@@ -100,7 +101,7 @@ pub(in crate::api::datasets) async fn query_table(
 }
 
 // A single scalar comparison. Never pass arbitrary client SQL to a decoder.
-pub(super) fn predicate(filter: &str) -> Result<rows::Predicate, Problem> {
+pub(in crate::api::datasets) fn predicate(filter: &str) -> Result<rows::Predicate, Problem> {
     let invalid = || input("Expected a single scalar comparison");
     let mut tokens = filter.split_whitespace();
     let column = tokens.next().ok_or_else(invalid)?;

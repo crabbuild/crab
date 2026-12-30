@@ -1014,7 +1014,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
         s3_app,
         huggingface_app.clone(),
     ));
-    let management = management.merge(crate::iceberg::scheduler::router(server.clone()));
+    let management = management
+        .merge(crate::iceberg::scheduler::router(server.clone()))
+        .merge(crate::api::datasets::scoring_router(server.clone()));
     management_open
         .set(management)
         .map_err(|_| crate::Error::Config("management listener was opened twice"))?;

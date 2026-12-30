@@ -55,11 +55,13 @@ def number(value):
 
 def validate(policy):
     require(
-        set(policy)
+        set(policy) - {"nprobes"}
         == {"config", "split", "key", "k", "min_score", "max_drop", *SIDES, "queries"}
     )
     require(all(label(policy[name]) for name in ("config", "split", "key")))
     require(type(policy["k"]) is int and 1 <= policy["k"] <= 100)
+    if "nprobes" in policy:
+        require(type(policy["nprobes"]) is int and 1 <= policy["nprobes"] <= 15)
     for name in ("min_score", "max_drop"):
         require(number(policy[name]) and 0 <= policy[name] <= 1)
     require(policy["min_score"] > 0)
@@ -127,8 +129,21 @@ def retrieve(session, url, policy, query, side, pin, kind):
     validated = result["unique_key"]
     count = validated["rows"]
     require(validated["column"] == key and type(count) is int and count > 0)
+    available = count
+    if "nprobes" in policy:
+        # Uniqueness is a split-wide invariant. Only score the served ranking.
+        del request["unique_key"]
+        request["nprobes"] = policy["nprobes"]
+        served = post(session, url, request, side)
+        for name in ("config", "split", "spec", "commit", "search"):
+            require(served[name] == result[name])
+        require(served["mode"] == "ivf_flat" and served["indexed_rows"] == count)
+        require(served["nprobes"] == policy["nprobes"])
+        available = served["candidates"]
+        require(type(available) is int and 0 < available <= count)
+        result = served
     rows = result["rows"]
-    require(isinstance(rows, list) and len(rows) == min(count, policy["k"]))
+    require(isinstance(rows, list) and len(rows) == min(available, policy["k"]))
     return score(rows, count, query, policy, kind, validated["repository"])
 
 
@@ -260,6 +275,8 @@ def pin(policy, raw):
         policy["k"],
         [[q["id"], q["slice"]] for q in policy["queries"]],
     ]
+    if "nprobes" in policy:
+        roster.append(policy["nprobes"])
     encoded = json.dumps(roster, ensure_ascii=False, separators=(",", ":")).encode()
     result = {
         "policy_sha256": hashlib.sha256(raw).hexdigest(),
@@ -333,8 +350,11 @@ def check(args):
         require(digest == os.environ["CRAB_RETRIEVAL_POLICY_SHA256"])
     policy = json.loads(raw, object_pairs_hook=unique_fields)
     if args.native_git:
+        require("nprobes" not in policy)
         index = native_policy(policy)
         metadata["index"] = {"field": index[0], "metric": index[1], "mode": "ivf_flat"}
+    if "nprobes" in policy:
+        metadata["nprobes"] = policy["nprobes"]
     kind = validate(policy)
     binding = pin(policy, raw)
     route = "lance/nearest" if index else "retrieve"
@@ -433,6 +453,8 @@ def confirm(args, report):
             )
         },
     }
+    if "nprobes" in report:
+        evidence["nprobes"] = report["nprobes"]
     if args.release:
         evidence["release"] = report["release"]
     document = {

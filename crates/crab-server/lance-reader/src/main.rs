@@ -185,7 +185,12 @@ async fn main() -> Result<()> {
     let version = args.next().ok_or("missing version")?.parse::<u64>()?;
     let offset = args.next().ok_or("missing offset")?.parse::<i64>()?;
     let length = args.next().ok_or("missing length")?.parse::<usize>()?;
-    if offset < 0 || length > 100 || version == 0 || version > i64::MAX as u64 {
+    let segment = args.peek().is_some_and(|mode| mode == "--segment");
+    if segment {
+        args.next();
+    }
+    let limit = if segment { 16_384 } else { 100 };
+    if offset < 0 || length > limit || version == 0 || version > i64::MAX as u64 {
         return Err("invalid request".into());
     }
     #[cfg(unix)]
@@ -239,6 +244,9 @@ async fn main() -> Result<()> {
     io::stdout().flush()?;
     if args.peek().is_some_and(|arg| arg == "--probe") {
         return Ok(());
+    }
+    if args.peek().is_some_and(|arg| arg == "--normalize") {
+        return partition::normalize();
     }
     if let Some(mode @ ("--seal" | "--unseal")) = args.peek().map(String::as_str) {
         return partition::process(mode == "--seal").await;

@@ -154,6 +154,15 @@ to verify a known regression and repair.
 
 ### Require retrieval evidence
 
+Prepared search defaults to exact ranking. For fixed IVF routing add
+`"nprobes": 1` through `15` to the policy and regenerate the pin. The runner
+checks key uniqueness exhaustively before scoring the routed results.
+A pinned release requires the evaluated k and probe count on both query
+APIs. Exact accepts an omitted count or 16. Filters, row seeds and nonzero
+offsets require separate evaluation and return conflict. Releases without
+a recorded k fail closed. Promote new evidence before switching traffic.
+
+
 1. Use a dedicated [trusted pipeline](#require-policy-results-from-a-trusted-job).
    Set `configuration.policies` to `["retrieval"]`. Generate a pin from a
    trusted checkout with `python3 crates/crab-server/examples/ci/retrieval_checks.py --print-pin policy.json`.

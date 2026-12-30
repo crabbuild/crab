@@ -7,7 +7,12 @@ use uuid::Uuid;
 use super::{CLASS, Mutation, MutationResult, Read, Transaction, dataset_jobs::Scope};
 use crate::cells::{Result, directory::IdentityKey};
 
-const LEDGER: &str = "lance/managed/v1";
+mod ledger;
+pub(crate) mod namespace;
+mod policy;
+pub(crate) mod retention;
+pub(crate) use ledger::{History, Unsettled};
+pub(crate) use policy::{Permissions, Policy, ReplaceGrants, Right};
 const DAY: i64 = 86_400_000;
 const QUOTA: u64 = 256 << 20;
 pub(crate) const PART_BYTES: usize = 4 << 20;
@@ -196,7 +201,7 @@ pub(crate) enum Action {
     Reclaim,
 }
 
-// Resolve a private chain in one bounded ledger read. Only a receipt can
+// Only a receipt can
 // name a parent. A copied Git marker never adds files to an overlay.
 fn ancestors(entries: &[Entry], plan: &Plan, required: Option<Scope>) -> Option<Vec<Entry>> {
     let mut chain = Vec::new();
@@ -253,8 +258,7 @@ impl Read for Ancestors {
     fn execute(cx: &mut Transaction<'_>, (scope, plan): Self::Input) -> Result<Self::Output> {
         scope.validate(cx)?;
         plan.scope.validate(cx)?;
-        let entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
-        Ok(ancestors(&entries, &plan, Some(scope)))
+        ledger::lineage(cx, &plan, Some(scope))
     }
 }
 
@@ -292,29 +296,31 @@ pub(crate) struct Pending;
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 540;
-    type Input = (Scope, Option<Uuid>);
-    type Output = Vec<Publication>;
+    type Input = (Scope, Option<Uuid>, u64);
+    type Output = (Vec<Publication>, Option<u64>);
 
-    fn execute(cx: &mut Transaction<'_>, (scope, id): Self::Input) -> Result<Self::Output> {
+    fn execute(cx: &mut Transaction<'_>, (scope, id, after): Self::Input) -> Result<Self::Output> {
         scope.validate(cx)?;
-        let entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
-        // Reservations are appended in parent order. A targeted retry need
-        // only recheck the requested intent and its still-unverified parents.
-        let entries = if let Some(id) = id {
-            let Some(entry) = entries
-                .iter()
-                .find(|e| e.plan.request_id == id && e.recoverable(scope))
-            else {
-                return Ok(Vec::new());
+        let (entries, next) = if let Some(id) = id {
+            let Some(entry) = ledger::lookup(cx, id)?.filter(|e| e.recoverable(scope)) else {
+                return Ok((Vec::new(), None));
             };
-            let Some(mut chain) = ancestors(&entries, &entry.plan, None) else {
-                return Ok(Vec::new());
+            let Some(mut chain) = ledger::lineage(cx, &entry.plan, None)? else {
+                return Ok((Vec::new(), None));
             };
             chain.reverse();
-            chain.push(entry.clone());
-            chain
+            chain.push(entry);
+            (chain, None)
         } else {
-            entries
+            let page = History::execute(cx, (scope, after))?;
+            let mut entries = Vec::new();
+            for id in page.requests {
+                entries.push(
+                    ledger::lookup(cx, id)?
+                        .ok_or(crate::cells::Error::Invalid("Missing managed intent"))?,
+                );
+            }
+            (entries, page.next)
         };
         let mut pending = Vec::new();
         for entry in entries {
@@ -334,7 +340,7 @@ impl Read for Pending {
                 intended,
             });
         }
-        Ok(pending)
+        Ok((pending, next))
     }
 }
 
@@ -353,23 +359,21 @@ impl Mutation for Reconcile {
         (scope, id, oid): Self::Input,
     ) -> Result<MutationResult<Self::Output>> {
         scope.validate(cx)?;
-        let mut entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
-        let Some(i) = entries.iter().position(|e| e.plan.request_id == id) else {
+        ledger::migrate(cx)?;
+        let Some(mut entry) = ledger::lookup(cx, id)? else {
             return Ok(MutationResult::Rejected(None));
         };
-        if ancestors(&entries, &entries[i].plan, Some(scope)).is_none() {
+        if ledger::lineage(cx, &entry.plan, Some(scope))?.is_none() {
             return Ok(MutationResult::Rejected(None));
         }
-        let entry = &mut entries[i];
-        if !super::file_commands::lance_command(cx, entry)?
+        if !super::file_commands::lance_command(cx, &entry)?
             .is_some_and(|(_, intent)| intent.new == oid)
             || !entry.reconcile(scope, oid, cx.now_ms())
         {
             return Ok(MutationResult::Rejected(None));
         }
-        let saved = entry.clone();
-        cx.put_document(LEDGER, &entries)?;
-        Ok(MutationResult::Success(Some(saved)))
+        ledger::save(cx, &entry)?;
+        Ok(MutationResult::Success(Some(entry)))
     }
 }
 
@@ -383,11 +387,9 @@ impl Read for Inspect {
 
     fn execute(cx: &mut Transaction<'_>, (scope, id): Self::Input) -> Result<Self::Output> {
         scope.validate(cx)?;
-        let entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
         let now = cx.now_ms();
-        Ok(entries
-            .into_iter()
-            .find(|e| e.plan.request_id == id && e.plan.scope.repository == scope.repository)
+        Ok(ledger::lookup(cx, id)?
+            .filter(|e| e.plan.scope.repository == scope.repository)
             .map(|mut e| {
                 e.expire(now);
                 let ready = e.reclaimable(now);
@@ -410,24 +412,15 @@ impl Mutation for Change {
     ) -> Result<MutationResult<Self::Output>> {
         scope.validate(cx)?;
         actor.validate()?;
-        let mut entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
+        ledger::migrate(cx)?;
         let now = cx.now_ms();
         let reject = || Ok(MutationResult::Rejected(None));
-        let output = if let Some(index) = entries.iter().position(|e| e.plan.request_id == id) {
-            let intent = &entries[index];
-            // Serialize contenders before receive. A losing writer must still be
-            // able to abort, even if both writers have already frozen commands.
-            if matches!(action, Action::Publish)
-                && entries.iter().any(|other| {
-                    other.plan.request_id != id
-                        && other.plan.branch == intent.plan.branch
-                        && other.plan.parent == intent.plan.parent
-                        && matches!(other.state, State::Publishing | State::Published)
-                })
-            {
+        let output = if let Some(mut entry) = ledger::lookup(cx, id)? {
+            // A losing writer can still abort after both commands freeze.
+            if matches!(action, Action::Publish) && ledger::claimed(cx, &entry.plan)? {
                 return reject();
             }
-            let entry = &mut entries[index];
+            let reclaim = matches!(action, Action::Reclaim);
             let allowed = entry.scope == scope
                 && match &action {
                     Action::Readers(_) => entry.actor == actor || entry.scope != entry.plan.scope,
@@ -436,38 +429,38 @@ impl Mutation for Change {
             if !allowed || !entry.change(action, now) {
                 return reject();
             }
-            entry.clone()
+            if reclaim {
+                let remaining = ledger::used(cx)?
+                    .checked_sub(ledger::bytes(&entry.plan))
+                    .ok_or(crate::cells::Error::Invalid("Managed quota underflow"))?;
+                ledger::charge(cx, remaining)?;
+            }
+            entry
         } else {
             let Action::Reserve(plan) = action else {
                 return reject();
             };
-            if plan.scope != scope || plan.request_id != id || !plan.valid() || entries.len() >= 32
+            if plan.scope != scope || plan.request_id != id || !plan.valid() {
+                return reject();
+            }
+            let used = ledger::used(cx)? + ledger::bytes(&plan);
+            if used > QUOTA
+                || cx
+                    .document::<bool>(&format!("lance/namespace/v1/managed/{}", plan.table))?
+                    .is_some()
+                || cx
+                    .document::<(String, String)>(&ledger::table(plan.table))?
+                    .is_some_and(|(config, split)| config != plan.config || split != plan.split)
             {
                 return reject();
             }
-            let used = entries
-                .iter()
-                .filter(|e| e.state != State::Reclaimed)
-                .flat_map(|e| e.plan.parts());
-            if used
-                .chain(plan.parts())
-                .map(|part| part.bytes as u64)
-                .sum::<u64>()
-                > QUOTA
-            {
-                return reject();
-            }
-            if entries.iter().any(|e| {
-                e.plan.table == plan.table
-                    && (e.plan.config != plan.config || e.plan.split != plan.split)
-            }) {
-                return reject();
-            }
+            ledger::append(cx, &plan)?;
+            ledger::charge(cx, used)?;
             let digest = blake3::hash(&serde_json::to_vec(&("crab-lance-v1", &actor, &plan))?)
                 .to_hex()
                 .to_string();
             let attached = plan.files.is_empty();
-            let entry = Entry {
+            Entry {
                 scope,
                 digest,
                 actor,
@@ -481,18 +474,15 @@ impl Mutation for Change {
                 uploaded: 0,
                 commit: attached.then(|| plan.parent.clone()),
                 plan: *plan,
-            };
-            entries.push(entry.clone());
-            entry
+            }
         };
-        if serde_json::to_vec(&entries)?.len() > 120 * 1024 {
+        if serde_json::to_vec(&output)?.len() > 32 * 1024 {
             return reject();
         }
-        cx.put_document(LEDGER, &entries)?;
+        ledger::save(cx, &output)?;
         Ok(MutationResult::Success(Some(output)))
     }
 }
 
 #[cfg(test)]
-#[path = "lance_tests.rs"]
-mod tests;
+pub(super) mod tests;

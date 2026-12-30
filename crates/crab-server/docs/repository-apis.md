@@ -1812,39 +1812,67 @@ For the isolated attachment and append preview, see
 [managed Lance snapshots](managed-lance.md). Managed requests use a
 browser session and separate grants.
 
-The bounded implementation accepts one native Lance table or up to 32 inline
-Parquet files. A prepared conversion also needs a compatible physical vector
-column. Version 2 sharded schemas currently declare only scalar fields.
-Each Parquet input and sealed partition is limited to 8 MiB. The complete
-index admits 16,384 rows and 16 MiB of sealed data. Retrieval defaults to
-exact scoring. A changed model or revision requires a new build.
-Cross-commit reuse requires the same repository scope and source bytes.
+Prepare one native Lance table, inline Parquet files or a compatible
+physical conversion. Version 2 sharded schemas declare only scalars.
+A native scan resolves deletions before slicing. At most 1,024 segments
+fit in a build, each limited to 16,384 rows and 8 MiB packed. Dimension,
+metadata and input limits can lower these bounds. Each Parquet input
+must fit one segment. Exact vector search requires at most 16 MiB packed.
+Change the model or revision to target a new build.
 
 ### Indexed retrieval
 
-Prepare a fresh index with the current server. The source object packs
-independently sealed Lance lists. A verified root of up to 2 MiB records
-representatives, original row positions, list lengths and digests. Small
-lists also carry up to eight scalar rows within 1 KiB for filter pruning.
-A changed source still needs two writes, one object and one reuse record.
-Each job publishes one root. Reordering retains local positions and
-recomputes split offsets without rewriting unchanged data.
+A digest-verified root up to 2 MiB binds the spec, live offsets and coarse
+representatives. Small routing pages can be inline for up to four sources.
+Larger builds store pages separately. Each new segment writes a packed file
+and a reuse record, plus a routing page for paged builds. One root completes
+the job. Identical sources in the same scope can reuse their pages after
+reordering. Reuse requires matching source bytes, settings and scan windows.
 
 Send `nprobes` from 1 to 16 on `POST /retrieve`. The response reports
 `mode` as `ivf_flat`, total `indexed_rows`, `lists_read` and scored
-`candidates`. For 1–15 probes, a cold vector query needs one root GET
-and at most that many verified range GETs across the whole split. A row
-query can read one extra list for its query vector. A warm cache can
-serve repeated blocks. Even an empty Namespace result may need one
-block to recover the Arrow schema.
+`candidates`. For 1–15 probes, budget one cold root GET, at most one
+page GET per chosen source and at most one range GET per probed list.
+A row seed may need an extra page and list. A small probe budget can miss
+hits even with filters. Omit the count or use 16 for exact search.
+Unfiltered exact search shares a whole-object GET across lists in each
+source. Key validation requires exact search.
 
-Filtering removes impossible lists where summaries suffice. All predicates
-are checked again before scoring. A small probe budget can yield fewer
-than k hits, including zero, even when other lists match. Use 16 probes
-for full coverage or omit `nprobes` for exact search. Both read every
-list, up to 16 per source, sharing one whole-object GET per source on a
-cold cache. Quality checks using `unique_key` require
-exact search. Compare recall and request counts before choosing a budget.
+The coordinator verifies payloads and applies predicates before top-k.
+Multi-list requests can send vector batches to private fleet workers via
+mutual TLS. At most four requests run concurrently. The wave has a two-second
+deadline. Missing or incomplete scores are computed locally once. The
+coordinator resolves ties by original split position. A RAM miss can use
+verified disk ranges on the staging volume. Place staging on NVMe to use
+local flash. Disk entries are scoped by repository, epoch and placement.
+The cache retains up to 32 MiB per tenant, 128 MiB and 1,024 entries per node.
+It is disposable. No idle refreshes or background storage reads are required.
+
+### Text and hybrid retrieval
+
+Prepare the text field and filter columns in `search.columns`. For BM25 use
+a text query in place of a vector on the same request, for example
+
+```json
+{"column":"label","query":"blue shell"}
+```
+
+For hybrid search keep the explicit model-bound vector in `query` and put
+the text object in top-level `text`. Optionally add `"reranker":"phrase-v1"`
+inside the text object. It stably prioritizes case-insensitive literal
+substrings within the first 100 candidates. Other revisions fail validation.
+Text profiles do not accept release pins, uniqueness checks or probe limits.
+
+- Terms are lowercased alphanumeric runs, 1–16 distinct terms in 512 bytes.
+  BM25 uses corpus-wide frequencies with k1 of 1.2 and b of 0.75. Hybrid
+  combines filtered vector and BM25 ranks using reciprocal rank fusion
+  with constant 60. A lower `distance` is a better pre-rerank score.
+- Each selected list reads at most one range per distinct requested bitmap
+  column and present term bucket. The budget is 256 such ranges and 16 MiB
+  per request. Route pages and selected vector payloads each have a separate
+  16 MiB budget. Pure text skips vector payloads for nonmatching lists.
+  Text and hybrid inspect the complete routing directory. Hybrid requires
+  exact vector coverage. Missing text indexes require a new build.
 
 ### Native indexed vector retrieval
 
@@ -1940,6 +1968,8 @@ identity headers. The first generation is zero before any release exists.
 | `request_id` | Fresh UUID for the change. Reuse only for an identical retry. |
 | `expected_generation` | Generation from GET, or zero for the initial promotion |
 | `action` for promotion | `kind` set to `promote` with `commit`, `config`, `split`, `spec` and `run`, the successful retrieval dispatch UUID |
+| `action` for staging | `kind` set to `stage`, `tables` with 1–8 sets of promotion fields excluding `kind`, and `basis_points` from 1 to 10,000 |
+| `action` for advancement | `kind` set to `advance` with increasing `basis_points`, observed `recall_at_10_bps` and `p99_ms` |
 | `action` for rollback | `kind` set to `rollback` with `release`, the UUID of a retained activation |
 
 The repository Cell atomically records history and advances one pointer per
@@ -1953,6 +1983,20 @@ search and before delivery. A revoked approval blocks serving while the
 administrative pointer remains available for repair.
 Retain the release ID from each response. Check GET for current state after
 a retry. A replay returns its original receipt even after later changes.
+
+For a full bundle, stage at 10,000 basis points. A partial rollout requires
+the same set of table names as the stable bundle. The server assigns each
+identity to a stable cohort for this rollout. Use GET under the serving
+identity to resolve `manifest` and `additional` together. Each transition
+has a fresh release UUID. A pin from a different generation fails.
+
+Report measured quality and latency in an administrator advance request.
+Recall below 9,500 basis points or p99 above 100 ms automatically restores
+the previously approved bundle. The server trusts these operator measurements.
+It does not collect them automatically. A rollback targets a saved full bundle.
+Open the dataset retrieval panel and select **Check repository release**
+for generation, cohort, actor pseudonym, last decision and activation time.
+Rollback time measures elapsed time since the preceding activation.
 
 For a consistent read, use the returned commit and specification and set
 `header.x-crab-release` on QueryTable or `release` on `POST /retrieve`.

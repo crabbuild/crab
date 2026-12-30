@@ -1,7 +1,7 @@
 //! Reconcile only frozen commands against the currently installed storage.
 use super::*;
 use crate::{
-    cells::repository::lance::{Pending, Publication, Reconcile},
+    cells::repository::lance::{Pending, Publication, Reconcile, Unsettled},
     git::receive,
 };
 
@@ -30,11 +30,12 @@ async fn pending(
     server: &Server,
     repo: &Repository,
     id: Option<Uuid>,
-) -> Result<Vec<Publication>, Problem> {
+    after: u64,
+) -> Result<(Vec<Publication>, Option<u64>), Problem> {
     let cell = app::repository_cell(server, repo)?;
     Ok(cell
         .client
-        .query::<Pending>(cell.target, None, (index::scope(repo), id))
+        .query::<Pending>(cell.target, None, (index::scope(repo), id, after))
         .await
         .map_err(app::Error::Cell)?
         .output)
@@ -88,7 +89,10 @@ pub(super) async fn one(access: &Access) -> Result<Entry, Problem> {
     access.actor(None).await?;
     let saved = tokio::time::timeout(DEADLINE, async {
         let mut saved = None;
-        for publication in pending(&access.server, &access.repo, Some(access.id)).await? {
+        for publication in pending(&access.server, &access.repo, Some(access.id), 0)
+            .await?
+            .0
+        {
             saved = Some(settle(&access.server, &access.repo, publication).await?);
         }
         saved
@@ -106,26 +110,73 @@ pub(in crate::api::datasets) async fn reconcile(
     repo: &Repository,
 ) -> Result<(), Problem> {
     let mut failure = None;
-    for publication in pending(server, repo, None).await? {
-        // One incomplete copy must not hide other independent publications.
-        if let Err(error) = settle(server, repo, publication).await {
-            failure = Some(error);
+    let mut cursor = 0;
+    loop {
+        let (page, next) = pending(server, repo, None, cursor).await?;
+        for publication in page {
+            // One incomplete copy must not hide other independent publications.
+            if let Err(error) = bounded_settle(server, repo, publication).await {
+                failure = Some(error);
+            }
         }
+        let Some(after) = next else { break };
+        cursor = after;
     }
     failure.map_or(Ok(()), Err)
 }
 
-// Publication recovery must also run on servers with zero preparation
-// slots. Once settled, a scope needs no more queries until the next move.
+async fn bounded_settle(
+    server: &Server,
+    repo: &Repository,
+    publication: Publication,
+) -> Result<Entry, Problem> {
+    tokio::time::timeout(DEADLINE, settle(server, repo, publication))
+        .await
+        .map_err(|_| Problem::Timeout)?
+}
+
+// A worker may already have visited this placement when another owner
+// disappears. The queue is durable and independent of the catalog version.
+async fn drain(server: &Server, repo: &Repository) -> Result<(), Problem> {
+    let cell = app::repository_cell(server, repo)?;
+    let mut cursor = None;
+    loop {
+        let ids = cell
+            .client
+            .query::<Unsettled>(&cell.target, None, (index::scope(repo), cursor))
+            .await
+            .map_err(app::Error::Cell)?
+            .output;
+        for &id in &ids {
+            let attempt = async {
+                for publication in pending(server, repo, Some(id), 0).await?.0 {
+                    if publication.entry.state == Stage::Publishing
+                        || publication.entry.scope != index::scope(repo)
+                    {
+                        bounded_settle(server, repo, publication).await?;
+                    }
+                }
+                Ok::<_, Problem>(())
+            }
+            .await;
+            if let Err(error) = attempt {
+                tracing::warn!(repository = %repo.id, request = %id, ?error, "Managed Lance receipt deferred");
+            }
+        }
+        if ids.len() < 32 {
+            return Ok(());
+        }
+        cursor = ids.last().copied();
+    }
+}
+
+// Preparation can be disabled. Only startup and placement changes require
+// walking historical receipts. Steady state reads just the outstanding IDs.
 pub(crate) async fn recover_lance_publications(server: Arc<Server>) -> crate::Result<()> {
     use std::collections::HashMap;
-    use tokio::time::Instant;
-
     if server.catalog().is_none() || server.cells().is_none() {
         return Ok(());
     }
-    let mut version = None;
-    let mut retry: Option<Instant> = None;
     let mut settled = HashMap::<Uuid, dataset_jobs::Scope>::new();
     let mut tick = tokio::time::interval(Duration::from_secs(15));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -134,24 +185,19 @@ pub(crate) async fn recover_lance_publications(server: Arc<Server>) -> crate::Re
             () = server.cancellation.cancelled() => return Ok(()),
             _ = tick.tick() => {}
         }
-        let current = server.repositories.version();
-        if version == Some(current) && retry.is_none_or(|at| Instant::now() < at) {
-            continue;
-        }
-        version = Some(current);
         let server = &*server;
         let work = stream::iter(server.repositories.values()).map(|repo| {
             let scope = index::scope(&repo);
             let done = settled.get(&repo.id) == Some(&scope);
             async move {
-                if !done {
-                    match tokio::time::timeout(DEADLINE, reconcile(server, &repo)).await {
-                        Ok(Ok(())) => {}
-                        error => {
-                            tracing::warn!(repository = %repo.id, ?error, "Managed Lance recovery deferred");
-                            return None;
-                        }
-                    }
+                let result = if done {
+                    drain(server, &repo).await
+                } else {
+                    reconcile(server, &repo).await
+                };
+                if let Err(error) = result {
+                    tracing::warn!(repository = %repo.id, ?error, "Managed Lance recovery deferred");
+                    return None;
                 }
                 Some((repo.id, scope))
             }
@@ -160,10 +206,6 @@ pub(crate) async fn recover_lance_publications(server: Arc<Server>) -> crate::Re
             () = server.cancellation.cancelled() => return Ok(()),
             batch = work.collect::<Vec<_>>() => batch,
         };
-        retry = outcomes
-            .iter()
-            .any(Option::is_none)
-            .then(|| Instant::now() + Duration::from_secs(300));
         settled = outcomes.into_iter().flatten().collect();
     }
 }

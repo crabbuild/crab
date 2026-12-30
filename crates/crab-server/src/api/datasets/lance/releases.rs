@@ -9,7 +9,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         "/api/repos/{owner}/{name}/datasets/lance/releases",
         get(current)
             .post(activate)
-            .layer(DefaultBodyLimit::max(4096)),
+            .layer(DefaultBodyLimit::max(16384)),
     )
 }
 
@@ -20,17 +20,30 @@ async fn current(
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &address)?;
     app::membership(&server, &principal, &repo).await?;
-    let cell = app::repository_cell(&server, &repo)?;
-    current_placement(&server, &repo).await?;
-    let result = cell
-        .client
-        .query::<ledger::Current>(cell.target, None, index::scope(&repo))
-        .await
-        .map_err(app::Error::Cell)?
-        .output;
+    let result = resolve(&server, &repo, &principal, None).await?;
     app::membership(&server, &principal, &repo).await?;
     current_placement(&server, &repo).await?;
     Ok(no_store(Json(result)))
+}
+
+pub(in crate::api::datasets) async fn resolve(
+    server: &Server,
+    repo: &Repository,
+    principal: &Principal,
+    id: Option<Uuid>,
+) -> Result<Option<ledger::Release>, Problem> {
+    let cell = app::repository_cell(server, repo)?;
+    current_placement(server, repo).await?;
+    let viewer = principal.identity().map_or([0; 32], |user| {
+        ledger::cohort(repo.id, &user.issuer, &user.subject)
+    });
+    let result = cell
+        .client
+        .query::<ledger::Serving>(cell.target, None, (index::scope(repo), id, viewer))
+        .await
+        .map_err(app::Error::Cell)?
+        .output;
+    Ok(result)
 }
 
 #[derive(Deserialize)]
@@ -51,9 +64,61 @@ enum Action {
         spec: String,
         run: Uuid,
     },
+    Stage {
+        tables: Vec<Table>,
+        basis_points: u16,
+    },
+    Advance {
+        basis_points: u16,
+        recall_at_10_bps: u16,
+        p99_ms: u64,
+    },
     Rollback {
         release: Uuid,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Table {
+    commit: String,
+    config: String,
+    split: String,
+    spec: String,
+    run: Uuid,
+}
+
+impl Table {
+    async fn candidate(
+        self,
+        server: &Server,
+        principal: &Principal,
+        repo: &Repository,
+    ) -> Result<ledger::Candidate, Problem> {
+        let Self {
+            commit,
+            config,
+            split,
+            spec,
+            run,
+        } = self;
+        exact_revision(&commit)?;
+        let selector = index::Selector {
+            rev: commit.clone(),
+            config: config.clone(),
+            split: split.clone(),
+        };
+        let (table_version, manifest_sha256) = pin(server, principal, repo, &selector).await?;
+        Ok(ledger::Candidate {
+            commit,
+            config,
+            split,
+            spec,
+            run,
+            table_version,
+            manifest_sha256,
+        })
+    }
 }
 
 async fn admin(
@@ -81,36 +146,55 @@ async fn activate(
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &address)?;
     let actor = admin(&server, &principal, &repo).await?;
-    let action = match change.action {
-        Action::Rollback { release } => ledger::Action::Rollback(release),
-        Action::Promote {
-            commit,
-            config,
-            split,
-            spec,
-            run,
-        } => {
-            exact_revision(&commit)?;
-            let selector = index::Selector {
-                rev: commit.clone(),
-                config: config.clone(),
-                split: split.clone(),
-            };
-            let (table_version, manifest_sha256) =
-                tokio::time::timeout(DEADLINE, pin(&server, &principal, &repo, &selector))
-                    .await
-                    .map_err(|_| Problem::Timeout)??;
-            ledger::Action::Promote(ledger::Candidate {
+    let action = tokio::time::timeout(DEADLINE, async {
+        Ok::<_, Problem>(match change.action {
+            Action::Rollback { release } => ledger::Action::Rollback(release),
+            Action::Promote {
                 commit,
                 config,
                 split,
                 spec,
                 run,
-                table_version,
-                manifest_sha256,
-            })
-        }
-    };
+            } => ledger::Action::Promote(
+                Table {
+                    commit,
+                    config,
+                    split,
+                    spec,
+                    run,
+                }
+                .candidate(&server, &principal, &repo)
+                .await?,
+            ),
+            Action::Advance {
+                basis_points,
+                recall_at_10_bps,
+                p99_ms,
+            } => ledger::Action::Advance {
+                basis_points,
+                recall_at_10_bps,
+                p99_ms,
+            },
+            Action::Stage {
+                tables,
+                basis_points,
+            } => {
+                if !(1..=8).contains(&tables.len()) {
+                    return Err(input("Expected 1 to 8 tables"));
+                }
+                let mut candidates = Vec::new();
+                for table in tables {
+                    candidates.push(table.candidate(&server, &principal, &repo).await?);
+                }
+                ledger::Action::Stage {
+                    tables: candidates,
+                    basis_points,
+                }
+            }
+        })
+    })
+    .await
+    .map_err(|_| Problem::Timeout)??;
     if actor != admin(&server, &principal, &repo).await? {
         return Err(app::Error::Forbidden.into());
     }

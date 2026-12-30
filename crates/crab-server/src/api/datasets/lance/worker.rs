@@ -160,30 +160,56 @@ pub(in crate::api::datasets) async fn scan(
     table: Option<&Declaration>,
     scan: Scan<'_>,
 ) -> Result<(u64, Vec<u8>), Problem> {
-    let workers = &reader.server.dataset_indexes.lance_workers;
-    let permit = Phase::LanceQueue.measure(reader.timing, async {
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            workers.acquire(&reader.repo.config.owner),
-        )
-        .await
+    run(
+        reader.server,
+        reader.repo,
+        reader.cancel,
+        Some(reader),
+        table,
+        scan,
+    )
+    .await
+}
+
+pub(super) async fn partition(
+    server: &Server,
+    repo: &Repository,
+    scan: Scan<'_>,
+) -> Result<(u64, Vec<u8>), Problem> {
+    run(server, repo, &server.cancellation, None, None, scan).await
+}
+
+async fn run(
+    server: &Server,
+    repo: &Repository,
+    cancel: &CancellationToken,
+    reader: Option<&sharded::Reader<'_>>,
+    table: Option<&Declaration>,
+    scan: Scan<'_>,
+) -> Result<(u64, Vec<u8>), Problem> {
+    let timing = reader.and_then(|r| r.timing);
+    let workers = &server.dataset_indexes.lance_workers;
+    let permit = Phase::LanceQueue.measure(timing, async {
+        tokio::time::timeout(Duration::from_secs(2), workers.acquire(&repo.config.owner)).await
     });
     let _slot = tokio::select! {
-        _ = reader.cancel.cancelled() => return Err(Error::Cancelled.into()),
+        _ = cancel.cancelled() => return Err(Error::Cancelled.into()),
         result = permit => result.map_err(|_| Problem::Capacity("lance_worker"))??,
     };
     // Include startup, both pipe directions and exit in the deadline. Dropping
     // the exchange kills the child even while it is blocked on a partial frame.
-    let _elapsed = Phase::LanceWorker.start(reader.timing);
+    let _elapsed = Phase::LanceWorker.start(timing);
     tokio::select! {
-        _ = reader.cancel.cancelled() => Err(Error::Cancelled.into()),
-        result = tokio::time::timeout(Duration::from_secs(20), exchange(reader, table, scan)) =>
+        _ = cancel.cancelled() => Err(Error::Cancelled.into()),
+        result = tokio::time::timeout(Duration::from_secs(20), exchange(server,cancel,reader, table, scan)) =>
             result.map_err(|_| Problem::Timeout)?,
     }
 }
 
 async fn exchange(
-    reader: &sharded::Reader<'_>,
+    server: &Server,
+    cancel: &CancellationToken,
+    reader: Option<&sharded::Reader<'_>>,
     table: Option<&Declaration>,
     scan: Scan<'_>,
 ) -> Result<(u64, Vec<u8>), Problem> {
@@ -197,10 +223,9 @@ async fn exchange(
     let exe = tokio::fs::canonicalize(exe)
         .await
         .map_err(|_| Problem::Capability)?;
-    let staging = reader
-        .server
+    let staging = server
         .local_staging
-        .create(8 << 20, reader.cancel)
+        .create(8 << 20, cancel)
         .await
         .map_err(Error::from)?;
     let scratch = tokio::fs::canonicalize(staging.path())
@@ -214,7 +239,9 @@ async fn exchange(
         .env("LANCE_IO_THREADS", "2");
     command.env("TMPDIR", &scratch);
     let (offset, length, columns) = match scan {
-        Scan::Page(offset, length, columns) => (offset, length, columns),
+        Scan::Page(offset, length, columns) | Scan::Segment(offset, length, columns) => {
+            (offset, length, columns)
+        }
         Scan::Snapshot(_, offset, length) => (offset, length, &[][..]),
         Scan::Profile(ids) => (0, 0, ids),
         _ => (0, 0, &[][..]),
@@ -254,9 +281,17 @@ async fn exchange(
             command.arg("--append");
             ("files", &[])
         }
+        Scan::Segment(..) => {
+            command.arg("--segment");
+            ("ipc", &[])
+        }
         Scan::Profile(_) => {
             command.arg("--profile");
             ("ipc", &[])
+        }
+        Scan::Normalize(body) => {
+            command.arg("--normalize");
+            ("ipc", &[body])
         }
         Scan::Seal(batch) => {
             command.arg("--seal");
@@ -354,6 +389,7 @@ async fn exchange(
                 }));
             }
             Message::Size(op, key) if op == "size" => {
+                let reader = reader.ok_or(Error::Invalid)?;
                 let table = table.ok_or(Error::Invalid)?;
                 // The validator can read the proposed delta and its exact parent.
                 // Never let a staged key fall through to a different commit.
@@ -402,6 +438,7 @@ async fn exchange(
                 input.write_u64_le(size).await.map_err(Error::from)?;
             }
             Message::Read(op, key, start, end) if op == "read" => {
+                let reader = reader.ok_or(Error::Invalid)?;
                 let size = end.checked_sub(start).ok_or(Error::Invalid)?;
                 transferred = transferred.checked_sub(size).ok_or(Problem::Budget)?;
                 if let Some(overlay) = overlay.as_mut()

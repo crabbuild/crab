@@ -225,6 +225,8 @@ pub(crate) struct IndexService {
     pub(super) distributed: bool,
     pub(crate) compute: Arc<tokio::sync::Semaphore>,
     pub(super) lance_workers: lance::worker::Workers,
+    #[cfg(test)]
+    pub(super) interrupt_lance_receipt: std::sync::atomic::AtomicBool,
     worker: uuid::Uuid,
     wake: Notify,
     cache: Mutex<VecDeque<(Key, Arc<StagingDirectory>)>>,
@@ -239,6 +241,8 @@ impl IndexService {
             distributed,
             compute: Arc::new(tokio::sync::Semaphore::new(slots)),
             lance_workers: lance::worker::Workers::new(),
+            #[cfg(test)]
+            interrupt_lance_receipt: Default::default(),
             worker: uuid::Uuid::now_v7(),
             wake: Notify::new(),
             cache: Default::default(),

@@ -108,3 +108,54 @@ pub(super) fn parquet() -> Result<arrow_array::RecordBatch> {
     }
     Ok(batch)
 }
+
+// Consume client-controlled IPC only after confinement, before the server
+// sees any column buffers. The write API accepts one bounded record batch.
+pub(super) fn normalize() -> Result<()> {
+    use arrow_ipc::reader::FileReader;
+    use arrow_schema::DataType;
+    let body = super::read_input(1 << 20)?;
+    let batch = if body.starts_with(b"ARROW1") {
+        let mut file = FileReader::try_new(io::Cursor::new(body), None)?;
+        if file.num_batches() != 1 {
+            return Err("expected one batch".into());
+        }
+        file.next().ok_or("missing batch")??
+    } else {
+        let mut input = StreamReader::try_new(&body[..], None)?;
+        let batch = input.next().ok_or("missing batch")??;
+        if input.next().is_some() || !input.get_ref().is_empty() {
+            return Err("unexpected IPC data".into());
+        }
+        batch
+    };
+    let mut seen = std::collections::HashSet::new();
+    let schema = batch.schema();
+    if !(1..=64).contains(&batch.num_columns())
+        || batch.num_rows() > 16384
+        || !schema.metadata().is_empty()
+        || schema.fields().iter().any(|field| {
+            let name = field.name();
+            name.is_empty()
+                || name.len() > 128
+                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                || !seen.insert(name)
+                || !field.metadata().is_empty()
+                || !match field.data_type() {
+                    DataType::Boolean
+                    | DataType::Utf8
+                    | DataType::Int32
+                    | DataType::Int64
+                    | DataType::Float32
+                    | DataType::Float64 => true,
+                    DataType::FixedSizeList(child, n) => {
+                        *child.data_type() == DataType::Float32 && (1..=4096).contains(n)
+                    }
+                    _ => false,
+                }
+        })
+    {
+        return Err("unsupported managed schema".into());
+    }
+    super::emit(&batch, batch.num_rows())
+}

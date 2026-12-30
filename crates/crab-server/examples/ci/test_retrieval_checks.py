@@ -64,6 +64,12 @@ class Handler(BaseHTTPRequestHandler):
                 for i, key in enumerate(keys)
             ],
         }
+        if "nprobes" in body:
+            response.update(
+                mode="ivf_flat", nprobes=body["nprobes"], indexed_rows=12, candidates=2
+            )
+            if candidate:
+                response["rows"][0]["row"]["id"] = KEY + 1
         if candidate:
             response.update(self.server.changes)
         self.wfile.write(json.dumps(response).encode())
@@ -154,6 +160,17 @@ class RetrievalChecks(unittest.TestCase):
             self.assertEqual(result.stdout, "")
             return
         return json.loads(result.stdout)
+
+    def test_confirm_scores_served_probe_budget_after_whole_split_validation(self):
+        self.policy["nprobes"] = 1
+        self.check(2, confirmation={})
+        requests = self.server.requests
+        self.assertEqual(requests[-1][2]["results"][0]["retrieval"]["nprobes"], 1)
+        self.assertEqual(len(requests), 9)
+        for i in range(0, 8, 2):
+            self.assertIn("unique_key", requests[i][2])
+            self.assertNotIn("unique_key", requests[i + 1][2])
+            self.assertEqual(requests[i + 1][2]["nprobes"], 1)
 
     def test_slice_drop_blocks_despite_flat_mean_then_repair_passes(self):
         self.server.regression = True
