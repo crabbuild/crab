@@ -59,10 +59,7 @@ proptest! {
         for (oid, depth) in alone {
             let mut chain = 0;
             let mut current = oid;
-            loop {
-                let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)] else {
-                    break;
-                };
+            while let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)] {
                 chain += 1;
                 prop_assert!(chain <= depth.max(UNION_DEPTH), "{oid} has a longer chain");
                 current = base;
@@ -78,9 +75,9 @@ proptest! {
             for (object, base) in objects {
                 let oid = ObjectId::from([*object; 20]);
                 // A pack has one entry for each object.
-                if !stored.contains_key(&(source, oid)) {
+                if let Entry::Vacant(entry) = stored.entry((source, oid)) {
                     let base = base.map(|base| ObjectId::from([base; 20]));
-                    stored.insert((source, oid), base);
+                    entry.insert(base);
                     union.add(oid, source, base);
                 }
             }

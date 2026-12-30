@@ -259,6 +259,10 @@ fn footer_admission_reaches_member_heavy_run_without_rewriting_older_prefix() {
 }
 
 #[test]
+#[expect(
+    clippy::single_range_in_vec_init,
+    reason = "a plan lists ranges, often only one"
+)]
 fn footer_admission_replaces_the_longest_lists_of_bases_with_copies() {
     let thin_source = |length, bases: u32| {
         let mut value = serde_json::to_value(source(length)).unwrap();

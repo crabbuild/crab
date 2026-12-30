@@ -1163,13 +1163,14 @@ fn footer_admission(
     }
     // The next checkpoints need room as well, or each of them would have to do this.
     let mut excess = footer_bytes.saturating_sub(maximum_footer_bytes / 2);
+    let mut merges = Vec::new();
     if named.iter().map(|(_, bytes)| bytes).sum::<usize>() < excess {
         let start = footer_admission_suffix_start(sources, footer_bytes, maximum_footer_bytes)?;
-        return Ok((vec![start..sources.len()], MAX_OUTSIDE_BASES));
+        merges.push(start..sources.len());
+        return Ok((merges, MAX_OUTSIDE_BASES));
     }
     // Full copies of the objects take the place of their names, one source at a time.
     named.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
-    let mut merges = Vec::new();
     for (index, bytes) in named {
         if excess == 0 {
             break;
