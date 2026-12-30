@@ -365,9 +365,6 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
                 .map(Some);
         }
         let (next, values) = execute(server, repo, &task, &cancel).await?;
-        let Some(values) = values else {
-            return Ok(Some(Action::TooLarge { lease }));
-        };
         let Batch::Multiple { rows } = &values else {
             return Ok(Some(Action::Complete {
                 lease,
@@ -524,7 +521,7 @@ async fn execute(
     repo: &Repository,
     task: &Task,
     cancel: &CancellationToken,
-) -> Result<(Option<Position>, Option<Batch>), Problem> {
+) -> Result<(Option<Position>, Batch), Problem> {
     let principal = worker_actor(server, repo, &task.plan);
     actor(server, repo, &principal).await?;
     let split = &task.plan.target.split;

@@ -10,7 +10,7 @@ use crate::{
     local_disk::StagingDirectory,
 };
 use std::{
-    cmp::Reverse,
+    cmp::{Ordering, Reverse},
     collections::{BTreeMap, BinaryHeap},
     fs::File,
     io::BufReader,
@@ -23,14 +23,9 @@ pub(super) struct Encoded {
 }
 
 pub(super) fn encode(ops: &[(String, Reduction)], mut rows: Vec<Row>) -> Result<Encoded, Problem> {
-    let key = ops
-        .iter()
-        .position(|(_, op)| *op == Reduction::Group)
-        .ok_or(Error::Invalid)?;
-    if rows.iter().any(|r| r.len() != ops.len()) {
-        return Err(Error::Invalid.into());
-    }
-    rows.sort_unstable_by(|a, b| a[key].cmp(&b[key]));
+    dataset_sql::validate(ops, &rows).map_err(crate::app::Error::Cell)?;
+    let order = Order::new(ops)?;
+    rows.sort_unstable_by(|a, b| order.compare(a, b));
     let mut data = Vec::new();
     for row in &rows {
         let start = data.len();
@@ -116,17 +111,18 @@ pub(super) fn merge(
             serde_json::Deserializer::from_reader(BufReader::new(file)).into_iter::<Row>(),
         ));
     }
-    let key = ops
-        .iter()
-        .position(|(_, op)| *op == Reduction::Group)
-        .ok_or(Error::Invalid)?;
+    let order = Order::new(ops)?;
     let mut heap = BinaryHeap::new();
     let mut advance = |i: usize, heap: &mut BinaryHeap<_>| -> Result<(), Problem> {
         if let Some(row) = inputs[i].next().transpose().map_err(Error::from)? {
             if row.len() != ops.len() {
                 return Err(Error::Invalid.into());
             }
-            heap.push(Reverse((row[key].clone(), i, row)));
+            heap.push(Reverse(Head {
+                order,
+                source: i,
+                row,
+            }));
         }
         Ok(())
     };
@@ -134,22 +130,93 @@ pub(super) fn merge(
         advance(i, &mut heap)?
     }
     let mut count = 0;
-    while let Some(Reverse((group, i, mut row))) = heap.pop() {
+    while let Some(Reverse(Head {
+        source: i, mut row, ..
+    })) = heap.pop()
+    {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled.into());
         }
         count += 1;
         advance(i, &mut heap)?;
-        while heap.peek().is_some_and(|Reverse((k, _, _))| *k == group) {
-            let Reverse((_, i, next)) = heap.pop().ok_or(Error::Invalid)?;
+        // Only GROUP BY collapses equal keys. ORDER BY preserves even
+        // identical rows, including ties at a LIMIT boundary.
+        while matches!(order, Order::Group(_))
+            && heap
+                .peek()
+                .is_some_and(|Reverse(head)| order.compare(&head.row, &row).is_eq())
+        {
+            let Reverse(Head {
+                source: i,
+                row: next,
+                ..
+            }) = heap.pop().ok_or(Error::Invalid)?;
             dataset_sql::fold(ops, &mut row, next).map_err(crate::app::Error::Cell)?;
             count += 1;
             advance(i, &mut heap)?;
         }
         output.push(ops, row)?;
+        if matches!(ops.first(),Some((_,Reduction::Order{limit:Some(limit),..})) if *limit==output.count)
+        {
+            return Ok(output.finish());
+        }
     }
     if count != task.runs.iter().map(|run| run.rows).sum::<usize>() + inline {
         return Err(Error::Invalid.into());
     }
     Ok(output.finish())
 }
+
+#[derive(Clone, Copy)]
+enum Order<'a> {
+    Group(usize),
+    Sorted(&'a [(String, Reduction)]),
+}
+
+impl<'a> Order<'a> {
+    fn new(ops: &'a [(String, Reduction)]) -> Result<Self, Problem> {
+        if matches!(ops.first(), Some((_, Reduction::Order { .. }))) {
+            return Ok(Self::Sorted(ops));
+        }
+        let key = ops
+            .iter()
+            .position(|(_, op)| *op == Reduction::Group)
+            .ok_or(Error::Invalid)?;
+        Ok(Self::Group(key))
+    }
+
+    fn compare(self, left: &Row, right: &Row) -> Ordering {
+        match self {
+            Self::Group(key) => left[key].cmp(&right[key]),
+            Self::Sorted(ops) => dataset_sql::compare(ops, left, right),
+        }
+    }
+}
+
+struct Head<'a> {
+    order: Order<'a>,
+    source: usize,
+    row: Row,
+}
+
+impl Ord for Head<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.order
+            .compare(&self.row, &other.row)
+            .then(self.source.cmp(&other.source))
+    }
+}
+
+impl PartialOrd for Head<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Head<'_> {}

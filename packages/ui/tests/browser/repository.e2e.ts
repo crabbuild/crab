@@ -13241,9 +13241,9 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
   const job = crypto.randomUUID();
   const grouped =
     "SELECT label AS category, COUNT(*) AS background_count FROM data GROUP BY label";
-  await expect(studio.getByText(/100,000 groups/)).toBeVisible();
+  await expect(studio.getByText(/100,000 rows and 16 MiB/)).toBeVisible();
   await expect(
-    studio.getByText(/ORDER BY keys and use LIMIT 1–256/),
+    studio.getByText(/Optionally use LIMIT 1–100,000/),
   ).toBeVisible();
   await studio.getByRole("textbox", { name: "Server SQL" }).fill(grouped);
   await page.route("**/api/repos/team/project/datasets/queries?*", (route) => {

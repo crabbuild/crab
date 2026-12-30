@@ -239,7 +239,7 @@ fn ordered_merge_preserves_exact_keys_null_placement_and_duplicates() {
     let ops = [(
         "key".into(),
         Reduction::Order {
-            limit: 4,
+            limit: Some(4),
             integer: true,
             asc: false,
             nulls_first: true,

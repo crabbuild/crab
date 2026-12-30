@@ -109,7 +109,7 @@ impl ScanPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Reduction {
     Order {
-        limit: usize,
+        limit: Option<usize>,
         integer: bool,
         asc: bool,
         nulls_first: bool,
