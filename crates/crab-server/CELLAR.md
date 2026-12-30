@@ -2,7 +2,7 @@
 
 Cellar is the Cell runtime embedded in `crab-server`. The server uses the
 `cellar-main` SDK, imported as `cellar`, at revision
-[`9863c8ff7`](https://github.com/crabbuild/cellar/commit/9863c8ff7050d1817890ef5cba7b8f2947d676ed)
+[`6c128a3b3`](https://github.com/crabbuild/cellar/commit/6c128a3b35af6251afcbec01c6a61b9d11dae477)
 of Cellar's main branch. This revision includes the replication and SQLite
 checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
 
@@ -11,7 +11,7 @@ The matching `cellar-container` adapter supports
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
-lockfile, for example `0.4.1+9863c8ff7`.
+lockfile, for example `0.4.1+6c128a3b3`.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
 manages leases, activation, replication, recovery and eviction. It keeps each
@@ -1068,6 +1068,13 @@ one at a time. With its default 5 MiB parts, a roughly 190 MB restored snapshot
 needed 37 separate part requests. Larger parts bound that request overhead.
 They do not change the durability acknowledgement rule and add no environment
 knob.
+
+When a busy Cell's restore chain reaches 16 files, Cellar can merge up to
+32 files at a time in the background. Each merge reads the source data and
+writes a replacement to object storage. After at least a minute the owner
+can list its epoch again, confirm ownership and delete files covered by the
+replacement. This reduces the number of files a restore must read. It leaves
+Git objects and refs alone.
 
 Paged replicas use foreground faulting. Background prefetch is off, through the
 SDK's supported `hydrate_bytes_per_second = 0` policy. The reason is a live

@@ -2367,7 +2367,7 @@ dependencies = [
 [[package]]
 name = "cellar-container"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2401,7 +2401,7 @@ dependencies = [
 [[package]]
 name = "cellar-egress"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2416,12 +2416,12 @@ dependencies = [
 [[package]]
 name = "cellar-logic"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 
 [[package]]
 name = "cellar-ltx"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2446,7 +2446,7 @@ dependencies = [
 [[package]]
 name = "cellar-main"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2465,6 +2465,7 @@ dependencies = [
  "encoding_rs",
  "fastwebsockets",
  "flate2",
+ "foca",
  "futures-util",
  "getrandom 0.3.4",
  "glob",
@@ -2489,6 +2490,7 @@ dependencies = [
  "prost 0.14.4",
  "prost-types 0.14.4",
  "protobuf",
+ "rand 0.10.4",
  "rand 0.8.6",
  "rcgen",
  "regex",
@@ -2521,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "cellar-native"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2561,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "cellar-raft"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "bytes",
  "cellar-raft-proto",
@@ -2576,7 +2578,7 @@ dependencies = [
 [[package]]
 name = "cellar-raft-engine"
 version = "0.4.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -2608,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "cellar-raft-proto"
 version = "0.1.1"
-source = "git+https://github.com/crabbuild/cellar?rev=9863c8ff7050d1817890ef5cba7b8f2947d676ed#9863c8ff7050d1817890ef5cba7b8f2947d676ed"
+source = "git+https://github.com/crabbuild/cellar?rev=6c128a3b35af6251afcbec01c6a61b9d11dae477#6c128a3b35af6251afcbec01c6a61b9d11dae477"
 dependencies = [
  "bytes",
  "protobuf",
@@ -5644,6 +5646,16 @@ name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
+name = "foca"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cfdf03bd44a0044a679493054cf0a78696bcb8dc4140dadaa350af0a04b3bbe1"
+dependencies = [
+ "bytes",
+ "rand 0.10.4",
+]
 
 [[package]]
 name = "foldhash"
