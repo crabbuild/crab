@@ -426,7 +426,7 @@ async function run(command, args, env, directory = workspaceRoot) {
 // Makes a repository from the two files that the host left under a name: a pack
 // with everything that the job asks for, and what a repository keeps beside its
 // objects. Disable templates, local filters and network fallback.
-async function unpack(name, commit, directory) {
+async function unpack(name, commit, directory, full = false) {
     requireValid(/^[0-9a-f]{40}$/.test(commit));
     fs.mkdirSync(directory, { recursive: true });
     const git = async args => {
@@ -452,6 +452,11 @@ async function unpack(name, commit, directory) {
             if (text) fs.writeFileSync(file(name), text, { flag: name === "config" ? "a" : "w" });
         }
     });
+    if (full) {
+        // A valid pack can still omit a parent, or a tag target outside HEAD.
+        allow(!metadata.shallow, "checkout");
+        await git(["fsck", "--connectivity-only", "--no-dangling"]);
+    }
     await git(["reset", "--quiet", "--hard"]);
 }
 
@@ -588,7 +593,8 @@ async function execute(step, index, output, environment, artifact) {
         // Checkout runs first in a new workspace, before any workflow code.
         requireValid(index === 0);
         const { commit } = first.source;
-        await unpack("source", commit, join(workspaceRoot, ...parts(step.with?.path ?? ".")));
+        const full = Number(step.with?.["fetch-depth"] ?? 1) === 0;
+        await unpack("source", commit, join(workspaceRoot, ...parts(step.with?.path ?? ".")), full);
         fs.writeFileSync(output, "commit=" + commit + "\n");
         return 0;
     }
@@ -679,9 +685,13 @@ async function collect() {
             const environment = join(root, "env-" + index);
             fs.writeFileSync(output, "", {flag: "wx"});
             fs.writeFileSync(environment, "", {flag: "wx"});
-            const minutes = step?.["timeout-minutes"] ?? 60;
-            requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 60);
-            stepDeadline = performance.now() + minutes * 60000;
+            // The renewable ticket is already bounded by the absolute job deadline.
+            // Only an explicit step limit starts a second, shorter clock.
+            const minutes = step?.["timeout-minutes"];
+            if (minutes !== undefined) {
+                requireValid(Number.isInteger(minutes) && minutes >= 1 && minutes <= 150);
+                stepDeadline = performance.now() + minutes * 60000;
+            }
             let outputs = {};
             try {
                 allow(!fault, fault);

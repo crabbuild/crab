@@ -34,6 +34,17 @@ WORKFLOW = ACTIONS + "/workflows/check.yml"
 DOCKER = ["docker", "--host", "unix:///var/run/docker.sock"]
 
 
+def long_workflow(source):
+    # Keep the same log, artifact and overlap checks. Delay the producer
+    # after the overlap measurement, inside the existing shell step.
+    job = "  build:\n"
+    ready = "          echo 'build ready'"
+    if source.count(job) != 1 or source.count(ready) != 1:
+        raise ValueError("expected one artifact producer")
+    source = source.replace(job, job + "    timeout-minutes: 150\n")
+    return source.replace(ready, "          sleep 3660\n" + ready)
+
+
 def ports():
     with ExitStack() as stack:
         listeners = [stack.enter_context(socket.socket()) for _ in range(3)]
@@ -91,8 +102,8 @@ def runsc_available():
     args = runtimes["runsc"].get("runtimeArgs") or []
     overlays = [arg for arg in args if arg.startswith("--overlay")]
     size = re.fullmatch(r"--overlay2=root:self,size=([0-9]+)", overlays[0]) if len(overlays) == 1 else None
-    if size is None or int(size[1]) < 128 << 20:
-        raise RuntimeError("restore the runsc root overlay of at least 128 MiB in the Docker daemon")
+    if size is None or not 64 << 30 <= int(size[1]) < 1 << 64:
+        raise RuntimeError("restore the runsc root overlay of at least 64 GiB in the Docker daemon")
     return True
 
 
@@ -318,7 +329,7 @@ def check_rerun(original, rerun):
 
 def qualify(args, root, log):
     if not runsc_available():
-        raise RuntimeError("register runsc with a root overlay of at least 128 MiB in the Docker daemon")
+        raise RuntimeError("register runsc with a root overlay of at least 64 GiB in the Docker daemon")
     media = args.media.resolve()
     binary = args.binary.resolve()
     target = {"aarch64": "linux/arm64", "x86_64": "linux/amd64"}[platform.machine()]
@@ -557,7 +568,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
             if args.rerun:
                 fixture = "artifact-rerun.yml"
                 (root / "src/message").write_text("captured")
-            workflow.write_bytes((HERE / fixture).read_bytes())
+            source = (HERE / fixture).read_text()
+            workflow.write_text(long_workflow(source) if args.long_job else source)
             git = ["git", "-C", "src", "-c", "user.name=operator", "-c", "user.email=operator@example.invalid"]
             execute(*git, "add", ".")
             execute(*git, "commit", "-m", "build")
@@ -569,8 +581,8 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
         approval = {k: plan[k] for k in ("commit", "repository", "owner_epoch", "plan_digest")}
         approval.update({k: receipt[k] for k in ("image", "fence_image", "catalog_sha256")})
         approved = ["attempt 1", "attempt 2"] if args.rerun else ["build ready"]
-        approval.update(profile="crab-steps-v6", executor=executor, log_lines=approved,
-                        expires_ms=int(time.time() + 900) * 1000)
+        approval.update(profile="crab-steps-v7", executor=executor, log_lines=approved,
+                        expires_ms=int(time.time() + (4800 if args.long_job else 900)) * 1000)
         if args.parallel:
             approval["slots"] = 2
         (root / "approvals").mkdir()
@@ -681,7 +693,7 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
 
     def completed(detail, run):
         attempt = run["key"]["attempt"]
-        view = terminal(request, detail, 360)
+        view = terminal(request, detail, 4200 if args.long_job else 360)
         assert view["status"] == "success", view["status"]
         assert view["run"] == run and run["commit"] == commit
         assert [job["state"] for job in view["jobs"]] == ["success"] * len(expected_jobs)
@@ -868,6 +880,10 @@ catalog_signature = {json.dumps(str(media / 'catalog.sig'))}
             body, accepted, detail = dispatch()
             assert detail != previous
         results = [completed(detail, accepted["run"])]
+        if args.long_job:
+            elapsed = time.monotonic() - start
+            assert elapsed >= 3660, elapsed
+            print("Long build completed after", int(elapsed), "seconds", flush=True)
         if args.rerun:
             # Replace the sole branch with an unrelated root. A fast-forward
             # would leave the approved commit reachable through normal history.
@@ -1031,6 +1047,8 @@ def options(argv):
     parser.add_argument("--source", required=True)
     parser.add_argument("--bucket", required=True, help="dedicated local S3 bucket name")
     fault = parser.add_mutually_exclusive_group()
+    fault.add_argument("--long-job", action="store_true",
+                       help="run a 61-minute step on one slot or alongside --parallel")
     fault.add_argument("--runtime-outage", choices=("recover", "cancel", "expire"),
                        help="coordinate a live runsc registration outage on a disposable host")
     fault.add_argument("--split", choices=("late", "cancel", "restart", "partition"),
@@ -1078,6 +1096,8 @@ def options(argv):
             parser.error("expected the trial name printed by --host-loss")
     if args.wait_for_expiry and not (args.rerun and args.cold_replay):
         parser.error("--wait-for-expiry requires --rerun --cold-replay")
+    if args.long_job and args.rerun:
+        parser.error("--long-job requires the single-attempt artifact workflow")
     if args.rerun and args.parallel:
         parser.error("--rerun and --parallel select different workflows")
     if (args.rerun or args.cold_replay) and (args.split not in (None, "late") or any((

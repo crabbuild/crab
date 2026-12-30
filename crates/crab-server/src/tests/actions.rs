@@ -56,7 +56,7 @@ pub(crate) fn signed(
     std::fs::create_dir(&config.approvals).unwrap();
     for (i, policy) in policies.iter_mut().enumerate() {
         policy["catalog_sha256"] = json!(format!("{:x}", Sha256::digest(&catalog)));
-        policy["profile"] = json!("crab-steps-v6");
+        policy["profile"] = json!("crab-steps-v7");
         policy["executor"] = json!(public(key));
         approve(&config.approvals, &format!("policy-{i}"), issuer, policy);
     }

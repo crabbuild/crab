@@ -345,6 +345,11 @@ impl Entry {
 
     fn stop(&mut self, ctx: &Transaction<'_>, cause: Stop) -> Result<()> {
         self.arm_update(ctx)?;
+        // Fence late heartbeats and remove their alarm entries atomically.
+        // Executing children still count against capacity until retirement.
+        for job in self.leases.keys().copied().collect::<Vec<_>>() {
+            self.clear_lease(ctx, job)?;
+        }
         self.stop = Some(cause);
         self.update = Some(Scope::Workflow);
         Ok(())

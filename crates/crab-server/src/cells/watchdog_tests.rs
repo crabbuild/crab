@@ -2,33 +2,32 @@ use super::*;
 
 #[test]
 fn enrollment_requires_compute_capacity_and_a_limited_disk() {
-    let overlay = "--overlay2=root:self,size=134217728";
-    let info = |cpus: u64, args: Value| json!({"NCPU": cpus,"MemTotal": 12_u64 << 30,"Runtimes":{"runsc":{"runtimeArgs":args}}});
-    assert!(check_host(&info(2, json!([overlay])), 1).is_ok());
-    assert!(check_host(&info(1, json!([overlay])), 1).is_err());
-    assert!(
-        check_host(
-            &json!({"NCPU": 2,"MemTotal": 12_u64 << 30,"Runtimes":{}}),
-            1
-        )
-        .is_err()
-    );
-    assert!(check_host(&info(3, json!([overlay])), 2).is_err());
-    let mut host = info(4, json!([overlay]));
-    assert!(check_host(&host, 2).is_ok());
-    host["MemTotal"] = json!(8_u64 << 30);
-    assert!(check_host(&host, 2).is_err());
-    assert!(check_host(&host, 1).is_ok());
-    let larger = json!(["--debug=false", "--overlay2=root:self,size=17179869184"]);
-    assert!(check_host(&info(2, larger), 1).is_ok());
+    let one = crate::cells::ActionCapacity::new(1).unwrap();
+    let two = crate::cells::ActionCapacity::new(2).unwrap();
+    let overlay = "--overlay2=root:self,size=68719476736";
+    let mut host =
+        json!({"NCPU":8, "MemTotal":32_u64 << 30, "Runtimes":{"runsc":{"runtimeArgs":[overlay]}}});
+    check_host(&host, two, 128 << 30).unwrap();
+    assert!(check_host(&host, two, (128 << 30) - 1).is_err());
+    host["NCPU"] = json!(7);
+    assert!(check_host(&host, two, 128 << 30).is_err());
+    check_host(&host, one, 64 << 30).unwrap();
+    host["NCPU"] = json!(8);
+    host["MemTotal"] = json!(31_u64 << 30);
+    assert!(check_host(&host, two, 128 << 30).is_err());
+    host["MemTotal"] = json!(16_u64 << 30);
+    assert!(check_host(&host, one, 64 << 30).is_err());
+    host["MemTotal"] = json!(32_u64 << 30);
     for args in [
         json!([]),
         json!(["--overlay2=root:self"]),
-        json!(["--overlay2=root:self,size=134217727"]),
-        json!(["--overlay2=root:memory,size=17179869184"]),
+        json!(["--overlay2=root:self,size=68719476735"]),
+        json!(["--overlay2=root:memory,size=68719476736"]),
+        json!(["--overlay2=root:self,size=18446744073709551615"]),
         json!([overlay, "--overlay=false"]),
     ] {
-        assert!(check_host(&info(2, args), 1).is_err());
+        host["Runtimes"]["runsc"]["runtimeArgs"] = args;
+        assert!(check_host(&host, two, 128 << 30).is_err());
     }
 }
 
@@ -105,7 +104,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     route.connect("192.0.2.1:9").unwrap();
     let digest = "a".repeat(64);
     let policy = json!({
-        "profile":"crab-steps-v6","catalog_sha256":digest,"executor":digest,
+        "profile":"crab-steps-v7","catalog_sha256":digest,"executor":digest,
         "image":runner,"fence_image":fence,"repository":uuid::Uuid::now_v7(),"owner_epoch":1,
         "commit":"b".repeat(40),"plan_digest":digest,"expires_ms":i64::MAX,
         "network":[{"host":"npm.example.com","port":port,
@@ -130,7 +129,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
         &runner,
         &fence,
         arch,
-        1,
+        crate::cells::ActionCapacity::new(1).unwrap(),
         Default::default(),
         Default::default(),
     )

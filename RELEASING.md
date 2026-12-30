@@ -31,16 +31,32 @@ The CLI and repository HTTP server have separate release workflows.
 
 ## Crab Actions staging media
 
-Use a trusted ARM64 Linux build of the server with its full commit in
-`GIT_SHA`. Keep public release publication disabled during qualification.
+Use a trusted Linux server build with its full commit in `GIT_SHA`. Keep public
+release publication disabled during qualification. Choose the matching platform.
+
+| Platform | Candidate | Build inputs |
+| --- | --- | --- |
+| `linux/amd64` | [Ubuntu 24.04 CI runner](crates/crab-server/examples/actions/ci.Dockerfile) | [Pinned tools](crab/scripts/release/ci-amd64.sha256), Cargo and npm lockfiles, action archives |
+| `linux/arm64` | [Debian smoke runner](crates/crab-server/examples/actions/Dockerfile) | Action archives |
 
 1. Run **Crab Actions staging media** on the reviewed server revision.
    The manual workflow checks the runner, network fence and pinned inputs,
    rehearses signing with disposable keys and retains only the unsigned
-   candidate for seven days. For a local build on native Linux with
-   Docker Buildx (OCI exporter), Python 3.11+, jq and curl, run
-   `crab/scripts/release/build-actions-media.sh "$(git rev-parse HEAD)" "$(date -d '+14 days' +%s)" candidate`
-   in a clean checkout. The media is in `candidate/media`.
+   candidates for seven days. For a local CI build use native Linux AMD64,
+   Docker Buildx with OCI export and a manifest-ID image store, Python 3.11+,
+   Git, jq, curl, Cargo and npm. From the clean checkout root run
+
+   ```sh
+   platform=linux/amd64
+   crab/scripts/release/build-actions-media.sh "$(git rev-parse HEAD)" \
+     "$(date -d '+14 days' +%s)" candidate --linux-ci
+   ```
+
+   The [offline check](crab/scripts/release/check-actions-ci.sh) loads the exported
+   runner and tests the toolchain, dependency installs and browser loopback as
+   UID 65534. Expect a Chromium version and `candidate/media/catalog.json`.
+   Rebuild on a lockfile or tool change. For the ARM64 smoke image, set
+   `platform=linux/arm64` and omit `--linux-ci` on an ARM64 host.
 2. Check the run's source, platform, image inputs, expiry and provenance.
    Record the approved catalog SHA-256 separately from the download.
    A digest alone cannot establish who built an image. Transfer the reviewed
@@ -52,7 +68,7 @@ Use a trusted ARM64 Linux build of the server with its full commit in
 
    ```sh
    python3 -B crab/scripts/release/sign_actions.py "$media" \
-     --source "$(git rev-parse HEAD)" --platform linux/arm64 --sha256 "$digest" \
+     --source "$(git rev-parse HEAD)" --platform "$platform" --sha256 "$digest" \
      --release-key "$release_key" --installer-key "$installer_key" \
      --output dist-actions > receipt.json
    ```

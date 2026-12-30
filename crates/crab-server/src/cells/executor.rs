@@ -13,7 +13,8 @@ use cellule::sdk::{
 
 pub(super) const OBSERVATION_BYTES: usize = 32 * 1024;
 // The last record of a step also holds a log page.
-const RECORD_BYTES: usize = OBSERVATION_BYTES + super::action_logs::PAGE_BYTES + 4096;
+pub(super) const LOG_PAGE_BYTES: usize = 32 * 1024;
+const RECORD_BYTES: usize = OBSERVATION_BYTES + LOG_PAGE_BYTES + 4096;
 // shell.cjs exits with this code when the lease or the job's time limit ends.
 const EXPIRED: i64 = 2;
 // Jobs run beside one idle process that keeps their sandbox alive. It outlasts
@@ -80,6 +81,11 @@ pub(super) fn retire(
     })
 }
 
+/// The label that binds a sandbox to the approval of its run.
+pub(super) fn approved(digest: &str) -> Value {
+    json!([["approval", digest]])
+}
+
 pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
     // The first process of the sandbox still has the variables of its image.
     let image = "/proc/1/environ";
@@ -132,7 +138,7 @@ pub(super) fn open(
 ) -> HandlerFuture<SandboxAllocation> {
     let context = context.clone();
     let name = name.to_owned();
-    let labels = super::watchdog::approved(approval);
+    let labels = approved(approval);
     Box::pin(async move {
         let catalog = SandboxCatalog::open(&context)?;
         let current = catalog.get(&context, &name)?;

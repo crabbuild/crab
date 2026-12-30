@@ -254,8 +254,8 @@ impl Terms {
             |line: &String| (1..=128).contains(&line.len()) && !line.chars().any(char::is_control);
         for (valid, reason) in [
             (
-                approval.profile == "crab-steps-v6",
-                "its profile must be crab-steps-v6",
+                approval.profile == "crab-steps-v7",
+                "its profile must be crab-steps-v7",
             ),
             (
                 approval.catalog_sha256 == self.catalog_sha256,
@@ -456,6 +456,12 @@ impl Approvals {
             Some(approval) => Visible::Lines(approval.log_lines.clone()),
             None => Visible::Lines(Vec::new()),
         }
+    }
+
+    pub(super) fn covers_ticket(&self, id: &str, until: i64) -> bool {
+        self.approvals
+            .get(id)
+            .is_some_and(|a| until <= a.expires_ms)
     }
 
     /// The servers that the jobs of this approval can reach.

@@ -117,8 +117,9 @@ pub(super) fn expire(ctx: &Transaction<'_>) -> Result<()> {
         let ledger = state(ctx)?.ok_or(Error::SchemaUnavailable)?;
         if row.revoked(ctx, ledger.epoch()) {
             row.stop(ctx, Stop::Writer)?;
+        } else {
+            row.lose(ctx, job)?;
         }
-        row.lose(ctx, job)?;
         ctx.put_document(&index(id), &row)?;
         super::super::advance_revision(ctx)?;
         schedule(ctx)?;
@@ -190,6 +191,7 @@ impl Mutation for Report {
             || !row.permitted.contains(&job)
             || !(ctx.now_ms() + 1..=row.run.deadline_ms).contains(&input.valid_until_ms)
             || !lease.live(ctx.now_ms())
+            || (input.result.is_none() && input.valid_until_ms <= lease.until)
             || lease.sequence.checked_add(1) != Some(input.sequence)
             || state(ctx)?.is_none_or(|s| s.epoch() != row.run.owner_epoch)
             || serde_json::to_vec(&input.result)?.len() > Outcome::BYTES

@@ -37,7 +37,7 @@ fn terms() -> Terms {
 // Approves requested runs of one commit.
 fn manual() -> Value {
     json!({
-        "profile":"crab-steps-v6","catalog_sha256":digest('c'),"executor":digest('e'),
+        "profile":"crab-steps-v7","catalog_sha256":digest('c'),"executor":digest('e'),
         "image":format!("sha256:{}", digest('5')),
         "fence_image":format!("sha256:{}", digest('6')),
         "repository":Uuid::from_u128(1),"owner_epoch":1,"commit":"a".repeat(40),
@@ -144,6 +144,15 @@ fn run(start: Start) -> Run {
 }
 
 #[test]
+fn lease_tickets_cannot_outlast_the_signed_approval() {
+    let approved = approvals(&[manual()]);
+    let id = approved.ids().next().unwrap();
+    assert!(approved.covers_ticket(id, END));
+    assert!(!approved.covers_ticket(id, END + 1));
+    assert!(!approved.covers_ticket("removed", END));
+}
+
+#[test]
 fn a_server_uses_only_approvals_that_match_it() {
     let mirror = json!({"host":"npm.example.com"});
     let line = json!("verified");
@@ -155,7 +164,7 @@ fn a_server_uses_only_approvals_that_match_it() {
     for (field, value, expected) in [
         ("slots", json!(1), true),
         ("slots", json!(2), false),
-        ("profile", json!("crab-steps-v5"), false),
+        ("profile", json!("crab-steps-v6"), false),
         ("catalog_sha256", json!(digest('f')), false),
         ("executor", json!(digest('f')), false),
         ("image", manual()["fence_image"].take(), false),

@@ -44,6 +44,9 @@ def main():
             # harness. Keep the adapter sources, dependencies and lock unchanged.
             shutil.copytree(Path(__file__).with_name("runsc"), source / "tests/runsc")
             # Compile the server's real managed execution and observation code.
+            limits = source / "tests/runsc/actions"
+            limits.mkdir()
+            shutil.copyfile(root / "crates/crab-server/src/actions/plan/limits.rs", limits / "plan.rs")
             for name in ("executor.rs", "sandbox.rs", "shell.cjs"):
                 shutil.copyfile(root / "crates/crab-server/src/cells" / name,
                                 source / "tests/runsc" / name)

@@ -82,6 +82,10 @@ pub(super) struct Source {
     reference: Option<String>,
     // As in `fetch-depth`. Zero also brings all branches and tags.
     depth: u32,
+    // A rewritten branch can leave the event's diff base reachable only
+    // from a private retention ref. Include its objects without its name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<String>,
 }
 
 // A commit on its way to a job.
@@ -102,7 +106,22 @@ impl Source {
         });
         if let Some(step) = checkout.next() {
             let input = |name| step.get("with").and_then(|with| with.get(name));
-            let depth = input("fetch-depth").map_or(Some(1), fetch_depth);
+            let depth = input("fetch-depth")
+                .map_or(Some(1), fetch_depth)
+                .ok_or(Error::Invalid("Invalid fetch-depth"))?;
+            let comparison = if depth != 0 {
+                None
+            } else if let Some(pull) = &run.pull {
+                Some(
+                    pull.group()
+                        .map_or(&pull.base_oid, |g| &g.publication.prefix)
+                        .clone(),
+                )
+            } else if run.reference.starts_with("refs/heads/") {
+                run.push.as_ref().and_then(|push| push.previous.clone())
+            } else {
+                None
+            };
             // As with `actions/checkout`, asking for a commit selects no branch.
             let detached = input("ref").is_some_and(|name| *name == run.commit);
             let reference = if detached {
@@ -115,7 +134,8 @@ impl Source {
                 owner_epoch: Some(run.owner_epoch),
                 commit: run.commit.clone(),
                 reference: Some(reference.clone()),
-                depth: depth.ok_or(Error::Invalid("Invalid fetch-depth"))?,
+                depth,
+                comparison,
             });
         }
         let shared = first.actions.iter().map(|(commit, repository)| Self {
@@ -124,6 +144,7 @@ impl Source {
             commit: commit.clone(),
             reference: None,
             depth: 1,
+            comparison: None,
         });
         sources.extend(shared);
         Ok(sources)
@@ -220,7 +241,10 @@ impl Source {
             let objects = tree(&git, commit, cancel).await.map_err(refused)?;
             (objects, vec![commit])
         } else {
-            let wants: BTreeSet<_> = refs.values().copied().chain([commit]).collect();
+            let mut wants: BTreeSet<_> = refs.values().copied().chain([commit]).collect();
+            if let Some(base) = &self.comparison {
+                wants.insert(ObjectId::from_hex(base.as_bytes()).map_err(Error::sdk)?);
+            }
             let request = UploadPackRequest {
                 wants: wants.into_iter().collect(),
                 deepen: (self.depth > 0).then_some(self.depth),
@@ -233,8 +257,14 @@ impl Source {
             let plan = plan_upload_pack(&git, &visibility, &names, &request, cancel);
             let plan = plan.await.map_err(|error| match error {
                 ReadError::RemoteGit(error) => refused(error),
+                ReadError::UnauthorizedObject => {
+                    Error::Invalid("The checkout or its comparison commit is no longer available.")
+                }
                 error => Error::sdk(error),
             })?;
+            if self.depth == 0 && !plan.shallow.is_empty() {
+                return Err(Error::Invalid("Full checkout returned incomplete history."));
+            }
             (plan.object_ids, plan.shallow)
         };
         let pack = git.generate_pack(&objects, cancel).await.map_err(refused)?;

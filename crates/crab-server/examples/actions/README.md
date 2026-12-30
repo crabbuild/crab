@@ -11,7 +11,7 @@ Use a trusted checkout on a private machine with Bash, Git, curl and
 Anyone who can reach the local port can write to the demo repository.
 Use only test data and keep the port private.
 
-1. Allow 4 CPUs, 8 GiB of RAM, a 48 GiB sparse disk and internet access for
+1. Allow 4 CPUs, 20 GiB of RAM, a 128 GiB sparse disk and internet access for
    downloads. From the repository root, run the following command.
 
    ```sh

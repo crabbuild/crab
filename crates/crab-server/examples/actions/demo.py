@@ -77,7 +77,7 @@ def enroll():
     catalog = json.loads(Path("media/catalog.json").read_bytes())
     issuer = key("issuer.der")
     common = {k: receipt[k] for k in ("catalog_sha256", "image", "fence_image")}
-    common.update(profile="crab-steps-v6", repository=repository, executor=key("executor.der"),
+    common.update(profile="crab-steps-v7", repository=repository, executor=key("executor.der"),
                   expires_ms=catalog["expires"] * 1000, log_lines=list(MARKERS.values()))
 
     def approve(name, plan, **events):

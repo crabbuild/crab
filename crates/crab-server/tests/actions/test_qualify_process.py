@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 import qualify_api
 import qualify_renewal
 from qualify_process import (
-    check_rerun, ended, idle_networks, ingress_failures, interrupted_children, main, object_status, options,
+    check_rerun, ended, idle_networks, ingress_failures, interrupted_children, long_workflow, main, object_status, options,
     partition_jobs, peer_config, qualify, running_jobs, runsc_available, terminal, verified_starts,
     wait_for_exit, wait_stopped,
 )
@@ -24,6 +24,22 @@ class ProcessEvidence(unittest.TestCase):
     base = ["--binary", "server", "--media", "media", "--key", "key",
             "--source", "source", "--bucket", "trial"]
 
+    def test_long_job_keeps_the_artifact_and_parallel_checks(self):
+        for name in ("parallel.yml", "artifact-context.yml"):
+            with self.subTest(name=name):
+                source = Path(__file__).with_name(name).read_text()
+                trial = long_workflow(source)
+                self.assertIn("  build:\n    timeout-minutes: 150\n", trial)
+                self.assertIn("          sleep 3660\n          echo 'build ready'", trial)
+                self.assertEqual(trial.replace("    timeout-minutes: 150\n", "")
+                                 .replace("          sleep 3660\n", ""), source)
+
+    def test_long_job_excludes_faults_and_reruns(self):
+        for flag in ("--worker-loss", "--rerun"):
+            with self.subTest(flag=flag), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+                options(self.base + ["--long-job", flag])
+        self.assertTrue(options(self.base + ["--long-job", "--parallel"]).long_job)
+
     def test_replacement_checks_daemon_before_initializing_local_state(self):
         args = options(self.base + ["--replace-host", "tmpabc"])
         with tempfile.TemporaryDirectory() as root, patch("qualify_process.subprocess.check_output", return_value=b"{}"):
@@ -32,11 +48,11 @@ class ProcessEvidence(unittest.TestCase):
             self.assertEqual(list(Path(root).iterdir()), [])
 
     def test_runtime_restore_requires_exactly_one_qualified_overlay(self):
-        quota = "--overlay2=root:self,size=134217728"
+        quota = "--overlay2=root:self,size=68719476736"
         with patch("qualify_process.subprocess.check_output") as docker:
             for args in (None, [], ["--overlay"], ["--overlay2=root:self,size=1048576"], [quota, quota], [quota, "--overlay2=none"]):
                 docker.return_value = json.dumps({"runsc": {"runtimeArgs": args}})
-                with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "128 MiB"):
+                with self.subTest(args=args), self.assertRaisesRegex(RuntimeError, "64 GiB"):
                     runsc_available()
             docker.return_value = json.dumps({"runsc": {"runtimeArgs": ["--debug=false", quota]}})
             self.assertTrue(runsc_available())

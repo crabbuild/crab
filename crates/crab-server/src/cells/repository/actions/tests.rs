@@ -34,6 +34,14 @@ jobs:
     steps: [{run: "echo ${{ github.event_name }}"}]
 "#;
 
+const LONG: &str = r#"on: [push, pull_request, merge_group]
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps: [{run: "cargo test"}]
+"#;
+
 // Only a pull request may cancel the run in progress.
 const GROUPED: &str = r#"on: [push, pull_request, merge_group]
 concurrency:
@@ -886,8 +894,8 @@ fn launch(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
     sandbox(ctx, run, job, Evidence::Open)
 }
 
-fn retire(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
-    let mut child = SandboxAllocation {
+fn allocation(ctx: &Transaction<'_>, run: &Run, job: usize) -> Result<SandboxAllocation> {
+    Ok(SandboxAllocation {
         name: assignment(ctx, run, job).name()?,
         parent_incarnation: "e".repeat(32),
         generation: 1,
@@ -897,11 +905,84 @@ fn retire(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
         execution_name: format!("sandbox-{}", "f".repeat(64)),
         execution_scope: format!("Sandbox:sandbox-{}", "f".repeat(64)),
         state: SandboxAllocationState::Reserved,
-    };
+    })
+}
+
+fn retire(ctx: &mut Transaction<'_>, run: &Run, job: usize) -> Result<()> {
+    let mut child = allocation(ctx, run, job)?;
     sandbox(ctx, run, job, Evidence::Catalog(child.clone()))?;
     child.revision += 1;
     child.state = SandboxAllocationState::Deleted;
     sandbox(ctx, run, job, Evidence::Catalog(child))
+}
+
+fn long_job(ctx: &mut Transaction<'_>, repository: Uuid, cancel: bool) -> Result<()> {
+    let event = publish(ctx, repository, oid('a'), on_push(LONG))?;
+    let run = receipt(ctx, event)?.run;
+    report(ctx, &run, &[0])?;
+    launch(ctx, &run, 0)?;
+    let mut child = allocation(ctx, &run, 0)?;
+    child.state = SandboxAllocationState::Ready;
+    let permit = ExecutorPermit {
+        assignment: assignment(ctx, &run, 0),
+        evidence: Evidence::Catalog(child.clone()),
+    };
+    sandbox(ctx, &run, 0, permit.evidence.clone())?;
+    let deadline = ctx.now_ms() + 150 * 60_000;
+    let sign = |ctx: &Transaction<'_>, sequence| -> Result<reports::Report> {
+        let mut input = reports::Report {
+            assignment: permit.assignment.clone(),
+            sequence,
+            valid_until_ms: ctx.now_ms() + reports::LEASE_MS,
+            result: None,
+            caches: Vec::new(),
+            signature: Vec::new(),
+        };
+        let key = &ctx.executor.unwrap().key;
+        input.signature = key.sign(&input.message(&permit)?).to_bytes().to_vec();
+        Ok(input)
+    };
+    // Renew through the old one-hour ceiling using the repository clock.
+    for sequence in 1..=121 {
+        ctx.wait(reports::LEASE_MS / 2);
+        let input = sign(ctx, sequence)?;
+        reports::Report::execute(ctx, input)?;
+        let lease = entry(ctx, &run)?.leases[&0];
+        assert_eq!(lease.deadline, deadline);
+        assert_eq!(lease.until, ctx.now_ms() + reports::LEASE_MS);
+    }
+    ctx.wait(reports::LEASE_MS / 2);
+    let late = sign(ctx, 122)?;
+    if cancel {
+        CancelRun::execute(
+            ctx,
+            CancelRun {
+                repository,
+                owner_epoch: run.owner_epoch,
+                run: run.key.run,
+                attempt: run.key.attempt,
+            },
+        )?;
+        assert!(entry(ctx, &run)?.cancelling());
+        assert!(entry(ctx, &run)?.leases.is_empty());
+    } else {
+        ctx.wait(reports::LEASE_MS / 2);
+        reports::expire(ctx)?;
+        assert!(matches!(entry(ctx, &run)?.update, Some(Scope::Jobs(batch))
+            if matches!(batch.get(&0), Some(Change::Expired { lost: true, .. }))));
+    }
+    assert!(matches!(
+        reports::Report::execute(ctx, late),
+        Err(Error::RequestConflict)
+    ));
+    assert!(reports::next(ctx)?.is_none());
+    report(ctx, &run, &[])?;
+    assert!(entry(ctx, &run)?.executing.contains(&0));
+    child.revision += 1;
+    child.state = SandboxAllocationState::Deleted;
+    sandbox(ctx, &run, 0, Evidence::Catalog(child))?;
+    assert!(entry(ctx, &run)?.executing.is_empty());
+    Ok(())
 }
 
 // A newer push waits for the run in progress and replaces the one that waited
@@ -2076,6 +2157,8 @@ pub(in crate::cells::repository) enum Case {
     Skipped,
     Legs,
     Overdue,
+    LongCancel,
+    LongExpiry,
     Unstarted,
     Capacity,
     Outranked,
@@ -2103,6 +2186,7 @@ impl Case {
         match self {
             Self::Groups | Self::Outranked => GROUPED,
             Self::Scoped => SCOPED,
+            Self::LongCancel | Self::LongExpiry => LONG,
             Self::Skipped => CONDITIONAL,
             Self::Legs | Self::Overdue | Self::Promoted => SERIAL,
             _ => PLAIN,
@@ -2147,6 +2231,8 @@ impl Mutation for Exercise {
             Case::Skipped => skipped(ctx, repository, workflow)?,
             Case::Legs => legs(ctx, repository)?,
             Case::Overdue => overdue(ctx, repository)?,
+            Case::LongCancel => long_job(ctx, repository, true)?,
+            Case::LongExpiry => long_job(ctx, repository, false)?,
             Case::Unstarted => unstarted(ctx, repository)?,
             Case::Capacity => capacity(ctx, repository)?,
             Case::Outranked => outranked(ctx, repository)?,
@@ -2226,6 +2312,11 @@ async fn exercise(case: Case) {
     let digest = |plan: Plan| plan.digest().unwrap();
     let source = case.source();
     let updates = !matches!(case, Case::Openings);
+    let lifetime = if matches!(case, Case::LongCancel | Case::LongExpiry) {
+        180 * 60_000
+    } else {
+        120_000
+    };
     let paths = match case {
         Case::Several => vec![PATH, OTHER],
         _ => vec![PATH],
@@ -2249,7 +2340,7 @@ async fn exercise(case: Case) {
                 "merge_group_plan_digest":updates.then(|| digest(on_group(source)))},
             "image":format!("sha256:{}","5".repeat(64)),
             "fence_image":format!("sha256:{}","6".repeat(64)),
-            "expires_ms":unix_now_ms().unwrap()+120_000
+            "expires_ms":unix_now_ms().unwrap()+lifetime
         })
     });
     let mut options = crate::tests::actions::signed(
@@ -2339,6 +2430,16 @@ async fn a_run_without_work_takes_no_group_and_cannot_satisfy_a_merge_rule() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_that_has_started_outlives_its_queue_deadline() {
     exercise(Case::Overdue).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_job_cancellation_fences_heartbeats_until_retirement() {
+    exercise(Case::LongCancel).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn long_job_lost_lease_does_not_release_the_sandbox() {
+    exercise(Case::LongExpiry).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,6 @@
 # Private Actions runner for staging
 
-Install one dedicated ARM64 Linux peer alongside an API with remote placement.
+Install one dedicated AMD64 or ARM64 Linux peer alongside an API with remote placement.
 [Split placement](../../CELLAR.md#private-actions-runners) remains under
 qualification. Test with a separate storage root, trusted writers and
 non-secret jobs. Never share this host with other workloads. The service
@@ -9,13 +9,14 @@ has privileged Docker access and can read repository data.
 ## Prepare a fresh host
 
 Use Ubuntu 24.04, systemd, Docker CE with the containerd image store,
-Python 3.11+, OpenSSL 3, Git, jq and zstd. Start with 4 CPUs, 16 GiB RAM
+Python 3.11+, OpenSSL 3, Git, jq and zstd. Start with 4 CPUs, 20 GiB RAM
 and an encrypted disk with room for the Cellar limit, images, temporary
-archives and jobs. Check [capacity](../../CELLAR.md#concurrent-jobs).
+archives and at least 64 GiB free per job slot. Check [capacity](../../CELLAR.md#concurrent-jobs).
 Provision private routes between the runner and individual API peers.
 Restrict management traffic to those peers and trusted operators over mTLS.
 
-1. Stage the [ARM64 gVisor archive](https://storage.googleapis.com/gvisor/releases/release/20261225.0/aarch64/gvisor.tar.zstd)
+1. Stage the [AMD64](https://storage.googleapis.com/gvisor/releases/release/20261225.0/x86_64/gvisor.tar.zstd)
+   or [ARM64 gVisor archive](https://storage.googleapis.com/gvisor/releases/release/20261225.0/aarch64/gvisor.tar.zstd)
    as `gvisor.tar.zstd`. Run commands from this directory in a trusted
    checkout. **The runtime installer restarts Docker.** It checks the
    archive digest and refuses an existing daemon config or containers.

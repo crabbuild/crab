@@ -9,9 +9,9 @@ const BASIC: sandbox::Resources = sandbox::Resources {
     memory_bytes: 1 << 30,
 };
 const COMPUTE: sandbox::Resources = sandbox::Resources {
-    instance: "compute-2",
+    instance: "standard-4",
     slots: 1,
-    memory_bytes: 4 << 30,
+    memory_bytes: 12 << 30,
 };
 
 struct Profile {
@@ -51,8 +51,18 @@ pub(super) fn check_environment(env: &Value) {
     }
 }
 
+// The basic fault probe deliberately fills a small overlay. The runner
+// probes exercise the real job quota without exhausting the host disk.
+fn overlay(instance: &str) -> u64 {
+    if instance == BASIC.instance {
+        128 << 20
+    } else {
+        64 << 30
+    }
+}
+
 impl Profile {
-    fn load() -> Self {
+    fn load(resources: sandbox::Resources) -> Self {
         assert!(cfg!(target_os = "linux"));
         let runtimes: Value =
             serde_json::from_str(&docker(&["info", "--format", "{{json .Runtimes}}"])).unwrap();
@@ -62,7 +72,10 @@ impl Profile {
         );
         assert_eq!(
             runtimes["runsc"]["runtimeArgs"],
-            json!(["--overlay2=root:self,size=134217728"]),
+            json!([format!(
+                "--overlay2=root:self,size={}",
+                overlay(resources.instance)
+            )]),
             "a dedicated runsc root overlay quota is required"
         );
         let image = docker(&[
@@ -90,7 +103,7 @@ impl Profile {
         Self {
             image,
             fence,
-            resources: BASIC,
+            resources,
         }
     }
 
@@ -101,8 +114,11 @@ impl Profile {
             resources,
         } = self;
         let configuration = format!(
-            "native_with_executions|{image}|{fence}|runsc|{}|internal|{}|{}|root:self,size=134217728",
-            resources.instance, resources.slots, resources.memory_bytes
+            "native_with_executions|{image}|{fence}|runsc|{}|internal|{}|{}|root:self,size={}",
+            resources.instance,
+            resources.slots,
+            resources.memory_bytes,
+            overlay(resources.instance)
         );
         let configuration_digest = digest(configuration.as_bytes());
         let executor =
@@ -256,7 +272,7 @@ async fn launch(host: native::Prepared) -> (Node, String) {
 }
 
 pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, String) {
-    let profile = Profile::load();
+    let profile = Profile::load(BASIC);
     let digest = digest(profile.image.as_bytes());
     let registry = Registry::new(|ctx, event| {
         Box::pin(async move {
@@ -308,7 +324,7 @@ pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, S
 }
 
 pub(super) async fn start(path: &Path, stall_start: bool) -> (Node, String, String) {
-    let profile = Profile::load();
+    let profile = Profile::load(BASIC);
     let mut host = profile.prepare(path, native::SCRIPT, stall_start).await;
     profile.attach_engine(&mut host);
     if stall_start && fs::read_to_string("fault").unwrap() == "created" {
@@ -442,8 +458,7 @@ fn split_roles(resources: sandbox::Resources, job: &str) {
     runtime(4).block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let mut profile = Profile::load();
-        profile.resources = resources;
+        let profile = Profile::load(resources);
         let bucket = cellule::bucket::Bucket::open_dev(&root.join("fleet.sqlite")).unwrap();
         let mut runner = profile.prepare(&root.join("runner"), "runner", false).await;
         let mut api = profile.prepare(&root.join("api"), "api", false).await;
@@ -576,21 +591,23 @@ fn handoff(scenario: Scenario) {
         let partition = scenario == Scenario::Partition;
         let cancel = scenario == Scenario::Cancel;
         let runner_loss = scenario == Scenario::RunnerLoss;
-        let mut profile = if runner {
-            Profile::load()
+        let resources = if runner_loss || partition {
+            COMPUTE
+        } else {
+            BASIC
+        };
+        let profile = if runner {
+            Profile::load(resources)
         } else {
             assert_eq!(name, "api");
             let ids = fs::read_to_string("images").unwrap();
             let mut ids = ids.split_whitespace();
             Profile {
-                resources: BASIC,
+                resources,
                 image: ids.next().unwrap().into(),
                 fence: ids.next().unwrap().into(),
             }
         };
-        if runner_loss || partition {
-            profile.resources = COMPUTE;
-        }
         let directory = tempfile::tempdir().unwrap();
         // Reopen the same Cellar disk after power loss. The external
         // witness is used only for assertions, never for node recovery.
@@ -818,15 +835,14 @@ async fn recover_runner(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable Linux host with two compute-2 slots"]
+#[ignore = "requires a disposable Linux host with two standard-4 slots"]
 async fn exited_jobs_hold_both_output_slots_until_retirement() {
     let directory = tempfile::tempdir().unwrap();
-    let mut profile = Profile::load();
-    profile.resources = sandbox::Resources {
+    let profile = Profile::load(sandbox::Resources {
         instance: COMPUTE.instance,
         slots: 2,
         memory_bytes: 2 * COMPUTE.memory_bytes,
-    };
+    });
     let mut host = profile
         .prepare(directory.path(), native::SCRIPT, false)
         .await;

@@ -1,0 +1,288 @@
+{
+  "workflow_blob": "fa52ca8dad002c174c3f0a68275325ae4fe53a8c",
+  "runs": [
+    {
+      "run": 51896002061,
+      "attempt": 1,
+      "event": "pull_request",
+      "conclusion": "failure",
+      "head": "463f4e68a9ff9f9ea7b33b0156d7597100fafbd1",
+      "base": "99bd292c6bce09c4e0f68bd7370eeba3bd3cbf44",
+      "tested": "a530b0def60c630b74dcf011f2b685d9ec4e4a54",
+      "tree": "c92e159e472f41ef8c0e71ea7123082c78d45a9a",
+      "replayed_filter": {
+        "rust": "true",
+        "web": "true",
+        "docs": "true",
+        "repo_docs": "false"
+      },
+      "elapsed_seconds": 20512,
+      "jobs": {
+        "Repository browser interactions (1/4)": "failure",
+        "Repository browser interactions (2/4)": "success",
+        "Repository browser interactions (3/4)": "success",
+        "Repository browser interactions (4/4)": "failure",
+        "Required CI status": "failure",
+        "Rust quality and tests": "failure",
+        "VFS tests (FUSE and NFS)": "success",
+        "Web and documentation": "success",
+        "Workflow and change checks": "success"
+      },
+      "seconds": {
+        "Repository browser interactions (1/4)": 528,
+        "Repository browser interactions (2/4)": 758,
+        "Repository browser interactions (3/4)": 729,
+        "Repository browser interactions (4/4)": 654,
+        "Required CI status": 4,
+        "Rust quality and tests": 6663,
+        "VFS tests (FUSE and NFS)": 114,
+        "Web and documentation": 156,
+        "Workflow and change checks": 27
+      },
+      "failed_steps": {
+        "Repository browser interactions (1/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=1/4"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=4/4"
+        ],
+        "Required CI status": [
+          "Fail when a selected gate failed"
+        ],
+        "Rust quality and tests": [
+          "Run tests"
+        ]
+      },
+      "skipped_steps": {
+        "Repository browser interactions (1/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (2/4)": [
+          "Retain failed browser traces"
+        ],
+        "Repository browser interactions (3/4)": [
+          "Retain failed browser traces"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Required CI status": [
+          "Report selected gates"
+        ],
+        "Rust quality and tests": [
+          "Check managed OpenAPI contract",
+          "Reject breaking managed OpenAPI changes",
+          "Post Set up repository frontend toolchain",
+          "Post Cache Rust build artifacts",
+          "Post Checkout"
+        ],
+        "Workflow and change checks": [
+          "Check repository documentation"
+        ]
+      }
+    },
+    {
+      "run": 51972276370,
+      "attempt": 1,
+      "event": "push",
+      "conclusion": "failure",
+      "head": "d4c594ec037651e422a4cd19c7a66f581b53cc3c",
+      "base": "cc337bcd8550e82e7b9812157145e699e4e13214",
+      "tested": "d4c594ec037651e422a4cd19c7a66f581b53cc3c",
+      "tree": "731827b90b20615bdd88fa5e30671a264e5c9cbe",
+      "replayed_filter": {
+        "rust": "true",
+        "web": "false",
+        "docs": "true",
+        "repo_docs": "false"
+      },
+      "elapsed_seconds": 14700,
+      "jobs": {
+        "Repository browser interactions (1/4)": "failure",
+        "Repository browser interactions (2/4)": "failure",
+        "Repository browser interactions (3/4)": "failure",
+        "Repository browser interactions (4/4)": "failure",
+        "Required CI status": "failure",
+        "Rust quality and tests": "failure",
+        "VFS tests (FUSE and NFS)": "success",
+        "Web and documentation": "success",
+        "Workflow and change checks": "success"
+      },
+      "seconds": {
+        "Repository browser interactions (1/4)": 531,
+        "Repository browser interactions (2/4)": 709,
+        "Repository browser interactions (3/4)": 958,
+        "Repository browser interactions (4/4)": 668,
+        "Required CI status": 3,
+        "Rust quality and tests": 4985,
+        "VFS tests (FUSE and NFS)": 236,
+        "Web and documentation": 114,
+        "Workflow and change checks": 26
+      },
+      "failed_steps": {
+        "Repository browser interactions (1/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=1/4"
+        ],
+        "Repository browser interactions (2/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=2/4"
+        ],
+        "Repository browser interactions (3/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=3/4"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=4/4"
+        ],
+        "Required CI status": [
+          "Fail when a selected gate failed"
+        ]
+      },
+      "skipped_steps": {
+        "Repository browser interactions (1/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (2/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (3/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Required CI status": [
+          "Report selected gates"
+        ],
+        "Web and documentation": [
+          "Typecheck",
+          "Lint",
+          "Test"
+        ],
+        "Workflow and change checks": [
+          "Check repository documentation"
+        ]
+      }
+    },
+    {
+      "run": 52688998546,
+      "attempt": 1,
+      "event": "pull_request",
+      "conclusion": "failure",
+      "head": "c5382330decd91679755bbe8fa5760c45bb4c601",
+      "base": "3b4a7c1072c11bab58d05930e88b381772ea94e5",
+      "tested": "2d6bb8e16a8da81c250baa7ecef2fa10f8f5def9",
+      "tree": "5a08ff45792ed8808a35c2d84eea1d9fd8dc0606",
+      "replayed_filter": {
+        "rust": "true",
+        "web": "false",
+        "docs": "false",
+        "repo_docs": "false"
+      },
+      "elapsed_seconds": 45967,
+      "jobs": {
+        "Repository browser interactions (1/4)": "failure",
+        "Repository browser interactions (2/4)": "success",
+        "Repository browser interactions (3/4)": "failure",
+        "Repository browser interactions (4/4)": "failure",
+        "Required CI status": "failure",
+        "Rust quality and tests": "failure",
+        "VFS tests (FUSE and NFS)": "success",
+        "Web and documentation": "skipped",
+        "Workflow and change checks": "success"
+      },
+      "seconds": {
+        "Repository browser interactions (1/4)": 664,
+        "Repository browser interactions (2/4)": 925,
+        "Repository browser interactions (3/4)": 1167,
+        "Repository browser interactions (4/4)": 886,
+        "Required CI status": 4,
+        "Rust quality and tests": 861,
+        "VFS tests (FUSE and NFS)": 219,
+        "Workflow and change checks": 19
+      },
+      "failed_steps": {
+        "Repository browser interactions (1/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=1/4"
+        ],
+        "Repository browser interactions (3/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=3/4"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Run npm run test:browser -- --fully-parallel --shard=4/4"
+        ],
+        "Required CI status": [
+          "Fail when a selected gate failed"
+        ],
+        "Rust quality and tests": [
+          "Check HTTP server"
+        ]
+      },
+      "skipped_steps": {
+        "Repository browser interactions (1/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (2/4)": [
+          "Retain failed browser traces"
+        ],
+        "Repository browser interactions (3/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Repository browser interactions (4/4)": [
+          "Post Run actions/setup-node@v4"
+        ],
+        "Required CI status": [
+          "Report selected gates"
+        ],
+        "Rust quality and tests": [
+          "Compare native planning with GitHub Actions language services",
+          "Run Clippy",
+          "Run tests",
+          "Check managed OpenAPI contract",
+          "Reject breaking managed OpenAPI changes",
+          "Post Set up repository frontend toolchain"
+        ],
+        "Workflow and change checks": [
+          "Check repository documentation"
+        ]
+      }
+    },
+    {
+      "run": 52665620549,
+      "attempt": 1,
+      "event": "pull_request",
+      "conclusion": "success",
+      "head": "39fb22c4ed417d4104c3f548d0227619cf6be34b",
+      "base": "2fcee00dbd742fddfe01bcbe37ab89d816b03f26",
+      "tested": "c5549206bb657023a856a914323a5224dc0171fc",
+      "tree": "4fe9b09e309674788ae08acbff72e5a738fa18bc",
+      "replayed_filter": {
+        "rust": "false",
+        "web": "true",
+        "docs": "true",
+        "repo_docs": "false"
+      },
+      "elapsed_seconds": 44848,
+      "jobs": {
+        "Repository browser interactions (${{ matrix.shard }}/4)": "skipped",
+        "Required CI status": "success",
+        "Rust quality and tests": "skipped",
+        "VFS tests (FUSE and NFS)": "skipped",
+        "Web and documentation": "success",
+        "Workflow and change checks": "success"
+      },
+      "seconds": {
+        "Required CI status": 5,
+        "Web and documentation": 202,
+        "Workflow and change checks": 29
+      },
+      "failed_steps": {},
+      "skipped_steps": {
+        "Required CI status": [
+          "Fail when a selected gate failed"
+        ],
+        "Workflow and change checks": [
+          "Check repository documentation"
+        ]
+      }
+    }
+  ]
+}

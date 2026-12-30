@@ -15,7 +15,7 @@ if (echo >/dev/tcp/127.0.0.1/19140) 2>/dev/null; then
     exit 1
 fi
 
-limactl create --tty=false --name="$vm" --cpus=4 --memory=8 --disk=48 \
+limactl create --tty=false --name="$vm" --cpus=4 --memory=20 --disk=128 \
     --mount-none --containerd=none --set='.portForwards = [
         {"guestPort":19140,"hostPort":19140,"hostIP":"127.0.0.1","proto":"tcp"},
         {"guestPortRange":[1,65535],"ignore":true,"proto":"any"}
@@ -55,7 +55,7 @@ esac
 curl -fsSL "https://storage.googleapis.com/gvisor/releases/release/20261225.0/$(uname -m)/gvisor.tar.zstd" -o gvisor.tar.zstd
 echo "$digest  gvisor.tar.zstd" | sha512sum -c -
 sudo tar --zstd -xf gvisor.tar.zstd -C /usr/local/bin
-sudo runsc install -- --overlay2=root:self,size=134217728
+sudo runsc install -- --overlay2=root:self,size=68719476736
 sudo systemctl restart docker
 
 if [[ ! -f demo/crab-server ]]; then

@@ -10,6 +10,10 @@ use std::{
     sync::OnceLock,
 };
 
+mod actions {
+    pub mod plan;
+}
+
 mod cleanup;
 mod executor;
 mod host;
@@ -297,7 +301,9 @@ impl Cell for Parent {
                 let manifest = digest(&serde_json::to_vec(&template)?);
                 let result = match action {
                     "lose" => {
-                        let error = executor::open(&ctx, name, None).await.unwrap_err();
+                        let error = executor::open(&ctx, name, &digest(b"approval"), None)
+                            .await
+                            .unwrap_err();
                         assert_eq!(
                             error.downcast_ref::<SandboxFailure>().unwrap().kind,
                             SandboxFailureKind::Unknown
@@ -315,7 +321,7 @@ impl Cell for Parent {
                         storage
                             .put_json("until", &json!(i64::try_from(now.as_millis())? + 60_000))?;
                         storage.sync().await?;
-                        let child = executor::open(&ctx, name, None).await?;
+                        let child = executor::open(&ctx, name, &digest(b"approval"), None).await?;
                         let child = if action == "recover" {
                             let mut stale = child.clone();
                             stale.execution_scope.push('0');
@@ -332,7 +338,10 @@ impl Cell for Parent {
                             child
                         };
                         assert_eq!(child.state, SandboxAllocationState::Ready);
-                        assert_eq!(executor::open(&ctx, name, None).await?, child);
+                        assert_eq!(
+                            executor::open(&ctx, name, &digest(b"approval"), None).await?,
+                            child
+                        );
                         if action == "recover" {
                             serde_json::to_value(child)?
                         } else {
@@ -470,7 +479,7 @@ impl Cell for Parent {
                         .transaction_sync(|tx| executor::take_capacity_retry(tx, name))?
                         .is_none());
                 }
-                let result = executor::open(&ctx, name, retry.clone()).await;
+                let result = executor::open(&ctx, name, &digest(b"approval"), retry.clone()).await;
                 if action == "open"
                     && result.as_ref().is_err_and(|error| {
                         error
@@ -681,22 +690,32 @@ impl Cell for Parent {
                             executor::Launch::Retry => Value::Null,
                             executor::Launch::Observe => panic!("unexpected resubmission"),
                         };
-                        assert!(
-                            executor::advance(&ctx, child.clone(), &manifest, launch, cmd)
-                                .await?
-                                .is_none()
-                        );
-                        if executor::launch(&ctx, &child)? == executor::Launch::Retry {
-                            // Simulate an observer that yielded before the refusal.
-                            assert!(executor::advance(
+                        assert!(matches!(
+                            executor::advance(
                                 &ctx,
                                 child.clone(),
                                 &manifest,
-                                executor::Launch::Observe,
+                                launch,
+                                cmd,
                                 Value::Null
                             )
-                            .await?
-                            .is_none());
+                            .await?,
+                            executor::Turn::Wait
+                        ));
+                        if executor::launch(&ctx, &child)? == executor::Launch::Retry {
+                            // Simulate an observer that yielded before the refusal.
+                            assert!(matches!(
+                                executor::advance(
+                                    &ctx,
+                                    child.clone(),
+                                    &manifest,
+                                    executor::Launch::Observe,
+                                    Value::Null,
+                                    Value::Null,
+                                )
+                                .await?,
+                                executor::Turn::Wait
+                            ));
                             assert_eq!(executor::launch(&ctx, &child)?, executor::Launch::Retry);
                             return Ok(Output::Http(
                                 http::Response::from_json(&SandboxFailureKind::Capacity)?
@@ -884,9 +903,9 @@ fn check_profile(id: &str, image: &str, instance: &str) -> Allocation {
             assert_eq!(quota * 4, period);
             assert_eq!(memory, "1073741824");
         }
-        "compute-2" => {
-            assert_eq!(quota, period * 2);
-            assert_eq!(memory, "4294967296");
+        "standard-4" => {
+            assert_eq!(quota, period * 4);
+            assert_eq!(memory, "12884901888");
         }
         _ => panic!("unexpected instance {instance}"),
     }

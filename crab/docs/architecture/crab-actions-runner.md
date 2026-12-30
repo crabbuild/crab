@@ -951,9 +951,10 @@ Actions admission, and test unread result/DELETE replies across restore.
 
 ### Proposed initial product budgets
 
-These are implementation targets, not measured limits or new environment knobs.
-Enforce them before allocation and at each streaming boundary. Phase 0 may amend
-them with evidence before the first schema/API is landed.
+These are the original design targets. For current enrollment, use the
+[signed v7 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+and [Linux CI timeout contract](crab-actions-implementation.md#1d-make-long-builds-predictable).
+The 150-minute limit supersedes the original one-hour proposal.
 
 | Resource | Proposed bound |
 | --- | --- |
@@ -975,7 +976,7 @@ Introduce only necessary `[actions]` execution/profile configuration; keep
 ordinary defaults product-owned. `crab-server` preflight must explain missing
 engine, runtime, disk quota, image, network, class routing and dependency support.
 
-The initial Ubuntu profile requests 2 vCPUs, 4 GiB memory, 16 GiB ephemeral
+The initial Ubuntu proposal requested 2 vCPUs, 4 GiB memory, 16 GiB ephemeral
 job disk and at most 128 MiB encrypted output spool. Validate checkout before
 materialization against a 1 GiB logical-tree/250,000-entry ceiling as well as
 the disk reservation.
@@ -1974,7 +1975,7 @@ SDK sample period and handler budget used by Crab Server.
 | Profile | Host capacity | Fleet sample | Handler | Peer operation |
 | --- | --- | --- | --- | --- |
 | `basic` | Two slots sharing 1 GiB | 1 s | 10 s | 15 s |
-| `compute-2` | One slot with 4 GiB | 5 s | 300 s | 30 s |
+| `standard-4` | One slot with 12 GiB | 5 s | 300 s | 30 s |
 
 The compute probe also uses the server's 90-second shutdown budget.
 Both profiles verify the exact CPU, memory and PID limits on both jobs,
@@ -1985,18 +1986,20 @@ Neither exercises HTTP workflow admission or real object storage.
 On a disposable Linux VM with the two pinned images above, stage
 [qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
 beside the binary. Use the same disk as the fleet databases and an empty
-scratch directory. Run one probe at a time.
+scratch directory. Run one probe at a time. Use separate disposable hosts
+for the 128 MiB `basic` fault fixture and the 64 GiB `standard-4` probe.
+For the latter follow the [current slot requirements](../../../crates/crab-server/CELLAR.md#concurrent-jobs).
 
 ```sh
 mkdir scratch
 TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --trials 3
-TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile compute-2 --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile standard-4 --trials 3
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
 default is one trial. The harness checks the exact test name and
 whether the selected profile requires an ignored test before accessing
-Docker. The default `basic` and `compute-2` tests run normally. The PID
+Docker. The default `basic` and `standard-4` tests run normally. The PID
 and spool cases require explicit opt-in. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
@@ -2147,8 +2150,8 @@ Use the two-host setup above through `checked`, substituting the same
 test name on both hosts. Keep the API and object store alive. Verify the
 runner's sole container is running and matches the target in `witness`.
 Use a separate connection for storage so a peer outage leaves it reachable.
-These two cases require room for a single `compute-2` sandbox (2 vCPUs,
-4 GiB) plus the host services. The runner checks the effective cgroup
+These two cases require room for a single `standard-4` sandbox (4 vCPUs,
+12 GiB) plus the host services. The runner checks the effective cgroup
 limits before writing `checked`.
 
 For `host::live_runner_loss_between_hosts`, use a disposable runner VM.
@@ -2240,9 +2243,9 @@ command started only after retirement. The temporary harness used the
 upstream checkout independently.
 
 This trial used the published 0.3.0 SDK and adapter. The enrolled
-`crab-steps-v6` profile defaults to one `compute-2` instance with 4 GiB
+`crab-steps-v6` profile defaulted to one `compute-2` instance with 4 GiB
 of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
-requires another 4 GiB. The SDK charges a retained spool against its slot
+required another 4 GiB. The SDK charges a retained spool against its slot
 through the last reader. Its encrypted payload is limited to 8 MiB
 and 4,096 frames. Reissue approvals and drain peers before changing
 the runtime. Repeat the pressure and partition trials on this release,
@@ -2312,7 +2315,8 @@ hosts and raw burst failures before approving a production profile.
 #### Retained output across two slots
 
 On the [disposable Linux VM](#fleet-placement-and-disk-contention)
-provision four CPUs and 14 GiB of RAM for two `compute-2` slots.
+provision eight CPUs, at least 32,000 MiB RAM and 128 GiB free on the
+Docker disk for two `standard-4` slots. Allow extra space for the host.
 Use the same empty daemon and scratch disk. This probe stops its own
 job containers by ID after both commands exit.
 
@@ -2605,7 +2609,10 @@ preview and submissions without an approval stay inert.
 
 The enrolled parent renews a confirmed running execution when at most
 30 seconds remain in the 60-second lease. The Repository verifies the
-next signed sequence against the original permit and clamps the expiry.
+next signed sequence against the original permit. The signed renewal must
+advance the ticket. The original job, run and approval deadlines stay fixed.
+A workflow cancellation removes the leases and their alarms in the same
+transaction. The sandbox still occupies its slot until confirmed retirement.
 The parent sends only the committed expiry signed for the child scope.
 A separate local receipt makes missed delivery replayable without
 changing the frame acknowledgement digest. Each renewal normally adds one
@@ -2797,7 +2804,7 @@ python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
 Verification alone prints a receipt and leaves Docker untouched. To load
 both images on a drained Linux executor, use the same command with the
 local Docker socket. Check the daemon's `runsc` registration after any
-restart. Use the qualified `--overlay2=root:self,size=134217728` setting.
+restart. Use `--overlay2=root:self,size=68719476736` for the CI runner.
 
 ```sh
 python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
@@ -3008,7 +3015,7 @@ was not recorded. Keep unexpected drops visible on long-running hosts.
 
 Use a disposable Linux VM with the images installed above, an otherwise
 empty Docker daemon, Git, Python, OpenSSL 3 and the Linux server binary.
-Persist the `runsc` registration with `--overlay2=root:self,size=134217728`
+Persist the `runsc` registration with `--overlay2=root:self,size=68719476736`
 in the host's Docker daemon configuration. Verify it again after a reboot.
 A runtime binary and loaded images alone cannot start an executor.
 The probe checks the active daemon before creating replacement Cellar
@@ -3063,6 +3070,13 @@ after shutdown, or both for a cold restart of both roles.
 3. Restart again. Replay both submissions and check for exactly four
    sandbox starts. The two `bundle` ZIPs must contain `captured-1` and
    `captured-2` respectively. Swapping attempts must return 404.
+
+For a wall-clock renewal trial append `--long-job`. Allow 80 minutes of
+signed catalog validity. The producer requests 150 minutes and sleeps
+for 61 minutes inside its first step. Expect at least 3,660 elapsed seconds,
+successful artifact delivery and the same replay and retirement checks.
+The harness waits up to 70 minutes for completion. Repeat on a fresh
+two-slot host with `--long-job --parallel`. Run outage cases separately.
 
 For a two-slot host, repeat with `--parallel` on a fresh deployment.
 The [three-job workflow](../../../crates/crab-server/tests/actions/parallel.yml)

@@ -16,7 +16,7 @@ mod checkout;
 mod client;
 pub(crate) mod directory;
 pub(crate) mod enrollment;
-pub(crate) use enrollment::{executor_memory_bytes, has_executor_memory};
+pub(crate) use enrollment::ActionCapacity;
 mod executor;
 mod initializer;
 pub(crate) mod loaded;

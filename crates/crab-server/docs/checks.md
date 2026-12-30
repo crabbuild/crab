@@ -1560,7 +1560,7 @@ Later steps run only if their condition allows it, for example
 | In a step | Result |
 | --- | --- |
 | The command returns a nonzero status or a signal ends it | The step fails with that status |
-| `timeout-minutes` passes (default 60) | Its processes stop and the step fails |
+| An explicit `timeout-minutes` passes before the job deadline | Its processes stop and the step fails |
 | An expression, command file or working directory is unusable | The step fails and its log gives the reason |
 | The command leaves a server in the background | Later steps can use the server, which ends with the job |
 
@@ -1571,10 +1571,13 @@ All steps of a job share these limits.
 | Runs for 30 minutes, or for its own `timeout-minutes` | The job ends as `cancelled` |
 | Writes more files than its [disk](../CELLAR.md#disk-space-for-jobs) holds, including the checkout | Commands fail with a full disk. Later steps can delete files. |
 | Has 400 processes | Commands and steps that need another process fail |
-| Uses more than 4 GiB of memory | The job fails |
+| Uses more than 12 GiB of memory | The job fails |
 | Gets no sandbox within a minute, or loses it | The job fails |
 
-A `timeout-minutes` above 60 counts as 60.
+Use a whole number from 1 to 150 for job and step `timeout-minutes`.
+Preview reports each job's `timeout_minutes` and rejects invalid limits at
+their source line. A step without a timeout can use the remaining job time.
+The job, run, approval and renewable execution lease all bound every step.
 A job that ends early runs no further step, not even with `if: always()`.
 The last line of its log gives the reason.
 

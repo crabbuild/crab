@@ -54,20 +54,20 @@ fn dataset_projection_slots_follow_local_memory_and_cpu() {
 #[test]
 fn actions_reservation_leaves_room_for_cells_before_shedding() {
     // At 80% the server has exactly its minimum 1 GiB budget.
-    let minimum = 5 * GIB / 4 * 5;
+    let minimum = 13 * GIB / 4 * 5;
     let measure =
         |memory| CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, 1024), 1);
     for bytes in [4 * GIB, 5 * GIB, 6 * GIB, minimum - 1] {
         assert!(measure(bytes).is_err());
     }
-    assert_eq!(measure(minimum).unwrap().admission.max_active_cells, 27);
+    assert_eq!(measure(minimum).unwrap().admission.max_active_cells, 51);
 }
 
 #[test]
 fn actions_requires_descriptor_capacity_for_catalog_and_execution_together() {
     let measure = |slots| {
         let available = FILE_DESCRIPTOR_RESERVE_MINIMUM + 8 * slots;
-        CellCapacityReport::from_resources(local_resources(8 * GIB, 32 * GIB, available), 1)
+        CellCapacityReport::from_resources(local_resources(20 * GIB, 32 * GIB, available), 1)
     };
     assert!(measure(24_usize).is_err());
     assert_eq!(measure(25_usize).unwrap().admission.max_active_cells, 25);
@@ -75,7 +75,7 @@ fn actions_requires_descriptor_capacity_for_catalog_and_execution_together() {
 
 #[test]
 fn two_slots_reserve_both_sandboxes_and_both_run_owners() {
-    let minimum = 9 * GIB * 5 / 4;
+    let minimum = 25 * GIB * 5 / 4;
     let measure = |memory, cells: usize| {
         let available = FILE_DESCRIPTOR_RESERVE_MINIMUM + 8 * cells;
         CellCapacityReport::from_resources(local_resources(memory, 32 * GIB, available), 2)
@@ -84,17 +84,21 @@ fn two_slots_reserve_both_sandboxes_and_both_run_owners() {
     assert!(measure(minimum, 26).is_err());
     let report = measure(minimum, 27).unwrap();
     assert_eq!(report.admission.actions_slots, 2);
-    assert_eq!(report.server_memory_bytes, minimum - 8 * GIB);
+    let reserved = report.admission.actions.unwrap();
+    assert_eq!(reserved.cpus, 8);
+    assert_eq!(reserved.memory_bytes, 24 * GIB);
+    assert_eq!(reserved.overlay_bytes_per_slot, 64 * GIB);
+    assert_eq!(report.server_memory_bytes, minimum - 24 * GIB);
     assert_eq!(report.admission.max_active_cells, 27);
 }
 
 #[test]
 fn actions_reservation_reduces_admission_without_lowering_cellar_watermarks() {
-    let host = local_resources(8 * GIB, 32 * GIB, 1024);
+    let host = local_resources(20 * GIB, 32 * GIB, 1024);
     let runner = CellCapacityReport::from_resources(host, 1).unwrap();
     let full = CellCapacityReport::from_resources(host, 0).unwrap();
     let server =
-        CellCapacityReport::from_resources(local_resources(4 * GIB, 32 * GIB, 1024), 0).unwrap();
+        CellCapacityReport::from_resources(local_resources(8 * GIB, 32 * GIB, 1024), 0).unwrap();
     assert_eq!(runner.admission.pressure(), full.admission.pressure());
     assert_eq!(
         runner.admission.max_active_cells,

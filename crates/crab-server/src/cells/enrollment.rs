@@ -12,18 +12,39 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
-// The scheduler and the local Cellar resource profile share this bound.
-// Retained output keeps a slot occupied through confirmed retirement.
-pub(crate) fn executor_memory_bytes(slots: u8) -> u64 {
-    u64::from(slots) * (4 << 30)
+// A new instance shape requires a new approval profile. Check the SDK's
+// actual shape before reserving local capacity or declaring a sandbox.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+pub(crate) struct ActionCapacity {
+    pub(crate) instance: &'static str,
+    pub(crate) slots: u8,
+    pub(crate) cpus: u64,
+    pub(crate) memory_bytes: u64,
+    pub(crate) overlay_bytes_per_slot: u64,
 }
 
-pub(crate) fn has_executor_memory(memory: u64, slots: u8) -> bool {
-    // Cellar accounts for the entire reservation. Keep at least 1 GiB
-    // for the server below the high watermark on both host and cgroup.
-    cellule::sdk::PressureConfig::from_limits(Some(memory), None)
-        .high_bytes
-        .is_some_and(|high| high >= executor_memory_bytes(slots) + (1 << 30))
+impl ActionCapacity {
+    pub(crate) fn new(slots: u8) -> Option<Self> {
+        let instance = "standard-4";
+        let (cpus, memory) = cellule::container::instance_resources(instance)?;
+        if cpus != 4.0 || memory != 12 << 30 || !(1..=2).contains(&slots) {
+            return None;
+        }
+        Some(Self {
+            instance,
+            slots,
+            cpus: cpus as u64 * u64::from(slots),
+            memory_bytes: memory * u64::from(slots),
+            overlay_bytes_per_slot: 64 << 30,
+        })
+    }
+
+    pub(crate) fn fits_memory(self, memory: u64) -> bool {
+        // Cellule adds the full reservation before applying the high watermark.
+        cellule::sdk::PressureConfig::from_limits(Some(memory), None)
+            .high_bytes
+            .is_some_and(|high| high >= self.memory_bytes + (1 << 30))
+    }
 }
 
 #[derive(Deserialize)]
@@ -257,15 +278,17 @@ impl Enrollment {
                 "Actions execution requires Linux with runsc",
             ));
         }
+        let capacity =
+            ActionCapacity::new(self.slots()).ok_or(Error::Invalid("Invalid Actions capacity"))?;
         services.containers = Some(
             super::sandbox::engine(
                 graph,
                 self.image.clone(),
                 self.fence_image.clone(),
                 super::sandbox::Resources {
-                    instance: "compute-2",
-                    slots: u64::from(self.slots()),
-                    memory_bytes: executor_memory_bytes(self.slots()),
+                    instance: capacity.instance,
+                    slots: u64::from(capacity.slots),
+                    memory_bytes: capacity.memory_bytes,
                 },
             )
             .map_err(Error::sdk)?,
@@ -276,7 +299,7 @@ impl Enrollment {
             &self.image,
             &self.fence_image,
             architecture()?,
-            self.slots(),
+            capacity,
             self.server.clone(),
             self.closing.clone(),
         )
