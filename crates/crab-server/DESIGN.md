@@ -1241,6 +1241,8 @@ or 8 MiB wait, or when a direct publication or maintenance needs them.
 
 Branches that move in separate pushes share nothing, so the worker writes many of
 them at a time. It takes the next pushes once all writes of these have ended.
+Until then up to 4,096 more can gather. A branch gets one run and one head for
+all of its pushes that gathered, so these hardly take longer than fewer would.
 
 All repositories of a node share these writes: 32 at a time at first, up to 128
 while storage answers within half a second, and fewer when it takes longer. A
@@ -1386,7 +1388,7 @@ rules and the auto-merge setting, and the append compares both.
 | --- | --- |
 | The Cell refuses an append | Nothing committed. The push is checked again and retried, or published directly |
 | An append gets no answer | The session ends. Its worker installs what committed, and the receipt answers the push |
-| Object storage fails after replies | Pushes keep committing until 1,024 pushes or 32 MiB wait for the worker. Later pushes then wait up to 30 seconds for room |
+| Object storage fails after replies | Pushes keep committing until 4,096 of them, or 32 MiB of their leaves, wait for the worker besides those that it is writing. Later pushes then wait up to 30 seconds for room |
 | The owner stops or crashes | The next owner reads the whole log from the Cell, finds which of its heads the origin shows, and installs the rest |
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 

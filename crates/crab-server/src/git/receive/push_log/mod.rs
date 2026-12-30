@@ -75,9 +75,10 @@ use crate::{
 use appends::{Appends, REF_BYTES};
 use worker::{IDLE, Installer, Worker};
 
-/// Accepted work that may wait for the origin before a push has to wait for room.
-/// The Cell's own limit is higher, because it learns of installed entries later.
+/// Accepted pushes that may wait for the worker before the next one has to wait for room.
+/// As many more can be on their way to the origin.
 const ROOM: usize = git_log::MAX_PENDING as usize / 2;
+/// Leaf bytes of the pushes that wait.
 const ROOM_BYTES: usize = 32 * 1024 * 1024;
 /// Installed leaves that a view may keep in memory before it names the origin's runs.
 const VIEW_BYTES: usize = 32 * 1024 * 1024;
@@ -257,7 +258,9 @@ struct Progress {
     opened: u64,
     /// Accepted entries that the worker has not installed, by log position.
     entries: BTreeMap<u64, Arc<Accepted>>,
-    /// Leaf bytes of `entries`.
+    /// How many of these no install has taken yet.
+    waiting: usize,
+    /// Their leaf bytes.
     bytes: usize,
     /// Leaf bytes that the view keeps in memory although the origin has them. A leaf
     /// without any counts as one, so this is zero only if the view names no leaf.
@@ -303,7 +306,11 @@ impl Progress {
     }
 
     fn has_room(&self) -> bool {
-        self.entries.len() + self.appending < ROOM && self.bytes < ROOM_BYTES
+        // The Cell also counts what the origin got before an earlier push.
+        let logged = self.newest() - self.applied;
+        self.waiting + self.appending < ROOM
+            && logged + (self.appending as u64) < git_log::MAX_PENDING
+            && self.bytes < ROOM_BYTES
     }
 
     /// Latest position of the log that this session knows to be taken.
@@ -314,15 +321,25 @@ impl Progress {
     }
 
     fn accept(&mut self, sequence: u64, accepted: Arc<Accepted>) {
+        self.waiting += 1;
         self.bytes += accepted.bytes();
         self.entries.insert(sequence, accepted);
+    }
+
+    /// Hand every accepted entry to the worker.
+    ///
+    /// That makes room at once. An install hardly takes longer if each of its branches
+    /// got more pushes, so these gather for the next one while the worker writes.
+    fn start_install(&mut self) -> BTreeMap<u64, Arc<Accepted>> {
+        self.waiting = 0;
+        self.bytes = 0;
+        self.entries.clone()
     }
 
     /// Note entries that the origin has by now.
     fn install<'a>(&mut self, sequences: impl IntoIterator<Item = &'a u64>) {
         for sequence in sequences {
             if let Some(accepted) = self.entries.remove(sequence) {
-                self.bytes -= accepted.bytes();
                 self.kept += accepted.bytes().max(1);
             }
             self.installed.insert(*sequence);
@@ -1724,6 +1741,8 @@ pub(super) async fn find_request(
 
 #[cfg(test)]
 mod tests {
+    use crab_metadata::capsule_protocol::AcceptedPublication;
+
     use super::*;
 
     #[test]
@@ -1736,6 +1755,53 @@ mod tests {
         assert!(memory.keep(leaf(2)).is_none());
         drop(reader);
         assert!(memory.keep(leaf(2)).is_some());
+    }
+
+    /// Accept pushes after `newest` as long as there is room, and count them.
+    fn fill(progress: &mut Progress, newest: &mut u64) -> usize {
+        let hash = "a".repeat(64);
+        let leaf = CapsulePointer::new(&hash, 2, 1, 1, &hash, 0, vec![hash.clone()], &hash);
+        let push = Arc::new(Accepted {
+            entry: Entry {
+                placement: 1,
+                accepted: AcceptedPublication {
+                    ref_epoch: hash,
+                    leaf: leaf.unwrap(),
+                    refs: Vec::new(),
+                },
+            },
+            leaf: None,
+        });
+        let before = *newest;
+        while progress.has_room() {
+            *newest += 1;
+            progress.accept(*newest, Arc::clone(&push));
+        }
+        (*newest - before) as usize
+    }
+
+    #[test]
+    fn pushes_gather_for_the_next_install_while_the_worker_writes_others() {
+        let (mut progress, mut newest) = (Progress::default(), 0);
+        let waiting = fill(&mut progress, &mut newest);
+        let batch = progress.start_install();
+        let gathered = fill(&mut progress, &mut newest);
+        progress.install(batch.keys());
+        let more = fill(&mut progress, &mut newest);
+        assert_eq!([waiting, gathered, more], [ROOM, ROOM, 0]);
+    }
+
+    #[test]
+    fn the_cell_can_take_every_push_that_has_room_behind_a_missing_one() {
+        // The first push has committed, but the session has not heard of it yet.
+        let (mut progress, mut newest) = (Progress::default(), 1);
+        progress.appending = 1;
+        for _ in 0..4 {
+            let batch = progress.start_install();
+            fill(&mut progress, &mut newest);
+            progress.install(batch.keys());
+        }
+        assert!(newest <= git_log::MAX_PENDING, "{newest}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

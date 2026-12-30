@@ -1,6 +1,6 @@
 //! Moves accepted pushes from the Cell log to the origin.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, KeptRun, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, PushLog, ROOM_BYTES, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -35,7 +35,7 @@ use crate::{
 const LINGER: Duration = Duration::from_secs(1);
 /// Enough pushes to install without waiting for more. The rest of the room takes those
 /// that arrive meanwhile.
-const BATCH: usize = ROOM / 4;
+const BATCH: usize = 256;
 const BATCH_BYTES: usize = ROOM_BYTES / 4;
 /// Time without a push after which the log ends, and without a Git read after which
 /// reads no longer keep the session open.
@@ -492,7 +492,12 @@ impl Worker {
 
     /// Install the entries accepted so far. Only this worker removes them.
     async fn install_accepted(&mut self) -> Result<()> {
-        let batch = self.session.progress.borrow().entries.clone();
+        let mut batch = BTreeMap::new();
+        // Pushes that wait for room take the places of these.
+        self.session.progress.send_if_modified(|progress| {
+            batch = progress.start_install();
+            !batch.is_empty()
+        });
         if batch.is_empty() {
             return Ok(());
         }
