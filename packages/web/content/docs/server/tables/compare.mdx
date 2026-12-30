@@ -1,0 +1,30 @@
+---
+title: "Compare schemas and rows"
+description: "Match Iceberg fields by ID, choose a row key and download a reproducible comparison."
+meta:
+  contentType: "Reference"
+  goal: "Separate changes to a schema from changes to records."
+  audience: "Reviewers and data engineers"
+---
+
+# Compare schemas and rows
+
+Open **Compare** for the same Iceberg table on two revisions. Choose **From** and **To**, then optionally select a retained snapshot on each side. **Copy link** pins the commits and selected snapshots. Opening it reads metadata. A row comparison needs a separate scan.
+
+## Inspect the schema first
+
+**Schema** matches top-level fields by ID. Check **Migration preview → Needs review**. When all original IDs survive, **Copy SQL** can project the target columns in their original order with aliases. A dropped ID blocks this even if a new field has the old name. Check target types and nested fields separately.
+
+<RowComparison />
+
+## Verify the row key
+
+For a survey, `site` repeats across dates. Select `site` and `day` together only if the pair is unique and non-null in both versions. Choose **Rows → Compare rows**. Added or dropped columns appear in the schema diff.
+
+| Mode | What to expect |
+| --- | --- |
+| Server | Requires compute. Foreground results expire after five minutes or a restart. |
+| Background | Reopen **Saved comparisons**. **Download changes** includes all changes despite active filters. |
+| Browser | Downloads both physical snapshots, including deleted records. Each must fit 100,000 physical rows, 64 files, 16 MiB stored and 32 MiB expanded. |
+
+Check added, changed and removed totals separately. Retrying an interrupted download reuses the result. **Retry comparison** starts a new scan.

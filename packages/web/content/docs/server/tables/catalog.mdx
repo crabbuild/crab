@@ -1,0 +1,33 @@
+---
+title: "Find a table and preview rows"
+description: "Search Iceberg namespaces at a Git commit and choose where to read a sample."
+meta:
+  contentType: "Reference"
+  goal: "Locate a table and inspect rows within the right access boundary."
+  audience: "Table readers"
+---
+
+# Find a table and preview rows
+
+Open **Tables** at a branch, tag or commit. A namespace groups related tables. For example, the namespace `ocean` might contain both `survey` and `stations`. Keep the commit visible as you browse. Two branches can contain different catalogs.
+
+## Find a table across namespaces
+
+1. Use **Browse namespace** to open a known path. **Filter names on this page** narrows only the entries already shown.
+2. For an unfamiliar catalog, use **Find tables** and enter part of a qualified name. Each request returns up to 100 matches. Choose **Continue** on a partial response, even if the first page is empty.
+3. Open a match. Check the location and schema ID under **Overview**. Use **Schema JSON** for nested fields.
+
+<PathTrace view="network"
+  title="Where does the preview run?"
+  steps={[
+    ["Database","Catalog","Find the table in the namespace at one commit. Opening its metadata does not preview rows."],
+    ["Server","Server","The worker reads the selected snapshot and returns a bounded result."],
+    ["HardDrive","Browser","Local DuckDB reads the files on this device and applies deletes before showing rows."],
+  ]}
+/>
+
+## Inspect a sample
+
+With compute access, **Preview on server** returns up to 100 rows. Even that sample can require a full scan. Search and sort affect the loaded sample.
+
+**Open rows and SQL** downloads the physical snapshot to your browser, including records marked for deletion. Use this only on an approved device. For a reproducible result, [select a snapshot](/docs/server/tables/snapshots) and record its ID alongside the Git commit.

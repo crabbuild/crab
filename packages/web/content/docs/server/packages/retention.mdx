@@ -1,0 +1,31 @@
+---
+title: "Quotas, retention and recovery"
+description: "Pause writes, diagnose a rejected upload and recover a deleted package version."
+meta:
+  contentType: "Reference"
+  goal: "Protect existing consumers during registry maintenance."
+  audience: "Organization owners"
+---
+
+# Quotas, retention and recovery
+
+Under **Settings & Policy**, check the committed payload quota, current usage and write status. Each blob digest counts once per registry. OCI manifest bodies count per image and digest. Untagged content can still consume quota. A lower limit leaves existing files in place. A new payload can fail with 403 after staging.
+
+## Pause publication
+
+A pause blocks uploads, tag changes, yanks, deletes, restores and retention. Coordinate with maintainers before enabling it. Under **Pause content writes**, save the change. Reload to verify **Writes paused**. Pull a known digest and allow in-flight requests to settle. A previously committed write can report success after the pause.
+
+<PathTrace view="records"
+  title="Why did publication stop?"
+  steps={[
+    ["Lock","Policy","Confirm token scope, original lifetime and the registry’s pause state."],
+    ["Database","Quota","Compare committed usage with the configured limit. A retry that reuses existing bytes can still fit."],
+    ["Package","Version","Inspect the version and file digest. A published coordinate cannot be overwritten with different bytes."],
+  ]}
+/>
+
+## Recover a version
+
+Deleting a version detaches its tags. With writes enabled, owners can open **Recently deleted** for up to 30 days. Recovery requires all referenced content to remain available. Verify the restored digest before moving any tags. Reassign required tags explicitly or adjust retention during the 24-hour protection window.
+
+For an ongoing access incident, [rotate the affected credentials](/docs/server/packages/access) before reopening writes. Verify publication with a new version.

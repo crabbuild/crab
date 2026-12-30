@@ -1,3 +1,5 @@
+import { IssueBlockers } from "@/app/diagrams/issue-blockers"
+import { RowComparison } from "@/app/diagrams/row-comparison"
 import { UploadBudget } from "@/app/diagrams/upload-budget"
 import { PathTrace } from "@/app/diagrams/path-trace"
 import { GuideTools } from "@/components/docs/guide-tools"
@@ -45,6 +47,8 @@ export default async function ServerDocPage({
         <DocsBody data-guide={page.data.meta?.contentType}>
           <MDX
             components={getMDXComponents({
+              IssueBlockers,
+              RowComparison,
               PathTrace,
               UploadBudget,
               BluePlanet,

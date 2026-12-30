@@ -1,0 +1,15 @@
+{
+  "title": "Datasets",
+  "pages": [
+    "index",
+    "create",
+    "splits",
+    "data-studio",
+    "rows",
+    "sql",
+    "python",
+    "quality",
+    "revisions",
+    "exports"
+  ]
+}

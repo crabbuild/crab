@@ -1,0 +1,33 @@
+---
+title: "Table profiles and monitors"
+description: "Test a column rule, monitor a branch and identify downstream consumers before merging."
+meta:
+  contentType: "Reference"
+  goal: "Confirm a quality rule protects the intended column and revision."
+  audience: "Data owners and administrators"
+---
+
+# Table profiles and monitors
+
+Start with **Profile → Profile column** on a supported scalar field. This can request two scans. A repeated value counts each non-null occurrence after its first appearance. Shares include rows with nulls.
+
+## Verify a rule before scheduling it
+
+1. Open **Quality & access → Settings** as an administrator. Enable **Schedule server checks** and select the branch. The available fields follow that branch even when you opened a historical snapshot.
+2. Select a column, minimum row count and null threshold. **Test rule** runs a foreground scan at the displayed commit. Adjust thresholds against those counts before saving.
+3. Save and open **Checks**. Follow the commit link for the new result. A policy change stays pending until a run evaluates it.
+
+<PathTrace view="records"
+  title="Which result answers your question?"
+  steps={[
+    ["ChartColumn","Profile","Measure repeated and missing values on one snapshot."],
+    ["GitBranch","Comparison","Check the candidate against row count, null rate and optional uniqueness rules."],
+    ["Server","Monitor","Review the latest scheduled branch checks. Watch alerts appear in Tables while the watch is active."],
+  ]}
+/>
+
+## Review a proposed change
+
+In a same-repository pull request, inspect **Iceberg table changes → Quality** with compute access. An empty target fails the null-rate check. Revisit scheduled rules after renaming a column because the monitor follows its name.
+
+**Check impact** examines up to 20 team files under `queries/`. Treat matches as leads and inspect consumers directly. To enforce a merge requirement, [configure a required check](/docs/server/automation/quality).

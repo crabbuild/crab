@@ -1,0 +1,31 @@
+---
+title: "Registry access and CI tokens"
+description: "Choose a registry scope, rotate a token and restrict automated publishers."
+meta:
+  contentType: "Reference"
+  goal: "Give a build the access it needs for one registry."
+  audience: "Organization owners and CI maintainers"
+---
+
+# Registry access and CI tokens
+
+An organization owner creates a registry and chooses its ecosystem. Team sign-in and a canonical HTTPS origin are required. Managed billing disables package routes. Members can inspect files through their browser session. Protocol clients need credentials for internal and private reads. A public registry also accepts anonymous reads.
+
+## Choose a token for each job
+
+In **Packages → Access Tokens**, issue separate expiring tokens for publishing and consuming. Save the secret immediately in your CI secret store. The token list retains only metadata.
+
+<PathTrace view="network"
+  title="Which scope does the client need?"
+  steps={[
+    ["KeyRound","Read","Download a pinned package into a consumer build."],
+    ["Package","Write","Publish artifacts and update supported tags. Keep this token out of install-only jobs."],
+    ["Lock","Admin","Adds protocol deletes where supported. Reserve for controlled maintenance."],
+  ]}
+/>
+
+## Verify rotation
+
+Give the job a replacement token. Fetch a known version in a clean environment or publish a test version at a fresh coordinate. Compare its digest before revoking the old token. Keep a single publisher identity throughout an [OCI upload](/docs/server/packages/oci).
+
+With **short-lived writers** enabled under **Settings & Policy**, a writer needs a registry token issued for at most one hour. A longer token nearing expiry still fails. Personal tokens and browser uploads cannot publish under this policy. A publisher team list restricts personal-token publishing independently of registry tokens.

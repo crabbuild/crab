@@ -1,0 +1,43 @@
+---
+title: "Dataset cards and splits"
+description: "Map files to configurations and splits with README metadata or a committed manifest."
+meta:
+  contentType: "Reference"
+  goal: "Publish a reproducible training and test split."
+  audience: "Dataset maintainers"
+---
+
+# Dataset cards and splits
+
+A configuration names a variant of a dataset, such as its language. A split selects a subset within that variant, such as `train` or `test`. A shard is one file contributing rows to that split.
+
+Crab can read mappings from a Hugging Face README header. Without mappings it recognizes names such as `validation.jsonl` and `data/train-00000-of-00002.parquet`. When no split names match, discovered files form one training split.
+
+## Example split manifest
+
+For an explicit mapping, commit `crab-datasets.json` at the repository root. Replace these paths with files present in the same commit.
+
+```json
+{
+  "version": 1,
+  "configurations": [{
+    "name": "survey",
+    "splits": [
+      {"name": "train", "files": ["data/train/01.parquet", "data/train/02.parquet"]},
+      {"name": "test", "files": ["data/test.parquet"]}
+    ]
+  }]
+}
+```
+
+<GuideExample
+  title="Verify the committed inputs"
+  kind="shell"
+  flow={["Git tree","Manifest","Split"]}
+  examples={[
+    ["Manifest","git show HEAD:crab-datasets.json","Run in the repository clone. Check the names against your intended evaluation split."],
+    ["Files","git ls-tree -r --name-only HEAD -- data","Every referenced path needs an exact match, including case."],
+  ]}
+/>
+
+Version 1 accepts up to 128 distinct files of one format and compression per split. For larger Parquet collections, use a [version 2 inventory](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#browse-sharded-parquet) with up to 16,384 shards. Verify both split names and their row counts in [Data Studio](/docs/server/datasets/data-studio) before training.

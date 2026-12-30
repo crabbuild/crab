@@ -1,0 +1,33 @@
+---
+title: "Saved queries and dashboards"
+description: "Choose between local SQL, private run history and a dashboard shared through Git."
+meta:
+  contentType: "Reference"
+  goal: "Share a result that another reader can reproduce."
+  audience: "Analysts and dashboard authors"
+---
+
+# Saved queries and dashboards
+
+A pinned revision link identifies the inputs. It leaves out SQL and results. Decide whether your teammate needs to inspect a version, repeat your calculation or refresh a dashboard with their own permissions.
+
+## Save and reopen a run
+
+Choose **Run in background**. After acknowledgement you can leave the page. If the response disappears, check **Query history → Refresh history** for the original request before starting a second scan.
+
+<PathTrace view="records"
+  title="What does each save action retain?"
+  steps={[
+    ["HardDrive","Save SQL","Keeps a named statement for your account and table in this browser."],
+    ["Lock","History","A private receipt identifies the run. Clear the private SQL option before execution to omit statement text."],
+    ["GitBranch","Team library","A committed SQL file or dashboard travels with the Git revision. Refresh runs queries again."],
+  ]}
+/>
+
+**View result** loads up to 1,000 rows at a time. A chart or CSV export uses the current page. Use **Load all rows** for a complete result up to 4 MiB or **Download Arrow** for a larger result. Background results expire after 24 hours, including favorites. A favorite retains its receipt and any saved SQL.
+
+## Publish a team dashboard
+
+1. On a writable branch, open **Team library → New dashboard**. Choose the query tabs and a table or chart for each panel.
+2. Review every literal for private information. **Commit dashboard** publishes the statements and bindings under `queries/` to repository readers.
+3. Open the committed link. **Refresh dashboard** runs one query per panel in order. Verify the commit and any errors before sharing.

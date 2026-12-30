@@ -1,0 +1,31 @@
+---
+title: "Labels, assignees and milestones"
+description: "Assign ownership, classify work and track a milestone across issues and pull requests."
+meta:
+  contentType: "Reference"
+  goal: "Group release work and identify unassigned reports."
+  audience: "Triagers and maintainers"
+---
+
+# Labels, assignees and milestones
+
+Use a label to describe the work, an assignee to identify the person responsible and a milestone to group work for a delivery. An organization issue type gives related repositories a shared classification. A [Project field](/docs/server/collaboration/projects/fields) can capture a planning value specific to one project.
+
+## Example release triage
+
+1. Choose a milestone such as **Survey v2**. Open **New issue** from that milestone to prefill it. Confirm the selected milestone before submitting.
+2. With Triage access, choose existing labels and assign a teammate. After creation, choose the organization issue type if available. Adding the issue to a repository project requires Write.
+3. Search for remaining gaps. Replace the milestone and label names below with values in your repository.
+
+<GuideExample
+  title="Find gaps in a release"
+  kind="query"
+  flow={["Milestone","Filter","Work"]}
+  examples={[
+    ["Unassigned","is:issue is:open milestone:\"Survey v2\" no:assignee","Find reports in the milestone without an owner."],
+    ["Unscheduled","is:issue is:open label:data no:milestone","Find data reports awaiting a target release."],
+    ["Review","is:pr is:open milestone:\"Survey v2\"","Include open code changes in the release check."],
+  ]}
+/>
+
+Triage can apply existing values. Creating or editing label and milestone definitions requires Moderate or higher. Label deletion requires Write. When editing several reports, inspect the selection first. Select all covers the current page. Reopen one changed issue and confirm its metadata before moving to another page.

@@ -7,7 +7,7 @@
     "git",
     "github-cli",
     "repositories",
-    "collaboration",
+    "...collaboration",
     "access",
     "automation",
     "models",

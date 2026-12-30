@@ -1,0 +1,31 @@
+---
+title: "Resolve merge conflicts"
+description: "Reconcile competing edits on a pull request branch and check the resulting head."
+meta:
+  contentType: "Reference"
+  goal: "Resolve a text conflict while preserving the intended base and topic changes."
+  audience: "Pull request authors"
+---
+
+# Resolve merge conflicts
+
+In **Conversation**, choose **Resolve conflicts**. Check the repository names, branches and commit IDs. Committing the resolution merges the entire base into the pull request head. The upstream target stays unchanged. For a fork you need Read upstream and Write on the fork.
+
+## Example text conflict
+
+Suppose the pull request changes a unit to millimeters while the base adds the sampling date. A correct result can require both edits. Inspect the surrounding lines before choosing a side.
+
+<PathTrace view="records"
+  title="Which lines survive?"
+  steps={[
+    ["GitBranch","Keep head","Take the contributor’s lines from the source branch."],
+    ["FolderGit2","Keep base","Take the target branch’s lines for this conflict."],
+    ["Braces","Keep both","Start with the head lines followed by the base lines. Remove duplicate text and check the final meaning."],
+  ]}
+/>
+
+Use **Next conflict** and **Previous conflict** to navigate. Edit the combined result directly if necessary. Remove the markers and choose **Mark as resolved** for each file. Editing a resolved file requires marking it again. Binary and structural conflicts need Git.
+
+## Verify the new head
+
+Choose **Commit merge** or create a branch and update the request if the head is protected. Inspect the new diff and [checks](/docs/server/automation/checks) on the still-open request. If the reply disappears, use **Retry commit** for that submission. Copy your edits before refreshing a comparison whose branch has moved.

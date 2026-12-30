@@ -1,0 +1,34 @@
+---
+title: "Dataset SQL and charts"
+description: "Run a query in Data Studio and share the exact SQL, scan mode and chart."
+meta:
+  contentType: "Reference"
+  goal: "Reproduce a split analysis at a fixed revision."
+  audience: "Analysts"
+---
+
+# Dataset SQL and charts
+
+In [Data Studio](/docs/server/datasets/data-studio), select a Parquet file or a version 1 split. Open **SQL workbench** and select the browser engine for this example. DuckDB exposes the selection as `data`. A workbench opened from **Analyze & export** uses only the loaded selection.
+
+## Run a query
+
+Try the [Playground survey](/docs/server/quickstart) or substitute your own field names. The first query checks which site names are present. The second adds the recorded sightings for each site. Counting records and summing sightings answer different questions.
+
+<GuideExample
+  title="Count readings or sightings"
+  kind="query"
+  flow={["Survey","DuckDB","Totals"]}
+  examples={[
+    ["Readings","SELECT site, COUNT(*) AS readings\nFROM data GROUP BY site ORDER BY site","One row per site, with the number of source records."],
+    ["Sightings","SELECT site, SUM(sightings) AS total\nFROM data GROUP BY site ORDER BY site","A single reading can report several sightings. Look for Harbour in the Playground survey."],
+  ]}
+/>
+
+Choose **Chart** and select the result fields as axes. **Search loaded rows** filters the completed result. A cap indicator means the returned rows are incomplete. **SQL edited** means the editor and displayed result differ. Choose **Restore SQL** to see what ran.
+
+## Verify a shared analysis
+
+Use **Reproduce analysis** after a split query. Record the commit, split, executed SQL and scan mode. Use a stable ordering. The comparison includes ordered values and excludes chart settings. Check for private literals before using **Copy analysis link**.
+
+For server execution, verify **Scan entire split** before starting. Changing it affects the next foreground run. Background jobs use the full split. Recipients must run shared SQL themselves.

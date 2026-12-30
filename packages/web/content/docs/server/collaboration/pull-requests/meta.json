@@ -1,0 +1,13 @@
+{
+  "title": "Pull requests",
+  "pages": [
+    "index",
+    "drafts",
+    "stacks",
+    "../reviews",
+    "files",
+    "conflicts",
+    "../merging",
+    "../queue"
+  ]
+}

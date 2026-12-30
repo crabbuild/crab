@@ -1,0 +1,33 @@
+---
+title: "Dataset profiles and duplicates"
+description: "Check field coverage, missing values, class labels and duplicate rows against a trusted report."
+meta:
+  contentType: "Reference"
+  goal: "Determine whether a candidate split meets a reviewed baseline."
+  audience: "Dataset maintainers"
+---
+
+# Dataset profiles and duplicates
+
+Open **Profile → Quality report** for the split at a known good commit. Check the coverage before treating a field as complete. The report uses the loaded profile. Fields outside it remain unknown.
+
+## Inspect a candidate split
+
+1. Choose **Missing limit** to flag fields above the permitted percentage of absent or null values. Open a flagged field for its observed types and counts.
+2. Choose **Check duplicates**. Match complete records or a non-null scalar key. Follow example row links before deciding which records need correction.
+3. After the scan succeeds, use **Download report**. The JSON records the pinned inputs, coverage, limit and duplicate counts without the duplicate row values.
+
+<PathTrace view="records"
+  title="Investigate a broken training input"
+  steps={[
+    ["Braces","Schema","A newly mixed numeric and text field can break a typed reader."],
+    ["ChartColumn","Coverage","Separate an absent field from one outside the measured profile."],
+    ["Layers","Duplicate","A repeated document ID can point to two different source rows. Inspect both before deleting data."],
+  ]}
+/>
+
+Small local checks fit 10,000 rows, 100 pages and 16 MiB. Larger or sharded splits use the server. Check access and scan cost before starting.
+
+## Verify the baseline
+
+Select a trusted **Baseline quality report** for the same split. A missing rate rising from 2% to 5% is a three percentage point increase. Check class label mappings independently. The browser comparison is advisory. For a merge requirement, [configure a dataset quality check](/docs/server/automation/quality).

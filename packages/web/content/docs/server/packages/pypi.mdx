@@ -1,0 +1,33 @@
+---
+title: "PyPI packages"
+description: "Publish a Python distribution with Twine and install from the Simple index."
+meta:
+  contentType: "Reference"
+  goal: "Distinguish the upload URL from the Python package index."
+  audience: "Python maintainers"
+---
+
+# PyPI packages
+
+Create a PyPI registry, then open **CLI & CI Setup**. Copy the upload URL into `UPLOAD_URL` and the index into `INDEX_URL`. Use the two addresses from the registry setup panel. Twine sends the distribution to the upload endpoint. pip and uv discover the available versions from the separate index.
+
+## Publish a Python distribution
+
+Use a clean project directory with `pyproject.toml`, the build frontend and Twine installed. Check that `dist/` contains no older outputs. Supply a short-lived registry write token as `CRAB_PKG_TOKEN` through your environment.
+
+<GuideExample
+  title="Build, publish and read back"
+  kind="shell"
+  flow={["Build","Upload","Index"]}
+  examples={[
+    ["Build","python -m build","Review the wheel and source archive before upload."],
+    ["Publish","TWINE_PASSWORD=\"$CRAB_PKG_TOKEN\" twine upload --repository-url \"$UPLOAD_URL\" -u crab dist/*","Twine needs the upload endpoint."],
+    ["Install","python -m pip install --index-url \"$INDEX_URL\" ocean-survey==1.0.0","Install from the package index in a clean environment."],
+  ]}
+/>
+
+## Verify a release
+
+Open the version in **Packages**. Check its wheel and source distribution filenames, the Python version requirements and each file digest. A wheel can exist yet fail to install on a different platform or Python version.
+
+In a fresh virtual environment, use the registry's read credentials for a private index. Replace `ocean-survey` and the example version. Check the installed version with `python -m pip show ocean-survey`. If discovery fails, confirm the index URL uses the full index path before changing tokens.

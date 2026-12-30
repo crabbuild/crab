@@ -1,0 +1,39 @@
+---
+title: "RubyGems and Bundler"
+description: "Publish a gem and resolve it from a registry using the compact index."
+meta:
+  contentType: "Reference"
+  goal: "Confirm a Ruby application uses the intended gem and platform."
+  audience: "Ruby maintainers"
+---
+
+# RubyGems and Bundler
+
+Open **CLI & CI Setup** on a RubyGems registry. Use the exact host path as `GEM_REGISTRY`, for example `https://git.example.com/pkg/ocean/gems/rubygems`. The package name in the gemspec determines which gem consumers request.
+
+## Publish a gem
+
+From the library directory, inspect the gemspec, including its packaged files, version and target platform. Supply a short-lived publishing token as `CRAB_PKG_TOKEN`. If the client requests credentials, follow the host-specific instructions in the registry. Keep credential files private and outside your checkout.
+
+<GuideExample
+  title="From gemspec to lockfile"
+  kind="shell"
+  flow={["Gemspec","Gem","Bundle"]}
+  examples={[
+    ["Build","gem build ocean-survey.gemspec","Inspect the generated filename. Platform-specific gems can include an extra suffix."],
+    ["Publish","GEM_HOST_API_KEY=\"$CRAB_PKG_TOKEN\" gem push --host \"$GEM_REGISTRY\" ocean-survey-1.0.0.gem","Use the exact filename produced by the build."],
+    ["Install","bundle install","Run beside the consumer Gemfile with the configured read source."],
+  ]}
+/>
+
+## Verify with Bundler
+
+Declare the source in the consumer's Gemfile. Replace the URL, gem and version. Configure read credentials separately for private access.
+
+```ruby
+source "https://git.example.com/pkg/ocean/gems/rubygems/" do
+  gem "ocean-survey", "1.0.0"
+end
+```
+
+Run Bundler and inspect `Gemfile.lock` for the source, platform and version. Separate platform builds can share a version. A yank removes the version from indexes and downloads, so check dependent builds before withdrawing a release.

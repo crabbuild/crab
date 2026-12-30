@@ -1,0 +1,32 @@
+---
+title: "Create a dataset"
+description: "Publish a dataset card and files in one commit or propose them on a review branch."
+meta:
+  contentType: "Reference"
+  goal: "Check that a new split is readable at its published revision."
+  audience: "Dataset authors"
+---
+
+# Create a dataset
+
+Start in an empty repository or on a writable branch where Crab has not detected a dataset. If a dataset already exists, review its [configuration and splits](/docs/server/datasets/splits) before adding another file. Publishing a dataset preserves repository visibility.
+
+## Publish the first split
+
+1. In **Datasets**, choose **Create dataset**. Name the dataset and its configuration. Add a description, languages and a license you have permission to use.
+2. Select **Choose data**. Choose up to 128 nonempty files of one format with lowercase extensions. CSV, JSONL, Parquet, Arrow and TXT are supported. Check each suggested split and path under `data/`.
+3. Choose **Review dataset**. Inspect the Git and Git LFS destinations and the README preview. Plain README text stays below the card. Edit existing front matter in the file editor.
+4. Commit the card and files together or propose the change on a new branch.
+
+<PathTrace
+  title="From files to a readable split"
+  steps={[
+    ["File","Files","Check that the training and evaluation records went to the intended paths."],
+    ["GitBranch","Commit","The generated card and data paths share a revision. Review them together."],
+    ["Table","Rows","Open a known record at that revision to verify the split mapping."],
+  ]}
+/>
+
+## Verify the publication
+
+Choose **Open dataset** and check preparation at the new commit. For a proposal, select **Review changes** to open a pull request. If the submission reply disappears, inspect **Saved file command** in the same tab and reselect the original files before retrying.

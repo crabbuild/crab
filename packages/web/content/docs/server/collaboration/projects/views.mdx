@@ -1,0 +1,33 @@
+---
+title: "Tables, boards and roadmaps"
+description: "Save project layouts, group records and inspect the same item across views."
+meta:
+  contentType: "Reference"
+  goal: "Create different planning views of a single release."
+  audience: "Project editors"
+---
+
+# Tables, boards and roadmaps
+
+Each saved view presents the same underlying project items. Start from a template such as **Feature release** or create a blank table or board. For a release plan, add one linked issue and one draft before changing the layout.
+
+## Choose a layout
+
+<PathTrace view="records"
+  title="Which view answers the question?"
+  steps={[
+    ["Table","Table","Compare priority, ownership and field values for several items at once."],
+    ["Layers","Board","Follow a card through workflow columns. Moving it to Done leaves the underlying issue state unchanged."],
+    ["ChartColumn","Roadmap","Compare start and target dates to see which deliverables overlap."],
+  ]}
+/>
+
+## Verify one change across views
+
+1. In **Table**, set the implementation issue to **In progress**. Open **Board** grouped by status. Confirm the same title appears in that column.
+2. Edit the item, set a start date and target date and save. Check its span in **Roadmap**.
+3. In **Settings → Views**, save a priority filter. Reload and check that the intended work remains visible. Counts cover all matching project items across pages.
+
+Use **Group by** for status, issue type or a custom field. Boards support single-select custom fields. Use a saved view's **Reorder view** menu to change its position for everyone. **Overview** stays first where available and **History** stays last.
+
+To reuse a repository plan, open settings, enable **Make available as a project template** and save.

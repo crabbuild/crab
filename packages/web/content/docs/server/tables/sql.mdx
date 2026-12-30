@@ -1,0 +1,33 @@
+---
+title: "Iceberg SQL workbench"
+description: "Plan a read-only query, join a second table and check the actual scan."
+meta:
+  contentType: "Reference"
+  goal: "Run SQL at a pinned table version with a known scan budget."
+  audience: "Analysts with compute access"
+---
+
+# Iceberg SQL workbench
+
+Choose a table and open **SQL**. The native server worker is a preview. You need [compute and data access](/docs/server/tables/connect). The selected table is available as `data`. In **Overview → Query columns**, select fields and choose **Open in SQL** to start a draft at the displayed commit and snapshot.
+
+## Run a survey query
+
+The examples assume a survey with `site` and `count` columns. For the join, first add a table such as `ocean.stations` with one row per site and a `region` field. The second relation is available as `other` at the same commit.
+
+<GuideExample
+  title="Query the selected snapshot"
+  kind="query"
+  flow={["Snapshot","SELECT","Result"]}
+  examples={[
+    ["Sample","SELECT * FROM data LIMIT 10","Check column names before aggregating."],
+    ["Per site","SELECT site, SUM(count) AS sightings\nFROM data GROUP BY site ORDER BY site","Expect one result for each distinct site."],
+    ["Join","SELECT s.region, SUM(d.count) AS sightings\nFROM data d JOIN other s ON d.site = s.site\nGROUP BY s.region ORDER BY s.region","Compare the regional sum with the unjoined total."],
+  ]}
+/>
+
+1. Review **Explain** before executing. It shows the physical plan without creating a run. A limit on output rows does not cap storage reads.
+2. Choose **Run on server**. Inspect **Query profile** for the actual input snapshots, files, row groups and storage reads.
+3. Open **Column lineage** to trace an output back to its source. Check fields that affected grouping and ordering as well.
+
+If the join inflates your total, inspect duplicate station keys. An inner join also omits unmatched sites. Keep the original query in a separate tab and [save the run](/docs/server/tables/history) with its inputs.

@@ -212,7 +212,7 @@ Follow these conventions:
 
 Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). For a flow, use [PathTrace](app/diagrams/path-trace.tsx). Choose a focused interactive diagram for comparisons such as [merge history](app/diagrams/merge-history.tsx).
 
-The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.
+The Server and CLI sidebars follow `content/docs/server/meta.json` and `content/docs/cli/meta.json`. The Server tree expands `...collaboration` so Issues, Pull requests and Projects appear at the top level while existing URLs stay intact. Put the section overview first in its `meta.json` as `index` to make the sidebar label searchable. Map the top-level slug to an icon in `components/docs/docs-sidebar-icons.tsx`.
 
 ## Author blog posts
 

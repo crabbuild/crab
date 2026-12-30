@@ -11,6 +11,13 @@ meta:
 
 Use **Tables** on a repository with an Apache Iceberg catalog. For individual Parquet files or named dataset splits, use [Data Studio](/docs/server/datasets#query-a-commit).
 
+| I want to | Guides |
+| --- | --- |
+| Read a table | [Find and preview](/docs/server/tables/catalog) · [Connect a client](/docs/server/tables/connect) |
+| Understand a change | [Snapshot history](/docs/server/tables/snapshots) · [Compare rows by key](/docs/server/tables/compare) |
+| Analyze and share | [SQL workbench](/docs/server/tables/sql) · [Saved queries and dashboards](/docs/server/tables/history) |
+| Manage a table | [Schema edits and restores](/docs/server/tables/writes) · [Compaction and expiry](/docs/server/tables/maintenance) · [Quality monitors](/docs/server/tables/quality) |
+
 ## Pin the inputs
 
 1. Choose a repository revision, then open **Tables**. Pick a namespace and table.
@@ -22,6 +29,8 @@ Use **Tables** on a repository with an Apache Iceberg catalog. For individual Pa
 Open **Compare** and choose the versions. Match columns by field ID so a rename stays visible. To compare rows, choose a unique, non-null key and select **Compare rows**.
 
 Browser comparisons download both snapshots. Check their sizes and access requirements before choosing local processing. Server comparisons require compute access.
+
+[Try a row comparison](/docs/server/tables/compare) to see how two fields can identify a record that a single column cannot.
 
 <ProductLab product="tables" />
 

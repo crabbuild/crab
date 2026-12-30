@@ -1,0 +1,31 @@
+---
+title: "Explore rows and charts"
+description: "Filter a split, inspect media and share a pinned view without leaking hidden columns."
+meta:
+  contentType: "Reference"
+  goal: "Distinguish a source row, a displayed page and the full split."
+  audience: "Dataset reviewers"
+---
+
+# Explore rows and charts
+
+Open **Rows** on a prepared split. For version 1, search text across the split or choose **Add condition** to combine up to eight comparisons. All conditions must match. Select a field histogram interval to apply a filter, then compare the visible values with the unfiltered distribution.
+
+## Inspect one record
+
+Select the source row number. Review the JSON beside the displayed fields and choose **Copy row link**. For a declared class label, the viewer can show both a name and a stored ID. Copying the cell preserves its raw value. Choose **Gallery** for media or open an individual file in its cell.
+
+<PathTrace view="records"
+  title="What does this count cover?"
+  steps={[
+    ["File","Record","A copied row link identifies a source position at the selected commit."],
+    ["ChartColumn","Page","Rows charts and the class distribution for the current page describe the records on screen."],
+    ["Table","Split","A field distribution in the column header summarizes the split, even with a filter applied."],
+  ]}
+/>
+
+## Share a view
+
+**Grid** adjusts pins, widths and hidden columns locally. Hidden data can still appear in searches, charts and [exports](/docs/server/datasets/exports). Use **Columns to read** to change which fields are requested.
+
+In **Rows → Charts**, choose **Copy view**. Review literal filters and search text before sharing. Reopen the link and check the commit, split and displayed page. **Views** keeps named links in this browser for your account and repository.

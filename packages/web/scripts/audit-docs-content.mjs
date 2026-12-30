@@ -115,7 +115,7 @@ for (const file of files) {
   const text = prose(body);
   const words = text === "" ? 0 : text.split(/\s+/).length;
   const contentType = data.meta?.contentType;
-  const hasDiagram = /<(?:DocsPathDiagram|PathTrace|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
+  const hasDiagram = /<(?:DocsPathDiagram|PathTrace|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget|IssueBlockers|RowComparison)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
     body,
   );
   const hasTable = /^\|.+\|$/m.test(body) && /^\|\s*:?-+/m.test(body);

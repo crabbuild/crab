@@ -1,0 +1,32 @@
+---
+title: "Sub-issues and task lists"
+description: "Organize a hierarchy, convert a comment into work and verify progress."
+meta:
+  contentType: "Reference"
+  goal: "Choose the right level of detail for a work breakdown."
+  audience: "Issue owners and triagers"
+---
+
+# Sub-issues and task lists
+
+Use a Markdown task list for steps that belong to the same owner and conversation. Checking an item in an editable issue description saves its state. A sub-issue has its own owner, history and discussion. For work that must finish first, add a [dependency](/docs/server/collaboration/issues/dependencies).
+
+## Organize the tree
+
+1. With Triage access, open **Issue hierarchy** on the parent. Enter a title below the tree or choose **Add sub-issue** for an existing issue.
+2. To follow up on feedback, choose **Create sub-issue** from a comment. Review its excerpt and source link. The original comment remains visible.
+3. Reorder children with the arrows. **Change parent** moves the branch with its descendants. **Remove parent** detaches it.
+
+<GuideExample
+  title="Trace a release hierarchy"
+  kind="query"
+  flow={["Parent","Children","Progress"]}
+  examples={[
+    ["Children","is:issue parent-issue:42","Replace 42 with the parent number. Inspect its direct children across states."],
+    ["Open subtree","is:issue is:open descendant-of:42","Include deeper levels when looking for unfinished work."],
+  ]}
+/>
+
+## Verify progress
+
+Switch the issue list to **Tree**. That view groups matches on the current page. Open the parent to see all direct child progress, including work outside the filter. Close one child and confirm the parent's closed count increases. Reopen it to see the count fall.

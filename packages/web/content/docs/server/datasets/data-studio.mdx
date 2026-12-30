@@ -1,0 +1,33 @@
+---
+title: "Data Studio"
+description: "Find a dataset, open a split at a commit and choose a workbench for your analysis."
+meta:
+  contentType: "Reference"
+  goal: "Move from catalog search to a verified data view."
+  audience: "Analysts and dataset readers"
+---
+
+# Data Studio
+
+Open **Browse datasets** in the catalog or visit `/-/datasets`. Combine filters for language, format, task and license. Choosing English and French alongside MIT finds either language under that license. Counts marked **in checked results** cover part of the catalog. Use **Next page** to continue.
+
+## Open a split
+
+1. Open a search result or choose **Datasets** in a repository. On a phone, open **Dataset controls**.
+2. Select a revision, configuration and split. Open **Dataset card** for the description. The upstream commit recorded under **Import provenance** can differ from the Crab commit.
+3. Expand **Dataset overview** in **Rows**. Check the row count and converted Parquet size. A dash means no measurement is available. **Files only** means the split has no viewer.
+
+<PathTrace view="records"
+  title="Pick a Data Studio view"
+  steps={[
+    ["Table","Rows","Inspect a source record, follow a media path or check class labels at this commit."],
+    ["Database","SQL","Aggregate the selected data. Check the engine and scan mode before interpreting totals."],
+    ["Braces","Python","Prototype an analysis against the browser sample, then copy a full-split loader for your training job."],
+  ]}
+/>
+
+## Verify preparation
+
+If a split is preparing, inspect the revision, attempt and verified shard count. Readers can choose **Check status**. A retrying worker resumes automatically. After cancellation or failure, a writer can **Retry preparation** at the same commit. A source error needs a corrected commit.
+
+Copy the adjacent commit link before sharing your [row view](/docs/server/datasets/rows), [SQL result](/docs/server/datasets/sql) or [Python sample](/docs/server/datasets/python). A teammate needs repository access to open it.

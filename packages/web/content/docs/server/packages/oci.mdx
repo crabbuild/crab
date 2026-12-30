@@ -1,0 +1,33 @@
+---
+title: "OCI images and Helm charts"
+description: "Publish to an organization image path and pin a deployment to the manifest digest."
+meta:
+  contentType: "Reference"
+  goal: "Verify an OCI pull by digest."
+  audience: "Container publishers"
+---
+
+# OCI images and Helm charts
+
+Create an OCI registry and open **CLI & CI Setup**. Docker signs in to the host. The image reference includes the organization, registry slug and image name. Helm and ORAS use the same OCI registry.
+
+## Publish a test image
+
+Run the examples from a trusted Docker build directory. Set `HOST` to the registry host without a scheme and `IMAGE` to the full image path, for example `git.example.com/ocean/containers/survey`. Use an unused version and supply `CRAB_PKG_TOKEN` through your secret manager.
+
+<GuideExample
+  title="Publish once and consume by digest"
+  kind="shell"
+  flow={["Docker","Manifest","Consumer"]}
+  examples={[
+    ["Sign in","printf '%s' \"$CRAB_PKG_TOKEN\" | docker login \"$HOST\" -u crab --password-stdin","Use a write token on the publisher and a read token on the consumer."],
+    ["Publish","docker build -t \"$IMAGE:1.0.0\" .\ndocker push \"$IMAGE:1.0.0\"","Check the digest reported by the push."],
+    ["Pull","docker pull \"$IMAGE@$DIGEST\"","Use the digest copied from this exact repository."],
+  ]}
+/>
+
+## Verify the manifest
+
+Open the image inspector. Copy the manifest digest including its `sha256:` prefix into `DIGEST`. On a separate consumer with read credentials, pull the digest and compare it with the inspector. A tag can move. The digest identifies the selected manifest.
+
+For a Helm chart, use **CLI & CI Setup** for its parent repository path. Helm appends the packaged chart name. If a layer upload stops, keep the same publisher identity when resuming. Upload sessions expire after 24 hours.

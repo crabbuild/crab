@@ -1,0 +1,26 @@
+---
+title: "Dependencies and blockers"
+description: "Follow issue relationships and check which work becomes ready when a blocker closes."
+meta:
+  contentType: "Reference"
+  goal: "Identify the last open dependency for an issue."
+  audience: "Triagers and project leads"
+---
+
+# Dependencies and blockers
+
+Open **Issue dependencies** in an issue sidebar. **Blocked by** lists prerequisites. **Blocking** lists work that depends on this issue. With Triage access you can add or remove a relationship from either end within the repository.
+
+## Example release dependencies
+
+A survey release needs a data check and a schema review. Try closing the two prerequisites below in either order. Select a closed item again to reopen it.
+
+<IssueBlockers />
+
+## Inspect the impact
+
+1. Choose **View dependency map**. Follow an arrow toward the dependent issue. Use **Back** to return to the starting issue.
+2. Choose **Analyze impact**. The highlighted chain is the longest by issue count. **Immediately unblocked** shows direct dependents that would lose their last open blocker.
+3. If the graph is partial, choose a neighbor and **Refocus map**. Use **Refresh analysis** after a teammate changes the relationships.
+
+Search for `is:issue is:open is:blocked` to find remaining work. A ready issue still needs someone to complete it. Track the release in [Projects](/docs/server/collaboration/projects).

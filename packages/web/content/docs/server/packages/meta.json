@@ -1,0 +1,16 @@
+{
+  "title": "Packages",
+  "pages": [
+    "index",
+    "access",
+    "oci",
+    "npm",
+    "pypi",
+    "cargo",
+    "maven",
+    "nuget",
+    "rubygems",
+    "generic",
+    "retention"
+  ]
+}

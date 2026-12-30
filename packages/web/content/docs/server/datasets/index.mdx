@@ -9,13 +9,16 @@ meta:
 
 # Data Studio and Hugging Face
 
-Crab Server's Data Studio lets you explore a dataset at a specific Git commit.
+Open [Data Studio](/docs/server/datasets/data-studio) to inspect files and named splits at a specific Git commit. Start with a new dataset, an existing repository or a snapshot from Hugging Face.
 
 | Starting point | Next step |
 | --- | --- |
-| Files on your machine | [Use the optional Hub listener](#connect-the-hugging-face-cli-to-crab-server) |
+| Files on your machine | [Create a dataset](/docs/server/datasets/create) · [Configure splits](/docs/server/datasets/splits) |
+| An installed Hub client | [Connect the CLI](#connect-the-hugging-face-cli-to-crab-server) |
 | A public Hub dataset | [Import a pinned revision](#import-from-the-public-hugging-face-hub) |
-| Parquet already in Crab Server | [Run SQL at a commit](#query-a-commit) |
+| Data already in Crab Server | [Rows and charts](/docs/server/datasets/rows) · [SQL](/docs/server/datasets/sql) · [Python](/docs/server/datasets/python) |
+| A proposed update | [Check duplicates](/docs/server/datasets/quality) · [Review changes](/docs/server/datasets/revisions) |
+| A filtered selection | [Export rows](/docs/server/datasets/exports) |
 
 ## Connect the Hugging Face CLI to Crab Server
 
@@ -51,7 +54,7 @@ git commit -m "Import owner/dataset at COMMIT_SHA"
 git push
 ```
 
-For a dataset with several shards, commit a root `crab-datasets.json` to group the files into named splits. The [Data Studio guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/browser.md#data-studio) includes a sample manifest.
+For a dataset with several shards, commit a root `crab-datasets.json` to group the files into named splits. The [split guide](/docs/server/datasets/splits) includes a sample manifest.
 
 ## Choose a data view
 

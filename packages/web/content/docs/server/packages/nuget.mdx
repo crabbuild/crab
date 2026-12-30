@@ -1,0 +1,33 @@
+---
+title: "NuGet packages"
+description: "Use a NuGet V3 feed with dotnet pack, push and restore."
+meta:
+  contentType: "Reference"
+  goal: "Confirm that a consumer restores a specific .NET package."
+  audience: ".NET maintainers"
+---
+
+# NuGet packages
+
+Create a NuGet registry. Copy its service index from **CLI & CI Setup**. The URL ends in `/nuget/v3/index.json`. Set up a named source for the publishing and consuming environments. The examples use `OceanFeed`.
+
+For a private feed, keep the client configuration outside source control. The setup command that stores a password in clear text requires a protected configuration file. Use a read token for restore and provide the publishing key separately.
+
+## Publish a release
+
+From a clean project directory, confirm the package ID and version in the project file. The example uses `Ocean.Survey` version `1.0.0`. Use a trusted shell with a short-lived write token supplied as `CRAB_PKG_TOKEN`.
+
+<GuideExample
+  title="Publish a .NET library"
+  kind="shell"
+  flow={["Pack","V3 feed","Restore"]}
+  examples={[
+    ["Pack","dotnet pack -c Release -o ./nupkgs","Check the filename before uploading."],
+    ["Push","dotnet nuget push ./nupkgs/Ocean.Survey.1.0.0.nupkg --source OceanFeed --api-key \"$CRAB_PKG_TOKEN\"","Keep the publishing job private and avoid command tracing."],
+    ["Consume","dotnet add package Ocean.Survey --version 1.0.0 --source OceanFeed","Run in the consumer project directory."],
+  ]}
+/>
+
+## Verify restore
+
+Check the package inspector for the expected `.nupkg` file. Use a separate consumer with the named source and verify the resolved version under its dependencies. An unlisted version can still restore when explicitly pinned. Check the exact coordinate before assuming that a missing search result means the file has been deleted.

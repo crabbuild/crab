@@ -4,6 +4,20 @@ import type { AdvancedIndex } from "fumadocs-core/search/server"
 
 export const revalidate = false
 
+// A section's sidebar label can differ from its opening article. Index the
+// label as the page title so a section search leads to its overview.
+const sectionTitles = new Map<string, string>()
+for (const section of serverSource.pageTree.children) {
+  if (section.type !== "folder" || typeof section.name !== "string") continue
+  const first = section.index ?? section.children[0]
+  if (
+    first?.type === "page" &&
+    serverSource.getNodePage(first)?.path.endsWith("/index.mdx")
+  ) {
+    sectionTitles.set(first.url, section.name)
+  }
+}
+
 const indexes: AdvancedIndex[] = [
   { source: serverSource, product: "Crab Server" },
   { source: cliSource, product: "Crab CLI" },
@@ -12,7 +26,7 @@ const indexes: AdvancedIndex[] = [
   source.getPages().map(({ data, url }) => ({
     id: url,
     url,
-    title: data.title ?? "",
+    title: sectionTitles.get(url) ?? data.title ?? "",
     description: data.description,
     breadcrumbs: [product],
     structuredData: data.structuredData,

@@ -1,0 +1,33 @@
+---
+title: "Drafts and review requests"
+description: "Check the proposed comparison, mark work ready and request individual or team review."
+meta:
+  contentType: "Reference"
+  goal: "Confirm who needs to review the latest head."
+  audience: "Authors and reviewers"
+---
+
+# Drafts and review requests
+
+Open **New pull request**. The base is the destination and the compare branch provides the proposed changes. Check the commit IDs. In the same repository you can swap the branches without losing the title or description. Select **Review diff** and return with **Back to form**.
+
+## Use a draft
+
+Choose **Draft** for ongoing work. A draft accepts reviews and discussion but cannot merge. If a saved proposal's branch moved, inspect the new diff before selecting **Use reviewed comparison**. Closing and reopening a draft preserves readiness.
+
+<GuideExample
+  title="Find work at each stage"
+  kind="query"
+  flow={["Draft","Review","Queue"]}
+  examples={[
+    ["Drafts","is:pr is:open draft:true author:@me","Find proposals you still need to mark ready."],
+    ["Ready","is:pr is:open draft:false base:main","Find non-draft changes targeting main. Each still needs to meet merge policy."],
+    ["Queued","is:pr is:queued base:main","See admitted requests on this target. Waiting for eligibility is a separate state."],
+  ]}
+/>
+
+## Verify the review request
+
+An author or repository writer can mark the proposal ready. Open **Reviewers** to choose eligible people or teams. Triage can request reviews. A matching [code owner](/docs/server/collaboration/reviews) can be requested automatically when the policy is enabled.
+
+Reviewers can open **My work → Pull requests → Review requests** and choose **Review files**. Reading a notification leaves the request outstanding. **Snooze until updated** is local to the browser and account. Check the current head before submitting feedback.

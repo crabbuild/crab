@@ -11,11 +11,20 @@ meta:
 
 Use a Crab Server with team sign-in and a canonical HTTPS origin. Package routes are unavailable with managed billing. Each organization registry serves one ecosystem.
 
+Start with [registry access and CI tokens](/docs/server/packages/access). For existing releases, see [quotas, retention and recovery](/docs/server/packages/retention).
+
 ## Choose a client
 
 Select the format your client uses. Check the publish and download tools before issuing a registry token. Under **CLI & CI Setup**, copy the endpoint for that registry. The Generic example below uses an HTTP upload and a separate read credential.
 
 <ProductLab product="packages" />
+
+| What you publish | Client guide |
+| --- | --- |
+| Images and charts | [OCI, Docker and Helm](/docs/server/packages/oci) |
+| JavaScript, Python or Ruby libraries | [npm](/docs/server/packages/npm) · [PyPI](/docs/server/packages/pypi) · [RubyGems](/docs/server/packages/rubygems) |
+| Rust, Java or .NET libraries | [Cargo](/docs/server/packages/cargo) · [Maven and Gradle](/docs/server/packages/maven) · [NuGet](/docs/server/packages/nuget) |
+| Archives and other files | [Generic HTTP downloads](/docs/server/packages/generic) |
 
 ## Publish a generic release
 
