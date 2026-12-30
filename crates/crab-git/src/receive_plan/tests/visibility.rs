@@ -444,6 +444,35 @@ fn received_frontier_stops_at_committed_and_known_commits() {
 }
 
 #[test]
+fn a_received_commit_that_the_repository_has_ends_the_frontier() {
+    let (mut source, old, root) = base();
+    let next = |parent, message| {
+        let body = commit(root, &[parent], message);
+        (object_id(Kind::Commit, &body), (Kind::Commit, body))
+    };
+    let (first, body) = next(old, "first");
+    source.objects.insert(first, body.clone());
+    let (second, last) = next(first, "second");
+    let incoming = incoming(&[body, last]);
+    let mut graph = ReceivedGraph::new(&incoming);
+    let updates = [update("refs/heads/main", None, Some(second))];
+    let refs = BTreeMap::new();
+    let limits = graph_limits();
+    super::super::validate(
+        &mut graph,
+        &refs,
+        &updates,
+        policy,
+        &mut source,
+        limits,
+        || false,
+    )
+    .unwrap();
+    let frontier = graph.frontier([second], |_| false, 100, || false);
+    assert_eq!(frontier.unwrap(), BTreeSet::from([first]));
+}
+
+#[test]
 fn a_line_counts_if_all_its_commits_were_received() {
     let (_, old, root) = base();
     let mut objects = Vec::new();

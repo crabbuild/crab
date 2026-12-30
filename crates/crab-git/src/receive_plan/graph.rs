@@ -89,7 +89,9 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
             if cancelled() {
                 return Err(ReceivePlanError::Cancelled);
             }
-            let object = match known(&oid) {
+            // A client that knows no current ref sends commits that the repository has.
+            let is_committed = self.trusted.get(&oid).is_some_and(Option::is_some);
+            let object = match is_committed || known(&oid) {
                 true => None,
                 false => self.incoming.load(&oid)?,
             };
@@ -456,7 +458,8 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
             }
         }
         self.ask(unknown)?;
-        self.rule_out(content)
+        self.rule_out(content)?;
+        self.prove_known_trees()
     }
 
     /// Learn which received trees and blobs no committed closure can hold.
@@ -473,6 +476,33 @@ impl<'a, 'g, R: Received, S: GraphSource, C: Fn() -> bool> Validator<'a, 'g, R, 
             if !may_hold {
                 self.graph.trusted.entry(oid).or_insert(None);
             }
+        }
+        Ok(())
+    }
+
+    /// Learn which received trees the repository has, if it has some of the history too.
+    ///
+    /// A client that knows no current ref sends all that its branch reaches. Proofs of
+    /// these trees take far less time than to read each one again and check its links.
+    fn prove_known_trees(&mut self) -> Result<()> {
+        let incoming = self.graph.incoming;
+        let is_known = |(oid, object): (ObjectId, ReceivedEntry)| {
+            is_history(object.kind) && self.proven_kind(&oid).is_some()
+        };
+        if !incoming.objects().any(is_known) {
+            return Ok(());
+        }
+        let trees = incoming.objects().filter(|(oid, object)| {
+            object.kind == Kind::Tree && !self.graph.trusted.contains_key(oid)
+        });
+        let trees = trees.map(|(oid, _)| oid).collect::<Vec<_>>();
+        for trees in trees.chunks(MAX_QUESTION) {
+            let oid = trees[0];
+            let held = self.source.holds(trees);
+            let held = held.map_err(|source| ReceivePlanError::Source { oid, source })?;
+            let held = trees.iter().zip(held).filter(|(_, is_held)| *is_held);
+            let kinds = held.map(|(oid, _)| (*oid, Some(Kind::Tree)));
+            self.graph.trusted.extend(kinds);
         }
         Ok(())
     }

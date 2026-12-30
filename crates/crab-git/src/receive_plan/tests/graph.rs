@@ -122,6 +122,26 @@ fn content_that_the_repository_knows_needs_no_proof_when_it_is_sent_again() {
 }
 
 #[test]
+fn trees_of_history_that_is_sent_again_need_no_check_of_their_links() {
+    let mut objects = Objects::default();
+    let blob = objects.blob("content");
+    let known = |objects: &mut Objects| {
+        let root = objects.tree(&[(FILE, "a", blob)]);
+        objects.commit(root, &[], "old")
+    };
+    let old = known(&mut objects);
+    let mut source = objects.committed();
+    known(&mut objects);
+    let other = objects.blob("other");
+    let root = objects.tree(&[(FILE, "a", blob), (FILE, "b", other)]);
+    let new = objects.commit(root, &[old], "new");
+    push(&objects.received(), None, new, &mut source).unwrap();
+    // The new tree names the file too, and its comparison with the old one covers that.
+    let asked = source.asked.concat();
+    assert!(!asked.contains(&blob), "{asked:?}");
+}
+
+#[test]
 fn branches_at_old_commits_share_one_question() {
     let mut objects = Objects::default();
     let files = objects.tree(&[]);

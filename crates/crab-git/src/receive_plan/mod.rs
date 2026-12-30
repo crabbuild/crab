@@ -78,6 +78,14 @@ pub trait GraphSource {
         Ok(vec![true; oids.len()])
     }
 
+    /// Tell for which received objects there is a proof, in order.
+    ///
+    /// Like [`Self::trusted_kinds`], but the receiver knows their kinds already.
+    fn holds(&mut self, oids: &[ObjectId]) -> std::result::Result<Vec<bool>, SourceError> {
+        let kinds = self.trusted_kinds(oids)?;
+        Ok(kinds.iter().map(Option::is_some).collect())
+    }
+
     fn read(&mut self, oid: &ObjectId) -> std::result::Result<Option<BaseObject>, SourceError>;
 
     /// Read an object that a proven object links to, so its proof is known.

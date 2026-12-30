@@ -224,6 +224,8 @@ struct Session {
     borrows: bool,
     /// Refs whose evidence did.
     borrowed: usize,
+    /// Whether clients know the refs, and leave out what these reach.
+    is_known: bool,
     plans: u64,
     times: Times,
 }
@@ -246,6 +248,7 @@ impl Session {
             is_recorded: false,
             borrows: true,
             borrowed: 0,
+            is_known: true,
             plans: 0,
             times: Times::default(),
         }
@@ -333,7 +336,8 @@ impl Session {
         }
         let scratch = tempfile::tempdir().unwrap();
         let incoming = (!revisions.is_empty()).then(|| {
-            for tip in self.capture.ref_view().unwrap().refs().values() {
+            let known = self.capture.ref_view().unwrap();
+            for tip in known.refs().values().filter(|_| self.is_known) {
                 revisions.push_str(&format!("^{tip}\n"));
             }
             let args = ["pack-objects", "--stdout", "--revs", "--thin", "--quiet"];
@@ -2556,6 +2560,43 @@ async fn refs_that_come_back_list_their_common_history_only_once() {
     session.checkpoint().await;
     assert_view(&session, &developer, "checkpoint").await;
     session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn history_that_is_sent_again_is_neither_listed_nor_stored_again() {
+    const COMMITS: usize = 1_200;
+    for has_history in [true, false] {
+        let mut developer = Developer::new(7);
+        let directory = developer.directory.path().to_owned();
+        let mut session =
+            Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+        let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+        session.checkpoint().await;
+        if !has_history {
+            session.history = None;
+        }
+        session.is_known = false;
+        let start = commits[COMMITS - 100];
+        let fix = developer.commit(vec![start]);
+        let everything = developer.closure([&commits[COMMITS - 1]]);
+        for (name, new) in [("fix", fix), ("old", start)] {
+            let branch = created(&format!("refs/heads/{name}"), new);
+            session.push(&directory, vec![branch]).await;
+            let logged = session.waiting.last().unwrap();
+            let listed = listed_objects(logged);
+            let packs = logged.leaf.capsules().iter();
+            let packs = packs.flat_map(|capsule| capsule.git_packs());
+            let stored = packs.map(|pack| pack.object_count()).sum::<u64>();
+            println!("{name}: {listed} objects listed, {stored} stored");
+            let changed = &everything ^ &developer.closure([&new]);
+            assert!(listed <= changed.len(), "{listed} of {}", changed.len());
+            assert_eq!(stored == 0, new == start, "{stored} objects");
+        }
+        assert_view(&session, &developer, "sent again").await;
+        session.checkpoint().await;
+        assert_view(&session, &developer, "checkpoint").await;
+        session.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

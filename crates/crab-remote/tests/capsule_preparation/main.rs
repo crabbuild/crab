@@ -303,7 +303,8 @@ async fn prepare_updates(
         for new in updates.iter().filter_map(|(_, new)| *new) {
             revisions.push_str(&format!("{new}\n"));
         }
-        for old in view.refs().values() {
+        // Whoever stores files as well sends a commit without asking who has it.
+        for old in view.refs().values().filter(|_| content.is_none()) {
             revisions.push_str(&format!("^{old}\n"));
         }
         pack = git_input(
@@ -772,6 +773,42 @@ async fn shared_source_accepts_a_branch_that_continues_one_with_a_later_name() {
         closures["refs/heads/feature"].iter().collect::<Vec<_>>(),
         expected[1]
     );
+}
+
+/// Two requests that write the same file to two branches in one second build one commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_that_the_repository_has_needs_its_content_only_once() {
+    let (directory, content) = content_fixture().await;
+    source_commit(directory.path(), &content);
+    let head = git(directory.path(), &["rev-parse", "HEAD"]);
+    let head = gix_hash::ObjectId::from_hex(head.trim_ascii()).unwrap();
+    let (layout, _) = layout().await;
+    let cancel = CancellationToken::new();
+    for branch in ["refs/heads/main", "refs/heads/other"] {
+        let (prepared, view, runtime, leases) = prepare_update(
+            &layout,
+            directory.path(),
+            Some(content.clone()),
+            branch,
+            Some(head),
+        )
+        .await;
+        let is_new = view.refs().is_empty();
+        assert_eq!(prepared.content().is_some(), is_new, "{branch}");
+        let outcome = prepared
+            .upload_capsule(&view, proof_limits(), &cancel)
+            .await
+            .unwrap()
+            .commit(None, std::time::Duration::from_secs(60), &cancel)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
+        ));
+        leases.release_after_commit().await;
+        runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
