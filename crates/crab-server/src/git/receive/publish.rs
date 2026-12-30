@@ -1193,12 +1193,12 @@ fn updated_default<'a>(
 }
 
 impl RefMutation<'_> {
-    /// Values that the updated refs no longer reach.
-    fn replaced(&self) -> Vec<gix_hash::ObjectId> {
-        let updates = self.updates.iter();
-        let replaced = updates
-            .filter(|update| update.new.is_none() || self.rewritten_refs.contains(&update.name));
-        replaced.filter_map(|update| update.old).collect()
+    /// Whether an updated ref no longer reaches its old value.
+    fn replaces(&self) -> bool {
+        self.updates.iter().any(|update| {
+            let is_rewritten = self.rewritten_refs.contains(&update.name);
+            update.old.is_some() && (update.new.is_none() || is_rewritten)
+        })
     }
 
     fn linear_violation(&self, update: &crab_git::receive_plan::RefUpdate) -> Option<&'static str> {
@@ -1384,12 +1384,9 @@ async fn keep_replaced(
     entry: &Repository,
     mutation: &RefMutation<'_>,
 ) -> Result<()> {
-    let replaced = mutation.replaced();
-    if !replaced.is_empty() {
+    if mutation.replaces() {
         // The origin shows the update before this process learns that it committed.
-        entry
-            .push_log
-            .replace(replaced, entry.open_git_view(server).await?);
+        entry.push_log.replace(entry.open_git_view(server).await?);
     }
     Ok(())
 }
@@ -2753,7 +2750,7 @@ async fn commit_authorized(
         let authorization = &authorization;
         let webhooks = webhooks::audience(server, entry);
         let heads = turn.current()?;
-        let replaced = mutation.replaced();
+        let replaces = mutation.replaces();
         let mut appended = None;
         let slot = &mut appended;
         let outcome = Box::pin(artifacts.commit_logged(
@@ -2767,7 +2764,7 @@ async fn commit_authorized(
                     hints,
                     closure,
                     webhooks,
-                    replaced,
+                    replaces,
                 };
                 let commit = turn
                     .append(server, entry, push, cancel, authorization, granted)

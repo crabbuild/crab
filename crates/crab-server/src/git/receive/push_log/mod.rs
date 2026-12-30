@@ -37,7 +37,6 @@ use crab_read::capsule_protocol::{CapsuleRepositoryCapture, CapsuleRepositoryVie
 use crab_remote::publication::{GcWriters, LogPin};
 use crab_storage::{PendingObjects, Store, StoreLayout};
 use crab_write::capsule_protocol::LoggedPublication;
-use gix_hash::ObjectId;
 use tokio::sync::{
     OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock,
     RwLockReadGuard, Semaphore, watch,
@@ -149,16 +148,8 @@ pub(crate) struct PushLog {
     reads: Mutex<[Option<Instant>; FREQUENT_READS]>,
     /// Held while a listing or a read opens a session. Tells when that failed last.
     early: Arc<tokio::sync::Mutex<Option<Instant>>>,
-    /// What pushes took away within [`LISTED`], oldest first.
-    replaced: Mutex<VecDeque<Replaced>>,
-}
-
-/// Values that refs lost although clients may just have listed them.
-struct Replaced {
-    at: Instant,
-    oids: Vec<ObjectId>,
-    /// The repository before the push.
-    view: Arc<CapsuleRepositoryView>,
+    /// Views before the pushes that took commits away within [`LISTED`], oldest first.
+    replaced: Mutex<VecDeque<(Instant, Arc<CapsuleRepositoryView>)>>,
 }
 
 #[derive(Default)]
@@ -514,8 +505,8 @@ pub(super) struct Push {
     pub(super) hints: Hints,
     pub(super) closure: Option<commits::Reservation>,
     pub(super) webhooks: Option<Vec<String>>,
-    /// Values that no ref may reach after the push.
-    pub(super) replaced: Vec<ObjectId>,
+    /// Whether the push takes commits away from a ref.
+    pub(super) replaces: bool,
 }
 
 /// How a push leaves the log.
@@ -607,18 +598,15 @@ impl PushLog {
         })
     }
 
-    /// Keep the `view` from which a push takes `oids` away.
+    /// Keep the `view` from which a push takes commits away.
     ///
     /// Git clients list refs and ask for their values in two requests. A push between
     /// them must not fail the second one.
-    pub(super) fn replace(self: &Arc<Self>, oids: Vec<ObjectId>, view: Arc<CapsuleRepositoryView>) {
-        if oids.is_empty() {
-            return;
-        }
+    pub(super) fn replace(self: &Arc<Self>, view: Arc<CapsuleRepositoryView>) {
         let at = Instant::now();
         {
             let mut replaced = lock(&self.replaced);
-            replaced.push_back(Replaced { at, oids, view });
+            replaced.push_back((at, view));
             if replaced.len() > LISTED_VIEWS {
                 replaced.pop_front();
             }
@@ -627,20 +615,16 @@ impl PushLog {
         tokio::spawn(async move {
             tokio::time::sleep(LISTED).await;
             if let Some(log) = log.upgrade() {
-                lock(&log.replaced).retain(|replaced| replaced.at > at);
+                lock(&log.replaced).retain(|(replaced, _)| *replaced > at);
             }
         });
     }
 
-    /// The latest view that lists each of `wants` which a push replaced since.
-    pub(crate) fn listed(&self, wants: &[ObjectId]) -> Option<Arc<CapsuleRepositoryView>> {
+    /// The views that [`Self::replace`] keeps, latest first.
+    pub(crate) fn replaced(&self) -> Vec<Arc<CapsuleRepositoryView>> {
         let replaced = lock(&self.replaced);
-        let views = wants.iter().filter_map(|want| {
-            let mut latest = replaced.iter().enumerate().rev();
-            latest.find(|(_, replaced)| replaced.oids.contains(want))
-        });
-        let (_, first) = views.min_by_key(|(position, _)| *position)?;
-        Some(Arc::clone(&first.view))
+        let latest = replaced.iter().rev();
+        latest.map(|(_, view)| Arc::clone(view)).collect()
     }
 
     /// Do as if no client had come for a while.
@@ -1432,7 +1416,7 @@ impl Turn {
             mut hints,
             closure,
             webhooks,
-            replaced,
+            replaces,
         } = push;
         let (leaf, packed) = if is_large(&accepted.leaf) {
             if self.is_full_of_large_leaves()? {
@@ -1523,7 +1507,7 @@ impl Turn {
             let submission = Submission {
                 authority: current,
                 events: self.events.clone(),
-                replaces: !replaced.is_empty(),
+                replaces,
                 request: self.request.clone(),
                 seen,
                 transaction: transaction.clone(),
@@ -1559,7 +1543,7 @@ impl Turn {
             match outcome {
                 Outcome::Accepted { sequence, delivers } => {
                     let accepted = Accepted { entry, leaf };
-                    slot.accept(&self.log, sequence, accepted, replaced).await;
+                    slot.accept(&self.log, sequence, accepted, replaces).await;
                     if delivers {
                         webhooks::wake(server, repo);
                     }
@@ -1661,13 +1645,7 @@ async fn pack(leaf: Bytes) -> Result<Leaf> {
 
 impl Slot {
     /// Show the push that committed here to later reads and hand it to the worker.
-    async fn accept(
-        self,
-        log: &Arc<PushLog>,
-        sequence: u64,
-        accepted: Accepted,
-        replaced: Vec<ObjectId>,
-    ) {
+    async fn accept(self, log: &Arc<PushLog>, sequence: u64, accepted: Accepted, replaces: bool) {
         let session = Arc::clone(&self.0);
         let accepted = Arc::new(accepted);
         let shown = async {
@@ -1675,10 +1653,8 @@ impl Slot {
             let _swap = session.swap.lock().await;
             let progress = &session.progress;
             progress.send_modify(|progress| progress.accept(sequence, Arc::clone(&accepted)));
-            if !replaced.is_empty()
-                && let Ok(before) = session.git_view().await
-            {
-                log.replace(replaced, before.view);
+            if replaces && let Ok(before) = session.git_view().await {
+                log.replace(before.view);
             }
             let view = session.view();
             accepted.show_leaf(&view).await?;

@@ -852,27 +852,26 @@ impl Repository {
                     .await?;
             return Ok((view, repository));
         }
-        let opened = self
+        let latest = self
             .open_capsule_read_repository(server, options, cancellation)
             .await?;
-        let Some(listed) = self.push_log.listed(wants) else {
-            return Ok(opened);
-        };
-        if let VisibilityReconciliation::Paged(closures) = opened.0.git_visibility().await? {
-            // `options` can hide refs, and such a ref shows a client nothing.
-            let refs = opened.1.refs();
-            let shown = FetchNegotiation::open(&closures, refs, wants, &[], cancellation).await;
-            match shown.map(drop) {
-                Ok(()) => return Ok(opened),
-                Err(crab_read::ReadError::UnauthorizedObject) => {}
-                Err(error) => return Err(error.into()),
+        let replaced = self.push_log.replaced();
+        if replaced.is_empty() || shows(&latest, wants, cancellation).await? {
+            return Ok(latest);
+        }
+        // A branch can grow and then go away, so none of these views needs to have a
+        // wanted commit as the tip of a ref.
+        let (layout, identity) = (&self.layout, &self.identity);
+        for view in replaced {
+            let repository =
+                Self::repository_for_view(&view, layout, identity, server, options, cancellation)
+                    .await?;
+            let earlier = (view, repository);
+            if shows(&earlier, wants, cancellation).await? {
+                return Ok(earlier);
             }
         }
-        let (layout, identity) = (&self.layout, &self.identity);
-        let repository =
-            Self::repository_for_view(&listed, layout, identity, server, options, cancellation)
-                .await?;
-        Ok((listed, repository))
+        Ok(latest)
     }
 
     pub(crate) async fn repository_for_view(
@@ -1136,6 +1135,25 @@ impl Repository {
                 first_page,
             },
         })
+    }
+}
+
+/// Whether the refs that a client sees in an opened repository reach each of `wants`.
+async fn shows(
+    (view, repository): &(Arc<CapsuleRepositoryView>, RemoteGitRepository),
+    wants: &[gix_hash::ObjectId],
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
+        // Only views for maintenance hold their closures in another form.
+        return Ok(false);
+    };
+    // The options of the repository can hide refs, and such a ref shows a client nothing.
+    let refs = repository.refs();
+    match FetchNegotiation::open(&closures, refs, wants, &[], cancellation).await {
+        Ok(_) => Ok(true),
+        Err(crab_read::ReadError::UnauthorizedObject) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
