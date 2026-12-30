@@ -41,14 +41,23 @@ async fn scripted(
         json!({"role":"assistant","content":null,"tool_calls":[
         {"id":format!("turn_{id}"),"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
     };
-    let message = match id {
-        2 => call("read_issue", json!({"number":1})),
-        4 => {
+    let commands = &fixture["commands"];
+    let signed = commands.is_array();
+    let message = match (id, signed) {
+        (2, _) => call("read_issue", json!({"number":1})),
+        (4, _) => {
             assert_eq!(receipt(3)["body"], fixture["issue"]["body"]);
             call("read_workspace", json!({"path":fixture["paths"][0]}))
         }
-        6 => call("read_workspace", json!({"path":fixture["paths"][1]})),
-        8 => {
+        (6, _) => call("read_workspace", json!({"path":fixture["paths"][1]})),
+        (8, true) => call("run_command", json!({"revision":0,"command":commands[0]})),
+        (8, false) | (10, true) => {
+            if signed {
+                let failed = receipt(9);
+                assert_eq!(failed["command_revision"], 0);
+                assert_eq!(failed["exit"], 7);
+                assert_eq!(failed["output"], "excerpt clipped\n");
+            }
             let mut edits = Vec::new();
             for i in [5, 7] {
                 let page = receipt(i);
@@ -64,23 +73,40 @@ async fn scripted(
             }
             call("edit_files", json!({"revision":0,"edits":edits}))
         }
-        10 => {
-            assert_eq!(
-                receipt(9)["file_count"],
-                fixture["after"].as_object().unwrap().len()
-            );
+        (12, true) => {
+            assert_eq!(receipt(11)["file_count"], 2);
+            call("run_command", json!({"revision":1,"command":commands[1]}))
+        }
+        (10, false) | (14, true) => {
+            if signed {
+                let built = receipt(13);
+                assert_eq!(built["command_revision"], 1);
+                assert_eq!(built["exit"], 0);
+                let output = built["output"].as_str().unwrap();
+                assert!(verified_build(output, true));
+                eprintln!("Reviewed workspace build\n{output}");
+            } else {
+                assert_eq!(
+                    receipt(9)["file_count"],
+                    fixture["after"].as_object().unwrap().len()
+                );
+            }
             call(
                 "propose_changes",
                 json!({"revision":1,"title":fixture["title"],"message":fixture["title"],"body":fixture["body"]}),
             )
         }
-        12 => {
-            assert_eq!(receipt(11)["accepted"], true);
+        (12, false) | (16, true) => {
+            assert_eq!(receipt(id - 1)["accepted"], true);
             json!({"role":"assistant","content":"Ready for review."})
         }
         _ => panic!("unexpected model decision"),
     };
-    let reason = if id == 12 { "stop" } else { "tool_calls" };
+    let reason = if message["tool_calls"].is_null() {
+        "stop"
+    } else {
+        "tool_calls"
+    };
     Json(
         json!({"choices":[{"message":message,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
     )
@@ -118,6 +144,17 @@ async fn qualify_synthetic_develop_in_chromium() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "pushes a disposable Crab tree to local Git receive and requires pinned Pi and Chromium"]
 async fn qualify_committed_crab_change_in_chromium() {
+    committed_issue(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires reviewed Crab sources, the signed build executor, Pi and Chromium"]
+async fn signed_agent_sandbox_repairs_crab_through_review() {
+    committed_issue(true).await;
+}
+
+async fn committed_issue(signed: bool) {
     use std::path::Path;
 
     let checkout = tempfile::tempdir().unwrap();
@@ -138,6 +175,14 @@ async fn qualify_committed_crab_change_in_chromium() {
         "title":"Report complete issue previews","body":"Handle exact byte limits.",
         "paths":[rust,ui],"before":{},"after":{},"replacements":{}
     });
+    if signed {
+        let driver = "python3 -I -S crates/crab-server/tests/agent_build.py";
+        fixture["commands"] = json!([
+            format!("{driver} regression"),
+            format!("{driver} repair {target} {pin}")
+        ]);
+        fixture["pin"] = json!(pin);
+    }
     for path in [rust, ui] {
         let blob = git::git(&tree, &["show", &format!("{pin}:{path}")]).await;
         assert!(blob.status.success());
@@ -211,7 +256,8 @@ async fn develop(
     p.max_input_tokens = 80_000;
     p.max_output_tokens = 3_000;
     p.max_spend_microusd = 30_000;
-    p.max_tool_calls = 5;
+    let signed = fixture["commands"].is_array();
+    p.max_tool_calls = if signed { 7 } else { 5 };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;
@@ -230,9 +276,25 @@ async fn develop(
             axum::serve(listener, model).await.unwrap()
         }))
     };
-    p.execution = Some(exec);
     let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
-    let mut h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
+    let storage = crab_storage::Store::new(store.clone());
+    #[cfg(target_os = "linux")]
+    let keys = tempfile::tempdir().unwrap();
+    let mut h = match signed {
+        #[cfg(target_os = "linux")]
+        true => {
+            let pin = fixture["pin"].as_str().unwrap();
+            let config = signed_executor(keys.path(), pin, Trial::Build, &mut exec);
+            p.execution = Some(exec);
+            Harness::with_agent_executor(p, config, storage).await
+        }
+        #[cfg(not(target_os = "linux"))]
+        true => panic!("signed execution requires Linux"),
+        false => {
+            p.execution = Some(exec);
+            Harness::with_agent(p, storage).await
+        }
+    };
     let cleanup = tokio::spawn(crate::server::management::action_sources::run(
         h.server.clone(),
         h.source_work.take().unwrap(),
@@ -294,11 +356,13 @@ async fn develop(
         provider.abort();
     }
     assert!(passed && fetched);
+    // A signed trial additionally reads the frozen pack once per guest.
+    let read_mib = if signed { 64 + 2 * 48 } else { 64 };
     assert!(
         cost.gets + cost.heads < 4096
             && cost.lists < 512
             && cost.puts < 512
-            && cost.read_bytes < 64 << 20,
+            && cost.read_bytes < read_mib << 20,
         "{cost:?}"
     );
     assert_eq!(view.refs()["refs/heads/main"], base);

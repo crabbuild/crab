@@ -6,6 +6,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import tomllib
@@ -17,6 +18,46 @@ from qualify_agent_guest import build_command, build_report
 
 
 class BuildTrial(unittest.TestCase):
+    def issue_inputs(self, root):
+        driver = Path(__file__).resolve().with_name("agent_build.py")
+        with chdir(root):
+            def git(*args):
+                return subprocess.check_output(["git", *args], text=True).strip()
+
+            def probe(*args):
+                trial = subprocess.run([sys.executable, "-I", "-S", driver, *args],
+                                       text=True, capture_output=True, timeout=30)
+                self.assertEqual(trial.stderr, "")
+                return trial.returncode, trial.stdout
+
+            git("init", "-q", "--template=", "--object-format=sha1")
+            rust = Path("crates/crab-server/src/api/agents/excerpt.rs")
+            ui = Path("packages/ui/src/features/agents/issue.tsx")
+            for path in (rust, ui):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(driver.parents[3] / path, path)
+            git("add", "--", rust, ui)
+            tree = git("write-tree")
+            fixed = rust.read_text()
+            rust.write_text(fixed.split("#[cfg(test)]")[0].replace(
+                "if take < line.len()", "if take < line.len() || out.len() == LIMIT"))
+            ui.write_text("broken")
+            git("add", "--", rust, ui)
+            self.assertEqual(probe("regression"), (7, "excerpt clipped\n"))
+            rust.write_text("broken")
+            self.assertEqual(probe("regression"), (1, ""))
+            rust.write_text(fixed)
+            self.assertEqual(probe("regression"), (1, ""))
+            self.assertEqual(probe("repair", tree, "a" * 40), (1, ""))
+            shutil.copyfile(driver.parents[3] / ui, ui)
+            return [tree, "a" * 40]
+
+    def test_repair_requires_the_original_failure_and_both_restored_files(self):
+        status, output = self.trial("repair")
+        self.assertEqual(status, 0)
+        self.assertEqual([line.split()[0] for line in output["log"].splitlines()],
+                         ["excerpt", "install", "tests", "cold", "assets", "build", "runtime"])
+
     def trial(self, target, corrupt=False, stale=False, runtime='valid'):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -24,8 +65,11 @@ class BuildTrial(unittest.TestCase):
             guest = root / "crates/crab-server/tests/agent_build.py"
             guest.parent.mkdir(parents=True)
             shutil.copyfile(Path(__file__).with_name("agent_build.py"), guest)
-            git = root / "git"
-            git.write_text("#!/bin/sh\ntest \"$*\" = 'rev-parse HEAD' && echo " + "a" * 40 + "\n")
+            extra = self.issue_inputs(root) if target == "repair" else []
+            if not extra:
+                git = root / "git"
+                git.write_text("#!/bin/sh\ntest \"$*\" = 'rev-parse HEAD' && echo " + "a" * 40 + "\n")
+                git.chmod(0o755)
             if runtime == "cached":
                 cached = root / "target/debug/crab-server"
                 cached.parent.mkdir(parents=True)
@@ -38,6 +82,7 @@ class BuildTrial(unittest.TestCase):
 set -eu
 test "$npm_config_offline" = true
 if test "$1" = ci; then mkdir node_modules; exit; fi
+if test "$*" = "test -- --maxWorkers=1"; then test -d node_modules; exit; fi
 test "$*" = "run build" && test -d node_modules || exit 1
 mkdir -p dist
 printf x >dist/index.html
@@ -66,17 +111,19 @@ SH
     chmod +x "$exe"
 fi
 """)
-            for tool in (npm, cargo, git):
+            for tool in (npm, cargo):
                 tool.chmod(0o755)
-            result = subprocess.run(shlex.split(build_command(target)), cwd=root, timeout=10,
+            binary = target in ("binary", "repair")
+            result = subprocess.run([*shlex.split(build_command(target)), *extra], cwd=root, timeout=30,
                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": directory,
-                                         "CARGO_ACTION": "build" if target == "binary" else "check",
+                                         "RUSTUP_HOME": os.environ.get("RUSTUP_HOME", Path.home() / ".rustup"),
+                                         "CARGO_ACTION": "build" if binary else "check",
                                          "RUNTIME": runtime,
                                          "MANIFEST": "stale" if stale else digest,
                                          "CORRUPT": "yes" if corrupt else "no"},
                                     text=True, capture_output=True)
             checks = root / "checks"
-            count = 1 if stale or target == "binary" else 2
+            count = 1 if stale or binary else 2
             self.assertEqual(checks.read_text().splitlines() if checks.exists() else [],
                              ["checked"] * (count if target != "ui" and not corrupt and runtime != "cached" else 0))
             return result.returncode, dict(log=result.stdout, timeout=False, truncated=False)

@@ -28,6 +28,7 @@ function verify(stage, files) {
   });
   console.log(report.toString().trim());
 }
+const signed = Boolean(crab && fixture.commands);
 if (!crab) verify("base", fixture.before);
 const browser = await chromium.launch();
 try {
@@ -73,7 +74,7 @@ try {
   await approval
     .or(page.getByRole("alert"))
     .first()
-    .waitFor({ timeout: 180000 });
+    .waitFor({ timeout: signed ? 660000 : 180000 });
   const snapshot = await read(session);
   const { usage, revision } = snapshot;
   console.log(
@@ -90,7 +91,7 @@ try {
     issue: 1,
     issue_version: 1,
   });
-  expect(snapshot.tool_calls).toBe(5);
+  expect(snapshot.tool_calls).toBe(signed ? 7 : 5);
   const events = [];
   while (events.length < revision) {
     const batch = await read(session + "/events?after=" + events.length);
@@ -107,7 +108,9 @@ try {
     "read_issue",
     "read_workspace",
     "read_workspace",
+    ...(signed ? ["command_call"] : []),
     "edit_files",
+    ...(signed ? ["command_call"] : []),
     "propose_changes",
     "assistant",
   ]);
@@ -129,8 +132,27 @@ try {
       revision: 0,
     })),
   );
-  expect(events.some((e) => e.omitted || e.type === "command_call")).toBe(
-    false,
+  expect(events.some((e) => e.omitted)).toBe(false);
+  const results = events.filter((e) => e.type === "command_result");
+  expect(results).toHaveLength(signed ? 2 : 0);
+  if (signed) {
+    expect(events.filter((e) => e.type === "command_call")).toMatchObject(
+      fixture.commands.map((command, revision) => ({ command, revision })),
+    );
+    expect(results).toMatchObject([
+      {
+        revision: 0,
+        exit: 7,
+        output: "excerpt clipped\n",
+        timeout: false,
+        truncated: false,
+      },
+      { revision: 1, exit: 0, timeout: false, truncated: false },
+    ]);
+    expect(results[1].output).toMatch(/^excerpt complete\n/);
+  }
+  expect(events.filter((e) => e.type === "command_call")).toHaveLength(
+    results.length,
   );
   const review = await read(session + "/changes?revision=" + revision);
   const body = "Refs #1\n\n" + (crab ? fixture.body : "Show the name error.");

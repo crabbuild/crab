@@ -3032,11 +3032,16 @@ fn build_command(prompt: &str) -> String {
     )
 }
 
-fn verified_build(output: &str) -> bool {
+fn verified_build(output: &str, repaired: bool) -> bool {
     let time = r"[0-9]{1,3}\.[0-9]{1,3} 0\n";
     let assets = r"assets [1-9][0-9]{0,9} [1-9][0-9]{0,10}\n";
+    let (probe, tests) = if repaired {
+        ("excerpt complete\n", format!("tests {time}"))
+    } else {
+        ("", String::new())
+    };
     regex::Regex::new(&format!(
-        r"\Ainstall {time}cold {time}{assets}build {time}runtime {time}\z"
+        r"\A{probe}install {time}{tests}cold {time}{assets}build {time}runtime {time}\z"
     ))
     .unwrap()
     .is_match(output)
@@ -3045,10 +3050,26 @@ fn verified_build(output: &str) -> bool {
 #[test]
 fn signed_build_requires_a_complete_numeric_receipt() {
     let output = "install 1.0 0\ncold 2.15 0\nassets 2 15\nbuild 322.0 0\nruntime 0.1 0\n";
-    assert!(verified_build(output));
-    assert!(!verified_build(&output.replace("322.0 0", "322.0 101")));
-    assert!(!verified_build(&format!("{output}extra")));
-    assert!(!verified_build(output.split("runtime").next().unwrap()));
+    assert!(verified_build(output, false));
+    let repaired = format!(
+        "excerpt complete\n{}",
+        output.replace("cold", "tests 2.0 0\ncold")
+    );
+    assert!(verified_build(&repaired, true));
+    assert!(!verified_build(output, true));
+    assert!(!verified_build(
+        &repaired.replace("tests 2.0 0", "tests 2.0 1"),
+        true
+    ));
+    assert!(!verified_build(
+        &output.replace("322.0 0", "322.0 101"),
+        false
+    ));
+    assert!(!verified_build(&format!("{output}extra"), false));
+    assert!(!verified_build(
+        output.split("runtime").next().unwrap(),
+        false
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3371,10 +3392,60 @@ async fn interrupt_guest(trial: Trial, approval: &str, h: &Harness, alice: &str,
 }
 
 #[cfg(target_os = "linux")]
-async fn signed_session(trial: Trial) {
+fn signed_executor(
+    dir: &std::path::Path,
+    pin: &str,
+    trial: Trial,
+    exec: &mut crate::AgentExecution,
+) -> crate::AgentExecutorConfig {
     use crate::tests::actions::{image, public};
     use ed25519_dalek::{Signer, SigningKey, pkcs8::EncodePrivateKey};
     use sha2::{Digest, Sha256};
+
+    let release = SigningKey::from_bytes(&rand::random());
+    let signer = SigningKey::from_bytes(&rand::random());
+    let config = crate::AgentExecutorConfig {
+        server_source: pin.to_owned(),
+        release_key: public(&release),
+        catalog: dir.join("catalog.json"),
+        catalog_signature: dir.join("catalog.sig"),
+        signing_key: dir.join("key.der"),
+    };
+    let runner = if trial == Trial::Build {
+        "crab-agent-build-probe"
+    } else if trial == Trial::Browser {
+        "crab-agent-browser-probe"
+    } else {
+        "crab-agent-probe"
+    };
+    let catalog = serde_json::to_vec(
+        &json!({"schema":"crab.agent.v1","source":config.server_source,
+        "expires":cells::unix_now_ms().unwrap()/1000+900,
+        "platform":if cfg!(target_arch="aarch64"){"linux/arm64"}else{"linux/amd64"},
+        "browser_preview":trial == Trial::Browser, "image":image(runner),"fence_image":image("crab-agent-probe-fence")}),
+    )
+    .unwrap();
+    std::fs::write(&config.catalog, &catalog).unwrap();
+    std::fs::write(&config.catalog_signature, release.sign(&catalog).to_bytes()).unwrap();
+    std::fs::write(
+        &config.signing_key,
+        signer.to_pkcs8_der().unwrap().as_bytes(),
+    )
+    .unwrap();
+    exec.review_edits = true;
+    exec.browser_preview = trial == Trial::Browser;
+    exec.session_minutes = (trial == Trial::Build).then_some(30);
+    exec.command_seconds = match trial {
+        Trial::Repair => Some(90),
+        Trial::Build => Some(480),
+        _ => None,
+    };
+    exec.sandbox_catalog = Some(format!("{:x}", Sha256::digest(&catalog)));
+    config
+}
+
+#[cfg(target_os = "linux")]
+async fn signed_session(trial: Trial) {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     async fn model(trial: Trial, Json(body): Json<Value>) -> Json<Value> {
@@ -3515,56 +3586,18 @@ async fn signed_session(trial: Trial) {
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let release = SigningKey::from_bytes(&rand::random());
-    let signer = SigningKey::from_bytes(&rand::random());
     let pin = if trial == Trial::Build {
         git::crab_revision().await
     } else {
         "a".repeat(40)
     };
-    let config = crate::AgentExecutorConfig {
-        server_source: pin.clone(),
-        release_key: public(&release),
-        catalog: dir.path().join("catalog.json"),
-        catalog_signature: dir.path().join("catalog.sig"),
-        signing_key: dir.path().join("key.der"),
-    };
-    let runner = if trial == Trial::Build {
-        "crab-agent-build-probe"
-    } else if trial == Trial::Browser {
-        "crab-agent-browser-probe"
-    } else {
-        "crab-agent-probe"
-    };
-    let catalog = serde_json::to_vec(
-        &json!({"schema":"crab.agent.v1","source":config.server_source,
-        "expires":cells::unix_now_ms().unwrap()/1000+900,
-        "platform":if cfg!(target_arch="aarch64"){"linux/arm64"}else{"linux/amd64"},
-        "browser_preview":trial == Trial::Browser, "image":image(runner),"fence_image":image("crab-agent-probe-fence")}),
-    )
-    .unwrap();
-    std::fs::write(&config.catalog, &catalog).unwrap();
-    std::fs::write(&config.catalog_signature, release.sign(&catalog).to_bytes()).unwrap();
-    std::fs::write(
-        &config.signing_key,
-        signer.to_pkcs8_der().unwrap().as_bytes(),
-    )
-    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (_file, mut profile) = profile();
     let mut exec = execution(listener.local_addr().unwrap().port());
-    exec.review_edits = true;
-    exec.browser_preview = trial == Trial::Browser;
-    exec.session_minutes = (trial == Trial::Build).then_some(30);
-    exec.command_seconds = match trial {
-        Trial::Repair => Some(90),
-        Trial::Build => Some(480),
-        _ => None,
-    };
     profile.max_input_tokens = 64000;
-    let digest = format!("{:x}", Sha256::digest(&catalog));
+    let config = signed_executor(dir.path(), &pin, trial, &mut exec);
+    let digest = exec.sandbox_catalog.as_deref().unwrap();
     let approval = format!("label=cellule.user.approval={digest}");
-    exec.sandbox_catalog = Some(digest);
     profile.execution = Some(exec);
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
@@ -3759,7 +3792,7 @@ async fn signed_session(trial: Trial) {
                 && result["truncated"] == false
         );
         let output = result["output"].as_str().unwrap();
-        assert!(verified_build(output));
+        assert!(verified_build(output, false));
         eprintln!("Build at {pin}\n{output}");
     }
     if trial == Trial::Lost {

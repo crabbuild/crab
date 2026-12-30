@@ -3,8 +3,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -16,12 +18,52 @@ def run(stage, *args):
         raise SystemExit(1)
 
 
-def ui(repeat):
+def issue_regression(target):
+    rust = "crates/crab-server/src/api/agents/excerpt.rs"
+    react = "packages/ui/src/features/agents/issue.tsx"
+    if target:
+        # The guest applies edits to files only. Compare the two raw blobs
+        # against the original reviewed tree before running any build scripts.
+        for path in (rust, react):
+            oid = subprocess.check_output(["git", "hash-object", "-w", "--no-filters", path], text=True)
+            subprocess.run(["git", "update-index", "--cacheinfo", "100644", oid.strip(), path], check=True)
+        assert subprocess.check_output(["git", "write-tree"], text=True).strip() == target
+
+    # The broken tree lacks the regression tests. Run an independent assertion
+    # on both revisions and include the restored unit tests on the second.
+    probe = '''
+#[path="crates/crab-server/src/api/agents/excerpt.rs"] mod excerpt;
+#[test]
+fn issue_body() {
+    let body = "🦀".repeat(1024);
+    let (text, last, clipped) = excerpt::lines(&body, 1, 100);
+    assert_eq!((text, last), (body, 1));
+    if clipped { std::process::exit(7); }
+}
+'''
+    with tempfile.TemporaryDirectory() as directory:
+        test = Path(directory) / "issue"
+        subprocess.run(["rustc", "--edition=2024", "--test", "-", "-o", test],
+                       input=probe.encode(), stderr=subprocess.DEVNULL, check=True)
+        result = subprocess.run([test, "--test-threads=1"], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+    if not target:
+        if result.returncode != 7:
+            raise SystemExit(1)
+        print("excerpt clipped")
+        raise SystemExit(7)
+    result.check_returncode()
+    print("excerpt complete", flush=True)
+
+
+def ui(mode):
     os.chdir("packages/ui")
     assert not Path("node_modules").exists() and not Path("dist").exists()
     run("install", "npm", "ci", "--ignore-scripts", "--no-audit", "--no-fund")
+    if mode == "repair":
+        run("tests", "npm", "test", "--", "--maxWorkers=1")
     manifest = Path("dist/.crab-ui-build.json")
-    for stage in (("cold", "warm") if repeat else ("cold",)):
+    for stage in (("cold", "warm") if mode == "ui" else ("cold",)):
         manifest.unlink(missing_ok=True)
         run(stage, "npm", "run", "build")
         raw = manifest.read_bytes()
@@ -35,7 +77,7 @@ def ui(repeat):
     return hashlib.sha256(raw).hexdigest()
 
 
-def server(binary, digest):
+def server(binary, digest, revision=None):
     target = Path.home() / "target"
     os.environ["CARGO_TARGET_DIR"] = str(target)
     executable = target / "debug/crab-server"
@@ -43,7 +85,10 @@ def server(binary, digest):
     # Only dependency artifacts may come from the prepared image.
     assert not any(target.glob(receipt)) and not os.path.lexists(executable)
     if binary:
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        # A repaired guest still has the broken base as HEAD. Use the pinned
+        # source revision only after checking the complete corrected tree.
+        if revision is None:
+            revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
         os.environ["GIT_SHA"] = revision
     for stage in (("build",) if binary else ("check", "recheck")):
         run(stage, "cargo", "build" if binary else "check", "--offline", "--locked", "-j1", "-p", "crab-server")
@@ -60,14 +105,22 @@ def server(binary, digest):
 
 
 if __name__ == "__main__":
-    if not __debug__ or sys.argv[1:] not in (["ui"], ["server"], ["binary"]):
+    if not __debug__ or len(sys.argv) < 2:
+        raise SystemExit(2)
+    mode, *args = sys.argv[1:]
+    if mode == "repair":
+        if len(args) != 2 or not all(re.fullmatch("[0-9a-f]{40}", item) for item in args):
+            raise SystemExit(2)
+    elif args or mode not in ("ui", "server", "binary", "regression"):
         raise SystemExit(2)
     os.environ.update(RAYON_NUM_THREADS="2", GOMAXPROCS="2", npm_config_offline="true",
                       CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", TOKIO_WORKER_THREADS="2")
     try:
-        manifest_digest = ui(sys.argv[1] == "ui")
-        if sys.argv[1] != "ui":
-            server(sys.argv[1] == "binary", manifest_digest)
+        if mode in ("repair", "regression"):
+            issue_regression(args[0] if args else None)
+        manifest_digest = ui(mode)
+        if mode != "ui":
+            server(mode in ("binary", "repair"), manifest_digest, args[1] if args else None)
     except Exception:
-        # Only the fixed numeric receipts may cross the guest boundary.
+        # Only fixed status markers and numeric receipts may leave the guest.
         raise SystemExit(1) from None

@@ -6,6 +6,20 @@ from qualify_agent_session import CASES, lifecycle
 
 
 class CommittedBuild(unittest.TestCase):
+    def test_issue_requires_separate_guests_before_and_after_the_repair(self):
+        _, guest_class, count = CASES["issue"]
+        first = "a start 1 AgentSandbox\na destroy 2 AgentSandbox\n"
+        second = "b start 3 AgentSandbox\nb destroy 4 AgentSandbox\n"
+        peaks = {guest: (1, 2, 3) for guest in "abc"}
+        with patch("subprocess.check_output", return_value=first + second), patch("builtins.print"):
+            lifecycle("0", peaks, guest_class, count)
+        for events in (first, first + second.split("b destroy")[0],
+                       first + second.replace("start 3", "start 1"),
+                       first + second + "c start 5 AgentSandbox\nc destroy 6 AgentSandbox\n"):
+            with self.subTest(events=events), patch("subprocess.check_output", return_value=events):
+                with self.assertRaises(SystemExit):
+                    lifecycle("0", peaks, guest_class, count)
+
     def test_build_requires_one_agent_guest_without_retries(self):
         _, guest_class, count = CASES["build"]
         events = "a start 1 AgentSandbox\na destroy 2 AgentSandbox\n"

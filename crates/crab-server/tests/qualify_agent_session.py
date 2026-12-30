@@ -9,6 +9,7 @@ from actions.qualify_pressure import inventory
 
 CASES = {
     "build": ("signed_agent_sandbox_builds_the_committed_crab_tree", "AgentSandbox", 1),
+    "issue": ("qualification::signed_agent_sandbox_repairs_crab_through_review", "AgentSandbox", 2),
     "repair": ("signed_agent_sandbox_reconstructs_after_each_command", "AgentSandbox", 3),
     "browser": ("signed_agent_sandbox_tests_a_rust_and_react_repair_in_chromium", "AgentSandbox", 3),
     "import": ("signed_agent_sandbox_imports_only_selected_outputs_into_the_draft", "AgentSandbox", 2),
@@ -43,9 +44,9 @@ def lifecycle(since, peaks, guest_class, expected):
         "docker", "--host", "unix:///var/run/docker.sock", "events",
         "--since", since, "--until", str(int(time.time()) + 1),
         "--filter", "type=container",
-        "--filter", "label=cellar.user.approval",
+        "--filter", "label=cellule.user.approval",
         "--filter", "event=start", "--filter", "event=destroy",
-        "--format", '{{.Actor.ID}} {{.Action}} {{.TimeNano}} {{index .Actor.Attributes "cellar.class"}}',
+        "--format", '{{.Actor.ID}} {{.Action}} {{.TimeNano}} {{index .Actor.Attributes "cellule.class"}}',
     ], text=True, timeout=15)
     starts = {}
     ends = {}
@@ -86,7 +87,7 @@ def main():
         parser.error("requires an empty Docker daemon and systemd cgroups v2")
     peaks = {}
     since = f"{time.time():.6f}"
-    deadline = time.monotonic() + (750 if args.scenario == "build" else 390)
+    deadline = time.monotonic() + (750 if args.scenario in ("build", "issue") else 390)
     try:
         with subprocess.Popen([binary, "--test-threads=1", "--ignored", "--nocapture",
                                "--exact", case], cwd=Path(__file__).resolve().parents[1],

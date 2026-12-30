@@ -2823,6 +2823,15 @@ deleting the conversation is under 4,096 GETs and HEADs combined, 512 LISTs,
 512 PUTs and 64 MiB read. The counter includes ranges in GETs and excludes
 initial receive and the final independent fetch.
 
+The [signed issue trial](../../../crates/crab-server/CELLAR.md#require-a-signed-build-before-review)
+adds two commands to this same session. A fresh guest must reproduce
+the exact failure before editing. A second guest must reconstruct the
+reviewed tree and pass the Rust excerpt tests, UI tests, UI build, server
+build and runtime identity check before Pi proposes publication.
+Allow 48 MiB of additional reads per guest for a source pack, based on
+the measured 43 MB checkout. The combined limit is 160 MiB. Request
+limits stay unchanged. This scenario still needs a signed Linux run.
+
 **2026-12-27, validation form.** The [small private fixture](../../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix)
 used Pi 1.4.0, Node 24.15.0 and Cellar 0.4.0 on one macOS arm64 host.
 Chromium selected **Implement with Agent** on issue 1. Seven loopback

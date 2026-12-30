@@ -1632,9 +1632,31 @@ draft after session deletion and a fetched commit whose only parent is
 the disposable base. Compare the reported tree with `git rev-parse HEAD^{tree}`.
 The original branch stays unchanged.
 
-This tests source reads, editing, review and publication. The
-[signed build trial](#exercise-the-signed-command-path) separately checks
-execution. The local publication trial never runs model output on the host.
+This local trial uses five tools and never runs model output on the host.
+
+#### Require a signed build before review
+
+Use the same reviewed checkout, Pi worker and Chromium on the dedicated
+Linux host from the [signed build trial](#exercise-the-signed-command-path).
+Prepare its binary image and empty daemon first. Replace `BINARY` with the
+Linux library test executable for this revision. From the repository root run
+
+```sh
+python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario issue
+```
+
+Expect seven tool calls and two distinct guests. The first must report
+`excerpt clipped` and exit 7 at revision zero. A compiler failure stops the
+trial. The second checks the repaired tree against the original Git tree,
+runs the excerpt tests and UI suite, builds the embedded UI and links
+Crab Server. Its runtime must report the pinned source and built UI digest.
+Each command has 480 seconds within the same ten-minute worker turn.
+
+Chromium checks both command receipts before approving the change. The
+monitor requires the two guests to run sequentially and the original
+daemon inventory to be restored. The loopback model never receives
+provider credentials. A passing guest build cannot satisfy a required PR
+check. Run the independent Actions trial separately.
 
 ### Verify a Rust and React fix
 
