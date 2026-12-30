@@ -1,0 +1,52 @@
+---
+title: "Import from Git"
+description: "Move branches, tags and LFS objects from an allowed Git host and track optional GitHub issue migration."
+meta:
+  contentType: "How-to"
+  goal: "Verify a migrated repository before switching writers."
+  audience: "Repository administrators"
+---
+
+# Import from Git
+
+Use **Import from Git** to create a new repository from another Git service. For a copy from the same Crab Server, use a [fork](/docs/server/repositories/forks) so Crab can preserve native file dependencies.
+
+## Prepare the source
+
+Check that the operator allows the source Git host and that the server can reach its HTTPS and LFS endpoints. Private sources need a credential with read access. Keep credentials out of the clone URL.
+
+Record the source default branch, a release tag and the commit you expect each to select. Pause writes during the final transfer if the team needs an exact cutover. From an existing source clone, inspect the advertised refs.
+
+```sh
+git ls-remote --symref origin HEAD
+git ls-remote --heads --tags origin
+```
+
+| Source data | Destination |
+| --- | --- |
+| Branches, tags and default branch | Imported with reachable Git history |
+| LFS pointers | Payloads copied and verified before refs appear |
+| Provider pull request refs and notes | Outside the external Git selection |
+| GitHub.com issues and pull requests | Optional separate job |
+
+<PathTrace view="network"
+  title="What an import publishes"
+  steps={[
+    ["GitBranch","Source refs","Crab records the selected branches and tags and keeps that selection when a job resumes."],
+    ["Boxes","File data","Crab verifies the size and SHA-256 digest of referenced LFS objects before publishing refs."],
+    ["FileCheck","Catalog","The Git repository can be ready while the separate GitHub discussion import is still running."],
+  ]}
+/>
+
+## Start the transfer
+
+1. Open the catalog and select **Import from Git**. For an organization, start from **Repositories** and confirm that you have creation permission.
+2. Enter the source, destination name and visibility. Check the entire history for material that should stay private before choosing public access.
+3. For GitHub.com, select **Import GitHub issues and pull requests** if needed. The token needs read access to both resources, and Crab needs outbound access to `api.github.com`.
+4. Start the job and keep its progress page. If a credential expires, resume the existing job with a replacement. A resume keeps the original selection and visibility.
+
+## Verify before switching writers
+
+Once Git succeeds, [clone the destination](/docs/server/git) into a separate directory. Repeat the ref checks there and compare the results with your source inventory. Check out a release and run `git lfs pull` and `git lfs fsck` for that revision.
+
+Check the separate discussion status before directing issue authors to the new repository. Recreate required [branch rules](/docs/server/access/branch-protection) and verify team access before resuming writes. See the [import contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#git-imports) for recovery and migration limits.

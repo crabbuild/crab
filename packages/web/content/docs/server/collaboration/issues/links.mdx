@@ -1,0 +1,33 @@
+---
+title: "Linked branches and closing issues"
+description: "Connect a report to a branch or pull request and confirm when the issue will close."
+meta:
+  contentType: "Reference"
+  goal: "Verify the intended issue closes on the default branch."
+  audience: "Writers and reviewers"
+---
+
+# Linked branches and closing issues
+
+Open **Linked branches → Link branch** on an issue. You need Write in the issue repository and Read in the branch repository. The link follows the branch as commits change. **Create a branch** requires Write in both repositories and follows the destination's branch rules.
+
+## Example closing references
+
+Put the intended line in the [pull request description](/docs/server/collaboration/pull-requests) as ordinary prose. Replace the example numbers with issues in the same repository. References inside code, block quotes and Markdown links do not create these links.
+
+<GuideExample
+  title="What belongs in the description?"
+  kind="request"
+  flow={["Issue","Pull request","Merge"]}
+  examples={[
+    ["Reference","See #42 for the original report.","Links the work without asking to close the issue."],
+    ["Close","Fixes #42","Use on a change that resolves the report on the default branch."],
+    ["Multiple","Fixes #42 and resolves #47","Give each issue its own closing keyword."],
+  ]}
+/>
+
+## Verify the destination
+
+Check both sidebars and the pull request base. Automatic closure happens when the change reaches the default branch through the merge. For a manual link, inspect **Close issue when merged into the default branch**. After merging, check the issue timeline for the completion and backlink.
+
+For another repository in the same organization, choose **Link pull request** from the issue. Readers need access to both sides. Closing across repositories also requires the merging account to have current Write access in the issue repository. Choose **Keep open** for related work.

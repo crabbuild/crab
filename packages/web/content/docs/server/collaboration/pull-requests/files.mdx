@@ -1,0 +1,31 @@
+---
+title: "Review files and follow-up changes"
+description: "Inspect assets, leave private line comments and distinguish earlier comparisons from the current review."
+meta:
+  contentType: "Reference"
+  goal: "Check exactly what changed since the last review."
+  audience: "Code and data reviewers"
+---
+
+# Review files and follow-up changes
+
+Open **Files changed** on the pull request. Confirm the target branch and current head. Choose **Focus mode** to inspect one file. **Mark viewed & next** saves your position. A changed revision of a file needs another review.
+
+## Inspect a follow-up push
+
+<PathTrace view="history"
+  title="Choose a comparison range"
+  steps={[
+    ["FileCheck","Last review","Since my last review starts at your latest submitted review. Check older reviews if necessary."],
+    ["HardDrive","Last visit","Since last visit starts at the previous distinct head seen in this browser for this account."],
+    ["GitBranch","Revisions","Compare revisions selects two commits directly. Use the first parent to isolate one commit."],
+  ]}
+/>
+
+Earlier comparisons are read-only. After a rewrite they can include base branch changes. Return to **All changes** for current feedback. Use J and K to move between visible files or U for the next unviewed file.
+
+## Review an asset or leave a thread
+
+Under **Assets**, choose **Compare** for both revisions of an image. **Swipe** and **Overlay** help check alignment. **Difference** compares displayed colors. Verify original bytes separately when exact equality matters. Previews can request up to 50 MiB per revision.
+
+Select a line range and **Add to review** to keep the comment private. Open **Review changes** and check the pending comments before submitting. Your review covers the whole pull request. Check [review eligibility](/docs/server/collaboration/reviews) after submitting a decision.

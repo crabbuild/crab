@@ -1,0 +1,38 @@
+---
+title: "Search code"
+description: "Find definitions and file contents across branches and repositories with field filters and Boolean queries."
+meta:
+  contentType: "Reference"
+  goal: "Locate a symbol and open its exact revision."
+  audience: "Developers and reviewers"
+---
+
+# Search code
+
+Open **Search code** in a repository. Select the revision and, if necessary, an exact directory. A bare word can match a file path or its contents. Use **Search in** to choose a field or specify the field in your query.
+
+## Example queries
+
+Try these separately. Replace the namespace, repository and identifiers with names from your server.
+
+```text
+language:rust path:/src/**/*.rs symbol:parse
+repo:team/field-notes content:survey
+org:team content:retry NOT (is:fork OR is:archived)
+```
+
+| Filter | What it narrows |
+| --- | --- |
+| `symbol:parse` | Definitions rather than every mention |
+| `path:/src/**/*.rs` | Rust file paths below the root source directory |
+| `repo:team/field-notes` | One repository visible to you |
+| `org:team` | Repositories under an organization namespace |
+| `is:fork` or `is:archived` | Repository state |
+
+<SearchExample />
+
+## Inspect an unexpected result
+
+Open the linked line and compare its commit with the revision you intended to search. A server-wide search covers default branches. To find work on a topic branch, search within that repository. Clear **Match case** and the directory filter before broadening the query.
+
+If indexing is pending, follow [indexing diagnostics](/docs/server/troubleshooting/indexing). For a known path you can [browse its history](/docs/server/repositories/browse) while the index catches up.

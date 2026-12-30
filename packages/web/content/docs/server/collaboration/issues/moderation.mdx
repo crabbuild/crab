@@ -1,0 +1,35 @@
+---
+title: "Duplicates, transfers and locks"
+description: "Keep one canonical report, move a misplaced issue and manage a conversation."
+meta:
+  contentType: "Reference"
+  goal: "Preserve the discussion while correcting where it belongs."
+  audience: "Moderators and repository writers"
+---
+
+# Duplicates, transfers and locks
+
+Before moving or closing an issue, open the original report and check linked work. If people need a prominent reference, a writer can pin up to three issues above the repository list. A pinned issue stays visible when closed.
+
+## Example duplicate
+
+A writer can post the following line in a new comment. Use a number in the same repository and discussion kind. Crab records a duplicate event. Close the report separately if appropriate. **Undo** removes the current mark and retains the comment and event history.
+
+```text
+Duplicate of #42
+```
+
+<PathTrace view="records"
+  title="Choose a moderation action"
+  steps={[
+    ["File","Duplicate","Point contributors to the same discussion while keeping both reports available."],
+    ["FolderGit2","Transfer","Move a misplaced issue and preserve its conversation under the same owner."],
+    ["Lock","Lock","Restrict new discussion for an hour, day, week or until unlocked. Closing the issue is a separate decision."],
+  ]}
+/>
+
+## Transfer an open issue
+
+Choose **Transfer issue** for a destination under the same owner. You need Moderate in both repositories. Unsupported linked work can prevent a move. Check the original URL and confirm the destination and new number. Labels match by name and milestones by title and due date.
+
+**Hide comment** leaves the content available through **Show comment**. Never rely on hiding to remove a secret. A conversation lock requires Moderate on issues or Write on pull requests. Check its reason and expiry in the timeline.

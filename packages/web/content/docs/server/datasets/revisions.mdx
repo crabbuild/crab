@@ -1,0 +1,31 @@
+---
+title: "Review dataset changes"
+description: "Compare profiles, inspect reordered records and propose a correction in a data pull request."
+meta:
+  contentType: "Reference"
+  goal: "Verify what changed in a split before merging."
+  audience: "Dataset authors and reviewers"
+---
+
+# Review dataset changes
+
+Under **Lineage, quality and releases**, select a comparison revision and choose **Changed fields only**. Follow **Base** and **Selected** links for the original profiles. Verify that the same class ID still names the same class. A dictionary present on only one side leaves that mapping unknown.
+
+## Verify row identity
+
+On a writable topic branch choose **Open dataset pull request**. Inspect the complete branch and open **Dataset changes**. For a shared, non-sharded split with a viewer, choose how to compare rows.
+
+<PathTrace view="history"
+  title="The first row moved"
+  steps={[
+    ["File","Base","The first two records have IDs 17 and 23."],
+    ["Layers","Position","A new first row with ID 11 shifts both records. A position comparison shows different values."],
+    ["Table","Key","Compare by unique ID to separate one addition from changes to the existing records."],
+  ]}
+/>
+
+A position comparison reads up to ten rows on each side from a one-based start. A key comparison requires unique, non-null scalar values. Browser scans are bounded per side by 10,000 rows, 100 pages and 16 MiB. An incomplete scan gives no totals.
+
+## Correct a value
+
+Writers on a branch can edit a top-level scalar in a single inline Git JSON Lines file. Enter a JSON literal of the same type or null. Select **Stage change** and review the edits before leaving. Closing the table discards in-memory changes. Choose **Commit and review** with a new branch name. Confirm the pull request head and rerun the comparison.

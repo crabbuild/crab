@@ -1,0 +1,35 @@
+---
+title: "Merge queues and candidates"
+description: "Test a proposed merge against its base and follow a required queue through candidate checks."
+meta:
+  contentType: "Reference"
+  goal: "Find the commit CI must test for a queued change."
+  audience: "Maintainers and CI operators"
+---
+
+# Merge queues and candidates
+
+A passing topic branch can still fail when combined with changes ahead of it. A merge queue tests the combined result before it advances a busy branch.
+
+## Use the queue
+
+Administrators can enable **Require merge queue** in **Settings → Branches**. The protected branch needs at least one required status check or CI connection. A required queue blocks direct merges, ordinary auto-merge and direct pushes to that branch.
+
+Writers choose **Add to merge queue** when the head is ready. On a required queue, **Merge when ready** waits for remaining head checks and reviews. Confirm again if the contributor pushes a different head.
+
+## Inspect a proposed merge
+
+To test a ready change separately, open **Checks → Prepare merge candidate**. Use the actual pull request number to fetch the resulting ref in an authorized clone.
+
+<GuideExample
+  title="Check a candidate locally"
+  kind="shell"
+  flow={["Base + topic", "Candidate", "CI result"]}
+  examples={[
+    ["Fetch", "git fetch origin refs/crab/merge-queue/42", "Replace 42 with the number of a pull request that already has a prepared candidate."],
+    ["Parents", "git show --no-patch --format='%H %P' FETCH_HEAD", "Compare the first ID with Candidate checks. The remaining IDs are its parents."],
+    ["Files", "git diff --stat FETCH_HEAD^1 FETCH_HEAD", "Inspect the change from the first parent of this commit. A rebase may contain multiple commits."],
+  ]}
+/>
+
+Compare that commit with **Candidate checks**. A change to either tip can invalidate the comparison. Preparing a candidate does not advance the protected branch or bypass a mandatory queue. Check the [required result source](/docs/server/automation/checks) before retrying.

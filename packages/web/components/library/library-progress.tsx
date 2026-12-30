@@ -39,10 +39,10 @@ export function LibraryProgress({ total }: { total: number }) {
             className="size-4 text-emerald-600 dark:text-emerald-400"
             aria-hidden="true"
           />
-          Knowledge proofs
+          Knowledge checks
         </span>
         <span aria-live="polite">
-          {safeCompleted} / {total} verified
+          {safeCompleted} / {total} complete
         </span>
       </div>
       <div

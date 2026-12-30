@@ -1,0 +1,42 @@
+---
+title: "Organizations and invitations"
+description: "Create an organization, invite a member and decide how repository creation and removal affect access."
+meta:
+  contentType: "Reference"
+  goal: "Set up a team namespace and validate membership."
+  audience: "Organization owners"
+---
+
+# Organizations and invitations
+
+Use an organization for repositories that should remain with a team when contributors change. Start with a signed-in account that has a public profile.
+
+## Create a workspace
+
+1. Choose **New organization** from the **+** menu or open `/-/organizations/new`.
+2. Choose a handle, display name and description. Check the handle carefully. It becomes the public namespace, and creating the organization makes you its first owner.
+3. Invite a teammate by their public username. Have them accept the invitation using the intended account.
+4. In **Settings → Member privileges**, review who can create repositories and which visibility choices they can use.
+
+<PathTrace view="records"
+  title="Who owns the project?"
+  steps={[
+    ["Users","Organization","The public handle defines the namespace. The organization UUID identifies it to APIs."],
+    ["KeyRound","Membership","An accepted invitation creates membership with the assigned role."],
+    ["FolderGit2","Repository","Base permissions, team grants and direct grants determine project access."],
+  ]}
+/>
+
+## Choose the default access
+
+Owners inherit Admin on organization repositories. By default, other members have no base permission, and only owners can create, transfer or delete repositories. A base permission applies to current members across existing and new source repositories. If only one group needs access, grant it to that team on the relevant repository.
+
+Review the default branch name before creating a project. New repositories use the organization setting, initially `main`. Imports retain the upstream default branch.
+
+## Verify membership
+
+Open **People** and select **View repository access** for the new member. Check a private project before assuming membership provides the desired role. Grant access through a [team](/docs/server/access/teams) when several people need the same permissions.
+
+## Offboarding
+
+Review direct grants before removing a member. Removal revokes their direct grants on the organization's source repositories and cancels invitations they sent. Conversion to an outside collaborator preserves repository access through direct grants. Confirm the intended change in the [audit log](/docs/server/access/audit) and check the remaining owners.

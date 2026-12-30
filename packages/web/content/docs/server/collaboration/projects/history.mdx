@@ -1,0 +1,33 @@
+---
+title: "Project history and recovery"
+description: "Inspect item revisions, recover an interrupted submission and reconcile a stale draft."
+meta:
+  contentType: "Reference"
+  goal: "Determine whether an edit already took effect before retrying."
+  audience: "Project editors"
+---
+
+# Project history and recovery
+
+Open **History** to find the actor, time, project revision and changed fields. Start with the newest event and locate the item you edited. History respects current access. A restricted source can hide field details even when you can read the project.
+
+## Example concurrent edit
+
+Two maintainers open the same release item. One sets a target date while the other changes its priority. Each submission carries the revision of the item it started from. If the date saves first, compare the new saved value with the retained priority draft before retrying.
+
+<PathTrace view="history"
+  title="Did my edit reach the project?"
+  steps={[
+    ["HardDrive","Draft","An unsent draft exists in this tab. Resume it to inspect the intended values."],
+    ["Server","Unconfirmed","A reply may have been lost. Recover the original submission with its original inputs."],
+    ["FileCheck","History","Confirm the saved change and its actor. Compare the current row in case a later edit superseded it."],
+  ]}
+/>
+
+Edits to different items use independent item revisions. Settings and pagination also depend on the project collection revision. Restart a stale list before selecting a batch.
+
+## Recover a missing reply
+
+Keep the same account and browser tab open. Reload and choose **Retry submission** for the saved command. Check the resulting history and item values before starting a new edit. Closing the tab clears its local checkpoint.
+
+For an unsent draft, choose resume, export or discard. A rejected submission retains the draft. If browser storage fails, resolve that error before attempting another write.

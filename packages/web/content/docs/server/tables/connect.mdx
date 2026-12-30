@@ -1,0 +1,33 @@
+---
+title: "Connect clients and grant compute"
+description: "Use PyIceberg or PySpark at a pinned revision and diagnose missing SQL permissions."
+meta:
+  contentType: "Reference"
+  goal: "Identify which access is required for a client or server query."
+  audience: "Table readers and repository admins"
+---
+
+# Connect clients and grant compute
+
+Open **Tables → Connect** for the selected repository revision. The panel provides the REST catalog and S3 settings for that deployment. An operator must enable the [S3 listener](/docs/server/integrations/s3) for direct object reads.
+
+## Verify a client connection
+
+1. Select **Pin to commit** if you started from a branch or tag. Choosing a historical snapshot pins the revision automatically.
+2. Copy the PyIceberg or PySpark example. Supply your Crab S3 credentials in the client environment. Keep them out of source files and notebook output.
+3. List namespaces first. Then run the table example and compare its fields to the selected snapshot. A preview can display only ten rows while reading much more data.
+
+<PathTrace view="network"
+  title="Find the first failing operation"
+  steps={[
+    ["FolderGit2","Catalog","If the namespace is missing, confirm the repository and revision before changing access."],
+    ["Database","Files","If metadata opens but data cannot load, check the S3 listener and access to the underlying files."],
+    ["Server","Compute","For a blocked server query, ask an administrator to check both member grants and the table policy."],
+  ]}
+/>
+
+## Enable server execution
+
+A repository administrator can grant direct members access in **SQL compute access**. The caller also needs current table and S3 access. Removing membership pauses a grant. Rejoining can reactivate it.
+
+A weight from 1 to 8 adjusts the share of background worker time under contention. It leaves concurrency limits unchanged. **Admin-only SQL and row comparisons** restricts new server executions for that table. Control underlying file access separately through repository permissions.

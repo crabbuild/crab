@@ -1,200 +1,120 @@
-import { ArrowRight, Clock, Gauge, Newspaper, Users } from "lucide-react"
+import { CoastalHero } from "@/components/marketing/coastal-hero"
 import Link from "next/link"
+import { ArrowRight } from "lucide-react"
 
-import { MarketingLayout } from "@/components/marketing-layout"
+import { PathTrace } from "@/app/diagrams/path-trace"
+import { traces } from "@/lib/traces"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { CurrentSubjectDiagram } from "@/components/marketing/current-subject-diagram"
-import { Badge } from "@/components/ui/badge"
-import { formatBlogDate } from "@/lib/blog-date"
-import { getBlogPosts, type BlogPostMeta } from "@/lib/blog-posts"
+import { MarketingLayout } from "@/components/marketing-layout"
+import { PostPreview } from "@/components/blog/post-preview"
+import { getBlogPosts } from "@/lib/blog-posts"
 import { createPageMetadata } from "@/lib/metadata"
 
 export const metadata = createPageMetadata({
   title: "Crab Blog",
   description:
-    "Engineering notes and product thinking from the team building Crab.",
+    "Notes from the Crab team on Git, large files and the storage behind your repositories.",
   path: "/blog",
 })
 
-export default function BlogDashboardPage() {
-  const posts = getBlogPosts()
-  const featuredPost = posts[0]
-  const remainingPosts = posts.slice(1)
-
+export default function BlogPage() {
+  const [latest, ...archive] = getBlogPosts()
   return (
     <MarketingLayout>
-      <section className="border-b border-border bg-background text-foreground">
-        <div className="mx-auto grid max-w-6xl gap-8 px-6 pt-20 pb-14 lg:grid-cols-[minmax(0,1fr)_25rem] lg:items-center lg:pt-24 lg:pb-16">
-          <div>
-            <Badge variant="outline" className="gap-1 bg-background">
-              <Newspaper className="size-3" aria-hidden="true" />
-              Crab blog
-            </Badge>
-            <h1 className="mt-5 max-w-3xl text-4xl font-black tracking-[-0.045em] sm:text-5xl">
-              Notes from building Git for large files.
-            </h1>
-            <p className="mt-5 max-w-2xl text-base leading-7 text-muted-foreground">
-              Product decisions, system boundaries, and lessons from making
-              object storage behave like a dependable Git remote.
-            </p>
-            <Link
-              href="/library"
-              className="mt-7 inline-flex min-h-11 items-center gap-2 rounded-lg bg-foreground px-4 py-2 text-sm font-bold text-background transition-colors hover:bg-foreground/90 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
-            >
-              Browse learning materials
-              <ArrowRight className="size-4" aria-hidden="true" />
-            </Link>
-          </div>
-
-          <CurrentSubjectDiagram />
+      <CoastalHero>
+        <div className="site-width">
+          <header className="flex flex-wrap items-end justify-between gap-6 border-b pt-8 pb-7 lg:pt-12">
+            <div>
+              <p className="section-kicker">Engineering &amp; field notes</p>
+              <h1 className="site-title mt-2">Crab Blog</h1>
+            </div>
+            <div className="flex gap-6 pb-1 text-sm font-semibold">
+              <Link className="hover:text-primary" href="/library">
+                Learning library
+              </Link>
+              <Link
+                className="flex items-center gap-2 hover:text-primary"
+                href="/changelog"
+              >
+                Release notes <ArrowRight size={16} />
+              </Link>
+            </div>
+          </header>
+          {latest && (
+            <section aria-label="Latest story" className="py-9 lg:py-12">
+              <PostPreview featured post={latest} />
+            </section>
+          )}
         </div>
-      </section>
-
-      <main className="mx-auto max-w-6xl px-6 py-14 sm:py-16">
-        <div className="flex flex-col gap-3 border-b border-border pb-5 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <p className="font-mono text-[10px] font-black tracking-[0.18em] text-primary">
-              EDITORIAL LEDGER
-            </p>
-            <h2 className="mt-2 text-2xl font-bold tracking-tight">
-              Published notes
-            </h2>
-          </div>
-          <p className="text-sm text-muted-foreground">
-            {posts.length} article{posts.length === 1 ? "" : "s"} · newest first
-          </p>
-        </div>
-
-        {!featuredPost ? (
-          <div className="border-b border-border py-12">
-            <h3 className="text-lg font-bold">No notes published yet.</h3>
-            <p className="mt-2 text-sm text-muted-foreground">
-              Add an MDX file to the blog collection to publish the first note.
-            </p>
-          </div>
-        ) : (
-          <>
-            <FeaturedPost post={featuredPost} />
-            {remainingPosts.length > 0 && (
-              <section className="mt-12" aria-labelledby="more-notes">
-                <h2 id="more-notes" className="text-lg font-bold">
-                  More engineering notes
-                </h2>
-                <div className="mt-5 grid gap-5 md:grid-cols-2">
-                  {remainingPosts.map((post) => (
-                    <PostCard key={post.slug} post={post} />
-                  ))}
-                </div>
-              </section>
-            )}
-          </>
-        )}
-      </main>
-    </MarketingLayout>
-  )
-}
-
-function FeaturedPost({ post }: { post: BlogPostMeta }) {
-  return (
-    <Link
-      href={`/blog/${post.slug}`}
-      className="group grid border-b border-border py-8 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-4 focus-visible:outline-none md:grid-cols-[9rem_minmax(0,1fr)_13rem] md:items-start"
-    >
-      <div className="font-mono text-xs font-black text-muted-foreground">
-        <span className="block text-3xl tracking-[-0.05em] text-foreground">
-          {new Date(post.date).getUTCDate().toString().padStart(2, "0")}
-        </span>
-        {formatBlogDate(post.date, "short")}
-      </div>
-
-      <div className="mt-5 md:mt-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge variant="secondary">{post.category}</Badge>
-          <span className="font-mono text-[10px] font-black tracking-[0.14em] text-emerald-700 dark:text-emerald-300">
-            FEATURED
-          </span>
-        </div>
-        <h3 className="mt-3 max-w-3xl text-2xl font-bold tracking-tight transition-colors group-hover:text-primary sm:text-3xl">
-          {post.title}
-        </h3>
-        <p className="mt-3 max-w-3xl text-sm leading-6 text-muted-foreground">
-          {post.excerpt}
-        </p>
-        <TagList tags={post.tags} />
-      </div>
-
-      <div className="mt-6 grid gap-3 border-l-0 border-border text-xs md:mt-0 md:border-l md:pl-6">
-        <MetaLine icon={Clock} label={`${post.readingTimeMinutes} min read`} />
-        <MetaLine icon={Gauge} label={post.level} />
-        <MetaLine icon={Users} label={post.audience} />
-        <span className="mt-2 inline-flex min-h-11 items-center gap-2 font-bold text-primary">
-          Read article
-          <ArrowRight
-            className="size-4 transition-transform group-hover:translate-x-1"
-            aria-hidden="true"
-          />
-        </span>
-      </div>
-    </Link>
-  )
-}
-
-function PostCard({ post }: { post: BlogPostMeta }) {
-  return (
-    <Link
-      href={`/blog/${post.slug}`}
-      className="group flex h-full flex-col rounded-xl border border-border bg-card p-5 transition-[border-color,box-shadow] outline-none hover:border-primary/30 hover:shadow-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:outline-none"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Badge variant="secondary">{post.category}</Badge>
-        <time className="text-xs text-muted-foreground" dateTime={post.date}>
-          {formatBlogDate(post.date, "short")}
-        </time>
-      </div>
-      <h3 className="mt-4 text-xl font-bold tracking-tight transition-colors group-hover:text-primary">
-        {post.title}
-      </h3>
-      <p className="mt-3 text-sm leading-6 text-muted-foreground">
-        {post.excerpt}
-      </p>
-      <TagList tags={post.tags} />
-      <div className="mt-auto grid gap-2 border-t border-border pt-4 text-xs">
-        <MetaLine icon={Clock} label={`${post.readingTimeMinutes} min read`} />
-        <MetaLine icon={Gauge} label={post.level} />
-        <MetaLine icon={Users} label={post.audience} />
-      </div>
-    </Link>
-  )
-}
-
-function TagList({ tags }: { tags: string[] }) {
-  return (
-    <div className="my-5 flex flex-wrap gap-1.5">
-      {tags.map((tag) => (
-        <span
-          key={tag}
-          className="rounded-full border border-border px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+      </CoastalHero>
+      <div className="site-width pb-16">
+        <section
+          aria-label="More stories"
+          className="grid gap-10 border-t pt-10 sm:grid-cols-2"
         >
-          {tag}
-        </span>
-      ))}
-    </div>
-  )
-}
-
-function MetaLine({
-  icon: Icon,
-  label,
-}: {
-  icon: typeof Clock
-  label: string
-}) {
-  return (
-    <span className="flex items-start gap-2 text-muted-foreground">
-      <Icon
-        className="mt-0.5 size-3.5 shrink-0 text-primary"
-        aria-hidden="true"
-      />
-      <span className="leading-5">{label}</span>
-    </span>
+          {archive.map((post) => (
+            <PostPreview key={post.slug} post={post} />
+          ))}
+        </section>
+        <Tabs defaultValue="cli" className="mt-12 gap-7 border-t pt-10">
+          <TabsList aria-label="Explore the architecture">
+            <TabsTrigger value="cli">CLI file storage</TabsTrigger>
+            <TabsTrigger value="server">Server reviews</TabsTrigger>
+          </TabsList>
+          <TabsContent
+            value="cli"
+            className="grid items-center gap-8 md:grid-cols-[1fr_minmax(0,26rem)] lg:gap-24"
+          >
+            <div>
+              <p className="text-sm font-semibold text-primary">
+                From the learning library
+              </p>
+              <h2 className="mt-3 text-3xl font-bold sm:text-4xl">
+                How does Crab connect to Git?
+              </h2>
+              <p className="site-intro">
+                Follow one model from your working tree to object storage. See
+                what the Crab CLI filter puts in the commit and what the Git
+                remote helper transfers.
+              </p>
+              <Link
+                className="mt-5 inline-flex items-center gap-2 font-semibold hover:text-primary"
+                href="/library/git-remote-helpers-filter-processes"
+                prefetch={false}
+              >
+                Follow the file <ArrowRight size={16} />
+              </Link>
+            </div>
+            <CurrentSubjectDiagram />
+          </TabsContent>
+          <TabsContent
+            value="server"
+            className="grid items-center gap-8 md:grid-cols-2 lg:gap-16"
+          >
+            <div>
+              <p className="text-sm font-semibold text-primary">
+                From the server guides
+              </p>
+              <h2 className="mt-3 text-3xl font-bold sm:text-4xl">
+                Where does a review live?
+              </h2>
+              <p className="site-intro">
+                Leave a comment on a model change. The conversation grows while
+                the Git commit stays the same. See how Cellar connects the two.
+              </p>
+              <Link
+                className="mt-5 inline-flex items-center gap-2 font-semibold hover:text-primary"
+                href="/docs/server/architecture"
+                prefetch={false}
+              >
+                Read the architecture guide <ArrowRight size={16} />
+              </Link>
+            </div>
+            <PathTrace {...traces.architecture} />
+          </TabsContent>
+        </Tabs>
+      </div>
+    </MarketingLayout>
   )
 }

@@ -1,0 +1,33 @@
+---
+title: "Schema edits and data pull requests"
+description: "Preview schema changes, restore retained data and recover an unconfirmed table write."
+meta:
+  contentType: "Reference"
+  goal: "Publish a table change on a review branch without losing an earlier submission."
+  audience: "Table writers"
+---
+
+# Schema edits and data pull requests
+
+Use a writable test branch in a development build that includes **Table actions**. These controls go beyond the alpha.4 walkthrough. Record the branch tip and selected table before editing.
+
+## Inspect a schema change
+
+1. Open **Edit schema**. Stage up to 64 edits by field ID. For a rename, compare the original ID with the proposed ID under **Preview changes**.
+2. Commit the change. Choose **Data pull request** and check everything on the branch. The review includes unrelated changes on the same branch.
+3. Under **Files changed → Tables only**, expand **Iceberg table changes**. Check schema IDs, snapshot totals and [quality rules](/docs/server/tables/quality) before merging.
+
+<PathTrace view="history"
+  title="What survives a schema edit?"
+  steps={[
+    ["Table","Rename","A field keeps its ID while clients may need a new name."],
+    ["Braces","Drop and add","Reusing a name gives the new field a different ID. Review migrations before proceeding."],
+    ["GitBranch","Restore","The branch gains a commit pointing to retained data under the current schema."],
+  ]}
+/>
+
+## Restore a snapshot
+
+Restoring changes the current data on the branch and preserves the current schema. Compare the retained version with the branch tip first. Under **Restore snapshot**, verify the totals and confirm the table name. Check the new Git commit and read the restored rows.
+
+If the response is lost, reopen Tables in the same account and tab. Inspect **Unconfirmed table write** and branch history before **Retry original write**. After the 30-minute replay window, verify the branch before discarding the local record. Discarding it cannot undo a commit.

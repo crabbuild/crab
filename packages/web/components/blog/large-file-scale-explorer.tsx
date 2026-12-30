@@ -92,7 +92,7 @@ export function LargeFileScaleExplorer() {
           </p>
 
           <fieldset className="mt-7">
-            <legend className="font-mono text-[10px] font-semibold tracking-[0.16em] text-slate-500 uppercase">
+            <legend className="font-mono text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase">
               Repository version
             </legend>
             <div className="mt-3 grid grid-cols-3 gap-2 xl:grid-cols-1">
@@ -106,17 +106,17 @@ export function LargeFileScaleExplorer() {
                     aria-pressed={selected}
                     onClick={() => setSizeIndex(index)}
                     className={cn(
-                      "group min-h-11 rounded-lg border px-3 py-2 text-left transition-colors focus-visible:ring-2 focus-visible:ring-cyan-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#07111d] focus-visible:outline-none",
+                      "group min-h-11 rounded-lg border px-1.5 py-2 text-left transition-colors sm:px-3 focus-visible:ring-2 focus-visible:ring-cyan-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#07111d] focus-visible:outline-none",
                       selected
                         ? "border-cyan-300/50 bg-cyan-300/10 text-cyan-100"
                         : "border-white/10 bg-white/[0.025] text-slate-400 hover:border-white/20 hover:text-slate-200"
                     )}
                   >
-                    <span className="flex items-center justify-between gap-2 text-sm font-semibold">
+                    <span className="flex items-center justify-between gap-1 text-xs font-semibold sm:text-sm">
                       {size.label}
                       {selected && <Check size={14} aria-hidden="true" />}
                     </span>
-                    <span className="mt-0.5 hidden text-[11px] leading-4 text-slate-500 xl:block">
+                    <span className="mt-0.5 hidden text-[11px] leading-4 text-slate-400 xl:block">
                       {size.context}
                     </span>
                   </button>
@@ -129,7 +129,7 @@ export function LargeFileScaleExplorer() {
             <div className="flex items-end justify-between gap-4">
               <label
                 htmlFor={rangeId}
-                className="font-mono text-[10px] font-semibold tracking-[0.16em] text-slate-500 uppercase"
+                className="font-mono text-[10px] font-semibold tracking-[0.16em] text-slate-400 uppercase"
               >
                 Content changed
               </label>
@@ -153,7 +153,7 @@ export function LargeFileScaleExplorer() {
               className="mt-3 h-11 w-full cursor-pointer accent-amber-300"
             />
             <div
-              className="flex justify-between font-mono text-[9px] text-slate-600"
+              className="flex justify-between font-mono text-[9px] text-slate-400"
               aria-hidden="true"
             >
               <span>LOCAL EDIT</span>
@@ -186,7 +186,7 @@ export function LargeFileScaleExplorer() {
             />
           </div>
 
-          <div className="mt-5 [scrollbar-width:thin] [scrollbar-color:#334155_#040a12] overflow-x-auto rounded-xl border border-white/10 bg-[#040a12]">
+          <div tabIndex={0} className="mt-5 [scrollbar-width:thin] [scrollbar-color:#334155_#040a12] overflow-x-auto rounded-xl border border-white/10 bg-[#040a12]">
             <svg
               viewBox="0 0 820 360"
               className="block h-auto min-h-[20rem] w-full min-w-[43rem]"
@@ -438,26 +438,26 @@ export function LargeFileScaleExplorer() {
                     fillOpacity="0.5"
                   />
                   <text x="17" y="9" fill="#94a3b8" fontSize="9">
-                    unchanged identity
+                    unchanged
                   </text>
-                  <rect x="138" width="10" height="10" rx="2" fill="#fbbf24" />
-                  <text x="155" y="9" fill="#94a3b8" fontSize="9">
+                  <rect x="100" width="10" height="10" rx="2" fill="#fbbf24" />
+                  <text x="117" y="9" fill="#94a3b8" fontSize="9">
                     new chunk
                   </text>
                   <path
-                    d="M246 5 H278"
+                    d="M194 5 H217"
                     stroke="#64748b"
                     markerEnd={`url(#${rangeId}-arrow)`}
                   />
-                  <text x="288" y="9" fill="#7dd3fc" fontSize="9">
-                    your object store
+                  <text x="228" y="9" fill="#7dd3fc" fontSize="9">
+                    object storage
                   </text>
                 </g>
               </g>
             </svg>
           </div>
 
-          <figcaption className="mt-4 flex gap-3 text-xs leading-5 text-slate-500">
+          <figcaption className="mt-4 flex gap-3 text-xs leading-5 text-slate-400">
             <span
               className="mt-1 block h-px w-8 shrink-0 bg-slate-700"
               aria-hidden="true"
@@ -502,7 +502,7 @@ function ScaleMetric({
       <div className="mt-2 text-2xl font-semibold tracking-tight text-white">
         {value}
       </div>
-      <div className="mt-1 text-[11px] text-slate-500">{detail}</div>
+      <div className="mt-1 text-[11px] text-slate-400">{detail}</div>
     </div>
   )
 }

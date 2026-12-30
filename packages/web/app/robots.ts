@@ -13,3 +13,5 @@ export default function robots(): MetadataRoute.Robots {
     host: SITE_URL,
   }
 }
+
+export const dynamic = "force-static"

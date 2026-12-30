@@ -385,7 +385,7 @@ export function GitArchitecturePlayer({ story: storyName }: { story: StoryName }
             <p className="m-0 font-mono text-[10px] font-semibold tracking-[0.22em] text-sky-400">{story.eyebrow}</p>
             <h3 className="m-0 mt-1 break-words text-base font-semibold tracking-tight text-slate-100 sm:text-lg">{story.title}</h3>
           </div>
-          <div className="font-mono text-[10px] tracking-[0.12em] text-slate-600" aria-hidden="true">
+          <div className="font-mono text-[10px] tracking-[0.12em] text-slate-400" aria-hidden="true">
             INTERACTIVE TRACE
           </div>
         </div>
@@ -419,7 +419,7 @@ export function GitArchitecturePlayer({ story: storyName }: { story: StoryName }
                       ? "border-sky-400/60 bg-sky-400/10 text-sky-300"
                       : isComplete
                         ? "border-emerald-400/20 bg-emerald-400/5 text-emerald-300/80"
-                        : "border-slate-800 bg-slate-950/40 text-slate-500 hover:border-slate-700 hover:text-slate-300",
+                        : "border-slate-800 bg-slate-950/40 text-slate-400 hover:border-slate-700 hover:text-slate-300",
                   )}
                 >
                   <span
@@ -582,7 +582,7 @@ export function GitArchitecturePlayer({ story: storyName }: { story: StoryName }
           tabIndex={0}
         >
           <div className="flex items-center gap-2">
-            <span className="font-mono text-[10px] text-slate-500">{String(activeIndex + 1).padStart(2, "0")}</span>
+            <span className="font-mono text-[10px] text-slate-400">{String(activeIndex + 1).padStart(2, "0")}</span>
             <span className="h-px w-5 bg-slate-700" />
             <span className="font-mono text-[10px] font-semibold tracking-[0.12em]" style={{ color: activeColor }}>{step.label}</span>
           </div>
@@ -605,8 +605,8 @@ export function GitArchitecturePlayer({ story: storyName }: { story: StoryName }
               setPaused((current) => !current)
             }}
             disabled={reducedMotion}
-            className="flex h-11 min-w-24 items-center justify-center gap-2 rounded-md border border-sky-400/40 bg-sky-400/10 px-3 font-mono text-xs font-semibold tracking-wide text-sky-300 transition-colors duration-150 hover:bg-sky-400/15 focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b111a] focus-visible:outline-none disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-slate-900 disabled:text-slate-500"
-            aria-label={controlsPaused ? "Play automatic stage progression" : "Pause automatic stage progression"}
+            className="flex h-11 min-w-24 items-center justify-center gap-2 rounded-md border border-sky-400/40 bg-sky-400/10 px-3 font-mono text-xs font-semibold tracking-wide text-sky-300 transition-colors duration-150 hover:bg-sky-400/15 focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b111a] focus-visible:outline-none disabled:cursor-not-allowed disabled:border-slate-700 disabled:bg-slate-900 disabled:text-slate-400"
+            aria-label={reducedMotion ? "Manual stage progression" : controlsPaused ? "Play automatic stage progression" : "Pause automatic stage progression"}
           >
             {controlsPaused ? <Play size={13} /> : <Pause size={13} />}
             {reducedMotion ? "MANUAL" : controlsPaused ? "PLAY" : "PAUSE"}
@@ -614,13 +614,13 @@ export function GitArchitecturePlayer({ story: storyName }: { story: StoryName }
           <button type="button" onClick={() => goTo(activeIndex + 1)} className="flex size-11 items-center justify-center rounded-md border border-slate-700 text-slate-400 transition-colors duration-150 hover:border-slate-600 hover:text-slate-100 focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b111a] focus-visible:outline-none" aria-label="Next stage">
             <ChevronRight size={16} />
           </button>
-          <button type="button" onClick={() => goTo(0)} className="flex size-11 items-center justify-center rounded-md border border-slate-800 text-slate-500 transition-colors duration-150 hover:border-slate-700 hover:text-slate-300 focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b111a] focus-visible:outline-none" aria-label="Restart trace">
+          <button type="button" onClick={() => goTo(0)} className="flex size-11 items-center justify-center rounded-md border border-slate-800 text-slate-400 transition-colors duration-150 hover:border-slate-700 hover:text-slate-300 focus-visible:ring-2 focus-visible:ring-sky-400/70 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0b111a] focus-visible:outline-none" aria-label="Restart trace">
             <RotateCcw size={14} />
           </button>
         </div>
       </div>
 
-      <figcaption className="border-t border-slate-800/80 bg-[#070b12] px-4 py-3 text-center text-xs leading-5 text-slate-500 sm:px-5">
+      <figcaption className="border-t border-slate-800/80 bg-[#070b12] px-4 py-3 text-center text-xs leading-5 text-slate-400 sm:px-5">
         {story.caption}
       </figcaption>
     </figure>

@@ -1,0 +1,47 @@
+---
+title: "Restart, backup and restore"
+description: "Plan a consistent recovery of Git objects, large files, account access and collaboration history, then verify the restored service."
+meta:
+  contentType: "How-to"
+  goal: "Define a recovery drill that proves history and permissions survived."
+  audience: "Platform and storage operators"
+---
+
+# Restart, backup and restore
+
+A Git clone covers only part of a managed repository. A recovery drill should also prove that older large files can be reconstructed, issues survive, and current users receive the expected access.
+
+## Inventory the recovery point
+
+| State | What to preserve |
+| --- | --- |
+| Git | Consistent root, ref heads, transactions, capsules, checkpoints and referenced packs |
+| Large files | LFS objects plus shared and repository-specific Xet shards and xorbs for reachable history |
+| Team state | Durable Cellar state including the catalog, repository decisions, issues, reviews and grants |
+| Deployment | Configuration, protected state keys, credentials and volumes required by the deployment profile |
+
+The physical repository prefix can differ from its current name after a rename. Check catalog placement before planning a copy. For a repository-only offline restore, stop writers and garbage collection first. Copying a Git prefix alone can leave pointers without their content.
+
+<PathTrace view="records"
+  title="What a recovery drill must prove"
+  steps={[
+    ["Boxes","Git and files","Select an older commit as well as the current tip and verify the original file bytes."],
+    ["Database","Cellar","Confirm the catalog, identities, permissions and discussion history from the same recovery point."],
+    ["Users","Access","Test both an authorized read and a denied request before reopening the service."],
+  ]}
+/>
+
+## Distinguish restart from replacement
+
+Normal termination drains HTTP and Git work before stopping the native node for restart at the same peer address. Permanent scale-down needs a live successor and a private handoff. Check the [drain instructions](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/operations.md#drain-or-restart-a-node) before changing replica counts. Treat an incomplete drain as a failure to investigate.
+
+For a restored root, follow the version-specific [replacement runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/operations.md#replace-a-version-or-restore-a-deployment) in an isolated environment. Do not initialize empty replacement Cells over missing application state.
+
+## Verify the restored service
+
+1. Check [readiness and capacity](/docs/server/operations/health). Compare the advertised refs with a saved inventory.
+2. Clone into a clean directory. Select a historical commit with a known LFS artifact. Compare its digest and file size with the saved values.
+3. Open an older issue and a pull request. Check authors, review decisions and membership from that recovery point.
+4. Confirm a reader can fetch and cannot push. Test a new branch with a writer in the isolated deployment.
+
+Record the build, recovery point and results. Check [Cellar qualification](https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md) for your exact deployment before relying on this procedure in production.

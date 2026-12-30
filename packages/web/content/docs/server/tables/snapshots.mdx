@@ -1,0 +1,26 @@
+---
+title: "Snapshot history and schemas"
+description: "Read retained versions, identify renamed columns and interpret storage trends."
+meta:
+  contentType: "Reference"
+  goal: "Distinguish Git commit, Iceberg snapshot and field identity."
+  audience: "Data maintainers and analysts"
+---
+
+# Snapshot history and schemas
+
+A Git commit fixes the catalog you can see. Each table in that catalog has its own history. A snapshot identifies a particular state of the data files. A schema can change while the current snapshot stays the same.
+
+## Inspect a historical version
+
+1. Open a table and choose **History**. Browse the retained snapshots in pages of 50.
+2. Choose an ID to pin the commit and inspect the schema recorded for that snapshot. Note the table name, commit, snapshot and schema ID together.
+3. Choose **Back to current table** to see the current schema at that same commit. Use the revision picker to follow a moving branch again.
+
+## Example field rename
+
+Switch to snapshot 42 below. Follow field 2 through the change before deciding whether a downstream query needs a new column name.
+
+<ProductLab product="tables" />
+
+**Storage trends** compares writer-reported totals on the displayed page. A dash means the writer did not supply a value. Even a drop in reported size can leave older files referenced by retained snapshots. Use [Compare](/docs/server/tables/compare) to check the actual change or [analyze files](/docs/server/tables/maintenance) to assess compaction.

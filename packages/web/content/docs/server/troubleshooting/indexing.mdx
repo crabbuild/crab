@@ -1,0 +1,54 @@
+---
+title: "Diagnose missing files and search results"
+description: "Compare Git refs with the browser tree, code search index and preview state after a push."
+meta:
+  contentType: "Troubleshooting"
+  goal: "Determine whether publication, indexing or rendering needs attention."
+  audience: "Contributors and operators"
+---
+
+# Diagnose missing files and search results
+
+A successful push and a complete browser index are separate events. If a teammate sees a commit in Git but the directory still loads, identify the exact revision before retrying the push.
+
+<Diagnosis
+  cases={[
+    ["Branch missing", "Inspect the remote ref", "Run git ls-remote origin and compare the branch name and commit ID with the push result."],
+    ["Directory loading", "Read the tree response", "A 202 response means the index is catching up. Follow retry guidance and avoid repeating the push."],
+    ["No search results", "Select the right scope", "Search inside the repository at the pushed commit. Clear path and case filters before changing the query."],
+    ["Preview omitted", "Download the full file", "An omitted_size result can mean the preview exceeded 1 MiB. Check the directory size and download at the selected commit."],
+  ]}
+/>
+
+## Verify the Git view
+
+Use an authorized clone. Replace the example branch and path, then compare the remote ID with the commit shown in the browser.
+
+```sh
+git fetch origin
+git rev-parse origin/main
+git ls-tree origin/main -- data/survey.parquet
+```
+
+If the entry is missing from that tree, check spelling, case and the branch that received the change. A missing remote branch calls for [push diagnostics](/docs/server/troubleshooting/pushes). If the entry exists, select the same commit in the repository browser.
+
+## Interpret the response
+
+| Observation | Meaning and next action |
+| --- | --- |
+| First directory page loads, deeper folders wait | The default branch can serve a verified root page before the full index is ready |
+| Tree request returns HTTP 202 | The index is missing or stale. Follow the supplied retry guidance |
+| Tree request returns HTTP 503 with an index error | Damaged metadata can trigger repair. Capture the path, commit and time for an operator |
+| File exists but preview is omitted | Check [preview limits](/docs/server/operations/limits) and try a complete download |
+
+## Check the search scope
+
+A server-wide query can miss a new file on a topic branch. Use [Search code](/docs/server/repositories/search) within the repository and select the commit. Clear the directory, language and case filters. Search for a known text file before testing a binary artifact.
+
+If the tree is current but a dataset is absent, check its expected layout in [Data Studio](/docs/server/datasets). Discovery and code search track their own verified source revisions.
+
+## Operator follow-up
+
+Check [repository status and service readiness](/docs/server/operations/health) and record whether the failure follows one revision or many repositories. Consult the [browse indexing contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/browser.md#browse-indexing) before scheduling maintenance. Preserve the original Git data while investigating derived indexes.
+
+After repair, revisit the same commit and compare the linked line or directory entry with the local tree. Record whether the new view survives a reload.

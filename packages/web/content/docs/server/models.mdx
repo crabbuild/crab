@@ -1,0 +1,56 @@
+---
+title: "Model checkpoints"
+description: "Review a model checkpoint and download the same weights by commit with Git LFS or the optional Hub listener."
+meta:
+  contentType: "How-to"
+  goal: "Verify that a downloaded checkpoint matches the reviewed revision."
+  audience: "Model authors and reviewers"
+---
+
+# Model checkpoints
+
+Keep weights, configuration and a model card together. Record the training dataset commit and evaluation settings in the card so a reviewer can repeat the run.
+
+## Review weights over Git
+
+1. Follow [Push a large file](/docs/server/git#push-a-large-file) to publish a checkpoint on a branch.
+2. Open the pull request. Check the configuration and confirm that the card names the dataset revision.
+3. Copy the full commit ID. In a clean clone with Git LFS installed, replace `COMMIT_SHA` with that ID.
+
+```sh
+git switch --detach COMMIT_SHA
+git lfs pull
+git rev-parse HEAD
+git lfs ls-files
+```
+
+The printed commit should match the review. Check the listed path and confirm your model loader can read the weights.
+
+## Download through the Hub listener
+
+This option requires the [Hub listener and a configured client](/docs/server/datasets#connect-the-hugging-face-cli-to-crab-server). Replace the example host, repository and commit with the values for your server. Run in an empty directory.
+
+```sh
+HF_ENDPOINT=https://hf.crab.example.com hf download team/model --revision COMMIT_SHA --local-dir checkpoint
+```
+
+Open `checkpoint` and check the model card and weights against the same commit in the browser. For private repositories, use the token and endpoint together in a dedicated shell.
+
+See [how the listener maps file formats](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/huggingface.md#know-how-files-map) for differences between LFS and native Xet reads.
+
+<ProductLab product="models" />
+
+## Record a reproducible checkpoint
+
+| Record | Why keep it |
+| --- | --- |
+| Model repository and commit | Locates the weights and configuration reviewed together |
+| Dataset repository, commit and split | Identifies the training or evaluation inputs |
+| Weight paths, sizes and digests | Lets another reader check the complete set of shards |
+| Evaluation command and parameters | Allows the reviewer to reproduce the reported result |
+
+For a sharded checkpoint, compare the index file with the downloaded filenames. A successful download of the first shard says nothing about the remaining shards. For an LFS object, [compare its size and digest](/docs/server/integrations/downloads) with the pointer at the reviewed commit.
+
+Use a fresh directory for each revision to avoid mixing old and new shards. If a file is missing, check the selected revision and [Hub endpoint](/docs/server/integrations/hugging-face) before retrying. Once the team approves the result, [publish a release](/docs/server/repositories/releases) at the exact commit.
+
+Keep the model card alongside the weights so that consumers can trace a downloaded checkpoint back to its inputs.

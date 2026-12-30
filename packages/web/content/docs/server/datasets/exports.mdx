@@ -1,0 +1,31 @@
+---
+title: "Export rows and results"
+description: "Download a verified selection or schedule a larger export from the beginning of a pinned view."
+meta:
+  contentType: "Reference"
+  goal: "Select the correct input and validate a downloaded dataset."
+  audience: "Analysts and repository administrators"
+---
+
+# Export rows and results
+
+Start from **Rows → Analyze & export**. Check the commit, filters and projected fields. Hiding columns changes the screen layout. Use **Columns to read** to restrict the exported fields. For a [SQL result](/docs/server/datasets/sql), download from that result instead.
+
+## Choose the export scope
+
+<PathTrace view="records"
+  title="Select the rows to download"
+  steps={[
+    ["Table","This page","Reuse the displayed rows without fetching the rest of the view."],
+    ["Braces","All matches","Read from the first match. Narrow filters if the selection exceeds 1,000 rows, ten requests or 8 MiB of JSON Lines."],
+    ["Server","Background","Queue the viewer selection and reopen export history to retrieve the completed files."],
+  ]}
+/>
+
+For a local copy, choose JSONL to keep nested values and exact integers. CSV protects formula-like text with an apostrophe. **Analyze in SQL** opens the selection as a local relation with inferred types.
+
+## Verify a larger export
+
+Administrators can choose **Background export · All matches** and queue JSONL, CSV or Parquet. The job follows the pinned viewer filters and sort. A single job stops above 100,000 matches, 256 pages, 64 MiB of JSON Lines or 64 MiB of output.
+
+For a larger source-ordered export, clear sorting and choose **Partition by source row**. Once all parts complete, download the manifest. Check the pinned inputs and per-part digests. Save nonempty parts in numerical order. Treat the manifest as sensitive when it includes private filter values.

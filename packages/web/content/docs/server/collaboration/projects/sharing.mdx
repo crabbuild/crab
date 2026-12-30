@@ -1,0 +1,33 @@
+---
+title: "Shared projects and access"
+description: "Plan across repositories, set project roles and share a plan with an outside collaborator."
+meta:
+  contentType: "Reference"
+  goal: "Grant planning access while preserving source permissions."
+  audience: "Project administrators and organization owners"
+---
+
+# Shared projects and access
+
+Open the organization's **Projects** tab for work across repositories. Organization members can create projects. The creator's original membership and organization owners retain administration. A [repository project](/docs/server/collaboration/projects) follows that repository's permissions instead.
+
+## Verify effective access
+
+Open **Manage access** as a project administrator. Check the base role, direct grant and active team memberships. A current direct grant takes precedence over the base. Team membership can add access. Choosing **No access** for the base hides the plan from members without a grant.
+
+<PathTrace view="network"
+  title="Choose a project role"
+  steps={[
+    ["File","Read","Follow shared work within the permissions of the linked repositories."],
+    ["Table","Write","Edit planning data and saved views. A separate source grant controls repository edits."],
+    ["Lock","Admin","Manage project access and archive or reopen the project."],
+  ]}
+/>
+
+The organization owner can change **Settings → Project policy → Default Project access**. Review the affected projects first. New projects and projects inheriting the default receive the change. An explicit base role stays in place.
+
+## Invite an outside collaborator
+
+Choose **Outside collaborator** and find the guest by username. They need a current direct grant on a repository in this organization. Losing the last qualifying grant makes their project role inactive.
+
+Verify the guest can open the plan. Linked issues from inaccessible repositories remain restricted. Inspect [project history](/docs/server/collaboration/projects/history) with those permissions in mind.

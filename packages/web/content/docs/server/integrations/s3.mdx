@@ -1,0 +1,45 @@
+---
+title: "S3 access to repositories"
+description: "Use a Crab account key with an S3 client to read a Git revision and understand how writes publish commits."
+meta:
+  contentType: "Reference"
+  goal: "Read a versioned file through the catalog S3 listener."
+  audience: "Data engineers and application developers"
+---
+
+# S3 access to repositories
+
+Use the optional catalog S3 listener when a data tool expects buckets and keys. Ask your operator for the endpoint and create a read key under **Settings → S3 access keys**. Store it in a dedicated AWS CLI profile named `crab`. Keep the server's underlying storage credentials private.
+
+## Example read
+
+For `s3://acme/datasets/main/train/part-0001.parquet` the owner is `acme`, the repository is `datasets` and the branch is `main`. Substitute your endpoint and path.
+
+```sh
+aws --profile crab --region us-east-1 --endpoint-url https://s3.crab.example.com \
+  s3 ls s3://acme/datasets/main/train/
+```
+
+<GuideExample
+  title="Read the ref in an S3 key"
+  kind="query"
+  flow={["Bucket", "Project + ref", "File"]}
+  examples={[
+    ["Branch", "s3://acme/datasets/main/train/part-0001.parquet", "The owner is acme and the repository is datasets. A branch name moves with new commits."],
+    ["Nested branch", "s3://acme/datasets/feature%2Fdata/train/part-0001.parquet", "The encoded slash keeps feature/data in one ref segment."],
+    ["Tag", "s3://acme/datasets/refs%2Ftags%2Fv1/train/part-0001.parquet", "A tag is a read-only target through the S3 listener."],
+  ]}
+/>
+
+| Ref segment | Meaning |
+| --- | --- |
+| `main` | Branch, writable when permitted |
+| `feature%2Fdata` | Branch named `feature/data` |
+| `refs%2Ftags%2Fv1` | Read-only tag |
+| Full 40-digit hexadecimal commit ID | Read-only snapshot |
+
+## Before writing
+
+A write publishes a commit. A missing branch can start a new history with a root commit. Verify spelling and target an existing topic branch first. Protected branches, archive status and organization S3 policy still apply.
+
+If Git succeeds but S3 returns `AccessDenied`, check the key scope and **Settings → Member privileges**. The separately configured [S3 gateway](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/s3.md#host-the-s3-gateway) has its own credentials, listener and bucket mappings.

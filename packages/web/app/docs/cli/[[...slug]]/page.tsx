@@ -1,3 +1,5 @@
+import { GuideTools } from "@/components/docs/guide-tools"
+import { GuideTrace } from '@/components/docs/guide-trace';
 import { cliSource } from '@/lib/source';
 import { DocsPage, DocsBody } from 'fumadocs-ui/page';
 import { getMDXComponents } from '@/mdx-components';
@@ -31,9 +33,16 @@ export default async function CliDocPage({
     <>
       <StructuredData data={structuredData} />
       <DocsPage toc={page.data.toc} id="main-content">
+        <GuideTools product="cli" kind={page.data.meta?.contentType} />
         <DocsBody>
           <MDX components={getMDXComponents({})} />
         </DocsBody>
+        <GuideTrace
+          product="cli"
+          slugs={page.slugs}
+          title={page.data.title}
+          description={page.data.description}
+        />
       </DocsPage>
     </>
   );

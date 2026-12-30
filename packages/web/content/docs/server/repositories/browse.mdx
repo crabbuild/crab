@@ -1,0 +1,34 @@
+---
+title: "Browse files and history"
+description: "Follow a line from a branch to the commit that changed it, then share a stable revision with a reviewer."
+meta:
+  contentType: "Reference"
+  goal: "Identify the commit behind a line or file."
+  audience: "Developers and reviewers"
+---
+
+# Browse files and history
+
+Open **Code** and select a branch, tag or commit before following a path through the file tree. A README beneath a directory listing describes that directory at the selected revision.
+
+## Inspect a change
+
+1. Open the file. Use **Source** to check exact text when a rendered preview hides Markdown syntax or formatting.
+2. For a text file stored in Git, open **Blame**. Follow the subject or commit ID beside the lines you care about.
+3. Open the commit details and compare the patch with its parent. Switch between split and unified views to read a change side by side or in context.
+4. Share the commit link and file path. A link that follows the branch may show a later push by the time a teammate opens it.
+
+Blame follows first-parent history. At a merge, inspect the pull request and its individual commits to find the original discussion. In a local clone, replace the revision and path to inspect the same history.
+
+<GuideExample
+  title="Read the same file three ways"
+  kind="shell"
+  flow={["Commit", "Tree", "Path"]}
+  examples={[
+    ["Tree", "git ls-tree HEAD -- README.md", "Check the path, mode and blob ID at the selected revision."],
+    ["Contents", "git show HEAD:README.md", "See the bytes in the commit without changing your working tree."],
+    ["History", "git log --first-parent --oneline -- README.md", "Trace changes along the first parent. Inspect a merge separately for its topic history."],
+  ]}
+/>
+
+For unfamiliar paths, [search the repository](/docs/server/repositories/search). For binary files or large artifacts, check the [download options](/docs/server/integrations/downloads).

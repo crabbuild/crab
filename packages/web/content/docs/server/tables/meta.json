@@ -1,0 +1,15 @@
+{
+  "title": "Tables",
+  "pages": [
+    "index",
+    "catalog",
+    "snapshots",
+    "compare",
+    "sql",
+    "history",
+    "connect",
+    "writes",
+    "maintenance",
+    "quality"
+  ]
+}

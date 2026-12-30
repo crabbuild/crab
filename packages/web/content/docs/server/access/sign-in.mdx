@@ -1,0 +1,40 @@
+---
+title: "Sign in to a team server"
+description: "Connect a browser session to the correct identity, confirm repository access and distinguish primary login from tenant SSO."
+meta:
+  contentType: "Reference"
+  goal: "Verify a browser identity and its repository access."
+  audience: "Team members and identity administrators"
+---
+
+# Sign in to a team server
+
+Open the HTTPS address supplied by your team. Select sign-in and finish the configured OIDC or GitHub flow. Return to the catalog and confirm your account before opening a private repository.
+
+## Verify the account
+
+If two accounts use the same email, check which one the identity provider selected. Crab uses the OIDC subject or numeric GitHub user ID for membership. Changing a display name cannot move a grant to a different account.
+
+| Symptom | Next check |
+| --- | --- |
+| Sign-in completes, catalog is empty | Confirm the owner, private repository grant and any outstanding invitation |
+| Tenant requests a second login | Complete the linked tenant SSO flow after primary sign-in |
+| Browser works, Git prompts again | Create the appropriate [credential](/docs/server/access/credentials) |
+
+Tenant SSO proves access to that tenant. The primary provider continues to supply the account and group identity.
+
+## Operator verification
+
+Register the exact public callback with the chosen provider. For example, a deployment at `git.example.com` uses this URL.
+
+<GuideExample
+  title="Verify the sign-in path"
+  kind="request"
+  flow={["Browser", "Provider", "Crab Server"]}
+  examples={[
+    ["Callback", "https://git.example.com/auth/callback", "Register this path with the identity provider using your public HTTPS origin."],
+    ["Qualification", "https://git.example.com/auth/qualify", "Open this path in your browser and complete the prompt. Verify the returned provider and result before enrolling an account."],
+  ]}
+/>
+
+Visit `/auth/qualify` on the server and complete a fresh provider prompt. A response containing `verified: true` checks the exchange without enrolling an account or replacing a session. Follow with a real login and a private repository read. See [authentication diagnostics](/docs/server/troubleshooting/authentication).

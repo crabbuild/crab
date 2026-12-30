@@ -1,0 +1,49 @@
+---
+title: "Issues and triage"
+description: "Organize reports with labels, assignees, dependencies and closing links to pull requests."
+meta:
+  contentType: "Reference"
+  goal: "Turn a report into a trackable change."
+  audience: "Contributors and triagers"
+---
+
+# Issues and triage
+
+Open **Issues** in the repository that owns the change. Start with a repository template if one is available. Include the exact revision, steps to reproduce and the result you expect. Remove credentials and private data before attaching examples.
+
+| Task | Guides |
+| --- | --- |
+| Collect a report | [Templates and forms](/docs/server/collaboration/issues/templates) · [Comments and tasks](/docs/server/collaboration/issues/comments) |
+| Triage the list | [Labels and milestones](/docs/server/collaboration/issues/labels) · [Search and bulk edits](/docs/server/collaboration/issues/search) |
+| Plan related work | [Sub-issues](/docs/server/collaboration/issues/sub-issues) · [Dependencies and blockers](/docs/server/collaboration/issues/dependencies) |
+| Resolve a report | [Link a pull request](/docs/server/collaboration/issues/links) · [Duplicates and transfers](/docs/server/collaboration/issues/moderation) |
+
+## Example triage workflow
+
+Search existing issues first. Try `is:open label:"bug" deployment` to find open deployment reports carrying the bug label. If you have [GitHub CLI](/docs/server/github-cli) configured, run these commands in your clone.
+
+```sh
+gh issue list
+gh issue create --title "Survey preview omits units" --body "The rainfall column needs a unit in the heading."
+```
+
+Open the resulting issue in your browser. Assign an owner and choose a label. With Triage access you can organize the work without gaining permission to push code.
+
+<GuideExample
+  title="Narrow the issue list"
+  kind="query"
+  flow={["Issue list", "Filter", "Matches"]}
+  examples={[
+    ["Unresolved", "is:issue is:open", "Limit the issue workspace to open reports."],
+    ["Defects", "is:open label:\"bug\" deployment", "Look for deployment reports with the bug label."],
+    ["Discussion", "is:open comments:>=3", "Focus on open reports with at least three comments."],
+  ]}
+/>
+
+| Relationship | Use it when |
+| --- | --- |
+| Duplicate | Another issue already tracks the same outcome |
+| Dependency | One piece of work blocks another |
+| Sub-issue | A smaller task contributes to a parent goal |
+
+Record the issue number. Add `Fixes #42`, substituting that number, to the [pull request description](/docs/server/collaboration/pull-requests) for a change targeting the default branch. Verify the link in both sidebars. Use a [project](/docs/server/collaboration/projects) to plan related work.

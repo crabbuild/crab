@@ -1,6 +1,10 @@
 ---
 title: "Team deployment"
 description: "Plan storage, sign-in and repository access for self-hosted Crab Server and managed Git services."
+meta:
+  contentType: "How-to"
+  goal: "Plan and verify a deployment with team sign-in."
+  audience: "Platform operators"
 ---
 
 # Team deployment
@@ -28,6 +32,8 @@ Developer ── HTTPS ──→ Crab Server ──→ Object storage
 
 Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/sign-in.md) for identity provider setup.
 
+<PathTrace view="network" title="Which listener gets the request?" steps={[["Users","Team","The public HTTPS origin handles browser sign-in, Git and application API requests."],["Server","Service","Keep the management listener on the private network. Use mutual TLS for operator access."],["Cloud","Storage","Grant the workload access to its storage root. Developers authenticate to the server."]]} />
+
 ## Verify access before onboarding a team
 
 1. Sign in as a reader. Open the repository and [clone over HTTPS](/docs/server/git).
@@ -37,3 +43,11 @@ Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crat
 Team members need only the service URL and an account. Keep bucket credentials
 on the server. [Direct storage](/docs/cli/getting-started) uses a separate
 setup for clients that need their own provider access.
+
+## Run a deployment rehearsal
+
+Use a separate root and test identities for the first rehearsal. Start with the [single-host setup](/docs/server/operations/installation) or the Helm profile in the deployment runbook. Check that the [listener configuration](/docs/server/operations/configuration) keeps management traffic private and that the public URL matches the registered callback.
+
+Record a test commit, a large file digest and a review comment. Restart the service using the instructions for that profile. Verify [readiness](/docs/server/operations/health), then sign in again and confirm all three records from a clean client. Repeat the read with an account that lacks access to the private repository to verify denial.
+
+A restart checks the current deployment. A [recovery drill](/docs/server/operations/recovery) also tests whether the retained data and configuration can reconstruct the service in isolation.

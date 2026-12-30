@@ -1,53 +1,14 @@
 'use client'
 
-import { use, useEffect, useId, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import { useTheme } from 'next-themes'
 import { cn } from '@/lib/utils'
 
-export function Mermaid({ chart, className }: { chart: string; className?: string }) {
-  const [mounted, setMounted] = useState(false)
-
-  useEffect(() => {
-    setMounted(true)
-  }, [])
-
-  if (!mounted) {
-    return (
-      <div
-        aria-hidden="true"
-        className={cn(
-          'my-8 min-h-48 w-full rounded-xl border border-border/50 bg-muted/20',
-          className,
-        )}
-      />
-    )
-  }
-
-  return <MermaidContent chart={chart} className={className} />
-}
-
-const cache = new Map<string, Promise<unknown>>()
-
-function cachePromise<T>(key: string, setPromise: () => Promise<T>): Promise<T> {
-  const cached = cache.get(key)
-  if (cached) return cached as Promise<T>
-  const promise = setPromise()
-  cache.set(key, promise)
-  return promise
-}
-
-function MermaidContent({ chart, className }: { chart: string; className?: string }) {
-  const id = useId()
-  const title = chart.match(/^\s*accTitle:\s*(.+)$/m)?.[1]
-  const { resolvedTheme } = useTheme()
-
-  const { default: mermaid } = use(
-    cachePromise('mermaid', () => import('mermaid')),
-  )
-
+async function renderChart(id: string, chart: string, resolvedTheme: string) {
+  const { default: mermaid } = await import('mermaid')
   mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'loose',
+    securityLevel: 'strict',
     fontFamily: 'Inter, system-ui, sans-serif',
     theme: 'base',
     themeVariables:
@@ -150,12 +111,49 @@ function MermaidContent({ chart, className }: { chart: string; className?: strin
     },
   })
 
-  const { svg, bindFunctions } = use(
-    cachePromise(`${chart}-${resolvedTheme}`, () => {
-      return mermaid.render(id, chart.replaceAll('\\n', '\n'))
-    }),
-  )
+  return mermaid.render(id, chart.replaceAll('\\n', '\n'))
+}
 
+export function Mermaid({ chart, className }: { chart: string; className?: string }) {
+  const id = useId()
+  const title = chart.match(/^\s*accTitle:\s*(.+)$/m)?.[1]
+  const { resolvedTheme } = useTheme()
+  const [diagram, setDiagram] = useState<Awaited<ReturnType<typeof renderChart>> | null | undefined>()
+
+  // Suspending here hides the whole guide until Mermaid loads. Render only
+  // this figure asynchronously and ignore results from an earlier theme.
+  useEffect(() => {
+    if (!resolvedTheme) return
+    let current = true
+    renderChart(id + resolvedTheme, chart, resolvedTheme).then(
+      result => { if (current) setDiagram(result) },
+      () => { if (current) setDiagram(null) },
+    )
+    return () => { current = false }
+  }, [id, chart, resolvedTheme])
+
+  if (diagram === null) {
+    return (
+      <figure className={cn('my-8', className)}>
+        <figcaption>Diagram unavailable. Showing the sequence as text.</figcaption>
+        <pre className="overflow-x-auto">{chart}</pre>
+      </figure>
+    )
+  }
+
+  if (!diagram) {
+    return (
+      <div
+        aria-hidden="true"
+        className={cn(
+          'my-8 min-h-96 w-full rounded-xl border border-border/50 bg-muted/20',
+          className,
+        )}
+      />
+    )
+  }
+
+  const { svg, bindFunctions } = diagram
   return (
     <div
       role="img"

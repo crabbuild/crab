@@ -1,0 +1,35 @@
+---
+title: "Python workbench"
+description: "Explore an indexed sample in the browser and move to a pinned client example for the full split."
+meta:
+  contentType: "Reference"
+  goal: "Validate an analysis on sample rows before training."
+  audience: "Data scientists"
+---
+
+# Python workbench
+
+Choose **Python workbench** on an indexed split. Confirm the configuration, split and commit above the editor. Browser Python starts with up to 100 rows in a list of dictionaries named `rows`. You can edit files while the index builds.
+
+## Run a sample analysis
+
+Open a Python file and choose **Run Python** or press Ctrl+Enter or Command+Enter. On mobile, **Workbench tools** opens the file tree and output. The following examples use only the supplied sample.
+
+<GuideExample
+  title="Inspect the browser sample"
+  kind="query"
+  flow={["Split","Sample","Python"]}
+  examples={[
+    ["Sample size","print(len(rows))","This counts the dictionaries loaded into the workbench."],
+    ["Fields","print(sorted({k for row in rows for k in row}))","A field absent from the sample can still exist elsewhere in the split."],
+    ["Missing site","print(sum(row.get(\"site\") is None for row in rows))","Replace site with your field. This counts absent keys and explicit nulls."],
+  ]}
+/>
+
+For a project with several modules, open **Examples → Run a multi-file report**. The active Python file runs. Install required packages under **Dependencies**. Package changes update `pyproject.toml`. Native extensions need a Pyodide build.
+
+## Read the full split
+
+Use **Use with… → Copy Python** for a pinned client example such as pandas, Polars or PyArrow. Review its source, access requirements and expected download size before running in a fresh environment. A private Hub example requires the [configured listener](/docs/server/integrations/hugging-face) and a Crab token.
+
+Compare the resolved commit and row count to **Dataset overview** before using the analysis for training.

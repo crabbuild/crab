@@ -1,0 +1,43 @@
+---
+title: "SCIM provisioning"
+description: "Link an OIDC identity and directory group to Crab accounts and a team without losing operator access."
+meta:
+  contentType: "Reference"
+  goal: "Plan SCIM rollout and validate team synchronization."
+  audience: "Identity administrators"
+---
+
+# SCIM provisioning
+
+SCIM lets an identity provider manage account lifecycle for the configured OIDC issuer. Enabling this setting blocks unprovisioned users from signing in or using session-bound Git tokens. Prepare the operator account and confirm the subject mapping before the rollout.
+
+## Verify the mapping
+
+Update all replicas first. Preserve the SCIM directory in storage lifecycle rules. Mount the same dedicated token file on each replica and add the setting to the existing authentication table.
+
+```toml
+[auth]
+scim_token_file = "/run/secrets/crab-scim-token"
+```
+
+Configure the provider with the public HTTPS URL ending in `/scim/v2`. Map `externalId` to the exact case-sensitive OIDC `sub`. Profile names and email addresses cannot substitute for the subject. Provision the owner before the next login.
+
+<PathTrace view="network"
+  title="How a directory group reaches a repository"
+  steps={[
+    ["KeyRound","OIDC subject","SCIM externalId must match the exact subject signed for the Crab application."],
+    ["Users","Group","The directory supplies a roster of provisioned user IDs."],
+    ["FolderGit2","Team","A linked organization team applies its existing repository grants to the synchronized roster."],
+  ]}
+/>
+
+## Link a directory group
+
+An organization owner opens **Teams → Settings → Identity provider group** and chooses an existing SCIM group.
+
+| Enrollment | Effect |
+| --- | --- |
+| `existing_members` | Synchronize only current organization members |
+| `enroll_members` | Also admit eligible managed users as Members, never Owners |
+
+Manual roster edits are disabled while the group controls the team. Check a test member's repository access and the [audit history](/docs/server/access/audit). Follow the [provisioning reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/sign-in.md#provision-users-with-scim) for lifecycle operations.

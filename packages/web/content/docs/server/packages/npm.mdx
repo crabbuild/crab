@@ -1,0 +1,38 @@
+---
+title: "npm packages"
+description: "Set a scoped npm registry, publish a tarball and test an exact version."
+meta:
+  contentType: "Reference"
+  goal: "Route a JavaScript package to the right registry."
+  audience: "JavaScript maintainers"
+---
+
+# npm packages
+
+Create an npm registry and copy its URL from **CLI & CI Setup**. For a package named `@ocean/survey`, route its scope to the registry. Leave other scopes on their intended sources.
+
+## Example project configuration
+
+Replace the host, organization and registry slug in both lines of the project’s `.npmrc`. Keep the token variable literal in the file. Supply it from the environment when npm runs.
+
+```ini
+@ocean:registry=https://git.example.com/pkg/ocean/js/npm/
+//git.example.com/pkg/ocean/js/npm/:_authToken=${CRAB_PKG_TOKEN}
+```
+
+Check the name, version and publish configuration in `package.json`. Set `REGISTRY` to the same HTTPS endpoint, including the trailing slash. Run the first two steps from the package directory.
+
+<GuideExample
+  title="Check the package before releasing"
+  kind="shell"
+  flow={["Files","Tarball","Lockfile"]}
+  examples={[
+    ["Inspect","npm pack --dry-run","Inspect included files and remove secrets or private test fixtures before publishing."],
+    ["Publish","npm publish --registry=\"$REGISTRY\"","Use a write token and confirm the target registry first."],
+    ["Install","npm install @ocean/survey@1.0.0 --registry=\"$REGISTRY\"","Run from a separate consumer with read access. Replace the name and version."],
+  ]}
+/>
+
+## Verify the install
+
+Open the version in **Packages**. Compare the tarball integrity with the installed dependency’s lockfile. Confirm the resolved URL uses the expected host. A distribution tag such as `latest` can move independently of an exact version. If the tarball needs a correction, publish a new version.

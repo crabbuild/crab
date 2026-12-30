@@ -41,7 +41,7 @@ const FAQ_ITEMS: FAQItem[] = [
   {
     question: "How do I get started?",
     answer:
-      "Install Crab with a single command: brew install crabbuild/tap/crab on macOS or Linux with Homebrew, curl -fsSL https://crab.build/install.sh | bash on Linux, or irm https://crab.build/install.ps1 | iex on Windows. Then run crab init in your repo to configure a cloud remote.",
+      "Install Crab with a single command: brew install crabbuild/tap/crab on macOS or Linux with Homebrew, curl -fsSL https://docs.crab.build/install.sh | bash on Linux, or irm https://docs.crab.build/install.ps1 | iex on Windows. Then run crab init in your repo to configure a cloud remote.",
   },
 ]
 

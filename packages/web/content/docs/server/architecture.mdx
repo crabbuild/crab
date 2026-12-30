@@ -1,0 +1,47 @@
+---
+title: "Git, Xet and Cellar"
+description: "Follow a Git LFS object, a native Xet file and a pull request through Crab Server."
+meta:
+  contentType: "Conceptual"
+  goal: "Trace one change through Git, file storage and collaboration state."
+  audience: "Developers and operators"
+---
+
+# Git, Xet and Cellar
+
+Crab Server accepts Git traffic, browser requests and APIs. It checks repository access before reading a file or recording a change. The server uses different storage paths for Git history, large files and collaboration.
+
+<RepositoryMap compact />
+
+## Follow a checkpoint
+
+1. [Push a checkpoint with Git LFS](/docs/server/git#push-a-large-file). Git LFS sends the object, then Git publishes a commit containing a pointer.
+2. Open the commit in the repository browser. Save the commit ID and the path to the file.
+3. Open a pull request. Leave a comment, then refresh the page. The comment persists while the file commit stays the same.
+
+| Record | What identifies it | Where to look |
+| --- | --- | --- |
+| File in a tree | Commit and path | Git history |
+| Git LFS content | SHA-256 in the LFS pointer | LFS object store |
+| Native Crab content | Crab pointer and reconstruction metadata | Shards and packed chunks in object storage |
+| Issue or review | Repository ID and item number | Repository Cell in Cellar |
+
+## Read a native file
+
+Xet splits content into chunks at boundaries determined by the data. A matching chunk can be reused after an edit. Packed objects called **xorbs** hold the bytes. Shards describe how to reconstruct the original file.
+
+The optional [Hub listener](/docs/server/models) supports Xet transfers. Check the pointer format to understand what is stored. An upload client can negotiate Xet while an existing LFS path retains its LFS representation.
+
+## Keep team state with the repository
+
+A repository has a stable ID. A rename changes the route, while the same ID continues to address the repository Cell. Cellar handles activation, leases and persistence for its SQLite state. Organization Cells hold team membership.
+
+For a shared deployment, plan recovery for both [Git and large-file objects](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#git-storage-and-recovery) and [Cellar state](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/cellar-architecture.md). Check the [production qualification gates](https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md) before rollout.
+
+## Inspect a publication
+
+Compare the branch tip in [Git](/docs/server/git) with the commit you see in the browser. A successful large-file upload stores the payload first. The Git push still needs to publish the commit that references it. A rejected branch update can therefore leave uploaded data without a new visible commit.
+
+The repository browser also builds indexes for history and directory listings. If Git already sees the new commit and a tree is still loading, [check the browse index](/docs/server/troubleshooting/indexing). A delayed directory view alone is insufficient evidence to repeat a push.
+
+When moving from a direct bucket remote, [plan the handoff](/docs/server/operations/storage) before allowing server writes. Every managed write needs to pass through the same policy checks.

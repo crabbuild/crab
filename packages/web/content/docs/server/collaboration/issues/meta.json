@@ -1,0 +1,14 @@
+{
+  "title": "Issues",
+  "pages": [
+    "index",
+    "templates",
+    "comments",
+    "labels",
+    "search",
+    "sub-issues",
+    "dependencies",
+    "links",
+    "moderation"
+  ]
+}

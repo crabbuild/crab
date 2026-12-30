@@ -1,0 +1,31 @@
+---
+title: "Teams and repository roles"
+description: "Compare the six repository roles and trace permissions inherited from organizations, teams and direct grants."
+meta:
+  contentType: "Reference"
+  goal: "Explain a member’s effective repository role."
+  audience: "Organization owners and repository administrators"
+---
+
+# Teams and repository roles
+
+Assign the lowest role that lets someone complete their work. Each row adds capabilities to the preceding role. Branch rules still govern changes to protected refs.
+
+| Role | Additional capabilities |
+| --- | --- |
+| Read | Browse, fetch, download LFS files, participate in issues and reviews |
+| Triage | Manage discussion state, apply existing labels, assign work and request reviews |
+| Moderate | Edit issue content and manage label and milestone definitions |
+| Write | Push, upload LFS data, merge, publish releases and report checks |
+| Maintain | Edit topics, descriptions and ordinary merge settings |
+| Admin | Manage access, protected settings, archival and transfer |
+
+## Inspect inherited access
+
+An organization owner can select **People → View repository access** for a member. Compare direct grants with active team grants and organization ownership. Review parent teams before removing a direct role. Members of a child team inherit repository permissions from its ancestors.
+
+For example, a triager with inherited Write access can still push after a direct Write grant is removed. Check the parent team and any organization base permission before changing the roster.
+
+<GitAccess />
+
+A credential can reduce effective access. A [read token](/docs/server/access/credentials) cannot upload even when the account has Write. For a directory-managed roster, check [SCIM provisioning](/docs/server/access/provisioning).

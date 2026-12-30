@@ -1,0 +1,12 @@
+{
+  "title": "Identity and access",
+  "pages": [
+    "sign-in",
+    "credentials",
+    "organizations",
+    "teams",
+    "branch-protection",
+    "provisioning",
+    "audit"
+  ]
+}

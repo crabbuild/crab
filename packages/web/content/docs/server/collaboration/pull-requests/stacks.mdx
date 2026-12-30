@@ -1,0 +1,31 @@
+---
+title: "Stacked pull requests"
+description: "Split a change into dependent reviews and retarget the next branch after merging its parent."
+meta:
+  contentType: "Reference"
+  goal: "Review and merge a series of dependent pull requests in order."
+  audience: "Contributors and maintainers"
+---
+
+# Stacked pull requests
+
+A stack gives each part of a change its own comparison. Suppose `schema` adds a field to `main` and `report` reads that field. Branch `report` from `schema` and push both. Reviewing the report against `schema` isolates the second change.
+
+## Review a two-branch stack
+
+1. [Open the parent](/docs/server/collaboration/pull-requests) from `schema` into `main`. Choose **View stack → Add to stack**.
+2. Check that `schema` is the base and `report` is the compare branch. Review the diff and create the second request. A fork can contribute a child, but its source cannot serve as a local stack base.
+3. Choose **Review stack**. Use Shift+J and Shift+K to move between requests in review order.
+
+<PathTrace view="history"
+  title="What should the reviewer see?"
+  steps={[
+    ["GitBranch","Parent","schema → main introduces the new field."],
+    ["FileCheck","Child","report → schema shows only the report code that uses it."],
+    ["GitMerge","Retarget","After the parent merges, confirm report → main contains only the intended remaining work."],
+  ]}
+/>
+
+## Verify the child after merging
+
+Merge the parent first. When deleting its branch, confirm the child will move to `main`. If you keep the parent branch, choose **Change base** on the child. Merging into the old branch updates only that branch. Recheck the head, comparison and required checks. Resolve [conflicts](/docs/server/collaboration/pull-requests/conflicts) before merging the child.

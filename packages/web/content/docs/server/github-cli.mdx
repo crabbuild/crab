@@ -1,6 +1,10 @@
 ---
 title: "GitHub CLI"
 description: "Connect gh to Crab Server with a personal access token and work with repositories, issues and pull requests."
+meta:
+  contentType: "How-to"
+  goal: "Connect gh to the correct server and start a review."
+  audience: "Contributors who use GitHub CLI"
 ---
 
 # GitHub CLI
@@ -47,3 +51,26 @@ gh pr create --title "Update model card" --body "Document the training data."
 ```
 
 You can also view diffs, review and merge pull requests. Use the browser to request reviewers or create forks. See the [command coverage and known gaps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/github-api.md#know-what-is-covered) before adapting automation.
+
+## Inspect a proposed change
+
+From the repository directory, substitute a real pull request number. Check both the review summary and the diff before submitting a decision.
+
+<GuideExample
+  title="Inspect a pull request in your clone"
+  kind="shell"
+  flow={["gh", "Crab API", "Pull request"]}
+  examples={[
+    ["List", "gh pr list", "Find the number of the pull request you want to inspect."],
+    ["Summary", "gh pr view 42", "Read the description and check the target branch. Replace 42 with your number."],
+    ["Diff", "gh pr diff 42", "Inspect the proposed changes before submitting a review."],
+  ]}
+/>
+
+For line-level suggestions, open [Files changed](/docs/server/collaboration/reviews) in the browser. The compatible API accepts complete summary reviews. A fork pull request needs a remote pointing to that fork for checkout because Crab does not publish synthetic pull request head refs.
+
+## Diagnose missing access
+
+A personal token uses individual, organization and team grants. Access inherited only through an identity provider group in a browser session can therefore differ from what the terminal sees. Confirm the hostname and current account before changing permissions. Ask an owner to inspect the [effective role](/docs/server/access/teams) if the repository is absent.
+
+For scripts that call endpoints directly, check the [REST and GraphQL compatibility guide](/docs/server/integrations/github-api) before moving an automated workflow.

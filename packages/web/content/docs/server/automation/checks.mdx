@@ -1,0 +1,39 @@
+---
+title: "Required checks and CI"
+description: "Choose between commit statuses, check runs and connected pipelines, then diagnose a blocked merge."
+meta:
+  contentType: "Reference"
+  goal: "Match a required result to its commit and reporting source."
+  audience: "CI engineers and maintainers"
+---
+
+# Required checks and CI
+
+Open the pull request merge panel before rerunning CI. Record the required check name, the expected reporter and the full commit ID. A passing build for a previous push cannot satisfy a check on a new head.
+
+Try a named context with both a commit status and a check run. Change one condition at a time to see what the reviewer still needs.
+
+<MergeGates example="checks" />
+
+| Requirement | Evidence |
+| --- | --- |
+| Named context | Latest status and latest check run for the name must both pass if both exist |
+| CI connection | Successful result from that active connection on the specified commit |
+| [Crab Actions](/docs/server/automation/actions) | Approved workflow identity and its tested merge |
+
+## Example commit status
+
+A reporter with repository Write access sends a JSON body to `POST /api/repos/{owner}/{name}/statuses/{sha}` for a reachable commit. Generate a new request UUID for each change of state. Reuse the same request and ID to recover a lost response.
+
+```json
+{
+  "request_id": "77e07f34-3fb0-4a57-815d-f7412de283d5",
+  "context": "ci/test",
+  "state": "pending",
+  "description": "Running the integration suite"
+}
+```
+
+Report `success`, `failure` or `error` when the job finishes. Inspect `GET /api/repos/{owner}/{name}/commits/{sha}/status` and reopen **Checks**. Use [check runs](/docs/server/automation/scanning) for step logs or annotations.
+
+A named context can be reported by another writer. For work that must come from trusted CI, require a [specific pipeline](/docs/server/automation/pipelines) under [branch protection](/docs/server/access/branch-protection).

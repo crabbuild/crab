@@ -1,0 +1,43 @@
+---
+title: "Hugging Face Hub clients"
+description: "Connect hf and huggingface_hub to an optional Crab endpoint and download a reproducible snapshot."
+meta:
+  contentType: "Reference"
+  goal: "Load the intended model revision through the Hub listener."
+  audience: "ML engineers and platform operators"
+---
+
+# Hugging Face Hub clients
+
+Ask the operator for the Hub URL or look in the repository's **Code** menu. The optional `[huggingface]` listener uses a separate address. A working Git clone does not establish that the Hub endpoint is enabled.
+
+## Download a revision
+
+Create a Crab personal access token with `repo` scope for private access. Supply `HF_TOKEN` through a secret manager in a dedicated shell. Set the endpoint before starting the client and replace the repository and revision.
+
+```sh
+export HF_ENDPOINT=https://hf.crab.example.com
+hf download team/model --revision COMMIT_SHA
+```
+
+Python clients can select the same snapshot.
+
+```python
+from huggingface_hub import snapshot_download
+
+snapshot = snapshot_download("team/model", revision="COMMIT_SHA")
+print(snapshot)
+```
+
+<PathTrace view="network"
+  title="How a Hub download finds a file"
+  steps={[
+    ["Terminal","Hub client","The endpoint selects the Crab listener. The repository ID selects an owner and project."],
+    ["KeyRound","Account","A Crab personal access token authenticates private requests for that account."],
+    ["Boxes","Snapshot","The revision fixes the tree. The client can reuse chunks it already holds for Xet transfers."],
+  ]}
+/>
+
+Compare the file list and model card with the commit in **Code**. For a dataset, pass `--repo-type dataset` and follow the [dataset workflow](/docs/server/datasets). Use a separate environment without Crab credentials for the public Hub.
+
+Uploads create repository commits and remain subject to branch policy. Spaces, hosted inference and collections are outside the listener's scope. See the [listener configuration](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/huggingface.md#enable-the-listener).

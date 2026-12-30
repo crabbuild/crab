@@ -1,18 +1,14 @@
+import { GuideChoices } from "@/components/marketing/guide-choices"
+import { TechnicalSection } from "@/components/marketing/technical-section"
+import { traces } from "@/lib/traces"
 import type { LucideIcon } from "lucide-react"
 import {
   ArrowRight,
   BookOpen,
-  Box,
   BrainCircuit,
-  Check,
-  Cloud,
   Database,
   Film,
-  GitBranch,
-  HardDrive,
-  Layers3,
   MailIcon,
-  RefreshCcw,
   ShieldCheck,
   Terminal,
   Workflow,
@@ -30,10 +26,9 @@ import {
 import { MarketingLayout } from "@/components/marketing-layout"
 import { CTASection } from "@/components/marketing/cta-section"
 import { Reveal } from "@/components/marketing/reveal"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
+import { HeroSection } from "@/components/marketing/hero-section"
 import { cn } from "@/lib/utils"
-import { createPageMetadata } from "@/lib/metadata"
+import { createPageMetadata, CONTACT_URL } from "@/lib/metadata"
 
 export const metadata = createPageMetadata({
   title: "Use Cases",
@@ -49,9 +44,7 @@ interface UseCase {
   icon: LucideIcon
   title: string
   description: string
-  challenge: string
   workflow: string
-  outcomes: string[]
   command: string
   commandLabel: string
   docsHref: string
@@ -67,16 +60,9 @@ const useCases: UseCase[] = [
     icon: BrainCircuit,
     title: "Keep the checkpoint with the code that produced it.",
     description:
-      "Put weights, adapters, training data, configs, and metrics on one Git timeline without turning large payloads into ordinary Git blobs.",
-    challenge:
-      "Model artifacts often live under bucket names or registry tags that drift away from the training commit. Repeated checkpoints can also contain long byte ranges that earlier versions already uploaded.",
+      "Model weights often live under a bucket name that stays the same as the file changes. The next experiment needs the original weights.",
     workflow:
-      "Crab commits small pointer blobs to Git and stages the original bytes as content-defined chunks. On push, content-addressed deduplication can reuse chunks already present. A teammate can clone the history first, then hydrate only the model family needed for evaluation.",
-    outcomes: [
-      "Code, config, and artifact lineage share a ref",
-      "Unchanged byte sequences can be reused across versions",
-      "Named profiles make evaluation workspaces repeatable",
-    ],
+      "Track the checkpoint beside the training code. Define an eval profile in crab.toml so teammates can fetch just the files they need to repeat the run.",
     command: "crab hydrate --profile=eval",
     commandLabel: "Materialize the evaluation set",
     docsHref: "/docs/cli/reference/crab-hydrate",
@@ -90,20 +76,13 @@ const useCases: UseCase[] = [
     icon: Database,
     title: "Make the dataset snapshot part of the result.",
     description:
-      "Version notebooks and their inputs together so a branch, tag, or release identifies the complete analytical state—not just the code around it.",
-    challenge:
-      "A notebook may be committed while its CSV, Parquet, imagery, or simulation output is replaced in place. The code is reproducible; the input path is not.",
+      "A notebook can outlive the data behind a result. Commit the input files alongside it to keep the analysis reproducible.",
     workflow:
-      "Track selected data paths with Crab and commit their pointers beside the notebook. Each Git ref resolves to reconstruction metadata for the exact bytes. Researchers can inspect state with Crab, switch refs with Git, and hydrate only the paths required for the next analysis.",
-    outcomes: [
-      "Git refs identify exact data snapshots",
-      "Selective hydrate avoids a full local copy",
-      "Verified reconstruction returns the original bytes",
-    ],
+      "Check out the commit and download only the validation split. Crab verifies the reconstructed files before you rerun the notebook.",
     command: "crab hydrate 'datasets/validation/**'",
     commandLabel: "Pull one research slice",
-    docsHref: "/docs/cli/reference/crab-diff",
-    docsLabel: "See data workflows",
+    docsHref: "/docs/cli/daily-workflow/hydrating-files",
+    docsLabel: "Select files to hydrate",
     visual: <DataSnapshotVisual />,
   },
   {
@@ -113,18 +92,11 @@ const useCases: UseCase[] = [
     icon: Film,
     title: "Open the project without downloading the archive.",
     description:
-      "Keep textures, audio, video, CAD, and render outputs in the project history while each workstation materializes only its active set.",
-    challenge:
-      "Creative repositories grow faster than workstation disks. A fresh collaborator may need a few scenes or asset families—not every historical binary before the first edit.",
+      "A scene may need three textures from a library that fills a workstation. Start with a lazy checkout and choose the assets for this edit.",
     workflow:
-      "A lazy Crab clone checks out pointers instead of every managed payload. Artists can hydrate by path, use a named profile, or mount a repository for on-demand reads when a supported NFS or FUSE backend is available. Clean files can be dehydrated back to pointers to reclaim disk space.",
-    outcomes: [
-      "Lazy clone separates history from payload download",
-      "Hydrate and dehydrate manage the working set",
-      "Optional mounts expose files on demand",
-    ],
-    command: "crab dehydrate --all",
-    commandLabel: "Reclaim local disk safely",
+      "Hydrate the active scene or mount the repository for on-demand reads. When the edit is finished, return clean files to pointers to reclaim space.",
+    command: "crab hydrate 'assets/scene-01/**'",
+    commandLabel: "Load one scene",
     docsHref: "/docs/cli/virtual-filesystem",
     docsLabel: "Explore virtual filesystems",
     visual: <CreativeWorkspaceVisual />,
@@ -136,16 +108,9 @@ const useCases: UseCase[] = [
     icon: Workflow,
     title: "Give each job exactly the artifacts it needs.",
     description:
-      "Keep large fixtures and release inputs on the same ref as the pipeline, then hydrate a deterministic manifest instead of pulling the entire repository payload.",
-    challenge:
-      "CI jobs often download a large shared fixture set even when a test shard touches only a handful of files. Ephemeral runners repeat that transfer unless the pipeline describes its working set.",
+      "Ephemeral runners can spend more time downloading fixtures than testing the change. Keep the file list for each job in the repository.",
     workflow:
-      "Crab supports named prefetch profiles and newline-delimited hydrate manifests. Jobs can pre-warm the cache without changing the checkout, materialize their paths, and use JSON or JSONL output for stable automation and diagnostics.",
-    outcomes: [
-      "Profiles keep job inputs reviewable",
-      "Fetch can warm the cache before materialization",
-      "Structured output fits CI logs and tooling",
-    ],
+      "Review a manifest with the build script. Hydrate the listed paths on the runner and use a shared cache when several jobs read the same files.",
     command: "crab hydrate --manifest .crab/manifests/ci.txt",
     commandLabel: "Hydrate a reviewed CI manifest",
     docsHref: "/docs/cli/automation",
@@ -159,16 +124,9 @@ const useCases: UseCase[] = [
     icon: ShieldCheck,
     title: "Use the cloud boundary you already operate.",
     description:
-      "For direct-storage repositories, developers and runners connect to your S3, GCS, Azure Blob, or S3-compatible bucket—without a Crab data server in the path.",
-    challenge:
-      "A new large-file service can introduce another data plane, credential model, scaling surface, and vendor boundary for the platform team to own.",
+      "Your organization already controls access to its buckets. Use those policies for direct repositories.",
     workflow:
-      "Crab discovers provider-native credentials such as AWS profiles and roles, Google Application Default Credentials, or Azure managed identities and SAS credentials. Git objects, refs, chunks, and reconstruction metadata live under the configured repository prefix in your bucket.",
-    outcomes: [
-      "Direct-storage mode has no Crab data server",
-      "Provider-native credential chains stay in use",
-      "Repository data remains in your chosen bucket",
-    ],
+      "Give each machine storage credentials for its work. Check the configured prefix and run a health check before moving a project.",
     command: "crab doctor",
     commandLabel: "Verify auth, storage, and local setup",
     docsHref: "/docs/cli/authentication/configuration",
@@ -177,38 +135,11 @@ const useCases: UseCase[] = [
   },
 ]
 
-const capabilityCards = [
-  {
-    icon: GitBranch,
-    title: "Need exact lineage?",
-    description:
-      "Commit pointer blobs beside code so a Git ref identifies the complete project state.",
-  },
-  {
-    icon: Layers3,
-    title: "Large files change often?",
-    description:
-      "Content-defined chunks let new versions reuse byte sequences already stored in the repository.",
-  },
-  {
-    icon: HardDrive,
-    title: "Workstations are full?",
-    description:
-      "Clone lazily, hydrate selected paths, then dehydrate clean files when the task is done.",
-  },
-  {
-    icon: Cloud,
-    title: "Avoid another data server?",
-    description:
-      "Use direct-storage mode with the object store and credential chain your team already operates.",
-  },
-]
-
 function ScenarioNav() {
   return (
     <nav
       aria-label="Use case navigation"
-      className="sticky top-16 z-30 border-y border-border bg-background/80 backdrop-blur-xl supports-backdrop-filter:bg-background/70"
+      className="sticky top-[4.375rem] z-30 border-y border-border bg-background/80 backdrop-blur-xl supports-backdrop-filter:bg-background/70"
     >
       <div className="mx-auto flex max-w-6xl items-center gap-2 overflow-x-auto px-6 py-3">
         <span className="mr-2 hidden shrink-0 text-xs font-semibold tracking-[0.16em] text-muted-foreground uppercase lg:inline">
@@ -247,11 +178,11 @@ function UseCaseSection({
       id={useCase.id}
       aria-labelledby={useCase.id + "-heading"}
       className={cn(
-        "scroll-mt-28 overflow-hidden border-b border-border py-20 md:py-28",
+        "scroll-mt-36! overflow-hidden border-b border-border py-14 md:py-20",
         index % 2 === 1 ? "bg-muted/30" : "bg-background"
       )}
     >
-      <div className="mx-auto grid max-w-6xl items-center gap-12 px-6 lg:grid-cols-[0.92fr_1.08fr] lg:gap-16">
+      <div className="site-width grid items-center gap-10 lg:grid-cols-[0.92fr_1.08fr] lg:gap-16">
         <Reveal className={cn(visualFirst && "lg:order-2")}>
           <div className="flex items-center gap-3 text-primary">
             <span className="flex size-10 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 shadow-sm">
@@ -272,35 +203,9 @@ function UseCaseSection({
             {useCase.description}
           </p>
 
-          <div className="mt-8 space-y-5 border-l border-border pl-5">
-            <div>
-              <p className="text-xs font-semibold tracking-[0.14em] text-muted-foreground uppercase">
-                Where teams get stuck
-              </p>
-              <p className="mt-2 leading-7 text-foreground/80">
-                {useCase.challenge}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs font-semibold tracking-[0.14em] text-primary uppercase">
-                The Crab workflow
-              </p>
-              <p className="mt-2 leading-7 text-foreground/80">
-                {useCase.workflow}
-              </p>
-            </div>
-          </div>
-
-          <ul className="mt-7 grid gap-3 text-sm text-foreground/80">
-            {useCase.outcomes.map((outcome) => (
-              <li key={outcome} className="flex items-start gap-3">
-                <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/10 text-primary">
-                  <Check aria-hidden="true" size={13} strokeWidth={2.5} />
-                </span>
-                {outcome}
-              </li>
-            ))}
-          </ul>
+          <p className="mt-5 border-l-2 border-primary pl-4 leading-7">
+            {useCase.workflow}
+          </p>
 
           <Link
             href={useCase.docsHref}
@@ -322,7 +227,7 @@ function UseCaseSection({
               className="absolute -inset-8 -z-10 rounded-full bg-primary/8 blur-3xl"
             />
             {useCase.visual}
-            <div className="mx-4 -mt-px flex flex-col gap-2 rounded-b-2xl border border-border bg-card/90 px-4 py-3 shadow-lg backdrop-blur sm:flex-row sm:items-center sm:justify-between">
+            <div className="night-panel mx-3 flex flex-col gap-2 rounded-b-xl bg-card px-4 py-4">
               <div className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Terminal
                   aria-hidden="true"
@@ -331,7 +236,7 @@ function UseCaseSection({
                 />
                 <span>{useCase.commandLabel}</span>
               </div>
-              <code className="overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap text-foreground">
+              <code className="text-sm break-all text-primary">
                 {useCase.command}
               </code>
             </div>
@@ -345,142 +250,63 @@ function UseCaseSection({
 export default function UseCasesPage() {
   return (
     <MarketingLayout>
-      <section className="relative overflow-hidden border-b border-border bg-background py-16 md:py-24">
-        <div
-          aria-hidden="true"
-          className="absolute inset-0 [background-image:linear-gradient(to_right,var(--border)_1px,transparent_1px),linear-gradient(to_bottom,var(--border)_1px,transparent_1px)] [mask-image:linear-gradient(to_bottom,black,transparent_85%)] [background-size:48px_48px] opacity-40"
-        />
-        <div
-          aria-hidden="true"
-          className="absolute top-0 left-1/2 h-96 w-[46rem] -translate-x-1/2 rounded-full bg-primary/12 blur-3xl"
-        />
+      <HeroSection
+        label="Use cases"
+        headline="Work with large files in Git."
+        subheadline="Share code and data on Crab Server. Explore how teams use the standalone CLI for direct bucket access and selective downloads."
+        primaryCTA={{
+          label: "Explore Crab Server",
+          href: "/server",
+          icon: BookOpen,
+        }}
+        secondaryCTA={{
+          label: "Start with Crab CLI",
+          href: "/docs/cli/getting-started",
+          icon: ArrowRight,
+        }}
+        diagram={<UseCasesOverviewVisual />}
+      />
 
-        <div className="relative mx-auto grid max-w-6xl items-center gap-14 px-6 lg:grid-cols-[0.9fr_1.1fr]">
-          <div>
-            <Reveal>
-              <Badge variant="secondary" className="rounded-full px-3 py-1">
-                <span
-                  aria-hidden="true"
-                  className="mr-2 size-2 rounded-full bg-primary"
-                />
-                Crab CLI workflows
-              </Badge>
-              <h1 className="mt-7 text-4xl font-bold tracking-tight text-foreground md:text-6xl md:leading-[1.05]">
-                Large files belong in your workflow.{" "}
-                <span className="bg-linear-to-r from-primary to-primary-hover bg-clip-text text-transparent">
-                  Not beside it.
-                </span>
-              </h1>
-              <p className="mt-6 max-w-xl text-lg leading-8 text-muted-foreground">
-                Use Crab Server to share code and data with your team. The
-                examples below use the serverless Crab CLI for direct bucket
-                access and selective downloads.
-              </p>
-              <div className="mt-9 flex flex-wrap gap-3">
-                <Button
-                  size="lg"
-                  render={<Link href="/docs/server" />}
-                >
-                  <BookOpen aria-hidden="true" />
-                  Explore Crab Server
-                </Button>
-                <Button
-                  variant="outline"
-                  size="lg"
-                  render={<Link href="/docs/cli/getting-started" />}
-                >
-                  Start with Crab CLI
-                  <ArrowRight aria-hidden="true" />
-                </Button>
-              </div>
-              <div className="mt-9 flex flex-wrap gap-x-6 gap-y-3 text-sm text-muted-foreground">
-                <span className="flex items-center gap-2">
-                  <Box aria-hidden="true" size={16} className="text-primary" />
-                  Pointer-based Git history
-                </span>
-                <span className="flex items-center gap-2">
-                  <RefreshCcw
-                    aria-hidden="true"
-                    size={16}
-                    className="text-primary"
-                  />
-                  Chunk-level reuse
-                </span>
-                <span className="flex items-center gap-2">
-                  <Cloud
-                    aria-hidden="true"
-                    size={16}
-                    className="text-primary"
-                  />
-                  Your cloud bucket
-                </span>
-              </div>
-            </Reveal>
-          </div>
-
-          <Reveal>
-            <UseCasesOverviewVisual />
-          </Reveal>
-        </div>
-      </section>
-
+      <GuideChoices
+        heading="How teams use Crab Server"
+        choices={[
+          {
+            title: "Train a model",
+            detail:
+              "Record the training dataset and publish weights so another engineer can repeat the run.",
+            href: "/models",
+          },
+          {
+            title: "Investigate a data change",
+            detail:
+              "Compare a query at two revisions before sharing a changed count with your team.",
+            href: "/datasets",
+          },
+          {
+            title: "Ship a build",
+            detail:
+              "Set up a private registry for your organization. Install the release with the client your team uses.",
+            href: "/packages",
+          },
+        ]}
+      />
+      <TechnicalSection
+        heading="Can a teammate repeat your run?"
+        description="Use a model evaluation as a test. Keep the code, the exact inputs and the metrics connected so another person can explain a change in accuracy."
+        trace={traces.experiment}
+        href="/library/ml-model-evaluation"
+        action="Walk through an evaluation"
+      />
       <ScenarioNav />
 
-      <section
-        aria-labelledby="find-your-fit"
-        className="border-b border-border bg-muted/30 py-16 md:py-20"
-      >
-        <div className="mx-auto max-w-6xl px-6">
-          <Reveal>
-            <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-              <div>
-                <p className="text-xs font-semibold tracking-[0.16em] text-primary uppercase">
-                  Find your fit
-                </p>
-                <h2
-                  id="find-your-fit"
-                  className="mt-3 text-3xl font-bold tracking-tight text-foreground"
-                >
-                  Start with the bottleneck you already have.
-                </h2>
-              </div>
-              <p className="max-w-xl text-muted-foreground">
-                Crab uses one storage model across every team: pointers in Git,
-                content-addressed chunks in object storage, and explicit
-                materialization in the workspace.
-              </p>
-            </div>
-          </Reveal>
-
-          <div className="mt-10 grid gap-4 md:grid-cols-2 lg:grid-cols-4">
-            {capabilityCards.map((card, index) => {
-              const Icon = card.icon
-              return (
-                <Reveal key={card.title} duration={360 + index * 70}>
-                  <article className="group h-full rounded-2xl border border-border bg-card p-5 shadow-sm transition-all duration-300 hover:-translate-y-1 hover:border-primary/30 hover:shadow-card-hover">
-                    <span className="flex size-10 items-center justify-center rounded-xl bg-primary/10 text-primary transition-transform duration-300 group-hover:scale-110">
-                      <Icon aria-hidden="true" size={19} />
-                    </span>
-                    <h3 className="mt-5 font-semibold text-foreground">
-                      {card.title}
-                    </h3>
-                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      {card.description}
-                    </p>
-                  </article>
-                </Reveal>
-              )
-            })}
-          </div>
-        </div>
-      </section>
-
+      <div id="find-your-fit" className="site-width pt-12">
+        <p className="section-kicker">Direct storage · Crab CLI</p>
+      </div>
       {useCases.map((useCase, index) => (
         <UseCaseSection key={useCase.id} useCase={useCase} index={index} />
       ))}
 
       <CTASection
-        variant="accent"
         headline="Bring the next large file into the commit."
         description="Configure a repository against your bucket, track the paths that matter, and ship code and content together."
         primaryCTA={{
@@ -490,7 +316,7 @@ export default function UseCasesPage() {
         }}
         secondaryCTA={{
           label: "Talk to us",
-          href: "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog",
+          href: CONTACT_URL,
           icon: MailIcon,
         }}
       />

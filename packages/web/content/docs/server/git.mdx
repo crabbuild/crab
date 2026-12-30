@@ -1,6 +1,10 @@
 ---
 title: "Git and Git LFS"
 description: "Clone over HTTPS with a repository token and push large files with Git LFS."
+meta:
+  contentType: "How-to"
+  goal: "Clone a private project and publish a large file for review."
+  audience: "Developers and model authors"
 ---
 
 # Git and Git LFS
@@ -52,4 +56,41 @@ git push -u origin add-checkpoint
 
 Open the branch in the browser to check the commit and create a pull request. Git stores a pointer in the commit. Git LFS transfers the file through Crab Server.
 
+<GitAccess />
+
+## Read-only CI
+
 For read-only CI, a repository administrator can create an expiring token under **Settings → Deploy tokens**. See the [Git transport reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md) for token lifetimes and supported operations.
+
+## Verify the pushed content
+
+Use a second clone to confirm the upload from a reader's perspective. Select the published branch, materialize its LFS files and compare the resulting commit ID with the one in the review.
+
+```sh
+git switch add-checkpoint
+git lfs pull
+git lfs fsck
+git rev-parse HEAD
+```
+
+An LFS pointer is a small text file containing a size and an object identifier. If you see that text where the weights should be, check that Git LFS is installed in the reader's environment and that the credential can download the payload.
+
+## Coordinate edits with file locks
+
+Use a lock before changing a shared binary that two people cannot merge independently. With Write access, run these commands from the branch containing the file. Replace the path with the one you intend to edit.
+
+```sh
+git lfs locks
+git lfs lock model.safetensors
+```
+
+Confirm that the lock belongs to you. Edit, commit and push the file, then release the lock once the published revision is visible.
+
+```sh
+git lfs unlock model.safetensors
+git lfs locks
+```
+
+The lock applies to the repository path across branches. A rename touches both the original and destination paths. Crab checks changes in each newly introduced commit, so reverting an edit later in the same push can still conflict with another person's lock.
+
+If the push fails, [diagnose the rejection](/docs/server/troubleshooting/pushes) and coordinate with the lock owner. When it succeeds, [open a pull request](/docs/server/collaboration/pull-requests).

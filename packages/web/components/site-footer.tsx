@@ -1,4 +1,5 @@
 import Link from "next/link"
+import { CONTACT_URL, SITE_URL } from "@/lib/metadata"
 import { ArrowUpRight } from "lucide-react"
 
 import { CrabLogo } from "./crab-logo"
@@ -7,9 +8,13 @@ const footerGroups = [
   {
     title: "Product",
     links: [
-      { label: "Crab Server", href: "/" },
+      { label: "Crab Server", href: "/server" },
       { label: "Crab Playground", href: "/docs/server/quickstart" },
       { label: "Crab CLI", href: "/cli" },
+      { label: "Models", href: "/models" },
+      { label: "Datasets", href: "/datasets" },
+      { label: "Tables", href: "/tables" },
+      { label: "Packages", href: "/packages" },
       { label: "Crab Auth Service", href: "/auth" },
       { label: "Crab Cache Service", href: "/cache" },
     ],
@@ -18,10 +23,20 @@ const footerGroups = [
     title: "Resources",
     links: [
       { label: "Server docs", href: "/docs/server" },
-      { label: "CLI docs", href: "/docs/cli" },
-      { label: "Learning Library", href: "/library" },
+      { label: "CLI docs", href: "/docs/cli/getting-started" },
+      { label: "Rust SDK", href: "/docs/sdk/getting-started" },
+      { label: "Library", href: "/library" },
       { label: "Blog", href: "/blog" },
       { label: "Changelog", href: "/changelog" },
+    ],
+  },
+  {
+    title: "Explore",
+    links: [
+      { label: "Use cases", href: "/use-cases" },
+      { label: "Integrations", href: "/integrations" },
+      { label: "Git remote helper", href: "/remote-services" },
+      { label: "Pricing", href: "/pricing" },
     ],
   },
   {
@@ -35,36 +50,34 @@ const footerGroups = [
       },
       {
         label: "Contact",
-        href: "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog",
+        href: CONTACT_URL,
         external: true,
       },
-    ],
-  },
-  {
-    title: "Legal",
-    links: [
+
       { label: "Privacy", href: "/privacy" },
       { label: "Terms of service", href: "/terms-of-service" },
     ],
   },
 ]
 
-function SiteFooter() {
+function SiteFooter({ docs = false }: { docs?: boolean }) {
   return (
-    <footer className="border-t bg-muted/30">
-      <div className="mx-auto max-w-7xl px-6 py-12 md:py-14">
+    <footer className="site-footer border-t bg-muted">
+      <div className="site-width py-12 md:py-14">
         <div className="grid gap-10 lg:grid-cols-[minmax(16rem,1.35fr)_2fr]">
           <div className="max-w-sm">
             <Link
-              href="/"
-              className="inline-flex items-center gap-2 text-base font-semibold text-foreground"
+              href={docs ? SITE_URL : "/"}
+              aria-label="Crab home"
+              prefetch={false}
+              className="inline-flex items-center gap-2 text-xl font-bold tracking-tight text-foreground"
             >
-              <CrabLogo size={28} />
+              <CrabLogo size={34} />
               Crab
             </Link>
             <p className="mt-4 text-sm leading-6 text-muted-foreground">
-              Host Git repositories on your object storage with Crab Server,
-              or connect directly with the serverless Crab CLI.
+              Host Git repositories on your object storage with Crab Server, or
+              connect directly with the serverless Crab CLI.
             </p>
           </div>
 
@@ -74,7 +87,7 @@ function SiteFooter() {
           >
             {footerGroups.map((group) => (
               <div key={group.title}>
-                <h2 className="text-xs font-semibold text-foreground">
+                <h2 className="text-sm font-bold text-foreground">
                   {group.title}
                 </h2>
                 <ul className="mt-4 space-y-3">
@@ -121,7 +134,7 @@ function FooterLink({
   }
 
   return (
-    <Link href={link.href} className={className}>
+    <Link href={link.href} prefetch={false} className={className}>
       {link.label}
     </Link>
   )

@@ -1,0 +1,29 @@
+---
+title: "Reviews and code owners"
+description: "Leave inline feedback, apply suggestions and determine whether an approval satisfies the current branch policy."
+meta:
+  contentType: "Reference"
+  goal: "Identify the review decision that counts for a merge."
+  audience: "Reviewers and maintainers"
+---
+
+# Reviews and code owners
+
+Open **Files changed** and check the base and head. Select a line or range on either side to start a thread. Suggestions apply to the new side and create a commit when accepted. Review the resulting change before resolving the thread.
+
+## Inspect a decision
+
+A summary comment leaves the previous approval or change request intact. Look for **Eligible approval** in the reviewer sidebar. A reader can leave feedback, but an approval marked **Write access required** cannot satisfy the merge requirement. After a push, revisit outdated conversations and any active request for changes.
+
+<MergeGates example="reviews" />
+
+## Example ownership rules
+
+With code owner review enabled, Crab uses the first file found on the base commit in this order — `.github/CODEOWNERS`, `CODEOWNERS`, then `docs/CODEOWNERS`.
+
+```text
+/docs/ @alex
+/docs/data/ @team/data-reviewers
+```
+
+The last matching case-sensitive pattern wins. Here a file under `docs/data/` needs a current approval from an eligible team member. Replace the examples with real handles. A team must be visible to the organization and hold its own Write or Admin grant. Check [team access](/docs/server/access/teams) and [branch protection](/docs/server/access/branch-protection) if an approval does not count.

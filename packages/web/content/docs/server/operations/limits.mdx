@@ -1,0 +1,34 @@
+---
+title: "Capacity and file limits"
+description: "Identify which operation rejected a file and size local staging separately from persistent object storage."
+meta:
+  contentType: "Reference"
+  goal: "Select a transfer path and inspect resource limits."
+  audience: "Developers and operators"
+---
+
+# Capacity and file limits
+
+Check the operation that failed before changing the server's storage configuration. A rendered preview, an inline edit and a Git transfer have independent budgets.
+
+<UploadBudget />
+
+| Operation | Limit or behavior |
+| --- | --- |
+| File preview | 1 MiB, larger files can return `omitted_size` |
+| Whole-file browser parsing | 50 MiB |
+| CSV or TSV normalization | 50 MiB, larger workbenches continue with HTTP scans |
+| Inline file upload | 900 KiB per file, 4 MiB decoded per batch |
+| Upload JSON body | 8 MiB including encoding and paths |
+
+Use a [download](/docs/server/integrations/downloads) for the complete file. For large additions, use [Git LFS](/docs/server/git) or the [staged upload path](/docs/server/repositories/files).
+
+## Inspect capacity
+
+```sh
+crab-server --config /etc/crab/server.toml cells capacity --json
+```
+
+This reports the startup resource budget. Measure throughput under representative load before choosing a fleet size. Account for simultaneous clones, ongoing uploads, local Actions slots and data queries.
+
+The `cells.local_disk_limit_bytes` setting bounds staging. The filesystem also needs free space, and a hard cache bound requires a volume quota. Consult the [current resource limits](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/limits.md) for the server revision you deploy.

@@ -5,16 +5,16 @@
   "private": true,
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "next build",
+    "build": "next build && node -e \"require('node:fs').renameSync('out/api/search', '.next/search-index.json')\"",
     "audit:docs-content": "node scripts/audit-docs-content.mjs",
     "check:links": "node scripts/check-links.mjs",
-    "start": "next start",
+    "start": "wrangler dev --local --ip 127.0.0.1",
     "lint": "eslint",
     "format": "prettier --write \"**/*.{ts,tsx}\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest --run",
-    "deploy": "vercel --prod",
-    "deploy:preview": "vercel"
+    "deploy": "npm run build && wrangler deploy",
+    "deploy:preview": "npm run build && wrangler versions upload"
   },
   "dependencies": {
     "@base-ui/react": "^1.4.1",
@@ -50,6 +50,7 @@
     "prettier-plugin-tailwindcss": "^0.7.2",
     "tailwindcss": "^4.2.1",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.6"
+    "vitest": "^4.1.6",
+    "wrangler": "4.177.0"
   }
 }

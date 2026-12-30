@@ -2,7 +2,7 @@ import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const docsRoot = new URL("../content/docs/cli/", import.meta.url);
+const docsRoot = new URL("../content/docs/", import.meta.url);
 const strict = process.argv.includes("--strict");
 
 const minimumWords = {
@@ -98,10 +98,13 @@ function prose(body) {
 
 function sectionFor(relativePath) {
   const parts = relativePath.split(path.sep);
-  return parts.length === 1 ? "root" : parts[0];
+  return parts.length === 2 ? parts[0] : parts.slice(0, 2).join("/");
 }
 
-const files = await collectMdx(docsRoot);
+const files = [
+  ...await collectMdx(new URL("cli/", docsRoot)),
+  ...await collectMdx(new URL("server/", docsRoot)),
+];
 const pages = [];
 
 for (const file of files) {
@@ -112,11 +115,11 @@ for (const file of files) {
   const text = prose(body);
   const words = text === "" ? 0 : text.split(/\s+/).length;
   const contentType = data.meta?.contentType;
-  const hasDiagram = /<DocsPathDiagram\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
+  const hasDiagram = /<(?:DocsPathDiagram|PathTrace|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget|IssueBlockers|RowComparison)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
     body,
   );
   const hasTable = /^\|.+\|$/m.test(body) && /^\|\s*:?-+/m.test(body);
-  const hasExample = /(^|\n)#{2,4}\s+.*(?:example|workflow|try|verify|use|run|inspect)/i.test(body) || code.hasCode;
+  const hasExample = /<GuideExample\b/.test(body) || /(^|\n)#{2,4}\s+.*(?:example|workflow|try|verify|use|run|inspect)/i.test(body) || code.hasCode;
   const wordingSource = body.replaceAll(/Glacier Instant Retrieval/gi, "provider storage class");
   const risky = [...wordingSource.matchAll(/\b(?:easy|easily|simple|simply|quick|quickly|very|just|really|instant|instantly)\b/gi)].map(
     (match) => match[0].toLowerCase(),

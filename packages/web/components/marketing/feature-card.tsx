@@ -33,19 +33,11 @@ export function FeatureCard({
   className,
 }: FeatureCardProps) {
   return (
-    <Card
-      className={cn(
-        // Token-driven elevation: rests with --card-shadow, lifts to
-        // --card-shadow-hover on hover. Transition uses --duration-normal
-        // and --ease-out for consistency with the global motion system.
-        "group/feature shadow-card transition-shadow duration-(--duration-normal) ease-(--ease-out-app) hover:shadow-card-hover glow-on-hover",
-        className
-      )}
-    >
+    <Card className={cn("border border-border shadow-none", className)}>
       <CardHeader>
         <div
           aria-hidden="true"
-          className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-md bg-primary/10 text-primary transition-transform duration-(--duration-normal) ease-(--ease-out-app) group-hover/feature:scale-110"
+          className="mb-3 inline-flex h-10 w-10 items-center justify-center rounded-md bg-primary-muted text-primary"
         >
           <Icon size={iconSize} strokeWidth={2} />
         </div>
@@ -60,9 +52,6 @@ export function FeatureCard({
               "group/learn-more inline-flex items-center gap-1 text-xs font-medium text-primary",
               "transition-colors duration-(--duration-fast)",
               "hover:text-primary-hover",
-              // Visible keyboard focus indicator. --ring is sky-500/sky-400,
-              // which exceeds 3:1 contrast against both the white (light)
-              // and slate-900 (dark) card surfaces.
               "rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
             )}
           >

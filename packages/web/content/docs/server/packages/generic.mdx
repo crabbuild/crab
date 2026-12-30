@@ -1,0 +1,33 @@
+---
+title: "Generic files and HTTP downloads"
+description: "Check release bytes, request a byte range and recover from an interrupted HTTP upload."
+meta:
+  contentType: "Reference"
+  goal: "Verify a versioned file before distributing it."
+  audience: "Release engineers"
+---
+
+# Generic files and HTTP downloads
+
+Use a Generic registry for archives and binaries that have no package manager. A file address includes the organization, registry slug, ecosystem, package name, version and filename. Follow [Publish a generic release](/docs/server/packages#publish-a-generic-release) to create a test version.
+
+## Verify a release from a second client
+
+In a directory containing the original `tool.tar.gz`, set `URL` to the full file URL from the inspector. Supply `CRAB_PKG_TOKEN` as a separate read token for this registry. Choose a new filename for the downloaded copy so the original remains available.
+
+<GuideExample
+  title="Inspect a release file"
+  kind="shell"
+  flow={["HTTP GET","Bytes","Compare"]}
+  examples={[
+    ["Range","curl -fsS -H \"Authorization: Bearer $CRAB_PKG_TOKEN\" --range 0-63 \"$URL\" | od -An -tx1","Inspect the first 64 bytes of the test archive."],
+    ["Download","curl -fsS -H \"Authorization: Bearer $CRAB_PKG_TOKEN\" \"$URL\" -o received.tar.gz","Save a separate copy in the test directory."],
+    ["Compare","cmp tool.tar.gz received.tar.gz","A mismatch needs investigation before release."],
+  ]}
+/>
+
+An HTTP range can verify the start of a file. Compare the complete download before distributing it. A successful `cmp` prints nothing. Compare the SHA-256 against the published file digest as well.
+
+## Resolve an interrupted upload
+
+Check the exact coordinate before repeating a PUT. A conflict can mean the first upload already completed. Different bytes require a new version. Browser uploads accept up to 64 MiB per file. The Generic HTTP route accepts up to 256 MiB. Honor `Retry-After` on 429 or 503 responses.

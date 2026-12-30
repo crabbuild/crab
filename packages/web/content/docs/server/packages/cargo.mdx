@@ -1,0 +1,39 @@
+---
+title: "Cargo crates"
+description: "Configure a named sparse registry, publish a Rust crate and check the consumer lockfile."
+meta:
+  contentType: "Reference"
+  goal: "Resolve a crate through the intended sparse index."
+  audience: "Rust maintainers"
+---
+
+# Cargo crates
+
+Choose a Cargo registry in **Packages → CLI & CI Setup**. Copy its sparse index address, including the prefix and trailing slash. Use the same registry name in your publishing and consuming workspaces.
+
+## Example Cargo configuration
+
+Add the following entry in `.cargo/config.toml` at the workspace root, substituting the exact URL. The credential provider lets Cargo send credentials for an authenticated index.
+
+```toml
+[registries.ocean]
+index = "sparse+https://git.example.com/pkg/ocean/rust/cargo/index/"
+credential-provider = "cargo:token"
+```
+
+Provide `CARGO_REGISTRIES_OCEAN_TOKEN` through your secret manager. Use write scope for the publisher and read scope for the consumer. Avoid storing tokens in tracked configuration.
+
+<GuideExample
+  title="Use the named registry"
+  kind="shell"
+  flow={["Crate","Sparse index","Consumer"]}
+  examples={[
+    ["Inspect","cargo package --list","Run in the crate directory and check the packaged file list."],
+    ["Publish","cargo publish --registry ocean","Confirm the manifest permits this registry and its version is unused."],
+    ["Consume","cargo add ocean-survey@=1.0.0 --registry ocean","Run in a separate project. Replace the crate name and version."],
+  ]}
+/>
+
+## Verify resolution
+
+Inspect the crate in the registry. In a separate project, check the dependency's registry in `Cargo.toml` and the selected version and checksum in `Cargo.lock`. If index access fails, verify the registry name, the credential provider and the full `index/` suffix together. A new archive needs a new version.

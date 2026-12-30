@@ -1,0 +1,33 @@
+---
+title: "Search, saved views and bulk edits"
+description: "Build a repeatable triage search and update a selection without losing your place."
+meta:
+  contentType: "Reference"
+  goal: "Save and reuse a filtered issue list."
+  audience: "Issue triagers"
+---
+
+# Search, saved views and bulk edits
+
+In **Issues**, press `/` or choose **Add filter**. Use the arrow keys to highlight a value, then Enter or Tab to insert it. A custom query replaces the default state filter. Include `is:issue is:open` if you want only open issues.
+
+## Example triage searches
+
+<GuideExample
+  title="Build an issue queue"
+  kind="query"
+  flow={["Query","Results","View"]}
+  examples={[
+    ["Mine","is:issue is:open assignee:@me","Show open reports assigned to you."],
+    ["Unclassified","is:issue is:open no:label","Collect reports that still need classification."],
+    ["Either label","is:issue is:open label:data,docs","Match work with the data label, the docs label or both."],
+  ]}
+/>
+
+Quote names with spaces. Two separate label filters require both labels. A comma between names in one label filter matches either. Search also considers discussion text. Use **More filters** on a narrow screen.
+
+## Save a working view
+
+Choose **Table** to compare ownership or **Tree** for [sub-issues](/docs/server/collaboration/issues/sub-issues). Select **Save view** to keep a personal search. For a shared view, open **Views → Repository** before entering the filters. Switching collections clears the draft search. Check the view name and icon before saving.
+
+Press Space on a title to preview it. Use J and K to move and Escape to return. With Triage access, select rows on the current page for a bulk change. The preview becomes read-only during selection. Confirm the affected rows before applying the edit, then rerun the search.

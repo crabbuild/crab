@@ -15,12 +15,7 @@ interface IntegrationFilterProps {
   children: (filtered: Integration[]) => React.ReactNode
 }
 
-const categories: IntegrationCategory[] = [
-  "cloud",
-  "ci-cd",
-  "ml",
-  "vcs",
-]
+const categories: IntegrationCategory[] = ["cloud", "ci-cd", "ml", "vcs"]
 
 export function IntegrationFilter({
   integrations,
@@ -42,6 +37,7 @@ export function IntegrationFilter({
         aria-label="Filter integrations by category"
       >
         <button
+          aria-pressed={!active}
           onClick={() => setActive("")}
           className={cn(
             "rounded-full px-4 py-1.5 text-sm font-medium transition-colors duration-(--duration-fast)",
@@ -55,6 +51,7 @@ export function IntegrationFilter({
         {categories.map((cat) => (
           <button
             key={cat}
+            aria-pressed={active === cat}
             onClick={() => setActive(cat)}
             className={cn(
               "rounded-full px-4 py-1.5 text-sm font-medium transition-colors duration-(--duration-fast)",
@@ -69,7 +66,7 @@ export function IntegrationFilter({
       </div>
 
       {/* Filtered content with fade transition */}
-      <div key={active || "all"} className="animate-in fade-in duration-300">
+      <div key={active || "all"} className="animate-in duration-300 fade-in">
         {filtered.length === 0 ? (
           <p className="py-12 text-center text-muted-foreground">
             No integrations found for this category.

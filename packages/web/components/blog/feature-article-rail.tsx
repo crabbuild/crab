@@ -42,7 +42,7 @@ function useReadingPosition(items: FeatureArticleTocItem[]) {
         undefined
       )
 
-      if (current) setActiveUrl(`#${current.id}`)
+      setActiveUrl(current ? `#${current.id}` : (items[0]?.url ?? ""))
     }
 
     const scheduleUpdate = () => {
@@ -76,7 +76,7 @@ export function FeatureArticleRail({
 
   return (
     <>
-      <details className="group mb-10 rounded-xl border border-border bg-card p-4 lg:hidden">
+      <details className="group rounded-xl border border-border bg-card p-4 lg:hidden">
         <summary className="flex min-h-8 cursor-pointer list-none items-center justify-between gap-4 text-sm font-semibold [&::-webkit-details-marker]:hidden">
           <span className="flex items-center gap-2">
             <List size={15} aria-hidden="true" />

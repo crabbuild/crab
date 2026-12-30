@@ -1,6 +1,4 @@
-import { DocsLayout } from "fumadocs-ui/layouts/docs"
-
-import { CrabLogo } from "@/components/crab-logo"
+import { GuideLayout } from "@/components/docs/guide-layout"
 import { serverSource } from "@/lib/source"
 
 export default function ServerDocsLayout({
@@ -9,18 +7,8 @@ export default function ServerDocsLayout({
   children: React.ReactNode
 }) {
   return (
-    <DocsLayout
-      tree={serverSource.pageTree}
-      nav={{
-        url: "/docs",
-        title: (
-          <span className="flex items-center gap-2">
-            <CrabLogo size={20} /> Crab Server
-          </span>
-        ),
-      }}
-    >
+    <GuideLayout tree={serverSource.pageTree} title="Crab Server">
       {children}
-    </DocsLayout>
+    </GuideLayout>
   )
 }

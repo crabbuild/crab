@@ -1,0 +1,40 @@
+---
+title: "Configuration and listeners"
+description: "Map public, private and optional listeners to server.toml settings and verify the configuration before startup."
+meta:
+  contentType: "Reference"
+  goal: "Validate a deployment without exposing the management interface."
+  audience: "Server operators"
+---
+
+# Configuration and listeners
+
+Begin with the [example server.toml](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/server.example.toml) from the revision you are running. Check the effective values inside the deployment, including mounts and ports.
+
+| Setting | What to verify |
+| --- | --- |
+| `listen` and `auth.public_url` | Proxy routes public HTTPS to the application and preserves its host |
+| `management_listen` | Only authorized peers and operators can reach the mutual TLS endpoint |
+| `cells.data_dir` | Each process has writable disk and staging space |
+| `storage.url` | All replicas select the same provider root |
+| `auth.state_key_file` | All replicas mount the same protected key |
+| `import.allowed_hosts` | Approved sources for [imports](/docs/server/repositories/import) are reachable over HTTPS |
+
+## Run preflight checks
+
+Use the installed server binary with the deployment configuration and workload credentials. Adjust the path to match your installation.
+
+<GuideExample
+  title="Check the service before starting"
+  kind="shell"
+  flow={["Config", "Workload", "Storage root"]}
+  examples={[
+    ["Storage", "crab-server --config /etc/crab/server.toml storage-probe", "Check that the deployment identity can access the configured root."],
+    ["Capacity", "crab-server --config /etc/crab/server.toml cells capacity --json", "Review the startup budget before allocating workloads."],
+    ["Runtime", "crab-server --config /etc/crab/server.toml cells runtime", "Inspect the runtime used by your configured server."],
+  ]}
+/>
+
+Resolve storage or capacity errors before startup. Test [sign-in](/docs/server/access/sign-in) separately because these commands cannot verify the external provider exchange.
+
+Optional [S3](/docs/server/integrations/s3) and [Hub](/docs/server/integrations/hugging-face) clients need their own listeners, ports and ingress routes. Keep private [health endpoints](/docs/server/operations/health) off public ingress.

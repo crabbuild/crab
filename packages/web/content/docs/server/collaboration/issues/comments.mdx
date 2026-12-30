@@ -1,0 +1,33 @@
+---
+title: "Comments, mentions and tasks"
+description: "Share a precise reference, reuse a reply and turn conversation into follow-up work."
+meta:
+  contentType: "Reference"
+  goal: "Keep discussion attached to the relevant change."
+  audience: "Collaborators"
+---
+
+# Comments, mentions and tasks
+
+Use the same Markdown editor on issues and pull requests. Type `@` for a person or `@org/team` for a configured team alias. Choose a suggestion with the arrow keys and press Enter or Tab. Check the inserted reference before posting, especially when people have similar names.
+
+## Example follow-up
+
+<GuideExample
+  title="Choose a Markdown reference"
+  kind="request"
+  flow={["Discussion","Reference","Follow-up"]}
+  examples={[
+    ["Issue","See #42 for the failing example.","Use the issue picker to confirm the report."],
+    ["Repository","See ocean/survey#42 for the source data.","Replace the owner, repository and number. Recipients need access."],
+    ["Task","- [ ] Confirm the units at the reviewed commit","Use a task in an editable issue description to track a small follow-up."],
+  ]}
+/>
+
+A reference points readers to a report. For automatic issue closure, use the [pull request description](/docs/server/collaboration/issues/links). Before attaching a file, check for secrets and private data. A pasted URL over selected text turns that text into a link.
+
+## Keep a conversation actionable
+
+Use **Copy link** on a comment to point to the exact contribution. **Copy Markdown** retains the original formatting. Save a recurring response under **Account settings → Saved replies** and insert it with `/saved-replies`. The `%cursor%` marker places the caret where each reply needs detail.
+
+With Triage access, choose **Create sub-issue** from a visible comment to capture a larger follow-up. Check the excerpt and link before saving. The original remains in the conversation.

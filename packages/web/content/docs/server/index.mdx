@@ -1,11 +1,23 @@
 ---
 title: "Crab Server"
 description: "Host Git repositories for code, models and datasets on object storage. Connect with Git, Git LFS, GitHub CLI or a browser."
+meta:
+  contentType: "Landing"
+  goal: "Choose a Crab Server workflow for your role."
+  audience: "Contributors, maintainers and operators"
 ---
 
 # Crab Server
 
 Crab Server hosts Git repositories in your object storage and manages sign-in and permissions. Your team can push code, review changes and query datasets without installing the Crab CLI or getting bucket credentials.
+
+## Choose your starting point
+
+<ServerPaths />
+
+Starting a project from scratch? [Create a repository](/docs/server/repositories/create) and push a README. For an existing project, decide whether to [move its history](/docs/server/repositories/import) or [follow upstream changes](/docs/server/repositories/mirrors).
+
+These guides describe the current server source. Published Playground images cover a smaller set of workflows. Check the server revision and enabled listeners with your operator before using optional integrations or automation.
 
 ## Try Crab Playground
 
@@ -24,6 +36,8 @@ Crab Server hosts Git repositories in your object storage and manages sign-in an
   ]}
 />
 
+See [Git, Xet and Cellar](/docs/server/architecture) to follow checkpoint bytes and review comments through their separate storage paths.
+
 ## Connect to an existing server
 
 Ask your team for the server URL and sign in through your browser. Open a repository to browse files, compare commits or review a pull request.
@@ -32,19 +46,38 @@ Ask your team for the server URL and sign in through your browser. Open a reposi
 | --- | --- |
 | Clone a repository or push a large file | [Git and Git LFS](/docs/server/git) |
 | Open issues and review pull requests | [GitHub CLI](/docs/server/github-cli) |
-| Query a dataset at a commit | [Data Studio](/docs/server/datasets#query-a-commit) |
+| Verify a model checkpoint | [Git LFS or the Hub listener](/docs/server/models) |
+| Compare Iceberg snapshots | [Tables](/docs/server/tables) |
+| Publish a package | [Organization registries](/docs/server/packages) |
+| Query a dataset at a commit | [Data Studio](/docs/server/datasets/data-studio) |
 | Upload or download with the optional Hub listener | [Hugging Face CLI](/docs/server/datasets) |
+
+## Take a change through review
+
+1. Find a definition with [code search](/docs/server/repositories/search) and [inspect its history](/docs/server/repositories/browse). Record the change you need in an [issue](/docs/server/collaboration/issues).
+2. Start a [branch](/docs/server/repositories/branches) or [fork](/docs/server/repositories/forks). Commit related [file edits](/docs/server/repositories/files) together.
+3. [Open a pull request](/docs/server/collaboration/pull-requests), link the issue and ask for a [code review](/docs/server/collaboration/reviews). Check the exact revision that [CI tested](/docs/server/automation/checks).
+4. [Merge the change](/docs/server/collaboration/merging) and confirm it on the default branch. Use a [release](/docs/server/repositories/releases) to distribute a named version.
+
+[Trace blockers](/docs/server/collaboration/issues/dependencies) before scheduling a release. Track work across repositories with [Projects](/docs/server/collaboration/projects). Follow requests in [Notifications](/docs/server/collaboration/notifications) or send selected events to another system with [webhooks](/docs/server/automation/webhooks).
 
 ## Run your own server
 
-For shared access, [plan a team deployment](/docs/server/deployment) with your own domain, identity provider and object storage.
+For an evaluation with your own accounts, [install on one host](/docs/server/operations/installation). For shared access, [plan a team deployment](/docs/server/deployment) with your own domain, identity provider and object storage.
+
+- **Access.** Create an [organization](/docs/server/access/organizations), grant [team roles](/docs/server/access/teams) and [protect the default branch](/docs/server/access/branch-protection).
+- **Data.** Provide [S3 access](/docs/server/integrations/s3), configure [Hub clients](/docs/server/integrations/hugging-face) and review [data quality](/docs/server/automation/quality).
+- **Operations.** Check [readiness](/docs/server/operations/health), measure [capacity](/docs/server/operations/limits) and rehearse [recovery](/docs/server/operations/recovery).
+
+## Troubleshoot a request
+
+Start with the first failed operation. If you cannot open a private repository, [check sign-in and token scope](/docs/server/troubleshooting/authentication). If Git reads work but a change fails, [inspect the push response](/docs/server/troubleshooting/pushes). If the commit is present but a file appears missing, [compare the branch and browser index](/docs/server/troubleshooting/indexing).
 
 ## When to use Crab CLI
 
-The CLI and Server ship independently. Check `crab auth login --help` for
-hosted sign-in support in your installed CLI.
+The CLI and Server ship independently. Standard Git and Git LFS are the starting point for hosted repositories. For hosted CLI features in development builds, check `crab auth login --help` and confirm that the server supports the same flow.
 
 | What you have | Where to start |
 | --- | --- |
-| A team server and account | [Sign in to Crab Server](/docs/cli/reference/crab-auth#sign-in-to-crab-server) and use `crab repo list` to find a project |
+| A compatible development build and team account | [Sign in to Crab Server](/docs/cli/reference/crab-auth#sign-in-to-crab-server) and use `crab repo list` to find a project |
 | A bucket and provider credentials | [Configure a direct remote](/docs/cli/getting-started/first-repository) on each machine |

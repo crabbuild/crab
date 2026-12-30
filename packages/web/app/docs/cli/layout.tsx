@@ -1,18 +1,14 @@
-import { DocsLayout } from 'fumadocs-ui/layouts/docs';
-import { cliSource } from '@/lib/source';
-import { CrabLogo } from '@/components/crab-logo';
+import { GuideLayout } from "@/components/docs/guide-layout"
+import { cliSource } from "@/lib/source"
 
 export default function CliDocsLayout({
   children,
 }: {
-  children: React.ReactNode;
+  children: React.ReactNode
 }) {
   return (
-    <DocsLayout
-      tree={cliSource.pageTree}
-      nav={{ title: <span className="flex items-center gap-2"><CrabLogo size={20} /> Crab CLI</span> }}
-    >
+    <GuideLayout tree={cliSource.pageTree} title="Crab CLI">
       {children}
-    </DocsLayout>
-  );
+    </GuideLayout>
+  )
 }

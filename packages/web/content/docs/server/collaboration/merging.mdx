@@ -1,0 +1,38 @@
+---
+title: "Merge pull requests"
+description: "Choose a merge method, understand auto-merge consent and check the result on the target branch."
+meta:
+  contentType: "Reference"
+  goal: "Select a merge method that matches repository policy."
+  audience: "Writers and maintainers"
+---
+
+# Merge pull requests
+
+Open a ready pull request with Write access and check the merge panel. Resolve conflicts and follow links to outstanding reviews and checks before choosing a method. Maintainers choose available methods under **Settings → General → Pull request merge methods**.
+
+<MergeHistory />
+
+| Method | Result on the target branch |
+| --- | --- |
+| Fast-forward | Moves the base to the head when the base is already its ancestor |
+| Merge commit | Records a commit with two parents |
+| Squash | Records one commit with the old base as parent |
+| Rebase | Replays individual changes with new commit IDs and the original authors and messages |
+
+## Use auto-merge
+
+If an administrator enables auto-merge, a writer can choose **Enable auto-merge** on a blocked request. Confirm the method, head and message. Crab rechecks permissions and requirements when the blockers clear. The base can advance. A new head needs fresh consent.
+
+For a branch requiring a [merge queue](/docs/server/collaboration/queue), follow its candidate checks instead.
+
+## Verify the result
+
+After the merge, inspect the default branch in **Code** or run these commands with the actual target branch.
+
+```sh
+git fetch origin
+git log -5 --oneline origin/main
+```
+
+Check the merged content before deleting your topic branch. With squash or rebase, the original head ID may never appear in that log.

@@ -55,7 +55,7 @@ export async function createSocialImage() {
             Crab Server
           </div>
           <div style={{ color: "#d4d4d8", fontSize: 38, lineHeight: 1.25 }}>
-            Git hosting on your own storage
+            Git for large files at any scale
           </div>
         </div>
       </div>

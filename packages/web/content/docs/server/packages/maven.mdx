@@ -1,0 +1,33 @@
+---
+title: "Maven and Gradle artifacts"
+description: "Publish Java coordinates and resolve the same artifact from a consumer build."
+meta:
+  contentType: "Reference"
+  goal: "Match the Maven repository ID to the stored credentials."
+  audience: "JVM maintainers"
+---
+
+# Maven and Gradle artifacts
+
+Create a Maven registry. Copy the Maven endpoint and server ID from **CLI & CI Setup**. A release coordinate combines the group, artifact name and version. For example, `org.ocean:survey:1.0.0` identifies the library that a consumer will request.
+
+## Publish with Maven
+
+1. In your user `settings.xml`, add a server entry with the copied ID and username `crab`. Read the password from `${env.CRAB_PKG_TOKEN}` using a registry write token.
+2. In the producer's `pom.xml`, match that ID and URL under `distributionManagement`. Check the group, artifact and version before deploying.
+3. Run the deploy step from the project root and inspect both the POM and JAR in **Packages**.
+
+<GuideExample
+  title="Inspect the resolved coordinate"
+  kind="shell"
+  flow={["Producer","POM + JAR","Build"]}
+  examples={[
+    ["Deploy","mvn deploy","This publishes the configured artifacts. Verify the distribution repository first."],
+    ["Maven","mvn dependency:tree -Dincludes=org.ocean:survey","Run in a consumer declaring this dependency."],
+    ["Gradle","./gradlew dependencies --configuration runtimeClasspath","Use a Java consumer with the Gradle wrapper. Check the chosen version."],
+  ]}
+/>
+
+## Verify a consumer
+
+For a separate Maven project, configure the read endpoint under `repositories` with matching credentials. For Gradle, use the supplied Maven repository block and a read token. Check the selected dependency and file digest. Browser uploads have a 64 MiB per-file limit. Maven protocol uploads accept up to 256 MiB per file.

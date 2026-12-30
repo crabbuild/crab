@@ -1,0 +1,33 @@
+---
+title: "Fields, grouping and bulk edits"
+description: "Distinguish project fields from issue types and update a selection together."
+meta:
+  contentType: "Reference"
+  goal: "Apply a planning change without losing concurrent edits."
+  audience: "Project editors and triagers"
+---
+
+# Fields, grouping and bulk edits
+
+A project field describes an item in this plan. An organization issue type belongs to the source issue. Changing its type can affect other projects. You need Triage in the source repository to change it, even if you can edit the plan.
+
+## Use issue types in a view
+
+Enable **Show issue type** under **Settings → Views**. Choose **Filter by issue type** to narrow the results. **No type** finds issues without an enabled type. Saved filters follow the type ID when someone renames it.
+
+<PathTrace view="records"
+  title="Where does a field change appear?"
+  steps={[
+    ["Table","Priority","Changes a planning property and can move an item out of a filtered view."],
+    ["Braces","Custom field","For a release channel, group the board by a single-select field defined on the project."],
+    ["File","Issue type","Updates the source issue. Reload other views of that issue to see the new classification."],
+  ]}
+/>
+
+## Verify a bulk edit
+
+1. In a table, select editable rows. The header checkbox covers the current page. Check that you can access every selected source in a shared project.
+2. Choose a status, priority, planning date or custom field. A blank optional value clears the field. Confirm the selection before **Apply to selected**.
+3. Inspect the changed values and [History](/docs/server/collaboration/projects/history). A batch contains up to 50 items and applies together.
+
+**Undo** creates a new edit restoring previous values. If a selected row has changed since then, refresh and select the intended rows again.

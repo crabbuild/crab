@@ -1,0 +1,60 @@
+---
+title: "Package registries"
+description: "Create an organization registry, publish a generic release and check the downloaded artifact."
+meta:
+  contentType: "How-to"
+  goal: "Publish a versioned artifact and verify the downloaded bytes."
+  audience: "Release engineers"
+---
+
+# Package registries
+
+Use a Crab Server with team sign-in and a canonical HTTPS origin. Package routes are unavailable with managed billing. Each organization registry serves one ecosystem.
+
+Start with [registry access and CI tokens](/docs/server/packages/access). For existing releases, see [quotas, retention and recovery](/docs/server/packages/retention).
+
+## Choose a client
+
+Select the format your client uses. Check the publish and download tools before issuing a registry token. Under **CLI & CI Setup**, copy the endpoint for that registry. The Generic example below uses an HTTP upload and a separate read credential.
+
+<ProductLab product="packages" />
+
+| What you publish | Client guide |
+| --- | --- |
+| Images and charts | [OCI, Docker and Helm](/docs/server/packages/oci) |
+| JavaScript, Python or Ruby libraries | [npm](/docs/server/packages/npm) · [PyPI](/docs/server/packages/pypi) · [RubyGems](/docs/server/packages/rubygems) |
+| Rust, Java or .NET libraries | [Cargo](/docs/server/packages/cargo) · [Maven and Gradle](/docs/server/packages/maven) · [NuGet](/docs/server/packages/nuget) |
+| Archives and other files | [Generic HTTP downloads](/docs/server/packages/generic) |
+
+## Publish a generic release
+
+1. As an organization owner, open **Packages → New registry**. Choose **Generic**, use the slug `releases` and keep the registry private.
+2. Open **CLI & CI Setup** to check the endpoint. Under **Access Tokens**, issue a short-lived write token for the registry. Save it in your secret manager.
+3. In a directory with a test archive named `tool.tar.gz`, set `CRAB_ORIGIN` to the HTTPS origin without a trailing slash and `CRAB_ORG` to your organization handle. Supply `CRAB_PKG_TOKEN` from your secret manager. Pick an unused version.
+
+```sh
+url="$CRAB_ORIGIN/pkg/$CRAB_ORG/releases/generic/tool/1.0.0/tool.tar.gz"
+curl -fsS -H "Authorization: Bearer $CRAB_PKG_TOKEN" --upload-file tool.tar.gz "$url"
+```
+
+## Check the download
+
+Open `releases` and inspect `tool` at version `1.0.0`. Compare the displayed SHA-256 with your local file. Switch to a read token in the same shell, keeping the URL from the previous step.
+
+```sh
+curl -fsS -H "Authorization: Bearer $CRAB_PKG_TOKEN" "$url" | cmp tool.tar.gz -
+```
+
+An exit status of zero from `cmp` confirms matching bytes. A published file cannot be replaced with different bytes at the same coordinate. Use a new version for a changed build. See the [registry reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/packages.md) for limits and recovery.
+
+## Recover a deleted package version
+
+An organization owner can open **Recently deleted** for up to 30 days after deletion. Restore requires all referenced content to remain available. Check the recovered digest and reassign any tags that consumers rely on. Retention protects a restored version for 24 hours. Tag it or change the retention policy during that window if you need to keep it longer.
+
+This recovery window applies to registry versions. [Deleted organization repositories](/docs/server/repositories/lifecycle) have a separate recovery process.
+
+## Choose a release channel
+
+Use a registry when a package manager or CI job resolves a dependency by its ecosystem and version. Use a [Git release](/docs/server/repositories/releases) when readers need a tag, release notes and attached downloads. A single build can produce both. Record the source commit and artifact digest alongside the published version.
+
+For an automated consumer, confirm that the read token belongs to the registry shown in **CLI & CI Setup**. A [Git deploy token](/docs/server/access/credentials) authorizes repository reads and cannot replace the registry credential. Test a download from a clean environment before announcing the new version.

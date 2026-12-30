@@ -1,0 +1,37 @@
+---
+title: "File edits and uploads"
+description: "Understand browser edits, multi-file commits, large uploads and safe retries against an exact branch head."
+meta:
+  contentType: "Reference"
+  goal: "Choose the correct file mutation and recover from a conflict."
+  audience: "Contributors and API developers"
+---
+
+# File edits and uploads
+
+Use **Code** to open a file and edit it, or upload related files together. Check the branch and commit message before submitting. Choose a new branch when the change needs review. Open the resulting commit to verify every path.
+
+## Example batch
+
+For a dataset and its metadata, stage the large object first. Include its SHA-256 digest and size alongside the inline metadata in one upload. Readers then see both paths change at the same commit.
+
+| Native repository API | Purpose |
+| --- | --- |
+| `POST`, `PATCH` or `DELETE` on `contents` | Create, edit or remove one path |
+| `PUT uploads/lfs` | Stage verified file bytes without moving a ref |
+| `POST uploads` | Commit 1 to 1,000 entries together |
+
+Each route is relative to `/api/repos/{owner}/{name}/`. Browser writes require a session, CSRF token and repository identity. Paths use hexadecimal bytes. Inline data is limited to 900 KiB per file, 4 MiB decoded per batch and 8 MiB for the JSON request.
+
+<GuideExample
+  title="Choose a file request"
+  kind="request"
+  flow={["File data", "Head check", "Commit"]}
+  examples={[
+    ["Create", "POST /api/repos/team/field-notes/contents", "Provide the branch, expected head, message, request UUID and a hex-encoded path with the new content."],
+    ["Edit", "PATCH /api/repos/team/field-notes/contents", "Capture the version being edited. If another writer changed the branch, refresh before submitting a different edit."],
+    ["Batch", "POST /api/repos/team/field-notes/uploads", "Send the related file entries together. A successful response identifies one commit for the batch."],
+  ]}
+/>
+
+If a reply is lost, retry the same request ID and payload. If the branch changed, refresh and reconcile edits before starting a new request. See the [request examples](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#create-edit-and-delete-files) and [Git LFS workflow](/docs/server/git).

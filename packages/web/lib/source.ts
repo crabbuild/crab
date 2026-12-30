@@ -5,8 +5,8 @@ import { getSidebarIcon } from '@/components/docs/docs-sidebar-icons';
 import { createElement } from 'react';
 
 function extractSlugFromUrl(url: string): string {
-  const match = url.match(/^\/docs\/cli\/(.+)$/);
-  return match ? match[1] : "";
+  const [, , product, ...slugs] = url.split("/");
+  return slugs.join("/") || product;
 }
 
 function extractSlugFromFolder(item: PageTree.Folder): string {
@@ -42,27 +42,17 @@ function removeHiddenSections(nodes: PageTree.Node[]): PageTree.Node[] {
   });
 }
 
-function attachIcons(nodes: PageTree.Node[], depth = 0) {
+function attachIcons(nodes: PageTree.Node[]) {
   for (const node of nodes) {
-    if (node.type === 'page') {
-      // Only attach icons to top-level pages
-      if (depth === 0) {
-        const slug = extractSlugFromUrl(node.url);
-        const Icon = getSidebarIcon(slug);
-        if (Icon) node.icon = createElement(Icon, { key: `icon-${slug}`, className: "text-fd-muted-foreground size-4 shrink-0" });
-      }
-    } else if (node.type === 'folder') {
-      // Only attach icons to top-level folders
-      if (depth === 0) {
-        const slug = extractSlugFromFolder(node);
-        const Icon = getSidebarIcon(slug);
-        if (Icon) node.icon = createElement(Icon, {
-          key: `icon-${slug}`,
-          className: "text-fd-muted-foreground size-4 shrink-0",
-        });
-      }
-      attachIcons(node.children, depth + 1);
-    }
+    if (node.type === 'separator') continue;
+    const slug = node.type === 'folder'
+      ? extractSlugFromFolder(node)
+      : extractSlugFromUrl(node.url);
+    const Icon = getSidebarIcon(slug);
+    if (Icon) node.icon = createElement(Icon, {
+      className: "text-fd-muted-foreground size-4 shrink-0",
+      "aria-hidden": true,
+    });
   }
 }
 
@@ -70,6 +60,7 @@ export const serverSource = loader({
   baseUrl: '/docs/server',
   source: serverDocs.toFumadocsSource(),
 });
+attachIcons(serverSource.pageTree.children);
 
 export const cliSource = loader({
   baseUrl: '/docs/cli',

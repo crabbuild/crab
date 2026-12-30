@@ -15,6 +15,7 @@ export function KnowledgeCheck({
 }) {
   const [selected, setSelected] = useState<number | null>(null)
   const [checked, setChecked] = useState(false)
+  const [saveFailed, setSaveFailed] = useState(false)
   const passed = checked && selected === check.answer
 
   function verify() {
@@ -36,11 +37,15 @@ export function KnowledgeCheck({
         // A malformed local value should not block a correct answer.
       }
 
-      localStorage.setItem(
-        key,
-        JSON.stringify([...new Set([...existing, slug])])
-      )
-      window.dispatchEvent(new Event("crab-library-progress"))
+      try {
+        localStorage.setItem(
+          key,
+          JSON.stringify([...new Set([...existing, slug])])
+        )
+        window.dispatchEvent(new Event("crab-library-progress"))
+      } catch {
+        setSaveFailed(true)
+      }
     }
   }
 
@@ -56,17 +61,15 @@ export function KnowledgeCheck({
     >
       <header className="flex flex-col gap-3 border-b border-border px-5 py-5 sm:flex-row sm:items-center sm:justify-between sm:px-7">
         <div>
-          <p className="m-0 font-mono text-[10px] font-black tracking-[0.18em] text-primary">
-            KNOWLEDGE PROOF
-          </p>
+          <p className="section-kicker m-0">KNOWLEDGE CHECK</p>
           <h2
             id={`knowledge-check-${slug}`}
-            className="m-0 mt-1 text-xl font-black tracking-[-0.03em]"
+            className="m-0 mt-1 text-xl font-bold tracking-[-0.03em]"
           >
-            Check the decision, not your memory.
+            Try it yourself
           </h2>
         </div>
-        <span className="inline-flex w-fit items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 font-mono text-[9px] font-black text-muted-foreground">
+        <span className="inline-flex w-fit items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 font-mono text-xs font-bold text-muted-foreground">
           {passed ? (
             <ShieldCheck
               className="size-4 text-emerald-600 dark:text-emerald-400"
@@ -78,7 +81,7 @@ export function KnowledgeCheck({
               aria-hidden="true"
             />
           )}
-          {passed ? "CONCEPT VERIFIED" : "ONE QUESTION"}
+          {passed ? "CORRECT" : "ONE QUESTION"}
         </span>
       </header>
 
@@ -98,15 +101,10 @@ export function KnowledgeCheck({
             const isWrong = checked && isSelected && index !== check.answer
 
             return (
-              <button
+              <label
                 key={option}
-                type="button"
-                role="radio"
-                aria-checked={isSelected}
-                disabled={checked}
-                onClick={() => setSelected(index)}
                 className={cn(
-                  "flex min-h-12 items-start gap-3 rounded-xl border bg-background px-4 py-3 text-left text-sm leading-6 transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card disabled:cursor-default",
+                  "flex min-h-12 cursor-pointer items-start gap-3 rounded-xl border bg-background px-4 py-3 text-left text-sm leading-6 transition-colors has-focus-visible:ring-2 has-focus-visible:ring-ring has-disabled:cursor-default",
                   isCorrect &&
                     "border-emerald-500 bg-emerald-50 dark:border-emerald-400 dark:bg-emerald-950/40",
                   isWrong &&
@@ -117,9 +115,18 @@ export function KnowledgeCheck({
                     "border-border hover:border-primary"
                 )}
               >
+                <input
+                  type="radio"
+                  name={slug}
+                  className="sr-only"
+                  checked={isSelected}
+                  disabled={checked}
+                  onChange={() => setSelected(index)}
+                />
                 <span
+                  aria-hidden="true"
                   className={cn(
-                    "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[9px] font-black",
+                    "mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-xs font-bold",
                     isCorrect &&
                       "border-emerald-600 bg-emerald-600 text-white dark:border-emerald-400 dark:bg-emerald-400 dark:text-emerald-950",
                     isWrong &&
@@ -143,7 +150,7 @@ export function KnowledgeCheck({
                   )}
                 </span>
                 <span>{option}</span>
-              </button>
+              </label>
             )
           })}
         </div>
@@ -181,10 +188,15 @@ export function KnowledgeCheck({
             )}
           >
             <p className="m-0 font-bold">
-              {passed
-                ? "Correct — keep this boundary."
-                : "Not yet — use the system boundary."}
+              {passed ? "Correct." : "Check the answer and try again."}
             </p>
+            {saveFailed && (
+              <p>
+                Your answer is correct, but this browser couldn’t save your
+                progress.
+              </p>
+            )}
+            <p className="sr-only">{check.options[check.answer]}</p>
             <p className="m-0 mt-1 text-muted-foreground">
               {check.explanation}
             </p>
