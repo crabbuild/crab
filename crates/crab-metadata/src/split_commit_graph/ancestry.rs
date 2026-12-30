@@ -6,8 +6,12 @@ use std::collections::BTreeSet;
 use super::{
     CommitGraphLayer, CommitGraphLayerRef, CommitGraphRecord, Result, corrupt, corrupt_at,
 };
+use crate::error::MetadataError;
 use crate::pages::{HeldPages, Kind, PageRef, Rows};
 use crate::validation::corrupt_object;
+
+/// Every stored node takes more, because its hashes do not compress.
+const LEAST_NODE_BYTES: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Reference {
@@ -158,10 +162,14 @@ impl Index {
     ///
     /// `stored` holds the verified bytes of the layers in `references`, which are
     /// the oldest of the graph, or nothing.
+    ///
+    /// Fails as soon as `max_bytes` certainly cannot store the new sets. The sets of
+    /// a much longer history would take all memory first.
     pub(super) fn build(
         references: &[CommitGraphLayerRef],
         stored: Vec<bytes::Bytes>,
         layers: &[CommitGraphLayer],
+        max_bytes: u64,
     ) -> Result<Self> {
         let mut index = Self::default();
         for (reference, bytes) in references.iter().zip(stored) {
@@ -185,6 +193,9 @@ impl Index {
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| corrupt_object("ancestry", "ordinal exceeds u32"))?;
             index.add(ordinal, record)?;
+            if index.first_use.len() as u64 > max_bytes / LEAST_NODE_BYTES {
+                return Err(MetadataError::CommitGraphSize { maximum: max_bytes });
+            }
         }
         Ok(index)
     }

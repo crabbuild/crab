@@ -20,6 +20,9 @@ pub enum MetadataError {
     /// A constructed path-state index cannot be admitted by its intended reader.
     #[error("path-state index requires {bytes} decoded bytes, exceeding its {maximum}-byte limit")]
     PathStateSize { bytes: u64, maximum: u64 },
+    /// A commit graph takes more bytes than its intended reader admits.
+    #[error("commit graph exceeds its {maximum}-byte limit")]
+    CommitGraphSize { maximum: u64 },
     /// A native publication receipt cannot be admitted by its bounded reader.
     #[error("capsule plan uses {bytes} encoded bytes, exceeding its {maximum}-byte limit")]
     CapsulePlanSize { bytes: u64, maximum: u64 },

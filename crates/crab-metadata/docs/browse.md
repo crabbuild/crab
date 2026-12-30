@@ -175,6 +175,34 @@ verified positional digest; queried records are checked through batched graph re
 It does not hash the complete paged graph during foreground opening. The outer
 capsule/ref-control capture remains a separate bounded-opening qualification gate.
 
+### Limit the size of a graph
+
+A graph may take 256 MiB with all its layers. The default is
+`DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES`.
+
+| Repository | Commits on all refs | Graph | First build | Memory for it |
+| --- | --- | --- | --- | --- |
+| yt-dlp | 24,017 | 18 MiB | 0.5 s | 130 MiB |
+| redis | 52,132 | 40 MiB | 1.2 s | 260 MiB |
+| Kubernetes | 165,021 | 181 MiB | 9.8 s | 1.1 GiB |
+
+- A commit takes 0.8 to 1.1 KiB, mostly for the set of its ancestors. So the limit
+  holds at least 230,000 commits.
+- The table shows the graph alone. With Kubernetes a whole server took up to 2.4 GB for
+  the first index. After a start it took up to 3.1 GB, because it checks the index and all
+  stored objects at the same time.
+- An append to a stored graph makes only the sets of the new commits. 200 more commits
+  of Kubernetes take 0.1 s once the graph is open.
+- A build ends as soon as its sets cannot fit, and `CommitGraphWrite::admit` checks the
+  exact size before the upload. So a larger history costs its reads, but no storage and
+  no unbounded memory.
+- `load_split_commit_graph` makes all sets again to check them. That takes as long as
+  the first build.
+
+Releases up to v2.0.0-alpha.4 have a limit of 128 MiB. Their servers still answer from a
+larger graph, because a query reads single pages. But their maintenance cannot continue
+it, and their `crab fsck` calls it corrupt.
+
 ### Measure graph construction
 
 `qualify_graph_build` measures paged graph construction on the ancestry-growth

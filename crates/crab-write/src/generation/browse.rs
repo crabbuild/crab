@@ -213,11 +213,14 @@ pub async fn build_graph_with_candidates(
     .ok_or_else(|| {
         WriteError::Internal("remote commit graph traversal was incomplete".to_owned())
     })?;
+    // A graph that readers would reject costs no upload, however often a pass
+    // comes back to this repository.
+    write.admit(limits.max_commit_graph_bytes)?;
     upload_split_commit_graph(store, layout, &write).await?;
     let graph_hash = write.descriptor_hash.clone();
     // Upload proved the stored objects equal this write, so reuse its validated
     // graph instead of downloading and decoding every layer again.
-    let graph = write.into_graph(limits.max_commit_graph_bytes)?;
+    let graph = write.into_graph()?;
     let progress = match progress.0 {
         Some(paths) => {
             let (stored, replace_checkpoint) =

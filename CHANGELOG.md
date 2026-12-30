@@ -5,6 +5,11 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
+- Repositories with up to about 230,000 commits, such as Kubernetes, get the index that
+  folder pages, file histories and blames on Crab Server answer from. Its commit graph
+  may now take 256 MiB instead of 128 MiB. A server with the complete Kubernetes takes up
+  to 3.1 GB of memory while it checks that index after a start. See
+  [the limit](crates/crab-metadata/docs/browse.md#limit-the-size-of-a-graph).
 - Crab Server runs on Cellar main at `6c128a3b3`, including changes to
   replication and checkpoints. A push to a busy repository no longer waits for
   seconds while Cellar uploads the repository's whole Cell database.

@@ -382,7 +382,7 @@ async fn poll_projection(
             {
                 tracing::warn!(
                     repository_id = %repository.id,
-                    error = %schedule_error,
+                    error = ?schedule_error,
                     "Git projection repair could not be scheduled"
                 );
             }
@@ -423,7 +423,7 @@ async fn poll_projection(
         Err(error) => {
             tracing::warn!(
                 repository_id = %repository.id,
-                error = %error,
+                error = ?error,
                 "Git projection maintenance scheduling failed"
             );
             state.next_attempt = now + state.retry_delay;
