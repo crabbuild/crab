@@ -5,9 +5,11 @@ integration surfaces should be recorded here before release.
 
 ## Unreleased
 
-- Crab Server runs on Cellar main at `2b7e56bd9`, including changes to
-  replication and checkpoints. `crab-server cells runtime` reports
-  `0.4.1+2b7e56bd9`. Drain and upgrade all nodes together. Review the
+- Crab Server runs on Cellar main at `9863c8ff7`, including changes to
+  replication and checkpoints. A push to a busy repository no longer waits for
+  seconds while Cellar uploads the repository's whole Cell database.
+  `crab-server cells runtime` reports `0.4.1+9863c8ff7`. Drain and upgrade all
+  nodes together. Review the
   [runtime and upgrade notes](crates/crab-server/CELLAR.md#dependency-pins)
   before changing an existing installation.
 - Clones of the same commit share one pack on Crab Server whatever client makes

@@ -689,7 +689,7 @@ with open(run / "commands.log", "w") as log:
             env=env,
         )
         runtime = json.loads(status)
-        assert runtime["runtime"] == "cellar" and runtime["version"] == "0.4.1+2b7e56bd9"
+        assert runtime["runtime"] == "cellar" and runtime["version"] == "0.4.1+9863c8ff7"
         selected_runtime = json.loads(subprocess.check_output(
             server_command("cells", "runtime"), text=True, env=env
         ))
