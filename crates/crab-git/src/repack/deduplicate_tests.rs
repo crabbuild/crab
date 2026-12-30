@@ -149,7 +149,9 @@ fn merged(sources: &[Stored], outside_bases: usize) -> Stored {
     let whole = whole.into_iter().map(|oid| (oid, None)).collect();
     let sources = [sources, &[whole]].concat();
     let union = union_of(&sources);
-    let suppliers = union.suppliers(Use::Store).expect("one more source is enough");
+    let suppliers = union
+        .suppliers(Use::Store)
+        .expect("one more source is enough");
     let objects = union.objects().into_iter();
     let objects = objects.map(|oid| (oid, sources[chosen(&union, &suppliers, &oid)][&oid]));
     objects.collect()

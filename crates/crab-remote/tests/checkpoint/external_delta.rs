@@ -24,7 +24,9 @@ fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
 fn dependent_blobs_pack(blobs: &[(Vec<u8>, Vec<u8>)]) -> (Vec<String>, CapsuleGitPack) {
     let kind = gix_object::Kind::Blob;
     let oid = |data: &[u8]| crab_remote::objects::object_id(kind, data).unwrap();
-    let blobs = blobs.iter().map(|(base, target)| ((oid(base), base), (oid(target), target)));
+    let blobs = blobs
+        .iter()
+        .map(|(base, target)| ((oid(base), base), (oid(target), target)));
     let blobs = blobs.collect::<Vec<_>>();
     let directory = tempfile::tempdir().unwrap();
     let incoming = IncomingPack::from_generated_objects(
@@ -40,7 +42,9 @@ fn dependent_blobs_pack(blobs: &[(Vec<u8>, Vec<u8>)]) -> (Vec<String>, CapsuleGi
         || false,
     )
     .unwrap();
-    let bases = blobs.iter().map(|((base, _), (target, _))| (*target, *base));
+    let bases = blobs
+        .iter()
+        .map(|((base, _), (target, _))| (*target, *base));
     let bodies = blobs.iter().map(|((base, data), (target, _))| {
         let base = ExternalDeltaBase::new(*base, kind, data.to_vec(), 0);
         (*target, base)
@@ -82,7 +86,9 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
     const BLOBS: u32 = 48 * 1024;
     let version = |blob: u32, push: u8| {
         let mut data = vec![0; 96];
-        let seed = blake3::Hasher::new().update(&blob.to_be_bytes()).finalize_xof();
+        let seed = blake3::Hasher::new()
+            .update(&blob.to_be_bytes())
+            .finalize_xof();
         { seed }.fill(&mut data);
         data.push(push);
         data
@@ -90,8 +96,11 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
     let (layout, _) = empty_fixture().await;
     let publish = async |name: &str, oids: Vec<String>, pack| {
         let evidence = GitVisibilityEdit::from_replacement_objects(None, oids[0].clone(), oids);
-        publish_prepared(&layout, tag_capsule_with(&layout, name, evidence, vec![pack]).await)
-            .await;
+        publish_prepared(
+            &layout,
+            tag_capsule_with(&layout, name, evidence, vec![pack]).await,
+        )
+        .await;
     };
     let first = (0..BLOBS).map(|blob| version(blob, 0)).collect::<Vec<_>>();
     let oid = |data: &Vec<u8>| crab_remote::objects::object_id(gix_object::Kind::Blob, data);
@@ -99,7 +108,10 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
     let pack = blob_group_pack(&first.iter().map(Vec::as_slice).collect::<Vec<_>>());
     publish("first", oids.collect(), pack).await;
     for push in 1..5 {
-        let blobs = first.iter().zip(0..).map(|(base, blob)| (base.clone(), version(blob, push)));
+        let blobs = first
+            .iter()
+            .zip(0..)
+            .map(|(base, blob)| (base.clone(), version(blob, push)));
         let (oids, pack) = dependent_blobs_pack(&blobs.collect::<Vec<_>>());
         publish(&format!("push-{push}"), oids, pack).await;
     }
@@ -110,7 +122,9 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
         max_frontier_bytes: maximum,
     };
     let open = async || {
-        let root = crab_write::capsule_protocol::open_root(&layout).await.unwrap();
+        let root = crab_write::capsule_protocol::open_root(&layout)
+            .await
+            .unwrap();
         crab_read::capsule_protocol::open_view_from_root_with_metadata(&layout, root, limits)
             .await
             .unwrap()
@@ -126,7 +140,11 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
 
     let after = open().await;
     let sources = after.layered_checkpoint().unwrap().sources();
-    assert_eq!(sources[0], before.capsule_run_sources()[0], "the first pack was copied");
+    assert_eq!(
+        sources[0],
+        before.capsule_run_sources()[0],
+        "the first pack was copied"
+    );
     let named = sources.iter().flat_map(|source| source.members());
     let named = named.map(|member| member.external_delta_bases().len());
     assert_eq!(named.collect::<Vec<_>>(), [0, 0, 0, 0, BLOBS as usize]);
@@ -149,10 +167,17 @@ async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
     let blobs = (0..BLOBS).step_by(997);
     let expected = blobs.flat_map(|blob| (0..5).map(move |push| version(blob, push)));
     let expected = expected.collect::<Vec<_>>();
-    let oids = expected.iter().map(|data| oid(data).unwrap()).collect::<Vec<_>>();
+    let oids = expected
+        .iter()
+        .map(|data| oid(data).unwrap())
+        .collect::<Vec<_>>();
     let read = operation.read_objects(&oids).await;
     let read = operation.finish(read).await.unwrap();
-    assert!(read.iter().map(|blob| &*blob.data).eq(expected.iter().map(Vec::as_slice)));
+    assert!(
+        read.iter()
+            .map(|blob| &*blob.data)
+            .eq(expected.iter().map(Vec::as_slice))
+    );
     runtime.shutdown().await;
 }
 

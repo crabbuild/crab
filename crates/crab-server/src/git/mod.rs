@@ -752,7 +752,8 @@ async fn send_growing(
         };
         let sent = async {
             wire::write_all_cancellable(writer, head, cancel).await?;
-            pack.write_sideband(writer, keepalive::INTERVAL, cancel).await?;
+            pack.write_sideband(writer, keepalive::INTERVAL, cancel)
+                .await?;
             Ok(())
         };
         tokio::select! {
