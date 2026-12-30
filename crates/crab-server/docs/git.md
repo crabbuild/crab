@@ -354,6 +354,8 @@ Unknown content encodings return HTTP 415. Invalid gzip returns HTTP 400. Oversi
 
 HTTP responses end with a flush packet and end-of-file. They do not send the response-end packet used by the standard-input remote helper.
 
+A server that has to stop during a response fails it at the HTTP level. So neither a client nor a proxy can take a part of a pack for a complete response.
+
 ### Fetch Go modules
 
 A repository serves as a Go module whose path is its address, such as

@@ -25,7 +25,7 @@ use crab_read::{
     native_fetch, plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
 };
 use crab_remote_git::{GeneratedPack, GrowingPack, RemoteGitRepository, RepositoryRefs};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use tokio::{
     io::AsyncWrite,
@@ -609,6 +609,7 @@ async fn fetch(
         }
     };
     let (whole, small) = oneshot::channel();
+    let (complete, completed) = oneshot::channel::<()>();
     let (writer, reader) = tokio::io::duplex(128 * 1024);
     let mut writer = StallLimit::new(writer);
     tokio::spawn(async move {
@@ -688,20 +689,25 @@ async fn fetch(
             Ok::<(), GitError>(())
         }
         .await;
-        if let Err(error) = result
-            && !cancel.is_cancelled()
-        {
-            tracing::warn!(error = ?error, "Git fetch ended without its complete pack");
-            drop(whole);
-            // Unless the whole reply is multiplexed, a failure sideband
-            // belongs to the packfile section.
-            if !packfile_started && band.is_none() {
-                let _ = wire::write_packet(&mut response, b"packfile\n", None, &cancel).await;
+        let sent = match result {
+            Err(error) if !cancel.is_cancelled() => {
+                tracing::warn!(error = ?error, "Git fetch ended without its complete pack");
+                drop(whole);
+                // Unless the whole reply is multiplexed, a failure sideband
+                // belongs to the packfile section.
+                if !packfile_started && band.is_none() {
+                    let _ = wire::write_packet(&mut response, b"packfile\n", None, &cancel).await;
+                }
+                let message = transfer_failure(&error).as_bytes();
+                let _ = wire::write_packet(&mut response, message, Some(3), &cancel).await;
+                let _ = wire::write_flush(&mut response, &cancel).await;
+                let sent = wire::write_all_cancellable(&mut writer, &response, &cancel).await;
+                sent.map_err(GitError::from)
             }
-            let message = transfer_failure(&error).as_bytes();
-            let _ = wire::write_packet(&mut response, message, Some(3), &cancel).await;
-            let _ = wire::write_flush(&mut response, &cancel).await;
-            let _ = wire::write_all_cancellable(&mut writer, &response, &cancel).await;
+            result => result,
+        };
+        if sent.is_ok() {
+            let _ = complete.send(());
         }
     });
     if let Ok(reply) = small.await {
@@ -710,12 +716,18 @@ async fn fetch(
         }
         return Ok((headers, Body::from(reply.body)).into_response());
     }
-    // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
-    let reader = ReaderStream::with_capacity(reader, 64 * 1024);
-    let stream = futures_util::stream::unfold((reader, guard), |(mut stream, guard)| async move {
-        stream.next().await.map(|chunk| (chunk, (stream, guard)))
+    // A server that stops leaves a reply without its end. The HTTP response must fail then,
+    // or it would look complete.
+    let end = stream::once(completed).filter_map(|end| async move {
+        let cut_off = || std::io::Error::other("Git reply was cut off");
+        end.is_err().then(|| Err(cut_off()))
     });
-    Ok((headers, Body::from_stream(stream)).into_response())
+    let reply = ReaderStream::with_capacity(reader, 64 * 1024).chain(end);
+    // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
+    let reply = reply.inspect(move |_| {
+        let _ = &guard;
+    });
+    Ok((headers, Body::from_stream(reply)).into_response())
 }
 
 /// A pack that a reply can start with.

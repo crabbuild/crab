@@ -225,6 +225,19 @@ async fn a_client_that_reads_along_hears_that_its_pack_failed() {
     parts.close().await;
 }
 
+/// Nobody may take a part of a pack for all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_that_a_stopping_server_cannot_finish_fails() {
+    let parts = Parts::new().await;
+    parts.requests.hold_reads(parts.last);
+    let (reply, _) = parts.read_along().await;
+    parts.server.cancellation.cancel();
+    let rest = tokio::time::timeout(Duration::from_secs(30), reply.collect::<Vec<_>>());
+    assert!(rest.await.unwrap().last().is_some_and(Result::is_err));
+    parts.requests.release();
+    parts.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_finished_pack_serves_clients_with_any_kind_of_reply() {
     let server = fixtures::fixture().await;
