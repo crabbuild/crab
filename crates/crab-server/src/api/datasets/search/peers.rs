@@ -177,11 +177,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn peer_loss_recomputes_the_missing_leaf_without_changing_the_ranking() {
-        use crate::server::peer_e2e_tests::{Host, query_cluster};
+        use crate::server::peer_e2e_tests::query_cluster;
         use arrow_array::types::Float32Type;
         use std::sync::atomic::Ordering;
 
-        async fn verify(h: crate::tests::http::Harness, hosts: &mut Vec<Host>) {
+        query_cluster(&[2 << 30], async |h, hosts| {
             let search: SearchSpec=serde_json::from_value(json!({
                 "field":"vector","dimension":1,"metric":"l2","model":"survey","revision":"1","columns":[]
             })).unwrap();
@@ -226,8 +226,8 @@ mod tests {
                 assert_eq!(ranked(c), local);
             }
             h.close().await;
-        }
-        query_cluster(&[2 << 30], verify).await;
+        })
+        .await;
     }
 
     #[test]
