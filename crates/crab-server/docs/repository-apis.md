@@ -2491,9 +2491,16 @@ These local tests do not measure live fleet latency or cost.
 Repository administrators can select **Run in background** on a prepared
 version-2 split. Submit a `COUNT` or integer-column `SUM`,
 `MIN` or `MAX` with optional filters. Multiple reductions and aliases are
-supported. For up to 256 groups and 64 KiB of results, project a single
+supported. For up to 100,000 groups, project a single
 text or integer group key, as in `SELECT label, COUNT(*) AS n FROM data GROUP BY label`.
-Null keys form one group. Oversized results fail without publishing partial rows.
+Null keys form one group. Above 256 rows or 64 KiB, workers spill sorted
+checkpoints to encrypted objects and merge them in reserved local scratch.
+Each attempt accepts up to 100,000 partial rows and 4 MiB from the worker.
+A job can spill 96 runs or 256 MiB, whichever comes first. The final file
+fits 16 MiB including authentication, with at most 64 KiB per row.
+Exceeding a budget fails the job without publishing partial results.
+Status fetches a preview of at most 256 rows or 64 KiB. Use Saved downloads
+for the full result when the preview has fewer rows than `result_rows`.
 For ordered rows, project only text and integer columns, include every
 ORDER BY key and set LIMIT from 1 to 256. Multiple keys and explicit null
 placement are supported. Include a unique final key for repeatable ties.

@@ -172,25 +172,28 @@ fn individually_valid_slices_cannot_publish_a_truncated_group_result() {
         lanes: Default::default(),
         publish: None,
         result: None,
+        runs: Vec::new(),
         expires: None,
         checkpoints: 1,
         error: None,
     };
     let lease = Uuid::now_v7();
     job.apply(Action::Claim { lease }, 0).unwrap();
-    job.apply(
-        Action::Complete {
-            lease,
-            next: None,
-            values: Batch::Multiple {
-                rows: vec![row(MAX_ROWS)],
+    let outcome = job
+        .apply(
+            Action::Complete {
+                lease,
+                next: None,
+                values: Batch::Multiple {
+                    rows: vec![row(MAX_ROWS)],
+                },
             },
-        },
-        1,
-    )
-    .unwrap();
+            1,
+        )
+        .unwrap();
     let view = job.view();
-    assert_eq!(view.state, "failed");
+    assert!(matches!(outcome, Outcome::Spill));
+    assert_eq!(view.state, "running");
     assert!(view.rows.is_none());
 }
 
@@ -204,6 +207,7 @@ fn takeover_and_cancellation_fence_late_completions() {
         lanes: Default::default(),
         publish: None,
         result: None,
+        runs: Vec::new(),
         expires: None,
         checkpoints: 0,
         error: None,
@@ -297,6 +301,7 @@ async fn cancellation_after_reservation_fences_the_final_publisher() {
         key: [1; 32],
         bytes: 80,
         rows: 1,
+        preview: None,
     };
     assert!(matches!(
         send(Action::Publish(object)).await.unwrap().output,

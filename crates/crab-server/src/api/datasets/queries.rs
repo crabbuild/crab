@@ -8,8 +8,8 @@ use crate::{
         dataset_exports::Format,
         dataset_jobs::{Receipt, Status},
         dataset_sql::{
-            Action, Batch, Blob, Change, Command, History, Inspect, Inspection, Outcome, Plan,
-            Position, Row, Task,
+            self, Action, Batch, Blob, Change, Command, History, Inspect, Inspection, Outcome,
+            Plan, Position, Row, Task,
         },
     },
 };
@@ -192,7 +192,7 @@ async fn download(
         .await
         .map_err(|_| Problem::Timeout)??;
     let stored = if let Some(blob) = object.as_ref() {
-        Some(fetch(&repo, id, blob).await?)
+        Some(fetch(&repo, id, blob, false).await?)
     } else {
         None
     };
@@ -204,7 +204,7 @@ async fn download(
                 body.push(b'\n');
             }
             let text = std::str::from_utf8(&body).map_err(|_| index::Error::Invalid)?;
-            let limit = 2 << 20;
+            let limit = 64 << 20;
             Ok(match download.format {
                 Format::Csv => (
                     "text/csv; charset=utf-8",
@@ -260,12 +260,12 @@ async fn status(
         tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
             .await
             .map_err(|_| Problem::Timeout)??;
-        let data = fetch(&repo, id, &blob).await?;
+        let data = fetch(&repo, id, &blob, true).await?;
         let rows = serde_json::Deserializer::from_slice(&data)
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_err(index::Error::from)?;
-        if rows.len() != blob.rows {
+        if blob.preview.is_none() && rows.len() != blob.rows {
             return Err(index::Error::Invalid.into());
         }
         recheck(&server, &repo, &principal, id, blob.lease).await?;
@@ -274,10 +274,23 @@ async fn status(
     Ok(no_store(Json(view)))
 }
 
-async fn fetch(repo: &Repository, id: Uuid, blob: &Blob) -> Result<Vec<u8>, Problem> {
+async fn fetch(
+    repo: &Repository,
+    id: Uuid,
+    blob: &Blob,
+    first_only: bool,
+) -> Result<Vec<u8>, Problem> {
     tokio::time::timeout(
         DEADLINE,
-        output::read_dataset(repo, id, blob.lease, &blob.key, blob.bytes),
+        output::read_dataset(
+            repo,
+            id,
+            blob.lease,
+            &blob.key,
+            blob.bytes,
+            blob.preview,
+            first_only,
+        ),
     )
     .await
     .map_err(|_| Problem::Timeout)?
@@ -347,19 +360,54 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
     let _guard = cancel.clone().drop_guard();
     let execute = async {
         if let Some(rows) = task.publish.take() {
-            return publish(server, repo, id, lease, &task.plan, rows, &cancel).await;
+            return publish(server, repo, id, lease, *task, rows, &cancel)
+                .await
+                .map(Some);
         }
-        Ok(match execute(server, repo, &task, &cancel).await? {
-            (_, None) => Action::TooLarge { lease },
-            (next, Some(values)) => Action::Complete {
+        let (next, values) = execute(server, repo, &task, &cancel).await?;
+        let Some(values) = values else {
+            return Ok(Some(Action::TooLarge { lease }));
+        };
+        let Batch::Multiple { rows } = &values else {
+            return Ok(Some(Action::Complete {
                 lease,
                 next,
                 values,
-            },
-        })
+            }));
+        };
+        let ops = &task.plan.reductions;
+        if rows.len() <= dataset_sql::MAX_ROWS
+            && dataset_sql::result_bytes(ops, rows).map_err(app::Error::Cell)?
+                <= dataset_sql::RESULT_BYTES
+        {
+            let outcome = change(
+                server,
+                repo,
+                id,
+                Action::Complete {
+                    lease,
+                    next,
+                    values: values.clone(),
+                },
+            )
+            .await?;
+            if !matches!(outcome, Outcome::Spill) {
+                return Ok(None);
+            }
+        }
+        let Batch::Multiple { rows } = values else {
+            return Err(index::Error::Invalid.into());
+        };
+        let data = tokio::task::spawn_blocking(move || spill::encode(&task.plan.reductions, rows))
+            .await
+            .map_err(index::Error::from)??;
+        let object = store(server, repo, id, lease, data).await?;
+        Ok(Some(Action::Spill { object, next }))
     };
     let action = match tokio::time::timeout(Duration::from_secs(150), execute).await {
-        Ok(Ok(action)) => action,
+        Ok(Ok(Some(action))) => action,
+        Ok(Ok(None)) => return Ok(true),
+        Ok(Err(Problem::Budget)) => Action::TooLarge { lease },
         Ok(Err(Problem::Busy)) | Err(_) => return Ok(false),
         Ok(Err(error)) => {
             tracing::debug!(%id,%error,"Dataset SQL partition failed");
@@ -387,10 +435,11 @@ async fn publish(
     repo: &Repository,
     id: Uuid,
     lease: Uuid,
-    plan: &Plan,
+    task: Task,
     rows: Vec<Row>,
     cancel: &CancellationToken,
 ) -> Result<Action, Problem> {
+    let plan = &task.plan;
     let principal = worker_actor(server, repo, plan);
     actor(server, repo, &principal).await?;
     let split = &plan.target.split;
@@ -406,18 +455,32 @@ async fn publish(
     {
         return Err(index::Error::Invalid.into());
     }
-    let mut data = Vec::new();
-    for row in &rows {
-        let record = plan
-            .reductions
-            .iter()
-            .map(|(name, _)| name)
-            .zip(row)
-            .collect::<std::collections::BTreeMap<_, _>>();
-        serde_json::to_writer(&mut data, &record).map_err(index::Error::from)?;
-        data.push(b'\n');
-    }
-    let blob = store(server, repo, id, lease, data, rows.len()).await?;
+    let scratch = if task.runs.is_empty() {
+        None
+    } else {
+        let size = task.runs.iter().map(|run| run.bytes as u64).sum();
+        let dir = server
+            .local_staging
+            .create(size, cancel)
+            .await
+            .map_err(index::Error::from)?;
+        for (i, run) in task.runs.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(index::Error::Cancelled.into());
+            }
+            let data = fetch(repo, id, run, false).await?;
+            tokio::fs::write(dir.path().join(i.to_string()), data)
+                .await
+                .map_err(index::Error::from)?;
+        }
+        Some(dir)
+    };
+    let cancel = cancel.clone();
+    let data = tokio::task::spawn_blocking(move || spill::merge(task, rows, scratch, &cancel))
+        .await
+        .map_err(index::Error::from)??;
+    actor(server, repo, &principal).await?;
+    let blob = store(server, repo, id, lease, data).await?;
     actor(server, repo, &principal).await?;
     Ok(Action::Publish(blob))
 }
@@ -427,10 +490,11 @@ async fn store(
     repo: &Repository,
     id: Uuid,
     lease: Uuid,
-    data: Vec<u8>,
-    rows: usize,
+    data: spill::Encoded,
 ) -> Result<Blob, Problem> {
-    let bytes = data.len() + OVERHEAD;
+    let spill::Encoded { frames, rows } = data;
+    let preview = (frames.len() > 1).then(|| frames[0].len() + OVERHEAD);
+    let bytes = frames.iter().map(|f| f.len() + OVERHEAD).sum();
     if bytes > PART_BYTES {
         return Err(Problem::Budget);
     }
@@ -443,12 +507,13 @@ async fn store(
     // Local-mode cursor keys change at restart. Keep a fresh object key
     // with its private receipt so another replica can always read it.
     let key = rand::random();
-    output::put_dataset(repo, id, lease, &key, data)
+    output::put_dataset(repo, id, lease, &key, frames)
         .await
         .map_err(|_| index::Error::Invalid)?;
     Ok(Blob {
         lease,
         key,
+        preview,
         bytes,
         rows,
     })

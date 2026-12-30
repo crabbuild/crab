@@ -102,6 +102,7 @@ struct Cursor {
     current: Option<page::Opened>,
     group: usize,
     sent_header: bool,
+    scanned: u64,
 }
 
 impl Cursor {
@@ -116,6 +117,7 @@ impl Cursor {
             current: None,
             group: 0,
             sent_header: false,
+            scanned: 0,
         }
     }
 
@@ -158,6 +160,7 @@ impl Cursor {
                     if !projection.accepts(group.bounds) {
                         continue;
                     }
+                    self.scanned += group.end - start;
                     budget.group(projection.fields.len())?;
                     let loaded = file
                         .footer
@@ -288,7 +291,8 @@ pub(in crate::api::datasets) async fn partition(
 ) -> Result<(Option<Position>, Option<Batch>), Problem> {
     let (rows, next) = scan(reader, &task.plan.root, &task.plan.sql, true, Some(task)).await?;
     let ops = &task.plan.reductions;
-    if rows.len() > MAX_ROWS {
+    let grouped = ops.iter().any(|(_, op)| *op == Reduction::Group);
+    if !grouped && rows.len() > MAX_ROWS {
         return Ok((next, None));
     }
     let decode = |row: &Value| -> Result<Row, Error> {
@@ -305,7 +309,7 @@ pub(in crate::api::datasets) async fn partition(
         .any(|(_, op)| matches!(op, Reduction::Group | Reduction::Order { .. }))
     {
         let rows = rows.iter().map(decode).collect::<Result<Vec<_>, _>>()?;
-        if result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
+        if !grouped && result_bytes(ops, &rows).map_err(app::Error::Cell)? > RESULT_BYTES {
             return Ok((next, None));
         }
         Batch::Multiple { rows }
@@ -359,14 +363,27 @@ async fn scan(
     }) {
         return Err(Error::Invalid.into());
     }
+    let operation = if task.is_some() {
+        Operation::DatasetSlice
+    } else {
+        Operation::Execute
+    };
     worker
-        .send(&serde_json::to_vec(&Operation::Execute).map_err(Error::from)?)
+        .send(&serde_json::to_vec(&operation).map_err(Error::from)?)
         .await
         .map_err(worker_error)?;
     let projection = Projection::new(&root.schema, &plan);
     let mut cursors = [Cursor::new(task), Cursor::new(None)];
     let mut next = None;
     let mut groups = 0;
+    // Large-cardinality projections can produce a row per input. Cut
+    // checkpoints between whole groups without changing scalar scan costs.
+    let buffered = task.is_some_and(|t| {
+        t.plan
+            .reductions
+            .iter()
+            .any(|(_, op)| *op == Reduction::Group)
+    });
     let slice = tokio::time::Instant::now();
     let mut renew = tokio::time::Instant::now() + Duration::from_secs(10);
     while let Some(request) = worker.request().await.map_err(worker_error)? {
@@ -386,7 +403,9 @@ async fn scan(
         // merges its exact state and advances the pinned cursor atomically.
         if task.is_some()
             && groups > 0
-            && (groups >= 64 || slice.elapsed() >= Duration::from_secs(60))
+            && (groups >= 64
+                || (buffered && cursor.scanned >= 32_768)
+                || slice.elapsed() >= Duration::from_secs(60))
         {
             next = Some(cursor.position());
             worker.send(&[]).await.map_err(worker_error)?;

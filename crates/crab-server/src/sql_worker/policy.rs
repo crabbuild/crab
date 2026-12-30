@@ -30,6 +30,7 @@ pub(super) async fn logical(
 
 pub(super) async fn dataset_rows(
     mut stream: datafusion::physical_plan::SendableRecordBatchStream,
+    max_rows: usize,
 ) -> Result<Vec<u8>> {
     use datafusion::arrow::{
         compute::cast,
@@ -49,7 +50,7 @@ pub(super) async fn dataset_rows(
     let mut rows = 0;
     while let Some(batch) = stream.try_next().await? {
         rows += batch.num_rows();
-        if rows > 10_000 {
+        if rows > max_rows {
             return Err("too many rows".into());
         }
         // Preserve integer precision in browser clients, including widened sums.

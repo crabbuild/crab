@@ -31,6 +31,7 @@ mod review;
 mod rows;
 mod search;
 mod sharded;
+mod spill;
 pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
 // Hub router tests prepare Splits the way the worker does.
 #[cfg(test)]

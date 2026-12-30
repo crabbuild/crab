@@ -543,6 +543,7 @@ export function ServerSql({
   const chartScan = table ? resultScan : initialFull ? "full" : undefined;
   // A background job always covers the full split, independent of the
   // checkbox that configures the next foreground run.
+  const preview = (data?.result_rows ?? 0) > (table?.rows.length ?? 0);
   const resultFull = resultScan === "full";
   const scopeChanged = sharded && full !== resultFull;
   const scanLabel = job
@@ -712,9 +713,9 @@ export function ServerSql({
           Background queries scan the full split and resume after interruption.
           Use COUNT or integer SUM, MIN or MAX with optional filters. To group,
           select one text or integer key and include it in GROUP BY. Results are
-          limited to 256 groups and 64 KiB. For ordered rows, select text or
-          integer columns including all ORDER BY keys and use LIMIT 1–256. Add a
-          unique final key to break ties.
+          limited to 100,000 groups and 16 MiB including encryption. For ordered
+          rows, select text or integer columns including all ORDER BY keys and
+          use LIMIT 1–256. Add a unique final key to break ties.
         </p>
       )}
       {recent && background && (
@@ -800,6 +801,13 @@ export function ServerSql({
                     replaced in history
                   </p>
                 )}
+                {preview && (
+                  <p role="status" className="px-2 pt-2 text-xs">
+                    Preview of {formatCount(table.rows.length, "row")}. Charts
+                    and local downloads use the preview. Use Saved downloads for
+                    all rows.
+                  </p>
+                )}
                 {job && data.state === "complete" && (
                   <SavedResult
                     key={job.id}
@@ -808,7 +816,7 @@ export function ServerSql({
                     empty={!table.rows.length}
                   />
                 )}
-                {executed && (
+                {executed && !preview && (
                   <Reproduce
                     view={{ account, repo, rev, config, split }}
                     engine="server"

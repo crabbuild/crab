@@ -18,7 +18,7 @@ pub(crate) const MAX_ROWS: usize = 256;
 pub(crate) const RESULT_BYTES: usize = 64 * 1024;
 pub(crate) type Row = Vec<Option<String>>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum Batch {
     // Existing scalar checkpoints persist a flat array. An object keeps
@@ -27,7 +27,10 @@ pub(crate) enum Batch {
     Multiple { rows: Vec<Row> },
 }
 
-const LIMIT_MESSAGE: &str = "Background result exceeds 256 rows or 64 KiB. Narrow the query.";
+const LIMIT_MESSAGE: &str =
+    "Query exceeds the spill or result budget. Filter the input or select fewer columns.";
+const MAX_RUNS: usize = 96;
+const MAX_SPILL: usize = 256 << 20;
 const RETENTION_MS: i64 = 24 * 60 * 60_000;
 const HISTORY: usize = 8;
 
@@ -39,6 +42,8 @@ pub(crate) struct Blob {
     pub key: [u8; 32],
     pub bytes: usize,
     pub rows: usize,
+    #[serde(default)]
+    pub preview: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,7 +72,7 @@ pub(crate) struct Position {
     pub group: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Task {
     pub plan: Plan,
     #[serde(default)]
@@ -76,6 +81,8 @@ pub(crate) struct Task {
     pub start: Position,
     #[serde(default)]
     pub publish: Option<Vec<Row>>,
+    #[serde(default)]
+    pub runs: Vec<Blob>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -100,6 +107,8 @@ struct Job {
     publish: Option<Lane>,
     #[serde(default)]
     result: Option<Blob>,
+    #[serde(default)]
+    runs: Vec<Blob>,
     #[serde(default)]
     expires: Option<i64>,
     checkpoints: u64,
@@ -138,6 +147,10 @@ pub(crate) enum Action {
         lease: Uuid,
         bytes: usize,
     },
+    Spill {
+        object: Blob,
+        next: Option<Position>,
+    },
     Publish(Blob),
     TooLarge {
         lease: Uuid,
@@ -159,6 +172,7 @@ pub(crate) struct Command {
 pub(crate) enum Outcome {
     Accepted,
     Reserved,
+    Spill,
     Busy,
     Conflict,
     Stale,
@@ -246,7 +260,7 @@ fn merge(ops: &[(String, Reduction)], rows: &mut Vec<Row>, incoming: Vec<Row>) -
     Ok(())
 }
 
-fn fold(ops: &[(String, Reduction)], totals: &mut Row, values: Row) -> Result<()> {
+pub(crate) fn fold(ops: &[(String, Reduction)], totals: &mut Row, values: Row) -> Result<()> {
     if values.len() != ops.len() || totals.len() != ops.len() {
         return Err(Error::Invalid("Invalid SQL checkpoint"));
     }
@@ -373,6 +387,11 @@ impl Job {
                     stripe_small_splits: self.stripe_small_splits,
                     lane: index,
                     start: lane.start,
+                    runs: if index == LANES {
+                        self.runs.clone()
+                    } else {
+                        Vec::new()
+                    },
                     publish: match &self.values {
                         Batch::Multiple { rows } if index == LANES => Some(rows.clone()),
                         _ => None,
@@ -419,9 +438,13 @@ impl Job {
             (Batch::Multiple { rows }, Batch::Multiple { rows: incoming }) => {
                 merge(ops, rows, incoming)?;
                 if rows.len() > MAX_ROWS || result_bytes(ops, rows)? > RESULT_BYTES {
-                    rows.clear();
-                    self.error = Some(LIMIT_MESSAGE.into());
-                    return Ok(Outcome::Accepted);
+                    if !ops.iter().any(|(_, op)| *op == Reduction::Group) {
+                        self.error = Some(LIMIT_MESSAGE.into());
+                        return Ok(Outcome::Accepted);
+                    }
+                    // Reject the transaction, retaining both the original
+                    // accumulator and lease until the run is durable.
+                    return Ok(Outcome::Spill);
                 }
             }
             _ => return Err(Error::Invalid("Invalid SQL batch")),
@@ -434,7 +457,7 @@ impl Job {
         lane.attempts = 0;
         self.checkpoints += 1;
         if self.lanes.iter().all(|l| l.done)
-            && matches!(&self.values,Batch::Multiple{rows} if !rows.is_empty())
+            && matches!(&self.values,Batch::Multiple{rows} if !rows.is_empty() || !self.runs.is_empty())
         {
             self.publish = Some(Lane::default());
         }
@@ -565,7 +588,7 @@ impl Mutation for Change {
                     let expired = ids.remove(0);
                     let path = format!("{key}/{expired}");
                     if let Some(object) = cx.document::<Job>(&path)?.and_then(|j| j.result) {
-                        iceberg_outputs::retire(cx, expired, object.lease)?;
+                        iceberg_outputs::retire(cx, expired, [object.lease])?;
                     }
                     cx.delete_document(&path)?;
                 }
@@ -590,6 +613,7 @@ impl Mutation for Change {
                     lanes: Default::default(),
                     publish: None,
                     result: None,
+                    runs: Vec::new(),
                     expires: None,
                     checkpoints: 0,
                     error: None,
@@ -601,14 +625,55 @@ impl Mutation for Change {
                 return Ok(MutationResult::Rejected(Outcome::Stale));
             };
             let now = cx.now_ms();
+            let scanning = |lease| {
+                job.active()
+                    && job
+                        .lanes
+                        .iter()
+                        .any(|lane| matches!(lane.lease,Some((id,until)) if id==lease && until>now))
+            };
             let outcome = match action {
-                Action::Reserve { lease, bytes } if job.publisher(lease, now) => {
-                    if iceberg_outputs::reserve(cx, id, lease, 0, bytes)? {
+                Action::Reserve { lease, bytes }
+                    if job.publisher(lease, now) || scanning(lease) =>
+                {
+                    if !job.publisher(lease, now)
+                        && (job.runs.len() >= MAX_RUNS
+                            || job
+                                .runs
+                                .iter()
+                                .map(|o| o.bytes)
+                                .sum::<usize>()
+                                .saturating_add(bytes)
+                                > MAX_SPILL)
+                    {
+                        job.error = Some(LIMIT_MESSAGE.into());
+                        Outcome::Accepted
+                    } else if iceberg_outputs::reserve(cx, id, lease, 0, bytes)? {
                         Outcome::Reserved
                     } else {
                         job.error = Some("SQL result storage quota exceeded".into());
                         Outcome::Accepted
                     }
+                }
+                Action::Spill { object, next } if scanning(object.lease) => {
+                    let lease = object.lease;
+                    iceberg_outputs::seal_parts(
+                        cx,
+                        id,
+                        lease,
+                        object.bytes,
+                        1,
+                        Some(now.saturating_add(RETENTION_MS)),
+                    )?;
+                    job.runs.push(object);
+                    job.apply(
+                        Action::Complete {
+                            lease,
+                            next,
+                            values: Batch::Multiple { rows: Vec::new() },
+                        },
+                        now,
+                    )?
                 }
                 Action::Publish(object) if job.publisher(object.lease, now) => {
                     let expires = now.saturating_add(RETENTION_MS);
@@ -628,8 +693,11 @@ impl Mutation for Change {
                 }
                 other => job.apply(other, now)?,
             };
-            if matches!(outcome, Outcome::Stale) {
+            if matches!(outcome, Outcome::Stale | Outcome::Spill) {
                 return Ok(MutationResult::Rejected(outcome));
+            }
+            if !job.active() && !job.runs.is_empty() {
+                iceberg_outputs::retire(cx, id, job.runs.drain(..).map(|run| run.lease))?;
             }
             (job, outcome)
         };
