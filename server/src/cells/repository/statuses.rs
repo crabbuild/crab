@@ -4,7 +4,6 @@ pub(crate) struct CreateCommitStatus;
 
 impl Mutation for CreateCommitStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 11;
     type Input = CreateCommitStatusInput;
     type Output = CreateCommitStatusOutcome;
 
@@ -115,7 +114,6 @@ pub(crate) struct ListCommitStatuses;
 
 impl Read for ListCommitStatuses {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 7;
     type Input = String;
     type Output = CommitStatusCatalog;
 
@@ -150,7 +148,6 @@ pub(crate) struct GetCommitStatusSubmission;
 
 impl Read for GetCommitStatusSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 8;
     type Input = CommitStatusSubmissionKey;
     type Output = Option<CommitStatusRecord>;
 

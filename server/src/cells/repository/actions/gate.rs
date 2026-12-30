@@ -14,7 +14,6 @@ pub(crate) struct Available {
 
 impl Read for Available {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6115;
     type Input = (u32, String, String);
     type Output = Vec<Self>;
 

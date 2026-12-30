@@ -41,6 +41,7 @@ use crate::{
     api::read_admission,
     app,
     auth::Principal,
+    cells::OperationId,
     cells::directory::sql_quota::Reservation,
     cells::repository::iceberg_query::{Action, Attempt, Change, Input, Job, Outcome, Part},
     metrics::SqlPhase,

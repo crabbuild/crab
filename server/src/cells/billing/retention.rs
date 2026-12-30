@@ -62,7 +62,6 @@ pub(crate) struct Project;
 
 impl Mutation for Project {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 44;
     type Input = (Writer, Change);
     type Output = bool;
 
@@ -139,7 +138,6 @@ pub(crate) struct Intervals;
 
 impl Read for Intervals {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 23;
     type Input = (Uuid, i64, i64, Option<Uuid>, Cursor);
     type Output = Vec<Span>;
 

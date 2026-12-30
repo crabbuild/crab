@@ -52,7 +52,6 @@ pub(crate) struct ExpireUpload;
 
 impl Mutation for ExpireUpload {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 990;
     type Input = Uuid;
     type Output = ();
 
@@ -81,7 +80,6 @@ pub(super) struct InspectStateIndex;
 
 impl Mutation for InspectStateIndex {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 992;
     type Input = StateIndexProbe;
     type Output = Vec<String>;
 

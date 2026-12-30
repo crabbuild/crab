@@ -51,7 +51,6 @@ pub(crate) struct GetCreationOptions;
 
 impl Read for GetCreationOptions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 98;
     type Input = Caller;
     type Output = CreationOptions;
 
@@ -78,7 +77,6 @@ pub(crate) struct AuthorizeCreation;
 
 impl Mutation for AuthorizeCreation {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 40;
     type Input = Creation;
     type Output = CreationOutcome;
 
@@ -156,7 +154,6 @@ pub(crate) struct InitializeCreationProperties;
 
 impl Mutation for InitializeCreationProperties {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 98;
     type Input = Creation;
     type Output = Authorized;
 
@@ -193,7 +190,6 @@ pub(crate) struct AuthorizeImportPublication;
 
 impl Mutation for AuthorizeImportPublication {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 41;
     type Input = ImportPublication;
     type Output = Authorized;
 
@@ -255,7 +251,6 @@ pub(crate) struct Owners;
 
 impl Read for Owners {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 40;
     type Input = ();
     type Output = Vec<Uuid>;
 

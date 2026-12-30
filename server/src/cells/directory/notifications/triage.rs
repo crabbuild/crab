@@ -65,7 +65,6 @@ pub(crate) struct SelectionStatus {
 
 impl Read for CheckSelection {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 24;
     type Input = Selection;
     type Output = Vec<SelectionStatus>;
 
@@ -124,7 +123,6 @@ pub(crate) struct SetState;
 
 impl Mutation for SetState {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 20;
     type Input = SetStateInput;
     type Output = Option<Vec<Changed>>;
 

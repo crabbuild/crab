@@ -1972,6 +1972,30 @@ and sandbox allocations are settled. The pilot has no supported rolling upgrade.
   repeats authorization, checks browser Origin against the ingress authority,
   and streams the public request and response bodies.
 
+### Cell operation IDs
+
+**Replace all nodes together.** Follow the [coordinated replacement procedure](deploy/operations.md#replace-a-version-or-restore-a-deployment).
+Drain requests and resolve outstanding retries before the switch. Peers
+using the old numeric IDs cannot dispatch the new requests. A mutation
+receipt digest includes the wire ID, so retrying a recorded command with
+its old request identity and a new ID can return `RequestConflict`.
+
+To add an operation, implement `Read` or `Mutation` and add a stable name
+to the class's [dispatch table](src/cells/repository/dispatch.rs), for
+example `reports::Find => "repository.reports.find",`. Actions and Catalog
+use `register!` alongside their target and partition checks. AgentSession
+checks the session key before dispatch. Billing advances its revision only
+after a successful mutation. Handlers
+cannot assign numeric IDs.
+
+[Registration](src/cells/operation.rs) hashes the UTF-8 name at compile
+time with 32-bit FNV-1a, keeping the low 30 bits and setting bit 31.
+This excludes the control IDs 0 and `u32::MAX`. A duplicate within one
+class and operation kind fails compilation. Choose a different name for
+the new operation if it collides. Keep published names stable across Rust
+renames and moves. The [replay test](src/cells/operation_tests.rs)
+exercises a read and a mutation that share the same number.
+
 ### Receipts and retries
 
 - A mutation receipt stores the payload digest and the outcome. It commits in
@@ -2013,8 +2037,8 @@ and sandbox allocations are settled. The pilot has no supported rolling upgrade.
 - For an unavailable reply, `cell_ingress_unavailable` identifies the
   Cell class, operation, HTTP status, elapsed time, overload and retry
   headers, and whether this was a replay. It omits request and response
-  bodies. For run detail, check Repository operation 6102 and ActionRun
-  operation 1 separately.
+  bodies. For run detail, check `repository.actions.lookup` and
+  `action_run.inspect` separately.
 
 ### Time budgets
 
@@ -2613,9 +2637,9 @@ Evidence for this feature is in [Verification](#verification).
 ### Browser file command persistence
 
 `cells/repository/file_commands/` retains compact permanent reservations in the
-existing native KV owner. Operations 487–489 provide explicit readiness/preparation,
-reserve/read and one-way intended-ref freezing; discussion-index preparation is
-independent. Canonical input digests bind qualified actors and catalog-relative
+existing native KV owner. `GetState` and `Prepare` manage readiness,
+`Reserve` and `Get` manage reservations, and `Freeze` fixes the intended ref.
+Discussion-index preparation is independent. Canonical input digests bind qualified actors and catalog-relative
 placement, with first sanitized Git author/time. Metadata stays below 128 KiB;
 content bytes never enter Cell envelopes. No application Applied flag exists:
 `v2/plans` intent/terminal records and committed transaction markers remain the
@@ -2770,8 +2794,7 @@ activity. The pending source is indexed under its typed discussion.
 
 ### Author enrichment
 
-Discussion author enrichment uses the bounded native `LookupActors` read
-(Directory operation 6).
+Discussion author enrichment uses the bounded Directory read `LookupActors`.
 
 - It resolves qualified private keys into public UUID, handle and name
   summaries in one snapshot. It changes no repository record or schema.
@@ -2871,7 +2894,7 @@ The branch protection codec keeps existing settings and provider-only records.
 The Author list menu combines Directory handle completion with native query
 navigation.
 
-- Directory read 8 returns a bounded `items`/`truncated` result. It uses 21
+- Directory read `CompleteHandles` returns a bounded `items`/`truncated` result. It uses 21
   indexed matches to tell exactly 20 apart from an incomplete result.
 - Update native peers together for this output change. There is no old-array
   reader.
@@ -3935,8 +3958,9 @@ crab-server --config server.toml cells prepare-projects --owner OWNER --name NAM
   codec belongs to this index format.
 - The canonical discussion row and its projection commit together.
 - Canonical data and replay receipts stay unchanged.
-- Author handles resolve in Directory reads 7/8. Private bindings travel in
-  native list inputs and are included in cursor fingerprints.
+- The Directory resolves author handles with `ResolveHandles` and
+  `CompleteHandles`. Private bindings travel in native list inputs and are
+  included in cursor fingerprints.
 - There is no distributed snapshot across the Directory and repository Cell.
   Each query uses the identities it resolved and rechecks the durable repository
   grant after awaited reads.
@@ -3954,10 +3978,11 @@ crab-server --config server.toml cells prepare-projects --owner OWNER --name NAM
 - Interrupted rebuilds resume through the same CLI.
 - Native list inputs add ordered public-name/account-ID bindings. List output
   adds `assigned_to_me`.
-- Repository read 263 returns up to 20 unique historical actor snapshots plus
-  truncation. Private peer applications must deploy together.
+- The Repository read `AssigneeOptions` returns up to 20 unique historical
+  actor snapshots plus truncation. Private peer applications must deploy together.
 - HTTP resolves public handles and the current qualified account through
-  Directory reads 7/12. Native SQL then applies IDs.
+  the Directory reads `ResolveHandles` and `LookupAccounts`. Native SQL then
+  applies IDs.
 - Literal `actor/UUID` and wildcard terms need no Directory binding.
 - Counts and cursors include resolved IDs. Names grant no authority.
 - Menu presentation merges current members and optional public profiles. It
@@ -4056,10 +4081,9 @@ crab-server --config server.toml cells prepare-projects --owner OWNER --name NAM
   native transaction, after replay checks.
 - The latest decisive review stays in the canonical decision table. Comments do
   not overwrite it.
-- Private read 252 returns bounded participant pages, including uninvited
-  commenters, with point joins to their canonical sources.
-- The retired request-only read 251 is removed. Deploy matching native peers and
-  UI.
+- `ListReviewers` returns bounded participant pages, including uninvited
+  commenters, with point joins to their canonical sources. Deploy matching
+  native peers and UI.
 - The existing reviewer clear phase removes eight rows per frame. It then
   replaces the empty derived table with the new constrained shape. This avoids
   the full-table constraint validation of ALTER ADD COLUMN.

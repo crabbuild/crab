@@ -101,7 +101,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 457;
     type Input = PrepareInput;
     type Output = PrepareOutcome;
 
@@ -243,7 +242,6 @@ fn validate_source_reservation(context: &Transaction<'_>, reservation: &Reservat
 // and both current grants before sending this private command.
 impl Mutation for Retire {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 458;
     type Input = Reservation;
     type Output = RetireOutcome;
 
@@ -333,7 +331,6 @@ pub(crate) struct GetMove;
 
 impl Read for GetMove {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 457;
     type Input = u64;
     type Output = Option<Decision>;
 
@@ -354,7 +351,6 @@ pub(crate) struct GetLocation;
 
 impl Read for GetLocation {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 459;
     type Input = u64;
     type Output = Location;
 
@@ -382,7 +378,6 @@ pub(crate) struct GetLocations;
 
 impl Read for GetLocations {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 460;
     type Input = Vec<u64>;
     type Output = Vec<Location>;
 
@@ -424,7 +419,6 @@ pub(crate) struct HasReservations;
 
 impl Read for HasReservations {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 458;
     type Input = ();
     type Output = bool;
 
@@ -445,7 +439,6 @@ pub(crate) struct Fence;
 
 impl Mutation for Fence {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 460;
     type Input = Reservation;
     type Output = FenceOutcome;
 
@@ -614,7 +607,6 @@ pub(crate) struct Publish;
 
 impl Mutation for Publish {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 459;
     type Input = Decision;
     type Output = PublishOutcome;
 

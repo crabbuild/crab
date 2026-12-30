@@ -66,7 +66,6 @@ pub(crate) struct Providers;
 
 impl Read for Providers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 803;
     type Input = ();
     type Output = Vec<Account>;
 
@@ -83,7 +82,6 @@ pub(crate) struct Credential;
 
 impl Read for Credential {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 804;
     type Input = Uuid;
     type Output = Option<(Account, String)>;
 
@@ -99,7 +97,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 801;
     type Input = ();
     type Output = Vec<Entry>;
 
@@ -112,7 +109,6 @@ pub(crate) struct Configuration;
 
 impl Read for Configuration {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 802;
     type Input = Uuid;
     type Output = Option<String>;
 
@@ -199,7 +195,6 @@ pub(crate) struct Edit;
 
 impl Mutation for Edit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 801;
     type Input = Change;
     type Output = Outcome;
 

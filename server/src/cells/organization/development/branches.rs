@@ -22,7 +22,6 @@ pub(crate) struct Track;
 
 impl Mutation for Track {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 88;
     type Input = TrackInput;
     type Output = ();
 
@@ -47,7 +46,6 @@ pub(crate) struct Candidates;
 
 impl Read for Candidates {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 88;
     type Input = (Branch, Option<Destination>);
     type Output = (Vec<Destination>, bool);
 
@@ -72,7 +70,6 @@ pub(crate) struct Promote;
 
 impl Mutation for Promote {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 89;
     type Input = Pair;
     type Output = bool;
 

@@ -13,7 +13,6 @@ pub(crate) struct List {
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6122;
     type Input = Self;
     type Output = serde_json::Value;
 
@@ -81,7 +80,6 @@ pub(crate) struct Remove {
 
 impl Mutation for Remove {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6122;
     type Input = Self;
     type Output = bool;
 

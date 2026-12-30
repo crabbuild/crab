@@ -55,7 +55,6 @@ pub(crate) struct GetReviewState;
 
 impl Read for GetReviewState {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 326;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -68,7 +67,6 @@ pub(crate) struct PrepareReviewState;
 
 impl Mutation for PrepareReviewState {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 326;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 
@@ -169,7 +167,6 @@ pub(crate) struct GetReviewDetail;
 
 impl Read for GetReviewDetail {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 324;
     type Input = PullChildKey;
     type Output = Option<Detail>;
 
@@ -192,7 +189,6 @@ pub(crate) struct ListReviewDetails;
 
 impl Read for ListReviewDetails {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 325;
     type Input = PullChildListInput;
     type Output = Option<crate::cells::repository::collaboration::Page<Detail>>;
 
@@ -295,7 +291,6 @@ pub(in crate::cells::repository::pulls) fn expire_approvals(
 
 impl Mutation for DismissReview {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 324;
     type Input = Input;
     type Output = Outcome;
 

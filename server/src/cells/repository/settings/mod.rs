@@ -83,7 +83,6 @@ pub(crate) struct ReplaceBranchProtections;
 
 impl Mutation for ReplaceBranchProtections {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 14;
     type Input = ReplaceBranchProtectionsInput;
     type Output = ReplaceBranchProtectionsOutcome;
 
@@ -135,7 +134,6 @@ pub(crate) struct ReplaceRepositoryLifecycle;
 
 impl Mutation for ReplaceRepositoryLifecycle {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 15;
     type Input = ReplaceRepositoryLifecycleInput;
     type Output = ReplaceRepositoryLifecycleOutcome;
 
@@ -187,7 +185,6 @@ pub(crate) struct GetBranchProtections;
 
 impl Read for GetBranchProtections {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 13;
     type Input = ();
     type Output = Option<BranchProtectionSettings>;
 
@@ -240,7 +237,6 @@ pub(crate) struct GetRepositoryLifecycle;
 
 impl Read for GetRepositoryLifecycle {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 14;
     type Input = ();
     type Output = RepositoryLifecycleRecord;
 

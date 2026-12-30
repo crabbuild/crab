@@ -206,7 +206,6 @@ pub(crate) struct GetState;
 
 impl Read for GetState {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 487;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -223,7 +222,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 487;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 
@@ -274,7 +272,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 488;
     type Input = Binding;
     type Output = Outcome;
 
@@ -299,7 +296,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 488;
     type Input = Reservation;
     type Output = Outcome;
 
@@ -363,7 +359,6 @@ pub(crate) struct Freeze;
 
 impl Mutation for Freeze {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 489;
     type Input = FreezeInput;
     type Output = Outcome;
 
@@ -401,7 +396,6 @@ pub(crate) struct FreezeIceberg;
 
 impl Mutation for FreezeIceberg {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 704;
     type Input = FreezeIcebergInput;
     type Output = Outcome;
 

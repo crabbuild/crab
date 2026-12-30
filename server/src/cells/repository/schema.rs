@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::OperationId;
 use uuid::Uuid;
 
 /// Checks that this Cell belongs to `repository`, or creates its tables.

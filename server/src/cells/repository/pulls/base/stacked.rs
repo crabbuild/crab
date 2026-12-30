@@ -81,7 +81,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 450;
     type Input = Query;
     type Output = View;
 
@@ -120,7 +119,6 @@ pub(crate) struct Resolve;
 
 impl Read for Resolve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 451;
     type Input = ResolveInput;
     type Output = Resolution;
 
@@ -176,7 +174,6 @@ pub(crate) struct Apply;
 
 impl Mutation for Apply {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 450;
     type Input = Vec<Batch>;
     type Output = bool;
 

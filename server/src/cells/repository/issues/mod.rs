@@ -15,7 +15,6 @@ pub(crate) struct CreateIssue;
 
 impl Mutation for CreateIssue {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 1;
     type Input = CreateIssueInput;
     type Output = CreateIssueOutcome;
 
@@ -212,7 +211,6 @@ pub(crate) struct CreateComment;
 
 impl Mutation for CreateComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 2;
     type Input = CreateCommentInput;
     type Output = CreateCommentOutcome;
 
@@ -371,7 +369,6 @@ pub(crate) struct UpdateIssue;
 
 impl Mutation for UpdateIssue {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 3;
     type Input = UpdateIssueInput;
     type Output = UpdateIssueOutcome;
 
@@ -676,7 +673,6 @@ pub(crate) struct UpdateComment;
 
 impl Mutation for UpdateComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 4;
     type Input = UpdateCommentInput;
     type Output = UpdateCommentOutcome;
 

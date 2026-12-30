@@ -205,7 +205,6 @@ pub(crate) struct CreateMilestone;
 
 impl Mutation for CreateMilestone {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 200;
     type Input = CreateMilestoneInput;
     type Output = Decision<Milestone>;
 
@@ -289,7 +288,6 @@ pub(crate) struct EditMilestone;
 
 impl Mutation for EditMilestone {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 201;
     type Input = EditMilestoneInput;
     type Output = Decision<Milestone>;
 
@@ -358,7 +356,6 @@ pub(crate) struct GetMilestone;
 
 impl Read for GetMilestone {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 200;
     type Input = u64;
     type Output = Option<Milestone>;
 
@@ -371,7 +368,6 @@ pub(crate) struct ListMilestones;
 
 impl Read for ListMilestones {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 201;
     type Input = ListMilestonesInput;
     type Output = Page<Milestone>;
 
@@ -448,7 +444,6 @@ pub(crate) struct GetAssignment;
 
 impl Read for GetAssignment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 202;
     type Input = Subject;
     type Output = Option<Assignment>;
 
@@ -602,7 +597,6 @@ pub(crate) struct AssignMilestone;
 
 impl Mutation for AssignMilestone {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 202;
     type Input = AssignMilestoneInput;
     type Output = Decision<Assignment>;
 
@@ -702,7 +696,6 @@ pub(crate) struct ListMilestoneItems;
 
 impl Read for ListMilestoneItems {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 203;
     type Input = ListMilestoneItemsInput;
     type Output = Option<Page<SubjectSummary>>;
 

@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Address, Error, Result,
+    Address, Error, OperationId, Result,
     application::{self, Mutation, MutationIdentity, Read},
     catalog::transaction::ReadView,
     loaded::{Publications, Publishing},

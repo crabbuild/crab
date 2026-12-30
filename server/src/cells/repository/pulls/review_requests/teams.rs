@@ -58,7 +58,6 @@ pub(crate) struct SetTeamReviewRequest;
 
 impl Mutation for SetTeamReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 258;
     type Input = TeamSelection;
     type Output = TeamOutcome;
 

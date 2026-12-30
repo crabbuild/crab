@@ -1093,12 +1093,11 @@ normal meanings. Display names never resolve identities. Renames release the old
 handle without rewriting discussion records; handles are not access grants.
 
 Private native list inputs carry exactly the ordered bindings extracted from
-the query. Public HTTP parameters cannot supply those bindings. Directory reads
-7/8 resolve at most 64 handles or return up to 20 public actor summaries from
-one indexed handle prefix.
+the query. Public HTTP parameters cannot supply those bindings. The Directory read
+`ResolveHandles` resolves at most 64 handles. `CompleteHandles` returns
+up to 20 public actor summaries from one indexed handle prefix, with
+`items` and `truncated` fields. Update all native peers together.
 
-Read 8 returns `items` and `truncated`, rather than a
-bare array; update all native peers together. No older-output reader is supported.
 Integration-account author syntax, mention search predicates and complete
 involvement predicates remain open.
 

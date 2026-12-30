@@ -644,7 +644,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 525;
     type Input = (String, Option<Uuid>, bool);
     type Output = (Vec<IcebergRun>, Option<Stored>);
 
@@ -684,7 +683,6 @@ pub(crate) struct ResultBlocks;
 
 impl Read for ResultBlocks {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 532;
     type Input = (String, Uuid, usize);
     type Output = Vec<String>;
 
@@ -715,7 +713,6 @@ pub(crate) struct Cancel;
 
 impl Read for Status {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 529;
     type Input = (String, Uuid);
     type Output = Option<IcebergRun>;
 
@@ -733,7 +730,6 @@ impl Read for Status {
 
 impl Mutation for Cancel {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 529;
     type Input = (String, Uuid);
     type Output = (
         Option<IcebergRun>,
@@ -777,7 +773,6 @@ pub(crate) struct Age;
 #[cfg(test)]
 impl Mutation for Age {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_404;
     type Input = (Uuid, i64);
     type Output = (bool, bool);
 

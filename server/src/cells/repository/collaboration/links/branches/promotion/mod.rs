@@ -87,7 +87,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 465;
     type Input = ();
     type Output = bool;
 

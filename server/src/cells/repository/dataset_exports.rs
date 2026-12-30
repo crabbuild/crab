@@ -294,7 +294,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 512;
     type Input = (Scope, Identity);
     type Output = Vec<Job>;
 
@@ -315,7 +314,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 512;
     type Input = (Scope, Uuid, Action);
     type Output = Outcome;
 

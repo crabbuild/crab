@@ -67,7 +67,6 @@ pub(crate) struct GetHistory;
 
 impl Read for GetHistory {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 398;
     type Input = HistoryQuery;
     type Output = Option<ledger::History>;
 

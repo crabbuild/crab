@@ -9,7 +9,6 @@ pub(crate) struct CreatePullReview;
 
 impl Mutation for CreatePullReview {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 20;
     type Input = CreatePullReviewInput;
     type Output = CreatePullReviewOutcome;
 
@@ -228,7 +227,6 @@ pub(crate) struct UpdatePullReview;
 
 impl Mutation for UpdatePullReview {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 21;
     type Input = UpdatePullReviewInput;
     type Output = UpdatePullReviewOutcome;
 
@@ -298,7 +296,6 @@ pub(crate) struct GetPullReview;
 
 impl Read for GetPullReview {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 20;
     type Input = PullChildKey;
     type Output = Option<PullReviewRecord>;
 
@@ -314,7 +311,6 @@ pub(crate) struct ListPullReviews;
 
 impl Read for ListPullReviews {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 21;
     type Input = PullChildListInput;
     type Output = Option<PullReviewPage>;
 
@@ -344,7 +340,6 @@ pub(crate) struct GetPullReviewSubmission;
 
 impl Read for GetPullReviewSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 22;
     type Input = PullSubmissionKey;
     type Output = Option<PullReviewRecord>;
 

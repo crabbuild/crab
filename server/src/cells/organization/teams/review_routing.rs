@@ -124,7 +124,6 @@ pub(crate) struct GetSettings;
 
 impl Read for GetSettings {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 50;
     type Input = Key;
     type Output = Settings;
 
@@ -150,7 +149,6 @@ pub(crate) struct ReviewRoster;
 
 impl Read for ReviewRoster {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 51;
     type Input = Uuid;
     type Output = TeamReviewRoster;
 

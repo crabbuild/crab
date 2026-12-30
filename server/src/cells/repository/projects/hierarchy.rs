@@ -385,7 +385,6 @@ pub(crate) struct GetHierarchy;
 
 impl Read for GetHierarchy {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 394;
     type Input = Query;
     type Output = Option<Hierarchy>;
 

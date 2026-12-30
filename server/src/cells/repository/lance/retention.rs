@@ -71,7 +71,6 @@ pub(crate) struct Retire;
 
 impl Mutation for Retire {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 551;
     type Input = (Scope, Uuid, IdentityKey, Request);
     type Output = Option<Inventory>;
 

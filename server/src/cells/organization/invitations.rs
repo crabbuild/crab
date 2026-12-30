@@ -174,7 +174,6 @@ pub(crate) struct Invite;
 
 impl Mutation for Invite {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = InviteInput;
     type Output = ChangeOutcome<Invitation>;
 
@@ -280,7 +279,6 @@ pub(crate) struct CancelInvitation;
 
 impl Mutation for CancelInvitation {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = InvitationKey;
     type Output = ChangeOutcome<Invitation>;
 
@@ -315,7 +313,6 @@ pub(crate) struct DecideInvitation;
 
 impl Mutation for DecideInvitation {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6;
     type Input = Decision;
     type Output = ChangeOutcome<Invitation>;
 
@@ -435,7 +432,6 @@ pub(crate) struct GetInvitation;
 
 impl Read for GetInvitation {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = MemberKey;
     type Output = Option<InvitationView>;
 
@@ -482,7 +478,6 @@ pub(crate) struct ListInvitations;
 
 impl Read for ListInvitations {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6;
     type Input = PageQuery;
     type Output = Page<Invitation>;
 
@@ -495,7 +490,6 @@ pub(crate) struct FindInvitations;
 
 impl Read for FindInvitations {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 84;
     type Input = PeopleQuery;
     type Output = Page<Invitation>;
 

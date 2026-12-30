@@ -70,7 +70,6 @@ pub(crate) struct GetPins;
 
 impl Read for GetPins {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 320;
     type Input = ();
     type Output = Page;
 
@@ -141,7 +140,6 @@ pub(crate) struct SetPins;
 
 impl Mutation for SetPins {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 320;
     type Input = Input;
     type Output = Outcome;
 

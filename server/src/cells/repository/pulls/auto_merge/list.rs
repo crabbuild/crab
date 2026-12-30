@@ -48,7 +48,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 440;
     type Input = Query;
     type Output = Page;
 

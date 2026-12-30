@@ -401,7 +401,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = (Key, IdentityKey, u32);
     type Output = Journal;
 
@@ -458,7 +457,6 @@ pub(crate) struct Update {
 
 impl Mutation for Update {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = Self;
     type Output = Option<usize>;
 

@@ -31,7 +31,6 @@ pub(crate) struct Approve;
 
 impl Mutation for Approve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 41;
     type Input = (Uuid, i64, String);
     type Output = bool;
 
@@ -79,7 +78,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 17;
     type Input = (Uuid, i64);
     type Output = Option<Window>;
 
@@ -124,7 +122,6 @@ pub(crate) struct Ready;
 
 impl Read for Ready {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 18;
     type Input = ();
     type Output = Option<(Uuid, i64)>;
 
@@ -159,7 +156,6 @@ pub(crate) struct Freeze;
 
 impl Mutation for Freeze {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 42;
     type Input = (Uuid, i64);
     type Output = Option<Window>;
 
@@ -184,7 +180,6 @@ pub(crate) struct Published;
 
 impl Mutation for Published {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 43;
     type Input = sources::Certificate;
     type Output = ();
 

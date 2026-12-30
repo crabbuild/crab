@@ -354,7 +354,6 @@ fn has_linked_work(context: &Transaction<'_>, subject: Subject) -> Result<bool> 
 
 impl Read for Capture {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 456;
     type Input = CaptureInput;
     type Output = CaptureOutcome;
 
@@ -576,7 +575,6 @@ pub(crate) struct Stage;
 
 impl Mutation for Stage {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 456;
     type Input = StageInput;
     type Output = StageOutcome;
 

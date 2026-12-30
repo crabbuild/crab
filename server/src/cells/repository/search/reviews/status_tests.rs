@@ -530,7 +530,6 @@ pub(in crate::cells::repository) struct PreviousFormat;
 
 impl Mutation for PreviousFormat {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_514;
     type Input = ();
     type Output = ();
 

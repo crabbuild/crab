@@ -423,7 +423,6 @@ impl Pending {
 
 impl Mutation for Resolve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6113;
     type Input = Self;
     type Output = bool;
 

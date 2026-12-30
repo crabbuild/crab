@@ -258,7 +258,6 @@ pub(crate) struct GetAccess;
 
 impl Read for GetAccess {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 91;
     type Input = ProjectKey;
     type Output = Option<AccessView>;
 
@@ -344,7 +343,6 @@ pub(crate) struct GetWorkspace;
 
 impl Read for GetWorkspace {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 94;
     type Input = ProjectCaller;
     type Output = WorkspaceAccess;
 
@@ -369,7 +367,6 @@ pub(crate) struct InspectCollaborators;
 
 impl Read for InspectCollaborators {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 95;
     type Input = CollaboratorInspection;
     type Output = Vec<Uuid>;
 

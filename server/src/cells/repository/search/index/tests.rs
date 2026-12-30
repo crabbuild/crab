@@ -627,7 +627,6 @@ pub(in crate::cells::repository) enum IndexFixtureInput {
 
 impl Mutation for IndexFixture {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 985;
     type Input = IndexFixtureInput;
     type Output = Option<u64>;
 

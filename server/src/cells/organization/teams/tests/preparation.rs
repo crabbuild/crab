@@ -4,7 +4,6 @@ pub(in crate::cells::organization) struct WithoutTeams;
 
 impl Mutation for WithoutTeams {
     const CLASS: &'static str = crate::cells::organization::CLASS;
-    const ID: u32 = 65_500;
     type Input = Caller;
     type Output = ();
 
@@ -19,7 +18,6 @@ pub(in crate::cells::organization) struct FailedStep;
 
 impl Mutation for FailedStep {
     const CLASS: &'static str = crate::cells::organization::CLASS;
-    const ID: u32 = 65_501;
     type Input = PrepareInput;
     type Output = ();
 

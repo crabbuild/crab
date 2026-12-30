@@ -53,7 +53,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 11;
     type Input = ListInput;
     type Output = Listing;
 
@@ -161,7 +160,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 12;
     type Input = Key;
     type Output = Option<View>;
 
@@ -295,7 +293,6 @@ pub(crate) struct Members;
 
 impl Read for Members {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 13;
     type Input = MemberInput;
     type Output = Page<Membership, MemberCursor>;
 
@@ -308,7 +305,6 @@ pub(crate) struct GetMembership;
 
 impl Read for GetMembership {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 14;
     type Input = MemberKey;
     type Output = Membership;
 
@@ -321,7 +317,6 @@ pub(crate) struct Candidates;
 
 impl Read for Candidates {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 15;
     type Input = MemberInput;
     type Output = Page<Membership, MemberCursor>;
 
@@ -351,7 +346,6 @@ pub(crate) struct MentionMembers;
 
 impl Read for MentionMembers {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 18;
     type Input = MentionMembersInput;
     type Output = Page<Uuid, MemberCursor>;
 
@@ -413,7 +407,6 @@ impl Read for MentionMembers {
 
 impl Read for GetPolicy {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 16;
     type Input = Caller;
     type Output = Policy;
 

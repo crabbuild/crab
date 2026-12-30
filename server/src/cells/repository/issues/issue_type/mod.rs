@@ -68,7 +68,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 291;
     type Input = SetInput;
     type Output = Outcome;
 

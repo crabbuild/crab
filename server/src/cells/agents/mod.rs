@@ -1,9 +1,7 @@
 //! Private AgentSession authority. Only Repository start delivery creates a session.
 use super::{
     Error, Result,
-    application::{
-        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-    },
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
     directory::IdentityKey,
 };
 use serde::{Deserialize, Serialize};
@@ -333,7 +331,6 @@ pub(super) struct Start;
 
 impl Mutation for Start {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = FirstTurn;
     type Output = Key;
 
@@ -427,7 +424,6 @@ pub(crate) struct Erase {
 
 impl Mutation for Erase {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = Self;
     type Output = ();
 
@@ -459,7 +455,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = (Key, IdentityKey, u32);
     type Output = Status;
 
@@ -492,7 +487,6 @@ pub(crate) struct ReadSource;
 
 impl Read for ReadSource {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = (Key, IdentityKey, u32);
     type Output = Source;
 
@@ -532,6 +526,13 @@ impl Source {
     }
 }
 
+super::operation::dispatch! {
+    Mutation dispatch_write, "invalid AgentSession command";
+    Start => "agent_session.start",
+    Erase => "agent_session.erase",
+    Update => "agent_session.update",
+}
+
 pub(super) fn write(
     ctx: &mut Transaction<'_>,
     key: Key,
@@ -541,24 +542,21 @@ pub(super) fn write(
     if input["key"] != serde_json::to_value(key)? {
         return Err(Error::Invalid("invalid AgentSession command"));
     }
-    match id {
-        Start::ID => invoke_mutation::<Start>(ctx, input),
-        Erase::ID => invoke_mutation::<Erase>(ctx, input),
-        Update::ID => invoke_mutation::<Update>(ctx, input),
-        _ => Err(Error::Invalid("invalid AgentSession command")),
-    }
+    dispatch_write(ctx, id, input)
+}
+
+super::operation::dispatch! {
+    Read dispatch_read, "invalid AgentSession read";
+    ReadPreview => "agent_session.read_preview",
+    PollCommand => "agent_session.poll_command",
+    History => "agent_session.history",
+    Inspect => "agent_session.inspect",
+    ReadSource => "agent_session.read_source",
 }
 
 pub(super) fn read(ctx: &mut Transaction<'_>, key: Key, id: u32, input: Value) -> Result<Value> {
     if input[0] != serde_json::to_value(key)? {
         return Err(Error::Invalid("invalid AgentSession read"));
     }
-    match id {
-        ReadPreview::ID => invoke_read::<ReadPreview>(ctx, input),
-        PollCommand::ID => invoke_read::<PollCommand>(ctx, input),
-        History::ID => invoke_read::<History>(ctx, input),
-        Inspect::ID => invoke_read::<Inspect>(ctx, input),
-        ReadSource::ID => invoke_read::<ReadSource>(ctx, input),
-        _ => Err(Error::Invalid("invalid AgentSession read")),
-    }
+    dispatch_read(ctx, id, input)
 }

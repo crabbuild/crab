@@ -73,7 +73,6 @@ pub(crate) struct ChangeState;
 
 impl Mutation for ChangeState {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 300;
     type Input = Input;
     type Output = Outcome;
 

@@ -72,7 +72,6 @@ pub(crate) struct BindEmail;
 
 impl Mutation for BindEmail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 26;
     type Input = Binding;
     type Output = ();
 
@@ -114,7 +113,6 @@ pub(crate) struct ReadEmail;
 
 impl Read for ReadEmail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 26;
     type Input = IdentityKey;
     type Output = Preference;
 
@@ -138,7 +136,6 @@ pub(crate) struct SetEmail;
 
 impl Mutation for SetEmail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 27;
     type Input = PreferenceChange;
     type Output = Option<Preference>;
 
@@ -326,7 +323,6 @@ pub(crate) struct QueueTransferMail;
 
 impl Mutation for QueueTransferMail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 30;
     type Input = Vec<TransferMail>;
     type Output = ();
 
@@ -376,7 +372,6 @@ pub(crate) struct QueueInvitationMail;
 
 impl Mutation for QueueInvitationMail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 81;
     type Input = Vec<InvitationMail>;
     type Output = ();
 
@@ -413,7 +408,6 @@ pub(crate) struct MailPending;
 
 impl Read for MailPending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 27;
     type Input = ();
     type Output = bool;
 
@@ -443,7 +437,6 @@ pub(crate) struct ClaimMail;
 
 impl Mutation for ClaimMail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 28;
     type Input = ();
     type Output = Option<Job>;
 
@@ -489,7 +482,6 @@ pub(crate) struct MailDestination;
 
 impl Read for MailDestination {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 28;
     type Input = MailAttempt;
     type Output = Option<String>;
 
@@ -519,7 +511,6 @@ pub(crate) struct FinishMail;
 
 impl Mutation for FinishMail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 29;
     type Input = MailFinish;
     type Output = ();
 

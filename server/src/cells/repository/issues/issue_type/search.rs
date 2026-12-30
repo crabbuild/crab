@@ -125,7 +125,6 @@ pub(crate) struct Match;
 
 impl Read for Match {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 292;
     type Input = MatchInput;
     type Output = Matches;
 

@@ -218,7 +218,6 @@ pub(crate) enum HistoricalState {
 
 impl Mutation for Historical {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 59000;
     type Input = HistoricalState;
     type Output = ();
 

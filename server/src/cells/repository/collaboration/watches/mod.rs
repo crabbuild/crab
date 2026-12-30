@@ -92,7 +92,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 416;
     type Input = IdentityKey;
     type Output = Preference;
 
@@ -112,7 +111,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 416;
     type Input = Change;
     type Output = Option<Preference>;
 
@@ -373,7 +371,6 @@ pub(crate) struct GetThread;
 
 impl Read for GetThread {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 419;
     type Input = ThreadAccount;
     type Output = Option<ThreadPreference>;
 
@@ -407,7 +404,6 @@ pub(crate) struct SetThread;
 
 impl Mutation for SetThread {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 419;
     type Input = ThreadChange;
     type Output = ThreadOutcome;
 
@@ -502,7 +498,6 @@ pub(crate) struct ListWatchers;
 
 impl Read for ListWatchers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 417;
     type Input = Query;
     type Output = Option<WatchPage>;
 
@@ -585,7 +580,6 @@ pub(crate) struct Unmuted;
 
 impl Read for Unmuted {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 418;
     type Input = Vec<IdentityKey>;
     type Output = Vec<bool>;
 

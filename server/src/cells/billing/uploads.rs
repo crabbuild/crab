@@ -4,7 +4,6 @@ pub(crate) struct ConfigureUploads;
 
 impl Mutation for ConfigureUploads {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = (Uuid, i32, i64);
     type Output = ();
 
@@ -52,7 +51,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = (Ticket, i64);
     type Output = Option<bool>;
 
@@ -99,7 +97,6 @@ pub(crate) struct Resize;
 
 impl Mutation for Resize {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = (Ticket, i64);
     type Output = bool;
 
@@ -130,7 +127,6 @@ pub(crate) struct Release;
 
 impl Mutation for Release {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6;
     type Input = Ticket;
     type Output = bool;
 

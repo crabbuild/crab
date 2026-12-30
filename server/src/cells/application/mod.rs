@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use super::billing;
 use super::{
-    Address, Error, Result, actions, agents, catalog, directory, organization, package_registry,
-    package_registry_catalog, repository, tenant, timing, xet_index,
+    Address, Error, OperationId, Result, actions, agents, catalog, directory, organization,
+    package_registry, package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
 mod action_dispatch;
@@ -405,9 +405,8 @@ fn decode_bytes(value: cellule::storage::StoredValue) -> Result<Vec<u8>> {
     }
 }
 
-pub(crate) trait Mutation {
+pub(crate) trait Mutation: super::operation::Registered<true> {
     const CLASS: &'static str;
-    const ID: u32;
     type Input: DeserializeOwned + Serialize;
     type Output: DeserializeOwned + Serialize;
 
@@ -417,12 +416,11 @@ pub(crate) trait Mutation {
     ) -> Result<MutationResult<Self::Output>>;
 }
 
-pub(crate) trait Read {
+pub(crate) trait Read: super::operation::Registered<false> {
     // Only cheap, side-effect-free snapshots can opt into a second
     // ingress call. Other reads retain Cellar's native routing policy.
     const RETRY_UNAVAILABLE: bool = false;
     const CLASS: &'static str;
-    const ID: u32;
     type Input: DeserializeOwned + Serialize;
     type Output: DeserializeOwned + Serialize;
 
@@ -961,8 +959,7 @@ pub(super) fn read_image(storage: &Storage, request: Request) -> Result<Reply> {
 
 fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
     #[cfg(test)]
-    // Read and mutation IDs occupy separate spaces. A recovery lookup can
-    // have the same number as the test reservation envelope.
+    // The test-only batch envelope stays outside the generated command range.
     if request.target == Address::Billing
         && request.mutation.is_some()
         && request.operation == billing::batch::SUBMIT

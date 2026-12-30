@@ -24,7 +24,6 @@ pub(crate) struct Status;
 
 impl Read for Status {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 11;
     type Input = Uuid;
     type Output = Option<Account>;
 
@@ -58,7 +57,6 @@ pub(crate) struct Expired;
 
 impl Read for Expired {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 12;
     type Input = Vec<Uuid>;
     type Output = Vec<Uuid>;
 
@@ -92,7 +90,6 @@ pub(crate) struct Qualification;
 
 impl Read for Qualification {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 13;
     type Input = String;
     type Output = Option<String>;
 
@@ -128,7 +125,6 @@ pub(crate) struct Approve;
 
 impl Mutation for Approve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 27;
     type Input = (String, String);
     type Output = bool;
 
@@ -175,7 +171,6 @@ pub(crate) struct Next;
 
 impl Read for Next {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 14;
     type Input = ();
     type Output = Option<Uuid>;
 
@@ -199,7 +194,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 28;
     type Input = Uuid;
     type Output = Option<(Uuid, Uuid)>;
 
@@ -227,7 +221,6 @@ pub(crate) struct Activate;
 
 impl Mutation for Activate {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 29;
     type Input = Evidence;
     type Output = bool;
 
@@ -265,7 +258,6 @@ pub(crate) struct Cancel;
 
 impl Mutation for Cancel {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 30;
     type Input = Uuid;
     type Output = Option<(i64, i64)>;
 
@@ -329,7 +321,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 32;
     type Input = Page;
     type Output = ();
 
@@ -383,7 +374,6 @@ pub(crate) struct Fixture;
 #[cfg(test)]
 impl Mutation for Fixture {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 33;
     type Input = (checkout::Setup, Legacy);
     type Output = ();
 
@@ -405,7 +395,6 @@ pub(crate) struct Inspect;
 #[cfg(test)]
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 15;
     type Input = (Uuid, Uuid, i64);
     type Output = Option<String>;
 
@@ -432,7 +421,6 @@ pub(crate) struct Payers;
 
 impl Read for Payers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 49;
     type Input = Option<Uuid>;
     type Output = Vec<Uuid>;
 

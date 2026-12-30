@@ -70,7 +70,6 @@ pub(crate) struct GetAvailability;
 
 impl Read for GetAvailability {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 31;
     type Input = IdentityKey;
     type Output = ReviewAvailability;
 
@@ -104,7 +103,6 @@ pub(crate) struct SetAvailability;
 
 impl Mutation for SetAvailability {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 31;
     type Input = Input;
     type Output = Option<ReviewAvailability>;
 

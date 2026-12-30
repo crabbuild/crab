@@ -80,7 +80,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 338;
     type Input = ();
     type Output = Settings;
 
@@ -100,7 +99,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 339;
     type Input = Settings;
     type Output = Outcome;
 

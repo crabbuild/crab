@@ -34,7 +34,6 @@ pub(crate) struct ListDeleted;
 
 impl Read for ListDeleted {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 63;
     type Input = Option<(i64, String, String)>;
     type Output = DeletedPage;
 

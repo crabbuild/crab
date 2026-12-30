@@ -41,7 +41,6 @@ pub(crate) struct ListDiscussions;
 
 impl Read for ListDiscussions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 427;
     type Input = DiscussionQuery;
     type Output = DiscussionPage;
 
@@ -139,7 +138,6 @@ pub(crate) struct UnsubscribeDiscussions;
 
 impl Mutation for UnsubscribeDiscussions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 427;
     type Input = ThreadSelection;
     type Output = Vec<super::ThreadOutcome>;
 

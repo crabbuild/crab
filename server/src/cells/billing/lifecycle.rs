@@ -48,7 +48,6 @@ pub(crate) struct Head;
 
 impl Read for Head {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 50;
     type Input = Uuid;
     type Output = String;
 
@@ -69,7 +68,6 @@ pub(crate) struct Replay;
 
 impl Read for Replay {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 41;
     type Input = (Uuid, String);
     type Output = Option<Page>;
 
@@ -92,7 +90,6 @@ pub(crate) struct Advance;
 
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 56;
     type Input = (Uuid, String, String, Vec<Event>);
     type Output = Option<i64>;
 
@@ -156,7 +153,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 46;
     type Input = (Scope, Option<(Uuid, i64, String)>);
     type Output = Batch;
 
@@ -225,7 +221,6 @@ pub(crate) struct Departed;
 
 impl Read for Departed {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 51;
     type Input = Vec<(Uuid, Uuid, i64)>;
     type Output = Vec<Uuid>;
 
@@ -265,7 +260,6 @@ pub(crate) struct Backdate;
 #[cfg(test)]
 impl Mutation for Backdate {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 60;
     type Input = (Uuid, i64, i64);
     type Output = u64;
 

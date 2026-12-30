@@ -83,7 +83,6 @@ pub(crate) struct StartUpload;
 
 impl Mutation for StartUpload {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 20;
     type Input = StartUploadInput;
     type Output = StartedUpload;
 
@@ -195,7 +194,6 @@ pub(crate) struct GetUpload;
 
 impl Read for GetUpload {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 21;
     type Input = GetUploadInput;
     type Output = Option<UploadRecord>;
 
@@ -238,7 +236,6 @@ pub(crate) struct AppendUploadPart;
 
 impl Mutation for AppendUploadPart {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 22;
     type Input = AppendUploadPartInput;
     type Output = AppendPartOutcome;
 
@@ -345,7 +342,6 @@ pub(crate) struct CompleteUpload;
 
 impl Mutation for CompleteUpload {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 23;
     type Input = CompleteUploadInput;
     type Output = CompleteUploadOutcome;
 
@@ -461,7 +457,6 @@ pub(crate) struct CancelUpload;
 
 impl Mutation for CancelUpload {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 24;
     type Input = CancelUploadInput;
     type Output = CancelUploadOutcome;
 
@@ -589,7 +584,6 @@ pub(crate) struct ReapUploads;
 
 impl Mutation for ReapUploads {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 28;
     type Input = ();
     type Output = Vec<String>;
 
@@ -614,7 +608,6 @@ pub(crate) struct AckPartDeletes;
 
 impl Mutation for AckPartDeletes {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 29;
     type Input = Vec<String>;
     type Output = ();
 

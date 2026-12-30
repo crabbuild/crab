@@ -13,7 +13,6 @@ pub(crate) struct Startup;
 
 impl Read for Startup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 63;
     type Input = ();
     type Output = Option<Merchant>;
 
@@ -35,7 +34,6 @@ pub(crate) struct Provision;
 
 impl Mutation for Provision {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 86;
     type Input = String;
     type Output = ();
 
@@ -55,7 +53,6 @@ pub(crate) struct BindMerchant;
 
 impl Mutation for BindMerchant {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 12;
     type Input = String;
     type Output = ();
 
@@ -102,7 +99,6 @@ pub(crate) struct Seal;
 
 impl Mutation for Seal {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 14;
     type Input = (Uuid, String, String, UsageRow);
     type Output = Option<UsageRow>;
 
@@ -180,7 +176,6 @@ pub(crate) struct Journal;
 
 impl Mutation for Journal {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 15;
     type Input = Operation;
     type Output = Option<bool>;
 
@@ -266,7 +261,6 @@ pub(crate) struct Reconcile;
 
 impl Mutation for Reconcile {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 16;
     type Input = Payment;
     type Output = bool;
 
@@ -310,7 +304,6 @@ pub(crate) struct Attempts;
 
 impl Read for Attempts {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 16;
     type Input = (Uuid, i64);
     type Output = Vec<Operation>;
 
@@ -354,7 +347,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 34;
     type Input = Vec<Imported>;
     type Output = ();
 

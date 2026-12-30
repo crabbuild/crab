@@ -130,7 +130,6 @@ pub(crate) struct GetPullLifecycleStatus;
 
 impl Read for GetPullLifecycleStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 322;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -143,7 +142,6 @@ pub(crate) struct PreparePullLifecycle;
 
 impl Mutation for PreparePullLifecycle {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 322;
     type Input = preparation::PrepareLifecycleInput;
     type Output = preparation::PrepareLifecycleOutcome;
 
@@ -195,7 +193,6 @@ pub(crate) struct GetPullDetail;
 
 impl Read for GetPullDetail {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 323;
     type Input = u64;
     type Output = Option<PullDetail>;
 

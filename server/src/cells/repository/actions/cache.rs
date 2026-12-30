@@ -129,7 +129,6 @@ pub(in crate::cells) struct Find;
 
 impl Mutation for Find {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6120;
     type Input = (Assignment, Query);
     type Output = Option<Entry>;
 
@@ -192,7 +191,6 @@ pub(in crate::cells) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6119;
     type Input = (Assignment, Query, Artifact);
     type Output = bool;
 
@@ -371,7 +369,6 @@ pub(in crate::cells) fn due(ctx: &Transaction<'_>) -> Result<Option<Collect>> {
 
 impl Mutation for Collect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6121;
     type Input = Self;
     type Output = ();
 

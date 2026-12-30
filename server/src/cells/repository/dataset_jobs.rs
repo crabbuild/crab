@@ -539,7 +539,6 @@ pub(crate) struct Summaries;
 
 impl Read for Summaries {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 528;
     type Input = (Scope, Vec<Split>);
     type Output = Vec<Summary>;
 
@@ -589,7 +588,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 500;
     type Input = Target;
     type Output = Option<Status>;
 
@@ -618,7 +616,6 @@ pub(crate) struct GetSearch;
 
 impl Read for GetSearch {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 536;
     type Input = (Target, Option<String>);
     type Output = Option<SearchIndex>;
 
@@ -662,7 +659,6 @@ pub(crate) struct Admit;
 
 impl Mutation for Admit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 500;
     type Input = Target;
     type Output = bool;
 
@@ -692,7 +688,6 @@ pub(crate) struct GetJob;
 
 impl Read for GetJob {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 503;
     type Input = JobAddress;
     type Output = Option<DatasetJob>;
 
@@ -738,7 +733,6 @@ pub(crate) struct Control;
 
 impl Mutation for Control {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 503;
     type Input = JobCommand;
     type Output = JobOutcome;
 
@@ -825,7 +819,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 501;
     type Input = Scope;
     type Output = Option<Work>;
 
@@ -886,7 +879,6 @@ pub(crate) struct ClaimRequest {
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 501;
     type Input = ClaimRequest;
     type Output = Option<Claimed>;
 
@@ -954,7 +946,6 @@ pub(crate) struct FenceTicket;
 
 impl Mutation for FenceTicket {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 504;
     type Input = Ticket;
     type Output = ();
 
@@ -1000,7 +991,6 @@ pub(crate) struct Checkpoints;
 
 impl Read for Checkpoints {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 502;
     type Input = CheckpointQuery;
     type Output = Option<Vec<CheckpointPage>>;
 
@@ -1110,7 +1100,6 @@ pub(crate) enum Batch {
 
 impl Read for Assistance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 504;
     type Input = CheckpointQuery;
     type Output = Option<Batch>;
 
@@ -1143,7 +1132,6 @@ pub(crate) struct Advance;
 
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 502;
     type Input = LeaseUpdate;
     type Output = bool;
 

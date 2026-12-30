@@ -10,7 +10,6 @@ pub(crate) struct Hold;
 
 impl Read for Hold {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 33;
     type Input = ();
     type Output = (bool, bool);
 
@@ -28,7 +27,6 @@ pub(crate) struct SetHold;
 
 impl Mutation for SetHold {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 49;
     type Input = bool;
     type Output = ();
 
@@ -53,7 +51,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 34;
     type Input = PeriodKey;
     type Output = Option<Sealed>;
 
@@ -78,7 +75,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 35;
     type Input = ();
     type Output = Option<PeriodKey>;
 
@@ -116,7 +112,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 50;
     type Input = (Job, Uuid);
     type Output = bool;
 
@@ -159,7 +154,6 @@ pub(crate) struct Update;
 
 impl Mutation for Update {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 51;
     type Input = (Uuid, Action);
     type Output = bool;
 
@@ -201,7 +195,6 @@ pub(crate) struct Schedule;
 #[cfg(test)]
 impl Mutation for Schedule {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 52;
     type Input = (Uuid, i64, i64);
     type Output = ();
 
@@ -219,7 +212,6 @@ pub(crate) struct Latest;
 
 impl Read for Latest {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 36;
     type Input = PeriodKey;
     type Output = Option<UsageRow>;
 
@@ -238,7 +230,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 37;
     type Input = PeriodKey;
     type Output = Option<(i64, i64, bool, bool, bool)>;
 

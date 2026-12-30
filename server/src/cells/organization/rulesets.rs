@@ -241,7 +241,6 @@ pub(crate) struct Replace;
 
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 46;
     type Input = ReplaceInput;
     type Output = ReplaceOutcome;
 
@@ -363,7 +362,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 46;
     type Input = Caller;
     type Output = Settings;
 
@@ -387,7 +385,6 @@ pub(crate) struct Applicable;
 
 impl Read for Applicable {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 47;
     type Input = Repository;
     type Output = Rulesets;
 
@@ -430,7 +427,6 @@ pub(crate) struct NameProtection;
 
 impl Read for NameProtection {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59;
     type Input = String;
     type Output = Vec<Vec<BypassGrant>>;
 

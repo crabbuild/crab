@@ -443,7 +443,6 @@ pub(crate) struct ListActivity;
 
 impl Read for ListActivity {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 220;
     type Input = Query;
     type Output = Option<Page<Event>>;
 

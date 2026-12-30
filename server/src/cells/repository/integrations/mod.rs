@@ -247,7 +247,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 405;
     type Input = ();
     type Output = Vec<Connection>;
 
@@ -296,7 +295,6 @@ pub(crate) struct Edit;
 
 impl Mutation for Edit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 405;
     type Input = Change;
     type Output = Changed;
 
@@ -447,7 +445,6 @@ pub(crate) struct Configure;
 
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 760;
     type Input = (Connection, Option<Sealed>);
     type Output = Changed;
 
@@ -464,7 +461,6 @@ pub(crate) struct Configuration;
 
 impl Read for Configuration {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 760;
     type Input = Uuid;
     type Output = Option<Sealed>;
 
@@ -510,7 +506,6 @@ pub(crate) struct RunHistory;
 
 impl Read for RunHistory {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 429;
     type Input = Uuid;
     type Output = Option<Vec<RunSummary>>;
 

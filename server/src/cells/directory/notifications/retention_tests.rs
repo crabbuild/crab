@@ -29,7 +29,6 @@ pub(crate) struct AgeFiled;
 
 impl Mutation for AgeFiled {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 926;
     type Input = FiledItems;
     type Output = ();
 
@@ -57,7 +56,6 @@ pub(crate) struct InspectFiled;
 
 impl Read for InspectFiled {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 926;
     type Input = FiledItems;
     type Output = Vec<Stored>;
 

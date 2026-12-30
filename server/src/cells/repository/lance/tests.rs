@@ -37,7 +37,6 @@ pub(in crate::cells::repository) struct SeedLedger;
 
 impl Mutation for SeedLedger {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 550;
     type Input = Vec<Entry>;
     type Output = ();
 
@@ -650,7 +649,6 @@ pub(in crate::cells::repository) struct AgeVersions;
 
 impl Mutation for AgeVersions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 552;
     type Input = Uuid;
     type Output = ();
 

@@ -116,7 +116,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6000;
     type Input = Uuid;
     type Output = Option<(Run, Connection)>;
 
@@ -142,7 +141,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6001;
     type Input = TargetKey;
     type Output = bool;
 
@@ -182,7 +180,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6000;
     type Input = ClaimInput;
     type Output = Option<Run>;
 
@@ -260,7 +257,6 @@ pub(crate) struct Save;
 
 impl Mutation for Save {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6001;
     type Input = SaveInput;
     type Output = bool;
 
@@ -350,7 +346,6 @@ pub(crate) struct Retry;
 
 impl Mutation for Retry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6003;
     type Input = RetryInput;
     type Output = bool;
 
@@ -428,7 +423,6 @@ pub(crate) struct Confirm;
 
 impl Mutation for Confirm {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6004;
     type Input = ConfirmInput;
     type Output = bool;
 
@@ -481,7 +475,6 @@ pub(crate) struct Review;
 
 impl Mutation for Review {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6002;
     type Input = ReviewInput;
     type Output = bool;
 

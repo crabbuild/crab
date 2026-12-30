@@ -90,7 +90,6 @@ pub(crate) struct CreateLabel;
 
 impl Mutation for CreateLabel {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 8;
     type Input = CreateLabelInput;
     type Output = CreateLabelOutcome;
 
@@ -207,7 +206,6 @@ pub(crate) struct UpdateLabel;
 
 impl Mutation for UpdateLabel {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 9;
     type Input = UpdateLabelInput;
     type Output = UpdateLabelOutcome;
 
@@ -295,7 +293,6 @@ pub(crate) struct DeleteLabel;
 
 impl Mutation for DeleteLabel {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 10;
     type Input = DeleteLabelInput;
     type Output = DeleteLabelOutcome;
 
@@ -355,7 +352,6 @@ pub(crate) struct ListLabels;
 
 impl Read for ListLabels {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 6;
     type Input = ();
     type Output = LabelCatalog;
 

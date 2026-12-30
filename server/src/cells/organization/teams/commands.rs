@@ -152,7 +152,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 11;
     type Input = Request;
     type Output = Outcome;
 
@@ -498,7 +497,6 @@ pub(crate) struct Cancel;
 
 impl Mutation for Cancel {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 12;
     type Input = Request;
     type Output = Outcome;
 
@@ -586,7 +584,6 @@ pub(crate) struct CheckChange;
 
 impl Read for CheckChange {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 119;
     type Input = Request;
     type Output = ();
 

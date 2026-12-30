@@ -358,7 +358,6 @@ pub(in crate::cells::repository) struct Historical;
 
 impl Mutation for Historical {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_516;
     type Input = Option<Input>;
     type Output = ();
 

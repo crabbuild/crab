@@ -6,7 +6,6 @@ pub(in crate::cells::directory) struct SeedVersionOne;
 
 impl Mutation for SeedVersionOne {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_533;
     type Input = Vec<CreateProfileInput>;
     type Output = Vec<ActorProfile>;
 
@@ -73,7 +72,6 @@ pub(in crate::cells::directory) struct InspectSource;
 
 impl Read for InspectSource {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_532;
     type Input = ();
     type Output = SourceSnapshot;
 

@@ -53,7 +53,6 @@ pub(crate) struct ReadHistory;
 
 impl Read for ReadHistory {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 259;
     type Input = HistoryQuery;
     type Output = History;
 

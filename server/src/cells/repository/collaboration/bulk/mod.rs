@@ -164,7 +164,6 @@ pub(crate) struct Select;
 
 impl Read for Select {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 310;
     type Input = Vec<Versioned>;
     type Output = Outcome<Vec<Selected>>;
 
@@ -201,7 +200,6 @@ pub(crate) struct Edit;
 
 impl Mutation for Edit {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 310;
     type Input = Input;
     type Output = Outcome<u16>;
 

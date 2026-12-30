@@ -492,7 +492,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 538;
     type Input = (Target, Identity);
     type Output = Vec<Saved>;
 
@@ -527,7 +526,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 511;
     type Input = (Scope, Uuid, Identity);
     type Output = Option<Inspection>;
 
@@ -551,7 +549,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 511;
     type Input = Command;
     type Output = Outcome;
 

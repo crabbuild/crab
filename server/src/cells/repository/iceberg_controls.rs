@@ -142,7 +142,6 @@ pub(crate) struct Overview;
 
 impl Read for Overview {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 534;
     type Input = (Scope, Vec<Uuid>, bool);
     type Output = Summary;
 
@@ -166,7 +165,6 @@ pub(crate) struct Monitors;
 
 impl Read for Monitors {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 537;
     type Input = Scope;
     type Output = Vec<(Uuid, IcebergControls)>;
 
@@ -190,7 +188,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 533;
     type Input = (Scope, Uuid);
     type Output = IcebergControls;
 
@@ -273,7 +270,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 533;
     type Input = (Scope, Uuid, Update, Uuid);
     type Output = Outcome;
 

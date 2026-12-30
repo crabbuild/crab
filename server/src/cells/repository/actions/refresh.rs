@@ -187,7 +187,6 @@ pub(crate) struct Approved;
 
 impl Mutation for Approved {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6129;
     type Input = push::Names;
     type Output = bool;
 
@@ -418,7 +417,6 @@ impl Page {
 
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6114;
     type Input = Self;
     type Output = ();
 

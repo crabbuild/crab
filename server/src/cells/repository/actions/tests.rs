@@ -2199,7 +2199,6 @@ pub(in crate::cells::repository) struct Exercise;
 
 impl Mutation for Exercise {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_524;
     type Input = (Uuid, Case);
     type Output = ();
 
@@ -2272,7 +2271,6 @@ pub(crate) struct SetQueue;
 
 impl Mutation for SetQueue {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_526;
     type Input = Option<usize>;
     type Output = ();
 
@@ -2290,7 +2288,6 @@ pub(crate) struct Rely;
 
 impl Mutation for Rely {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_515;
     type Input = String;
     type Output = Uuid;
 
@@ -2304,7 +2301,6 @@ pub(crate) struct Settle;
 
 impl Mutation for Settle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_511;
     type Input = Uuid;
     type Output = ();
 

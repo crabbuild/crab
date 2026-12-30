@@ -46,7 +46,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 77;
     type Input = (Uuid, Find);
     type Output = Option<Record>;
 
@@ -123,7 +122,6 @@ pub(crate) struct Applied;
 
 impl Read for Applied {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 78;
     type Input = (Uuid, i64, String);
     type Output = Vec<Job>;
 
@@ -166,7 +164,6 @@ pub(crate) struct Update;
 
 impl Mutation for Update {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 81;
     type Input = (Uuid, Change);
     type Output = bool;
 
@@ -287,7 +284,6 @@ pub(crate) struct Imported;
 
 impl Read for Imported {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 79;
     type Input = ();
     type Output = bool;
 
@@ -303,7 +299,6 @@ pub(crate) struct Mark;
 
 impl Mutation for Mark {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 82;
     type Input = (Target, String, String, Vec<String>);
     type Output = physical::Outcome;
 

@@ -13,7 +13,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 493;
     type Input = ();
     type Output = Collection;
 
@@ -26,7 +25,6 @@ pub(crate) struct Replace;
 
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 493;
     type Input = Update;
     type Output = Option<Outcome>;
 

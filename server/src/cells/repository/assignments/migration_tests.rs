@@ -10,7 +10,6 @@ pub(in crate::cells::repository) struct SeedSubjects;
 
 impl Mutation for SeedSubjects {
     const CLASS: &'static str = super::super::super::CLASS;
-    const ID: u32 = 65_530;
     type Input = (u64, bool);
     type Output = ();
 
@@ -71,7 +70,6 @@ pub(in crate::cells::repository) struct InspectColumns;
 
 impl Read for InspectColumns {
     const CLASS: &'static str = super::super::super::CLASS;
-    const ID: u32 = 65_531;
     type Input = ();
     type Output = Vec<String>;
 

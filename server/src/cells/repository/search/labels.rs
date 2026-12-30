@@ -51,7 +51,6 @@ pub(crate) struct LabelOptions;
 
 impl Read for LabelOptions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 262;
     type Input = OptionInput;
     type Output = Options;
 

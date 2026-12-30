@@ -19,7 +19,6 @@ pub(crate) struct GetLanding;
 
 impl Read for GetLanding {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 80;
     type Input = Caller;
     type Output = Option<Landing>;
 

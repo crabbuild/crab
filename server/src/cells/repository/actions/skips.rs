@@ -239,7 +239,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6123;
     type Input = u32;
     type Output = Vec<Skip>;
 

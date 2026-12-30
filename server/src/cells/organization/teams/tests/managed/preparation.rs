@@ -4,7 +4,6 @@ pub(in crate::cells::organization) struct WithoutSources;
 
 impl Mutation for WithoutSources {
     const CLASS: &'static str = crate::cells::organization::CLASS;
-    const ID: u32 = 65_503;
     type Input = Key;
     type Output = (Uuid, Uuid);
 
@@ -29,7 +28,6 @@ pub(in crate::cells::organization) struct FailedSourceStep;
 
 impl Mutation for FailedSourceStep {
     const CLASS: &'static str = crate::cells::organization::CLASS;
-    const ID: u32 = 65_504;
     type Input = crate::cells::organization::membership::PrepareInput;
     type Output = ();
 

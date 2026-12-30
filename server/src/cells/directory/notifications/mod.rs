@@ -348,7 +348,6 @@ pub(crate) struct Deliver;
 
 impl Mutation for Deliver {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 18;
     type Input = Delivery;
     type Output = ();
 
@@ -503,7 +502,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 19;
     type Input = ListInput;
     type Output = ThreadPage;
 
@@ -564,7 +562,6 @@ pub(crate) struct ResolveHandlesAt;
 
 impl Read for ResolveHandlesAt {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 21;
     type Input = HandlesAt;
     type Output = Vec<Option<Uuid>>;
 

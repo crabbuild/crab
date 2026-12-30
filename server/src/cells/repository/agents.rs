@@ -160,7 +160,6 @@ pub(crate) struct GetState;
 
 impl Read for GetState {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6200;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -177,7 +176,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6200;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 
@@ -233,7 +231,6 @@ pub(crate) struct InspectAdmission;
 
 impl Read for InspectAdmission {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6205;
     type Input = ();
     type Output = Option<AdmissionStatus>;
 
@@ -281,7 +278,6 @@ pub(crate) struct SetDrain {
 
 impl Mutation for SetDrain {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6205;
     type Input = Self;
     type Output = bool;
 
@@ -327,7 +323,6 @@ pub(crate) struct SelectProfiles {
 
 impl Mutation for SelectProfiles {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6207;
     type Input = Self;
     type Output = Option<Vec<Uuid>>;
 
@@ -400,7 +395,6 @@ pub(crate) struct ArchiveDeleted;
 
 impl Mutation for ArchiveDeleted {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6204;
     type Input = Uuid;
     type Output = ();
 
@@ -463,7 +457,6 @@ pub(crate) struct Find;
 
 impl Read for Find {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6201;
     type Input = (IdentityKey, Uuid, u32);
     type Output = Option<Submission>;
 
@@ -479,7 +472,6 @@ pub(crate) struct Admit;
 
 impl Mutation for Admit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6201;
     type Input = Ask;
     type Output = Admission;
 
@@ -620,7 +612,6 @@ pub(crate) struct Check;
 
 impl Read for Check {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6202;
     type Input = Access;
     type Output = Option<(Progress, u8)>;
 
@@ -668,7 +659,6 @@ pub(crate) enum Control {
 
 impl Mutation for Control {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6202;
     type Input = (Access, Self);
     type Output = bool;
 
@@ -827,7 +817,6 @@ pub(crate) struct Retired;
 
 impl Mutation for Retired {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6203;
     type Input = Pin;
     type Output = ();
 
@@ -935,7 +924,6 @@ pub(crate) struct Pins;
 
 impl Read for Pins {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6204;
     type Input = ();
     type Output = Vec<Pin>;
 
@@ -948,7 +936,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6203;
     type Input = (IdentityKey, u32);
     type Output = Vec<Uuid>;
 

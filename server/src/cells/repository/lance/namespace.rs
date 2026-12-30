@@ -175,7 +175,6 @@ pub(crate) struct Load;
 
 impl Read for Load {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 548;
     type Input = Open;
     type Output = Snapshot;
 
@@ -196,7 +195,6 @@ pub(crate) struct Commit;
 
 impl Mutation for Commit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 549;
     type Input = Write;
     type Output = Snapshot;
 

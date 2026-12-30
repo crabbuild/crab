@@ -17,7 +17,6 @@ pub(crate) struct BulkSources;
 
 impl Read for BulkSources {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 90;
     type Input = BulkSourceQuery;
     type Output = Option<Vec<(Uuid, Subject)>>;
 
@@ -53,7 +52,6 @@ pub(crate) struct GetAttachmentSources;
 
 impl Read for GetAttachmentSources {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 36;
     type Input = ProjectKey;
     type Output = Option<AttachmentSources>;
 
@@ -123,7 +121,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 31;
     type Input = ListQuery;
     type Output = Listing;
 
@@ -238,7 +235,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 32;
     type Input = ProjectKey;
     type Output = Option<View>;
 
@@ -314,7 +310,6 @@ pub(crate) struct Sources;
 
 impl Read for Sources {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 35;
     type Input = SourcesQuery;
     type Output = Option<SourcePage>;
 
@@ -400,7 +395,6 @@ pub(crate) struct Items;
 
 impl Read for Items {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 33;
     type Input = ItemsQuery;
     type Output = Option<ItemPage>;
 

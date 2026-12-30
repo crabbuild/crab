@@ -5,10 +5,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
-    Error, Result,
-    application::{
-        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-    },
+    Error, OperationId, Result,
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
 pub(in crate::cells) const CLASS: &str = "Organization";
@@ -731,226 +729,144 @@ pub(in crate::cells) fn authorize(
     Ok(())
 }
 
-pub(in crate::cells) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<Value> {
-    match operation {
-        teams::GetRepositoryTeamAccess::ID => {
-            invoke_read::<teams::GetRepositoryTeamAccess>(context, input)
-        }
-        projects::GetPreparation::ID => invoke_read::<projects::GetPreparation>(context, input),
-        projects::GetHistory::ID => invoke_read::<projects::GetHistory>(context, input),
-        projects::GetAccess::ID => invoke_read::<projects::GetAccess>(context, input),
-        projects::GetDefaultAccess::ID => invoke_read::<projects::GetDefaultAccess>(context, input),
-        projects::GetWorkspace::ID => invoke_read::<projects::GetWorkspace>(context, input),
-        projects::InspectCollaborators::ID => {
-            invoke_read::<projects::InspectCollaborators>(context, input)
-        }
-        projects::List::ID => invoke_read::<projects::List>(context, input),
-        development::List::ID => invoke_read::<development::List>(context, input),
-        development::Get::ID => invoke_read::<development::Get>(context, input),
-        development::descriptions::Pulls::ID => {
-            invoke_read::<development::descriptions::Pulls>(context, input)
-        }
-        development::branches::Candidates::ID => {
-            invoke_read::<development::branches::Candidates>(context, input)
-        }
-        projects::Get::ID => invoke_read::<projects::Get>(context, input),
-        projects::Items::ID => invoke_read::<projects::Items>(context, input),
-        projects::BulkSources::ID => invoke_read::<projects::BulkSources>(context, input),
-        projects::Sources::ID => invoke_read::<projects::Sources>(context, input),
-        projects::GetAttachmentSources::ID => {
-            invoke_read::<projects::GetAttachmentSources>(context, input)
-        }
-        CheckMemberChange::ID => invoke_read::<CheckMemberChange>(context, input),
-        RecoverMemberChange::ID => invoke_read::<RecoverMemberChange>(context, input),
-        membership::RequireReady::ID => invoke_read::<membership::RequireReady>(context, input),
-        membership::GetPreparation::ID => invoke_read::<membership::GetPreparation>(context, input),
-        membership::InspectSources::ID => invoke_read::<membership::InspectSources>(context, input),
-        membership::Check::ID => invoke_read::<membership::Check>(context, input),
-        membership::InspectProjection::ID => {
-            invoke_read::<membership::InspectProjection>(context, input)
-        }
-        membership::OwnerRequestStatus::ID => {
-            invoke_read::<membership::OwnerRequestStatus>(context, input)
-        }
-        membership::CaptureOwnerConsent::ID => {
-            invoke_read::<membership::CaptureOwnerConsent>(context, input)
-        }
-        teams::GetPreparation::ID => invoke_read::<teams::GetPreparation>(context, input),
-        teams::CheckChange::ID => invoke_read::<teams::CheckChange>(context, input),
-        teams::List::ID => invoke_read::<teams::List>(context, input),
-        teams::hierarchy_requests::List::ID => {
-            invoke_read::<teams::hierarchy_requests::List>(context, input)
-        }
-        teams::ResolveReviewTeams::ID => invoke_read::<teams::ResolveReviewTeams>(context, input),
-        teams::Get::ID => invoke_read::<teams::Get>(context, input),
-        teams::sync::GetSync::ID => invoke_read::<teams::sync::GetSync>(context, input),
-        teams::Members::ID => invoke_read::<teams::Members>(context, input),
-        teams::GetMembership::ID => invoke_read::<teams::GetMembership>(context, input),
-        teams::Candidates::ID => invoke_read::<teams::Candidates>(context, input),
-        teams::GetPolicy::ID => invoke_read::<teams::GetPolicy>(context, input),
-        RepositoryTeamsForActor::ID => invoke_read::<RepositoryTeamsForActor>(context, input),
-        teams::review_routing::ReviewRoster::ID => {
-            invoke_read::<teams::review_routing::ReviewRoster>(context, input)
-        }
-        teams::review_routing::GetSettings::ID => {
-            invoke_read::<teams::review_routing::GetSettings>(context, input)
-        }
-        RepositoryTeamRoster::ID => invoke_read::<RepositoryTeamRoster>(context, input),
-        RepositoryTeamNames::ID => invoke_read::<RepositoryTeamNames>(context, input),
-        CodeOwnerTeams::ID => invoke_read::<CodeOwnerTeams>(context, input),
-        InspectMemberRepositoryRoles::ID => {
-            invoke_read::<InspectMemberRepositoryRoles>(context, input)
-        }
-        rulesets::Get::ID => invoke_read::<rulesets::Get>(context, input),
-        rulesets::Applicable::ID => invoke_read::<rulesets::Applicable>(context, input),
-        rulesets::NameProtection::ID => invoke_read::<rulesets::NameProtection>(context, input),
-        properties::GetSchema::ID => invoke_read::<properties::GetSchema>(context, input),
-        integrations::Providers::ID => invoke_read::<integrations::Providers>(context, input),
-        integrations::Credential::ID => invoke_read::<integrations::Credential>(context, input),
-        integrations::List::ID => invoke_read::<integrations::List>(context, input),
-        integrations::Configuration::ID => {
-            invoke_read::<integrations::Configuration>(context, input)
-        }
-        issue_types::Get::ID => invoke_read::<issue_types::Get>(context, input),
-        issue_types::Active::ID => invoke_read::<issue_types::Active>(context, input),
-        properties::GetValues::ID => invoke_read::<properties::GetValues>(context, input),
-        properties::search::MatchRepositories::ID => {
-            invoke_read::<properties::search::MatchRepositories>(context, input)
-        }
-        properties::search::Fields::ID => invoke_read::<properties::search::Fields>(context, input),
-        properties::GetSelection::ID => invoke_read::<properties::GetSelection>(context, input),
-        repositories::GetCreationOptions::ID => {
-            invoke_read::<repositories::GetCreationOptions>(context, input)
-        }
-        repositories::Owners::ID => invoke_read::<repositories::Owners>(context, input),
-        repository_policy::Get::ID => invoke_read::<repository_policy::Get>(context, input),
-        teams::MentionMembers::ID => invoke_read::<teams::MentionMembers>(context, input),
-        automation::List::ID => invoke_read::<automation::List>(context, input),
-        automation::Verify::ID => invoke_read::<automation::Verify>(context, input),
-        tenant::GetBinding::ID => invoke_read::<tenant::GetBinding>(context, input),
-        GetOrganization::ID => invoke_read::<GetOrganization>(context, input),
-        discovery::GetLanding::ID => invoke_read::<discovery::GetLanding>(context, input),
-        ListMembers::ID => invoke_read::<ListMembers>(context, input),
-        FindMembers::ID => invoke_read::<FindMembers>(context, input),
-        ActiveMembers::ID => invoke_read::<ActiveMembers>(context, input),
-        CheckDeparture::ID => invoke_read::<CheckDeparture>(context, input),
-        GetMember::ID => invoke_read::<GetMember>(context, input),
-        ListActivity::ID => invoke_read::<ListActivity>(context, input),
-        GetInvitation::ID => invoke_read::<GetInvitation>(context, input),
-        ListInvitations::ID => invoke_read::<ListInvitations>(context, input),
-        FindInvitations::ID => invoke_read::<FindInvitations>(context, input),
-        _ => Err(Error::Invalid("unknown organization query")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown organization query";
+    teams::GetRepositoryTeamAccess => "organization.teams.get_repository_team_access",
+    projects::GetPreparation => "organization.projects.get_preparation",
+    projects::GetHistory => "organization.projects.get_history",
+    projects::GetAccess => "organization.projects.get_access",
+    projects::GetDefaultAccess => "organization.projects.get_default_access",
+    projects::GetWorkspace => "organization.projects.get_workspace",
+    projects::InspectCollaborators => "organization.projects.inspect_collaborators",
+    projects::List => "organization.projects.list",
+    development::List => "organization.development.list",
+    development::Get => "organization.development.get",
+    development::descriptions::Pulls => "organization.development.descriptions.pulls",
+    development::branches::Candidates => "organization.development.branches.candidates",
+    projects::Get => "organization.projects.get",
+    projects::Items => "organization.projects.items",
+    projects::BulkSources => "organization.projects.bulk_sources",
+    projects::Sources => "organization.projects.sources",
+    projects::GetAttachmentSources => "organization.projects.get_attachment_sources",
+    CheckMemberChange => "organization.check_member_change",
+    RecoverMemberChange => "organization.recover_member_change",
+    membership::RequireReady => "organization.membership.require_ready",
+    membership::GetPreparation => "organization.membership.get_preparation",
+    membership::InspectSources => "organization.membership.inspect_sources",
+    membership::Check => "organization.membership.check",
+    membership::InspectProjection => "organization.membership.inspect_projection",
+    membership::OwnerRequestStatus => "organization.membership.owner_request_status",
+    membership::CaptureOwnerConsent => "organization.membership.capture_owner_consent",
+    teams::GetPreparation => "organization.teams.get_preparation",
+    teams::CheckChange => "organization.teams.check_change",
+    teams::List => "organization.teams.list",
+    teams::hierarchy_requests::List => "organization.teams.hierarchy_requests.list",
+    teams::ResolveReviewTeams => "organization.teams.resolve_review_teams",
+    teams::Get => "organization.teams.get",
+    teams::sync::GetSync => "organization.teams.sync.get_sync",
+    teams::Members => "organization.teams.members",
+    teams::GetMembership => "organization.teams.get_membership",
+    teams::Candidates => "organization.teams.candidates",
+    teams::GetPolicy => "organization.teams.get_policy",
+    RepositoryTeamsForActor => "organization.repository_teams_for_actor",
+    teams::review_routing::ReviewRoster => "organization.teams.review_routing.review_roster",
+    teams::review_routing::GetSettings => "organization.teams.review_routing.get_settings",
+    RepositoryTeamRoster => "organization.repository_team_roster",
+    RepositoryTeamNames => "organization.repository_team_names",
+    CodeOwnerTeams => "organization.code_owner_teams",
+    InspectMemberRepositoryRoles => "organization.inspect_member_repository_roles",
+    rulesets::Get => "organization.rulesets.get",
+    rulesets::Applicable => "organization.rulesets.applicable",
+    rulesets::NameProtection => "organization.rulesets.name_protection",
+    properties::GetSchema => "organization.properties.get_schema",
+    integrations::Providers => "organization.integrations.providers",
+    integrations::Credential => "organization.integrations.credential",
+    integrations::List => "organization.integrations.list",
+    integrations::Configuration => "organization.integrations.configuration",
+    issue_types::Get => "organization.issue_types.get",
+    issue_types::Active => "organization.issue_types.active",
+    properties::GetValues => "organization.properties.get_values",
+    properties::search::MatchRepositories => "organization.properties.search.match_repositories",
+    properties::search::Fields => "organization.properties.search.fields",
+    properties::GetSelection => "organization.properties.get_selection",
+    repositories::GetCreationOptions => "organization.repositories.get_creation_options",
+    repositories::Owners => "organization.repositories.owners",
+    repository_policy::Get => "organization.repository_policy.get",
+    teams::MentionMembers => "organization.teams.mention_members",
+    automation::List => "organization.automation.list",
+    automation::Verify => "organization.automation.verify",
+    tenant::GetBinding => "organization.tenant.get_binding",
+    GetOrganization => "organization.get_organization",
+    discovery::GetLanding => "organization.discovery.get_landing",
+    ListMembers => "organization.list_members",
+    FindMembers => "organization.find_members",
+    ActiveMembers => "organization.active_members",
+    CheckDeparture => "organization.check_departure",
+    GetMember => "organization.get_member",
+    ListActivity => "organization.list_activity",
+    GetInvitation => "organization.get_invitation",
+    ListInvitations => "organization.list_invitations",
+    FindInvitations => "organization.find_invitations",
 }
 
-pub(in crate::cells) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match operation {
-        agent_budget::Bill::ID => invoke_mutation::<agent_budget::Bill>(context, input),
-        tenant::Bind::ID => invoke_mutation::<tenant::Bind>(context, input),
-        #[cfg(test)]
-        dataset_admission::Expire::ID => {
-            invoke_mutation::<dataset_admission::Expire>(context, input)
-        }
-        dataset_admission::Reserve::ID => {
-            invoke_mutation::<dataset_admission::Reserve>(context, input)
-        }
-        dataset_admission::Release::ID => {
-            invoke_mutation::<dataset_admission::Release>(context, input)
-        }
-        #[cfg(test)]
-        projects::tests::WithoutProjects::ID => {
-            invoke_mutation::<projects::tests::WithoutProjects>(context, input)
-        }
-        projects::Prepare::ID => invoke_mutation::<projects::Prepare>(context, input),
-        projects::Change::ID => invoke_mutation::<projects::Change>(context, input),
-        development::Set::ID => invoke_mutation::<development::Set>(context, input),
-        development::descriptions::Replace::ID => {
-            invoke_mutation::<development::descriptions::Replace>(context, input)
-        }
-        development::branches::Track::ID => {
-            invoke_mutation::<development::branches::Track>(context, input)
-        }
-        development::branches::Promote::ID => {
-            invoke_mutation::<development::branches::Promote>(context, input)
-        }
-        projects::ResolveIssue::ID => invoke_mutation::<projects::ResolveIssue>(context, input),
-        #[cfg(test)]
-        crate::tests::organization_sources::WithoutMembershipSources::ID => {
-            invoke_mutation::<crate::tests::organization_sources::WithoutMembershipSources>(
-                context, input,
-            )
-        }
-        #[cfg(test)]
-        crate::tests::organization_sources::SetInvitationDeadline::ID => invoke_mutation::<
-            crate::tests::organization_sources::SetInvitationDeadline,
-        >(context, input),
-        #[cfg(test)]
-        teams::tests::MaximumTeamVersion::ID => {
-            invoke_mutation::<teams::tests::MaximumTeamVersion>(context, input)
-        }
-        #[cfg(test)]
-        teams::tests::WithoutSources::ID => {
-            invoke_mutation::<teams::tests::WithoutSources>(context, input)
-        }
-        #[cfg(test)]
-        teams::tests::FailedSourceStep::ID => {
-            invoke_mutation::<teams::tests::FailedSourceStep>(context, input)
-        }
-        #[cfg(test)]
-        teams::tests::WithoutTeams::ID => {
-            invoke_mutation::<teams::tests::WithoutTeams>(context, input)
-        }
-        #[cfg(test)]
-        teams::tests::FailedStep::ID => invoke_mutation::<teams::tests::FailedStep>(context, input),
-        teams::Prepare::ID => invoke_mutation::<teams::Prepare>(context, input),
-        teams::Change::ID => invoke_mutation::<teams::Change>(context, input),
-        membership::Prepare::ID => invoke_mutation::<membership::Prepare>(context, input),
-        membership::Finalize::ID => invoke_mutation::<membership::Finalize>(context, input),
-        membership::FinishOwnerNoEffect::ID => {
-            invoke_mutation::<membership::FinishOwnerNoEffect>(context, input)
-        }
-        teams::sync::SyncGroup::ID => invoke_mutation::<teams::sync::SyncGroup>(context, input),
-        teams::Cancel::ID => invoke_mutation::<teams::Cancel>(context, input),
-        Bootstrap::ID => invoke_mutation::<Bootstrap>(context, input),
-        repository_policy::Set::ID => invoke_mutation::<repository_policy::Set>(context, input),
-        repositories::AuthorizeCreation::ID => {
-            invoke_mutation::<repositories::AuthorizeCreation>(context, input)
-        }
-        repositories::InitializeCreationProperties::ID => {
-            invoke_mutation::<repositories::InitializeCreationProperties>(context, input)
-        }
-        repositories::AuthorizeImportPublication::ID => {
-            invoke_mutation::<repositories::AuthorizeImportPublication>(context, input)
-        }
-        rulesets::Replace::ID => invoke_mutation::<rulesets::Replace>(context, input),
-        properties::SetSchema::ID => invoke_mutation::<properties::SetSchema>(context, input),
-        integrations::Edit::ID => invoke_mutation::<integrations::Edit>(context, input),
-        issue_types::Replace::ID => invoke_mutation::<issue_types::Replace>(context, input),
-        properties::SetValues::ID => invoke_mutation::<properties::SetValues>(context, input),
-        properties::InitializeImportValues::ID => {
-            invoke_mutation::<properties::InitializeImportValues>(context, input)
-        }
-        properties::PrepareTransferValues::ID => {
-            invoke_mutation::<properties::PrepareTransferValues>(context, input)
-        }
-        properties::SetSelection::ID => invoke_mutation::<properties::SetSelection>(context, input),
-        automation::Change::ID => invoke_mutation::<automation::Change>(context, input),
-        Edit::ID => invoke_mutation::<Edit>(context, input),
-        ChangeMember::ID => invoke_mutation::<ChangeMember>(context, input),
-        FinalizeDeparture::ID => invoke_mutation::<FinalizeDeparture>(context, input),
-        Invite::ID => invoke_mutation::<Invite>(context, input),
-        CancelInvitation::ID => invoke_mutation::<CancelInvitation>(context, input),
-        DecideInvitation::ID => invoke_mutation::<DecideInvitation>(context, input),
-        _ => Err(Error::Invalid("unknown organization command")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown organization command";
+    agent_budget::Bill => "organization.agent_budget.bill",
+    tenant::Bind => "organization.tenant.bind",
+    #[cfg(test)]
+    dataset_admission::Expire => "organization.dataset_admission.expire",
+    dataset_admission::Reserve => "organization.dataset_admission.reserve",
+    dataset_admission::Release => "organization.dataset_admission.release",
+    #[cfg(test)]
+    projects::tests::WithoutProjects => "organization.projects.tests.without_projects",
+    projects::Prepare => "organization.projects.prepare",
+    projects::Change => "organization.projects.change",
+    development::Set => "organization.development.set",
+    development::descriptions::Replace => "organization.development.descriptions.replace",
+    development::branches::Track => "organization.development.branches.track",
+    development::branches::Promote => "organization.development.branches.promote",
+    projects::ResolveIssue => "organization.projects.resolve_issue",
+    #[cfg(test)]
+    crate::tests::organization_sources::WithoutMembershipSources => "organization.tests.organization_sources.without_membership_sources",
+    #[cfg(test)]
+    crate::tests::organization_sources::SetInvitationDeadline => "organization.tests.organization_sources.set_invitation_deadline",
+    #[cfg(test)]
+    teams::tests::MaximumTeamVersion => "organization.teams.tests.maximum_team_version",
+    #[cfg(test)]
+    teams::tests::WithoutSources => "organization.teams.tests.without_sources",
+    #[cfg(test)]
+    teams::tests::FailedSourceStep => "organization.teams.tests.failed_source_step",
+    #[cfg(test)]
+    teams::tests::WithoutTeams => "organization.teams.tests.without_teams",
+    #[cfg(test)]
+    teams::tests::FailedStep => "organization.teams.tests.failed_step",
+    teams::Prepare => "organization.teams.prepare",
+    teams::Change => "organization.teams.change",
+    membership::Prepare => "organization.membership.prepare",
+    membership::Finalize => "organization.membership.finalize",
+    membership::FinishOwnerNoEffect => "organization.membership.finish_owner_no_effect",
+    teams::sync::SyncGroup => "organization.teams.sync.sync_group",
+    teams::Cancel => "organization.teams.cancel",
+    Bootstrap => "organization.bootstrap",
+    repository_policy::Set => "organization.repository_policy.set",
+    repositories::AuthorizeCreation => "organization.repositories.authorize_creation",
+    repositories::InitializeCreationProperties => "organization.repositories.initialize_creation_properties",
+    repositories::AuthorizeImportPublication => "organization.repositories.authorize_import_publication",
+    rulesets::Replace => "organization.rulesets.replace",
+    properties::SetSchema => "organization.properties.set_schema",
+    integrations::Edit => "organization.integrations.edit",
+    issue_types::Replace => "organization.issue_types.replace",
+    properties::SetValues => "organization.properties.set_values",
+    properties::InitializeImportValues => "organization.properties.initialize_import_values",
+    properties::PrepareTransferValues => "organization.properties.prepare_transfer_values",
+    properties::SetSelection => "organization.properties.set_selection",
+    automation::Change => "organization.automation.change",
+    Edit => "organization.edit",
+    ChangeMember => "organization.change_member",
+    FinalizeDeparture => "organization.finalize_departure",
+    Invite => "organization.invite",
+    CancelInvitation => "organization.cancel_invitation",
+    DecideInvitation => "organization.decide_invitation",
 }
 
 #[cfg(test)]

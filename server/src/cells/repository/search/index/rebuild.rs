@@ -29,7 +29,6 @@ pub(crate) struct RebuildIndex;
 
 impl Mutation for RebuildIndex {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 271;
     type Input = RebuildSearchInput;
     type Output = RebuildSearchOutcome;
 

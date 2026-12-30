@@ -79,7 +79,6 @@ pub(crate) struct GetPreparation;
 
 impl Read for GetPreparation {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 301;
     type Input = Kind;
     type Output = LifecycleStatus;
 
@@ -120,7 +119,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 301;
     type Input = Input;
     type Output = PrepareLifecycleOutcome;
 

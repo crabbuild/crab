@@ -50,7 +50,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 89;
     type Input = (Reservation, Action);
     type Output = bool;
 

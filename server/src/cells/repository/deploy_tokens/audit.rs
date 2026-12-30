@@ -160,7 +160,6 @@ pub(crate) struct GetAuditStatus;
 
 impl Read for GetAuditStatus {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 483;
     type Input = ();
     type Output = AuditStatus;
 
@@ -181,7 +180,6 @@ pub(crate) struct PrepareAudit;
 
 impl Mutation for PrepareAudit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 483;
     type Input = ();
     type Output = AuditStatus;
 
@@ -228,7 +226,6 @@ pub(crate) struct PendingAudit;
 
 impl Read for PendingAudit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 484;
     type Input = ();
     type Output = Option<Pending>;
 
@@ -241,7 +238,6 @@ pub(crate) struct Acknowledge;
 
 impl Mutation for Acknowledge {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 484;
     type Input = sink::Ack;
     type Output = bool;
 

@@ -7,7 +7,6 @@ pub(crate) struct Binding;
 
 impl Read for Binding {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 27;
     type Input = String;
     type Output = Option<(Uuid, i64, String, i64)>;
 
@@ -44,7 +43,6 @@ pub(crate) struct Note;
 
 impl Mutation for Note {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 46;
     type Input = Credit;
     type Output = ();
 
@@ -110,7 +108,6 @@ pub(crate) struct Revision;
 
 impl Read for Revision {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 28;
     type Input = String;
     type Output = i64;
 
@@ -131,7 +128,6 @@ pub(crate) struct Apply;
 
 impl Mutation for Apply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 47;
     type Input = (i64, Adjustment);
     type Output = bool;
 
@@ -167,7 +163,6 @@ pub(crate) struct HasBalance;
 #[cfg(test)]
 impl Read for HasBalance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 29;
     type Input = String;
     type Output = bool;
 
@@ -186,7 +181,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 30;
     type Input = (Uuid, Option<i64>, i64);
     type Output = Vec<BillingInvoice>;
 
@@ -243,7 +237,6 @@ pub(crate) struct Open;
 
 impl Read for Open {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 31;
     type Input = (Uuid, i64);
     type Output = Option<(String, String, i64)>;
 
@@ -265,7 +258,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 32;
     type Input = ();
     type Output = Option<String>;
 
@@ -287,7 +279,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 48;
     type Input = String;
     type Output = bool;
 

@@ -36,7 +36,6 @@ pub(crate) struct SweepFiling;
 
 impl Mutation for SweepFiling {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 25;
     type Input = FilingSweep;
     type Output = FilingProgress;
 

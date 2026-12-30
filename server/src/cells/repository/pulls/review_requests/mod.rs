@@ -127,7 +127,6 @@ pub(crate) struct SetReviewRequest;
 
 impl Mutation for SetReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 250;
     type Input = Selection;
     type Output = Outcome;
 
@@ -253,7 +252,6 @@ pub(crate) struct GetReviewRequest;
 
 impl Read for GetReviewRequest {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 250;
     type Input = Key;
     type Output = Option<Request>;
 

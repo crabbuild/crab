@@ -105,7 +105,6 @@ fn work_details(
 
 impl Read for WorkSummaries {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 397;
     type Input = WorkQuery;
     type Output = Vec<Option<WorkDetails>>;
 
@@ -169,7 +168,6 @@ pub(crate) struct ListProjects;
 
 impl Read for ListProjects {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 391;
     type Input = ProjectQuery;
     type Output = ProjectPage;
 
@@ -198,7 +196,6 @@ pub(crate) struct GetProject;
 
 impl Read for GetProject {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 392;
     type Input = Uuid;
     type Output = Option<Project>;
 
@@ -261,7 +258,6 @@ pub(crate) struct Items;
 
 impl Read for Items {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 393;
     type Input = ItemQuery;
     type Output = Option<ItemPage>;
 
@@ -450,7 +446,6 @@ pub(crate) struct Memberships;
 
 impl Read for Memberships {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 395;
     type Input = Subject;
     type Output = Option<Vec<(Project, Item)>>;
 
@@ -487,7 +482,6 @@ pub(crate) struct Candidates;
 
 impl Read for Candidates {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 396;
     type Input = CandidateQuery;
     type Output = Vec<SubjectSummary>;
 

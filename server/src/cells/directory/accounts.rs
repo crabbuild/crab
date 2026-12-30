@@ -32,7 +32,6 @@ pub(crate) struct RegisterAccounts;
 
 impl Mutation for RegisterAccounts {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 11;
     type Input = Vec<IdentityKey>;
     type Output = Vec<Uuid>;
 

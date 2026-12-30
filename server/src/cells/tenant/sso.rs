@@ -67,7 +67,6 @@ pub(crate) struct Update;
 
 impl Mutation for Update {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 30;
     type Input = ChangeInput;
     type Output = Change<u64>;
 
@@ -176,7 +175,6 @@ pub(crate) struct Select;
 
 impl Read for Select {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 30;
     type Input = Caller;
     type Output = Option<Candidate>;
 
@@ -197,7 +195,6 @@ pub(crate) struct Authorize;
 
 impl Mutation for Authorize {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 31;
     type Input = Verified;
     type Output = ();
 
@@ -243,7 +240,6 @@ pub(crate) struct Admit;
 
 impl Read for Admit {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 31;
     type Input = Session;
     type Output = bool;
 

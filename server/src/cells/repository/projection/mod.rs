@@ -91,7 +91,6 @@ pub(crate) struct ApplyProjectionBatch;
 
 impl Mutation for ApplyProjectionBatch {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 31;
     type Input = ProjectionBatch;
     type Output = ProjectionAck;
 
@@ -154,7 +153,6 @@ pub(crate) struct GetProjectionState;
 
 impl Read for GetProjectionState {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 27;
     type Input = ProjectionState;
     type Output = ProjectionStateView;
 

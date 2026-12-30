@@ -15,7 +15,6 @@ pub(crate) struct GetIssueDetail;
 
 impl Read for GetIssueDetail {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 36;
     type Input = u64;
     type Output = IssueDetail;
 
@@ -47,7 +46,6 @@ pub(crate) struct GetIssue;
 
 impl Read for GetIssue {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 1;
     type Input = u64;
     type Output = Option<IssueRecord>;
 
@@ -74,7 +72,6 @@ pub(crate) struct GetComment;
 
 impl Read for GetComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 2;
     type Input = CommentKey;
     type Output = Option<CommentRecord>;
 
@@ -193,7 +190,6 @@ pub(crate) struct ListComments;
 
 impl Read for ListComments {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 4;
     type Input = ListCommentsInput;
     type Output = CommentPage;
 

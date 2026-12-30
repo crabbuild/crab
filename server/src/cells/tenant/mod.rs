@@ -228,7 +228,6 @@ pub(crate) struct Bootstrap;
 
 impl Mutation for Bootstrap {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = BootstrapInput;
     type Output = Change<Tenant>;
 
@@ -274,7 +273,6 @@ pub(crate) struct SetAccount;
 
 impl Mutation for SetAccount {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = AccountChange;
     type Output = Change<Account>;
 
@@ -340,7 +338,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = Caller;
     type Output = Option<Tenant>;
 
@@ -353,7 +350,6 @@ pub(crate) struct GetAccount;
 
 impl Read for GetAccount {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = AccountKey;
     type Output = Option<Account>;
 
@@ -366,7 +362,6 @@ pub(crate) struct GetEligibility;
 
 impl Read for GetEligibility {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = Caller;
     type Output = bool;
 
@@ -380,7 +375,6 @@ pub(crate) struct ListAudit;
 
 impl Read for ListAudit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = AuditQuery;
     type Output = AuditPage;
 

@@ -106,7 +106,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_501;
     type Input = ();
     type Output = (Epochs, Tables);
 
@@ -158,7 +157,6 @@ pub(crate) struct Released;
 
 impl Mutation for Released {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_507;
     type Input = ();
     type Output = ();
 
@@ -358,7 +356,6 @@ pub(crate) struct Historical;
 
 impl Mutation for Historical {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_500;
     type Input = u32;
     type Output = ();
 
@@ -389,7 +386,6 @@ pub(crate) struct InspectHistorical;
 
 impl Read for InspectHistorical {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65_502;
     type Input = ();
     type Output = [u64; 2];
 

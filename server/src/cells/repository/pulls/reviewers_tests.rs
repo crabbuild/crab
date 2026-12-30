@@ -207,7 +207,6 @@ pub(in crate::cells::repository) struct PreviousIndex;
 
 impl Mutation for PreviousIndex {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_528;
     type Input = ();
     type Output = ();
 

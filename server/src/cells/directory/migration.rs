@@ -25,7 +25,6 @@ pub(crate) struct GetDirectoryState;
 
 impl Read for GetDirectoryState {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 9;
     type Input = ();
     type Output = DirectoryState;
 
@@ -65,7 +64,6 @@ pub(crate) struct MigrateDirectory;
 
 impl Mutation for MigrateDirectory {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 10;
     type Input = ();
     type Output = DirectoryState;
 

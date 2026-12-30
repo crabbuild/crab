@@ -29,7 +29,6 @@ pub(crate) struct Fetch;
 
 impl Read for Fetch {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 531;
     type Input = (String, Uuid, u8, usize);
     type Output = Option<Chunk>;
 

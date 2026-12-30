@@ -1,6 +1,6 @@
 //! Each run attempt owns its immutable inputs, job queue and terminal delivery.
 use super::{
-    Error, Result,
+    Error, OperationId, Result,
     application::{
         Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
     },
@@ -230,7 +230,6 @@ pub(super) struct Start;
 
 impl Mutation for Start {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = Capture;
     type Output = Demand;
 
@@ -349,7 +348,6 @@ pub(super) struct Wake;
 
 impl Mutation for Wake {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = Key;
     type Output = ();
 
@@ -363,7 +361,6 @@ impl Mutation for Wake {
 
 impl Mutation for Grant {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = Self;
     type Output = Key;
 
@@ -443,7 +440,6 @@ pub(super) struct Apply;
 
 impl Mutation for Apply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = Update;
     type Output = Demand;
 
@@ -544,6 +540,22 @@ impl Mutation for Apply {
     }
 }
 
+// Key guards split dispatch by input shape. Claim every ActionRun ID before those guards.
+super::operation::register! {
+    Mutation;
+    Start => "action_run.start",
+    Apply => "action_run.apply",
+    Grant => "action_run.grant",
+    Wake => "action_run.wake",
+}
+super::operation::register! {
+    Read;
+    RetainedPlan => "action_run.retained_plan",
+    Inspect => "action_run.inspect",
+    super::action_logs::Page => "action_run.action_logs.page",
+    PrepareStep => "action_run.prepare_step",
+}
+
 pub(super) fn write(
     ctx: &mut Transaction<'_>,
     key: Key,
@@ -572,7 +584,6 @@ pub(crate) struct RetainedPlan;
 impl Read for RetainedPlan {
     const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = (Run, RerunScope);
     type Output = Option<(Plan, Replay)>;
 
@@ -623,7 +634,6 @@ pub(crate) struct Inspect;
 impl Read for Inspect {
     const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = Run;
     type Output = View;
 
@@ -668,7 +678,6 @@ pub(crate) struct PrepareStep {
 
 impl Read for PrepareStep {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = Self;
     type Output = Option<serde_json::Map<String, Value>>;
 

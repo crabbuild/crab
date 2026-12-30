@@ -63,7 +63,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 394;
     type Input = Target;
     type Output = Option<Ticket>;
 
@@ -108,7 +107,6 @@ pub(crate) struct Release;
 
 impl Mutation for Release {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 395;
     type Input = Ticket;
     type Output = ();
 
@@ -134,7 +132,6 @@ pub(super) struct Expire;
 #[cfg(test)]
 impl Mutation for Expire {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59042;
     type Input = ();
     type Output = ();
 

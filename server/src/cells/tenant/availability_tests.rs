@@ -14,7 +14,6 @@ pub(in crate::cells::tenant) struct SeedRetained;
 
 impl Mutation for SeedRetained {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_530;
     type Input = RetainedInput;
     type Output = ();
 

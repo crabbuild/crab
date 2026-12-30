@@ -72,7 +72,6 @@ pub(crate) struct Record;
 
 impl Mutation for Record {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 452;
     type Input = RecordInput;
     type Output = ();
 
@@ -114,7 +113,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 452;
     type Input = IdentityKey;
     type Output = Vec<Intent>;
 

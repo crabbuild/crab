@@ -14,7 +14,6 @@ pub(crate) struct Attempt {
 impl Read for Attempt {
     const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6117;
     type Input = Self;
     type Output = Option<Entry>;
 
@@ -70,7 +69,6 @@ pub(crate) struct Rerun {
 
 impl Mutation for Rerun {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6117;
     type Input = Self;
     type Output = Decision;
 

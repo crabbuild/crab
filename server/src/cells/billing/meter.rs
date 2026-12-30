@@ -69,7 +69,6 @@ pub(crate) struct Admit;
 
 impl Mutation for Admit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 35;
     type Input = (Source, Uuid, String);
     type Output = Admission;
 
@@ -132,7 +131,6 @@ pub(crate) struct Checkpoint;
 
 impl Mutation for Checkpoint {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 36;
     type Input = (Uuid, i64, bool);
     type Output = bool;
 
@@ -152,7 +150,6 @@ pub(crate) struct Fence;
 
 impl Mutation for Fence {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 37;
     type Input = ();
     type Output = ();
 
@@ -168,7 +165,6 @@ pub(crate) struct Waive;
 
 impl Mutation for Waive {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 38;
     type Input = (Uuid, i64, Uuid, i64, String);
     type Output = bool;
 
@@ -214,7 +210,6 @@ pub(crate) struct Observe;
 
 impl Mutation for Observe {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 39;
     type Input = Sample;
     type Output = ();
 
@@ -258,7 +253,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 40;
     type Input = Page;
     type Output = ();
 

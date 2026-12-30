@@ -246,7 +246,6 @@ pub(crate) struct Refuse {
 
 impl Mutation for Refuse {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6130;
     type Input = Self;
     type Output = ();
 

@@ -189,7 +189,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 313;
     type Input = Query;
     type Output = Option<Page>;
 
@@ -238,7 +237,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 314;
     type Input = Key;
     type Output = Option<Detail>;
 
@@ -299,7 +297,6 @@ pub(crate) struct Redact;
 
 impl Mutation for Redact {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 313;
     type Input = Removal;
     type Output = Outcome;
 

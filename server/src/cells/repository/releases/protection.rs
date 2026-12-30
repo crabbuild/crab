@@ -28,7 +28,6 @@ pub(crate) struct GetPolicy;
 
 impl Read for GetPolicy {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 620;
     type Input = ();
     type Output = Policy;
 
@@ -41,7 +40,6 @@ pub(crate) struct SetPolicy;
 
 impl Mutation for SetPolicy {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 620;
     type Input = Change;
     type Output = Option<Policy>;
 
@@ -233,7 +231,6 @@ pub(crate) struct Abort;
 
 impl Mutation for Abort {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 622;
     type Input = Attempt;
     type Output = ();
 
@@ -273,7 +270,6 @@ pub(crate) struct CheckTags;
 
 impl Read for CheckTags {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 621;
     type Input = Vec<TagEdit>;
     type Output = bool;
 

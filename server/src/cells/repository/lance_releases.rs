@@ -147,7 +147,6 @@ pub(crate) struct Current;
 
 impl Read for Current {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 543;
     type Input = Scope;
     type Output = Option<Release>;
 
@@ -163,7 +162,6 @@ pub(crate) struct Serving;
 
 impl Read for Serving {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 541;
     type Input = (Scope, Option<Uuid>, [u8; 32]);
     type Output = Option<Release>;
 
@@ -280,7 +278,6 @@ pub(crate) struct Resolve;
 
 impl Read for Resolve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 553;
     type Input = (Scope, [u8; 32], Option<Uuid>, Option<(String, String)>);
     type Output = Option<(Uuid, u64, Manifest, SearchIndex)>;
 
@@ -324,7 +321,6 @@ pub(crate) struct Preflight;
 
 impl Read for Preflight {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 554;
     type Input = Request;
     type Output = Option<Plan>;
 
@@ -503,7 +499,6 @@ pub(crate) struct Activate;
 
 impl Mutation for Activate {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 538;
     type Input = (Request, Vec<Artifact>);
     type Output = Option<Release>;
 

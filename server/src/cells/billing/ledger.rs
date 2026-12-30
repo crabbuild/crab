@@ -41,7 +41,6 @@ pub(crate) struct Begin;
 
 impl Mutation for Begin {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 8;
     type Input = String;
     type Output = i64;
 
@@ -66,7 +65,6 @@ pub(crate) struct Append;
 
 impl Mutation for Append {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 9;
     type Input = (i64, i64, Vec<Part>);
     type Output = ();
 
@@ -109,7 +107,6 @@ pub(crate) struct Verify;
 
 impl Read for Verify {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = (i64, i64, usize);
     type Output = String;
 
@@ -153,7 +150,6 @@ pub(crate) struct Publish;
 
 impl Mutation for Publish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 10;
     type Input = Manifest;
     type Output = ();
 
@@ -178,7 +174,6 @@ pub(crate) struct Current;
 
 impl Read for Current {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = ();
     type Output = Option<Manifest>;
 
@@ -199,7 +194,6 @@ pub(crate) struct Prune;
 
 impl Mutation for Prune {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 11;
     type Input = ();
     type Output = bool;
 

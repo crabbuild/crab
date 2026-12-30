@@ -86,7 +86,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 85;
     type Input = Side;
     type Output = Vec<Link>;
 
@@ -103,7 +102,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 86;
     type Input = Pair;
     type Output = State;
 
@@ -135,7 +133,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 85;
     type Input = Edit;
     type Output = Decision;
 

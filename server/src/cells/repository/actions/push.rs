@@ -136,7 +136,6 @@ pub(crate) struct QueueFull;
 
 impl Read for QueueFull {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6127;
     type Input = usize;
     type Output = bool;
 
@@ -338,7 +337,6 @@ pub(crate) struct Resolve {
 
 impl Mutation for Resolve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6112;
     type Input = Self;
     type Output = ();
 

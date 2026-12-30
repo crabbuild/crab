@@ -200,7 +200,6 @@ pub(crate) struct GetImpact;
 
 impl Read for GetImpact {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 494;
     type Input = u64;
     type Output = Option<Impact>;
 
@@ -384,7 +383,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 315;
     type Input = Query;
     type Output = Option<Page>;
 
@@ -428,7 +426,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 316;
     type Input = Pair;
     type Output = Option<State>;
 
@@ -487,7 +484,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 315;
     type Input = Edit;
     type Output = Outcome;
 

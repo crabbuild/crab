@@ -454,7 +454,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 414;
     type Input = u64;
     type Output = Option<State>;
 
@@ -498,7 +497,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 415;
     type Input = Option<u64>;
     type Output = Vec<Job>;
 
@@ -519,7 +517,6 @@ pub(crate) struct Edit;
 
 impl Mutation for Edit {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 414;
     type Input = Change;
     type Output = Outcome;
 

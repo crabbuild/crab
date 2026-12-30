@@ -77,7 +77,6 @@ pub(crate) struct PendingCleanup;
 
 impl Read for PendingCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 448;
     type Input = Option<u64>;
     type Output = Vec<CleanupJob>;
 
@@ -98,7 +97,6 @@ pub(crate) struct FinishCleanup;
 
 impl Mutation for FinishCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 448;
     type Input = (u64, Uuid);
     type Output = ();
 
@@ -129,7 +127,6 @@ pub(crate) struct HasCleanup;
 
 impl Read for HasCleanup {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 449;
     type Input = u64;
     type Output = bool;
 
@@ -144,7 +141,6 @@ pub(crate) struct InUse;
 
 impl Read for InUse {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 447;
     type Input = Reference;
     type Output = bool;
 
@@ -211,7 +207,6 @@ pub(crate) struct FindOpenComparison;
 
 impl Read for FindOpenComparison {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 454;
     type Input = Comparison;
     type Output = Option<u64>;
 
@@ -243,7 +238,6 @@ pub(crate) struct HasPullForPush;
 
 impl Read for HasPullForPush {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 453;
     type Input = PushedHead;
     type Output = bool;
 

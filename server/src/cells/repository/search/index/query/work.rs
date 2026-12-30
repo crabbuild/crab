@@ -53,7 +53,6 @@ pub(crate) struct ListWorkspaceWork;
 
 impl Read for ListWorkspaceWork {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 455;
     type Input = Input;
     type Output = Page;
 

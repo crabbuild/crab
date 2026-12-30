@@ -105,7 +105,6 @@ pub(crate) struct PutManifest;
 
 impl Mutation for PutManifest {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 30;
     type Input = PutManifestInput;
     type Output = PutManifestOutcome;
 
@@ -236,7 +235,6 @@ pub(crate) struct ResolveManifest;
 
 impl Read for ResolveManifest {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 31;
     type Input = ResolveManifestInput;
     type Output = Option<ManifestRecord>;
 
@@ -284,7 +282,6 @@ pub(crate) struct DeleteManifestOrTag;
 
 impl Mutation for DeleteManifestOrTag {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 32;
     type Input = DeleteManifestOrTagInput;
     type Output = DeleteOutcome;
 
@@ -418,7 +415,6 @@ pub(crate) struct RestoreManifest;
 
 impl Mutation for RestoreManifest {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 33;
     type Input = RestoreManifestInput;
     type Output = RestoreOutcome;
 
@@ -509,7 +505,6 @@ pub(crate) struct SetTagAlias;
 
 impl Mutation for SetTagAlias {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 34;
     type Input = SetTagAliasInput;
     type Output = SetAliasOutcome;
 
@@ -590,7 +585,6 @@ pub(crate) struct ListTags;
 
 impl Read for ListTags {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 35;
     type Input = ListTagsInput;
     type Output = ListTagsOutput;
 
@@ -658,7 +652,6 @@ pub(crate) struct ListReferrers;
 
 impl Read for ListReferrers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 36;
     type Input = ListReferrersInput;
     type Output = Vec<ManifestRecord>;
 
@@ -706,7 +699,6 @@ pub(crate) struct ListImages;
 
 impl Read for ListImages {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 37;
     type Input = ();
     type Output = Vec<String>;
 
@@ -760,7 +752,6 @@ pub(crate) struct ListVersions;
 
 impl Read for ListVersions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 38;
     type Input = ListVersionsInput;
     type Output = ListVersionsOutput;
 
@@ -878,7 +869,6 @@ pub(crate) struct ListImageSummaries;
 
 impl Read for ListImageSummaries {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 39;
     type Input = super::ListSummariesInput;
     type Output = ImageSummaryPage;
 
@@ -923,7 +913,6 @@ pub(crate) struct GetImageUsage;
 
 impl Read for GetImageUsage {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 62;
     type Input = ();
     type Output = ImageUsage;
 
@@ -1094,7 +1083,6 @@ pub(crate) struct GetManifestInspectionMeta;
 
 impl Read for GetManifestInspectionMeta {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 40;
     type Input = GetManifestInspectionMetaInput;
     type Output = Option<ManifestInspectionMeta>;
 

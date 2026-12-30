@@ -112,7 +112,6 @@ pub(crate) struct GetDevelopmentEndpoint;
 
 impl crate::cells::application::Read for GetDevelopmentEndpoint {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 467;
     type Input = Subject;
     type Output = Option<DevelopmentEndpoint>;
 

@@ -370,7 +370,6 @@ pub(crate) struct Operations;
 
 impl Read for Operations {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 545;
     type Input = Scope;
     type Output = IcebergOperations;
 
@@ -414,7 +413,6 @@ pub(crate) struct Status;
 
 impl Read for Status {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 520;
     type Input = Scope;
     type Output = (
         IcebergMaintenanceView,
@@ -448,7 +446,6 @@ pub(crate) struct Configure;
 
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 520;
     type Input = ConfigureInput;
     type Output = IcebergMaintenanceView;
 
@@ -500,7 +497,6 @@ pub(crate) struct Schedule;
 
 impl Mutation for Schedule {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 528;
     type Input = ScheduleInput;
     type Output = ();
 
@@ -526,7 +522,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 521;
     type Input = ClaimInput;
     type Output = Option<Run>;
 
@@ -572,7 +567,6 @@ pub(crate) struct Finish;
 
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 522;
     type Input = FinishInput;
     type Output = ();
 

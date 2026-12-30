@@ -104,7 +104,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 705;
     type Input = (commands::Reservation, Source);
     type Output = Option<commands::Outcome>;
 
@@ -187,7 +186,6 @@ pub(crate) struct Reclaim;
 
 impl Mutation for Reclaim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 706;
     type Input = (Scope, Sweep);
     type Output = ();
 
