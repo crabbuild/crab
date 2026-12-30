@@ -38,8 +38,8 @@ rust-version = "1.97"
 
 [workspace.dependencies]
 # Pin the SDK and the container adapter to the same revision of Cellar main.
-cellar = { package = "cellar-main", git = "https://github.com/crabbuild/cellar", rev = "9863c8ff7050d1817890ef5cba7b8f2947d676ed" }
-cellar-container = { git = "https://github.com/crabbuild/cellar", rev = "9863c8ff7050d1817890ef5cba7b8f2947d676ed" }
+cellar = { package = "cellar-main", git = "https://github.com/crabbuild/cellar", rev = "6c128a3b35af6251afcbec01c6a61b9d11dae477" }
+cellar-container = { git = "https://github.com/crabbuild/cellar", rev = "6c128a3b35af6251afcbec01c6a61b9d11dae477" }
 crab-auth = { version = "=0.1.0", path = "crates/crab-auth", default-features = false }
 crab-auth-server = { version = "=2.0.0-alpha.4", path = "crates/crab-auth-server", default-features = false }
 crab-auth-store = { version = "=0.1.0", path = "crates/crab-auth-store", default-features = false }
