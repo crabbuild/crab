@@ -827,6 +827,39 @@ async fn the_deletion_of_a_missing_ref_succeeds_only_while_it_is_missing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_push_notices_that_a_ref_it_found_missing_is_being_created() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (_, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    let first = remote_tip(&path, &host, "refs/heads/main").await;
+    commit(&path, "second").await;
+    // The log leaves a branch with such a long name to the direct path.
+    let name = format!("refs/heads/{}", "n".repeat(120));
+    let (creation, deletion) = (format!("HEAD:{name}"), format!(":{name}"));
+
+    requests.take();
+    requests.hold(LEAVES);
+    let creation = push(&path, &remote, [creation]);
+    let update = async {
+        requests.arrival("PUT", LEAVES).await;
+        let update = ["push", &remote, &deletion, "main"];
+        let released = async {
+            // By now the update waits for the creation to end.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            requests.release();
+        };
+        tokio::join!(git(&path, &update), released).0
+    };
+    let (_, update) = tokio::join!(creation, update);
+    assert!(!update.status.success());
+    assert!(String::from_utf8_lossy(&update.stderr).contains("ref exists"));
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, first);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_new_refs_cannot_conflict_by_name() {
     const ROUNDS: usize = 6;
     let fleet = Fleet::new();

@@ -658,17 +658,14 @@ async fn run_request(
         return Ok(vec![]);
     }
     let (access, _) = writer(server, principal, &entry).await?;
-    if !request.absent.is_empty() {
-        if let Some(name) = created_since(&entry, &request.absent).await? {
-            let reason = "ref exists; fetch and retry";
-            let error = crab_git::receive_plan::ReceivePlanError::Ref { name, reason };
-            return report_rejection(server, principal, &request, error.into()).await;
+    if request.updates.is_empty() && !request.absent.is_empty() {
+        let refs = entry.ref_oids(&request.absent).await?;
+        if let Err(error) = confirm_absent(&refs, &request.absent) {
+            return report_rejection(server, principal, &request, error).await;
         }
-        if request.updates.is_empty() {
-            // No commit proves that the refs above came from the owner.
-            fence::confirm_owner(server, principal).await?;
-            return report_success(&request);
-        }
+        // No commit proves that these refs came from the owner.
+        fence::confirm_owner(server, principal).await?;
+        return report_success(&request);
     }
     let pushed = input.wire && matches!(input.publication, Publication::NativePush);
     // Inherited organization policy and import grants have separate
@@ -686,9 +683,9 @@ async fn run_request(
         && let Some(owner) = principal.repository_owner()
         && let Some(epoch) = owner.epoch_for(entry.id)
     {
-        let refs = request.updates.iter().map(|update| update.name.clone());
+        let refs = request.updates.iter().map(|update| &update.name);
         let log = &entry.push_log;
-        let refs = refs.collect();
+        let refs = refs.chain(&request.absent).cloned().collect();
         log.enter(server, &entry, epoch, refs, hold, wire.clone(), cancel)
             .await?
     } else {
@@ -850,7 +847,9 @@ async fn run_request(
     let names: Vec<_> = request
         .updates
         .iter()
-        .map(|update| update.name.clone())
+        .map(|update| &update.name)
+        .chain(&request.absent)
+        .cloned()
         .chain(
             attempt
                 .stacks()
@@ -1078,14 +1077,20 @@ async fn run_request(
     }
 }
 
-/// A ref that exists although the client found none with its name to delete.
-async fn created_since(entry: &Repository, absent: &BTreeSet<String>) -> Result<Option<String>> {
-    let refs = entry.ref_oids(absent).await?;
+/// Refuse to delete a ref that exists, if the client found none with its name.
+fn confirm_absent(refs: &BTreeMap<String, String>, absent: &BTreeSet<String>) -> Result<()> {
     // The client cannot know about a ref that the listing hides.
     let mut shown = absent
         .iter()
         .filter(|name| !crate::git::actions_event_ref(name));
-    Ok(shown.find(|name| refs.contains_key(*name)).cloned())
+    match shown.find(|name| refs.contains_key(*name)) {
+        Some(name) => Err(crab_git::receive_plan::ReceivePlanError::Ref {
+            name: name.clone(),
+            reason: "ref exists; fetch and retry",
+        }
+        .into()),
+        None => Ok(()),
+    }
 }
 
 /// Tell Git why its push was refused. Errors that prove no refusal pass through.
@@ -1459,6 +1464,7 @@ async fn publish_attempt(
         .into());
     }
     let refs = view.refs().clone();
+    confirm_absent(&refs, &request.absent)?;
     if input
         .native_repeat
         .as_ref()
