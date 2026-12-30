@@ -3,6 +3,7 @@ use std::{
     fmt,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use crab_metadata::{
@@ -19,6 +20,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, memory::InMemory, path::Path,
 };
+use tokio::sync::Barrier;
 
 use super::{order::RUN_PUBLICATIONS, *};
 use crate::capsule_protocol::{initialize, open_root, publish, tests::capsule};
@@ -39,6 +41,8 @@ struct Requests {
     finished: Mutex<Vec<StorageOperation>>,
     /// What happens after this many more writes.
     fault: Mutex<Option<(usize, Fault)>>,
+    /// Writes that have to be under way at the same time before any of them ends.
+    together: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl Requests {
@@ -85,6 +89,10 @@ impl ObjectStore for Requests {
                 });
             }
             None => {}
+        }
+        let together = self.together.lock().unwrap().clone();
+        if let Some(writes) = together {
+            writes.wait().await;
         }
         self.finished.lock().unwrap().push(StorageOperation::Put);
         self.storage.put_opts(location, payload, options).await
@@ -482,6 +490,20 @@ async fn successive_pushes_of_a_ref_take_one_run_and_one_head() {
     assert_eq!(requests.first(), Some(&StorageOperation::Put));
     let is_put = |operation: &&StorageOperation| **operation == StorageOperation::Put;
     assert_eq!(requests.iter().filter(is_put).count(), 2);
+}
+
+/// The developers of a large team mostly push to branches of their own.
+#[tokio::test]
+async fn many_branches_reach_the_origin_at_the_same_time() {
+    const BRANCHES: usize = 32;
+    let mut owner = Owner::new().await;
+    for branch in 0..BRANCHES {
+        let name = format!("refs/heads/branch-{branch}");
+        owner.accept(&[(&name, 1)]).await;
+    }
+    *owner.requests.together.lock().unwrap() = Some(Arc::new(Barrier::new(BRANCHES)));
+    let installed = tokio::time::timeout(Duration::from_secs(20), owner.install()).await;
+    installed.expect("branches wait for each other").unwrap();
 }
 
 #[tokio::test]

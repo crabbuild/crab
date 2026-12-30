@@ -7,6 +7,7 @@ use gix_pack::data::entry::Header;
 use sha1::{Digest, Sha1};
 
 use super::{RepackError, RepackSource, io_error};
+use crate::incoming_pack::MAX_KEPT_DEPTH;
 use crate::pack_locator::{PackIndexEntry, PackLocationIter, PackObjectLocation};
 
 /// A pack that a union reads. Its owner verified the body and the index.
@@ -46,10 +47,61 @@ pub(super) const UNION_DEPTH: u32 = 8;
 /// leaves out an object that has none here.
 pub(super) type Suppliers = HashMap<ObjectId, Option<usize>>;
 
-pub(super) struct Requirements {
-    pub(super) rewrite: bool,
-    pub(super) external_bases: BTreeSet<ObjectId>,
-    pub(super) suppliers: Suppliers,
+/// What becomes of the pack that a union makes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Use {
+    /// Git reads it beside complete packs, which hold every base that it lacks.
+    Install,
+    /// The repository keeps it, and later merges read it.
+    Store,
+}
+
+impl Use {
+    /// The chain of an encoding that needs no other object of the union.
+    fn end(self, encoding: &Encoding) -> Length {
+        if encoding.base.is_none() {
+            return Length::FULL;
+        }
+        Length {
+            leaves: self == Self::Store,
+            deltas: 1,
+        }
+    }
+
+    /// How many deltas a chain may have that ends in the union.
+    fn longest(self) -> u32 {
+        match self {
+            Self::Install => u32::MAX,
+            Self::Store => MAX_KEPT_DEPTH,
+        }
+    }
+}
+
+/// How many deltas lead from an object to a full copy. Chains that end in the union come
+/// before all that leave it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Length {
+    leaves: bool,
+    deltas: u32,
+}
+
+impl Length {
+    const FULL: Self = Self {
+        leaves: false,
+        deltas: 0,
+    };
+    const SHORT: Self = Self {
+        leaves: false,
+        deltas: UNION_DEPTH,
+    };
+
+    /// The length for a delta of the object.
+    fn extended(self) -> Self {
+        Self {
+            deltas: self.deltas + 1,
+            ..self
+        }
+    }
 }
 
 /// The packs of one repository, as Git can use them.
@@ -73,32 +125,6 @@ pub(super) struct ThinUnion {
 struct Encoding {
     source: usize,
     base: Option<ObjectId>,
-}
-
-pub(super) fn requirements(
-    sources: &[RepackSource],
-    mut inventory: Option<&mut Vec<ObjectId>>,
-) -> Result<Requirements, RepackError> {
-    let mut union = Union::default();
-    let mut external_bases = BTreeSet::new();
-    for (position, source) in sources.iter().enumerate() {
-        visit_entries(source, |object| {
-            if let Some(ids) = &mut inventory {
-                ids.push(object.oid);
-            }
-            // Native index-pack resolves local REF bases itself. Fetching
-            // their historical bodies would defeat compressed maintenance.
-            external_bases.extend(object.outside_base);
-            union.add(object.oid, position, object.base);
-            Ok(())
-        })?;
-    }
-    let suppliers = union.suppliers();
-    Ok(Requirements {
-        rewrite: suppliers.is_none(),
-        external_bases,
-        suppliers: suppliers.unwrap_or_default(),
-    })
 }
 
 /// Tell apart the packs that name bases which they lack. Git looks for the base of a
@@ -135,13 +161,7 @@ pub(super) fn thin_union(
         let mut indexes = complete.iter().map(Borrow::<PackLocationIter>::borrow);
         indexes.any(|index| index.holds(oid))
     };
-    let mut union = Union::default();
-    for (position, source) in thin.iter().enumerate() {
-        visit_entries(source, |object| {
-            union.add(object.oid, position, object.base);
-            Ok(())
-        })?;
-    }
+    let mut union = Union::read(thin)?;
     // Git has these already. Without them, the deltas that need them build on complete
     // packs, and two thin packs whose objects build on each other form no circle.
     let mut suppliers = Suppliers::new();
@@ -163,8 +183,8 @@ pub(super) fn thin_union(
         reason: reason.to_owned(),
     };
     let chosen = union
-        .suppliers()
-        .ok_or_else(|| invalid("some objects are only deltas of each other"))?;
+        .suppliers(Use::Install)
+        .map_err(|_| invalid("some objects are only deltas of each other"))?;
     let mut objects = union.outside_bases(&chosen).collect::<BTreeSet<_>>();
     if !objects.iter().all(is_complete) {
         return Err(invalid("the base of a delta is in no pack"));
@@ -201,6 +221,12 @@ pub(super) fn visit_entries<S: UnionSource>(
 }
 
 /// The objects of all sources, before one encoding is chosen for each of them.
+///
+/// A push stores a delta only if the chain below it is short. No merge may make that chain
+/// longer, or it would grow with each push until nobody can read the object. A base that
+/// only other sources hold can be a delta there, too, and a merge cannot tell of what. So
+/// a stored union prefers chains that end in it. An object without one keeps its base if
+/// all sources name the same. Otherwise the union needs the object in full.
 #[derive(Default)]
 pub(super) struct Union {
     first: HashMap<ObjectId, Encoding>,
@@ -209,6 +235,17 @@ pub(super) struct Union {
 }
 
 impl Union {
+    pub(super) fn read(sources: &[RepackSource]) -> Result<Self, RepackError> {
+        let mut union = Self::default();
+        for (position, source) in sources.iter().enumerate() {
+            visit_entries(source, |object| {
+                union.add(object.oid, position, object.base);
+                Ok(())
+            })?;
+        }
+        Ok(union)
+    }
+
     pub(super) fn add(&mut self, oid: ObjectId, source: usize, base: Option<ObjectId>) {
         let encoding = Encoding { source, base };
         match self.first.entry(oid) {
@@ -217,6 +254,26 @@ impl Union {
             }
             Entry::Occupied(_) => self.repeated.entry(oid).or_default().push(encoding),
         }
+    }
+
+    /// All objects, in the order of their IDs.
+    pub(super) fn objects(&self) -> Vec<ObjectId> {
+        let mut objects = self.first.keys().copied().collect::<Vec<_>>();
+        objects.sort_unstable();
+        objects
+    }
+
+    fn encodings(&self) -> impl Iterator<Item = (&ObjectId, &Encoding)> {
+        let repeated = self.repeated.iter();
+        let repeated =
+            repeated.flat_map(|(oid, later)| later.iter().map(move |later| (oid, later)));
+        self.first.iter().chain(repeated)
+    }
+
+    /// What the sources store for `oid`, in their order.
+    fn encodings_of(&self, oid: &ObjectId) -> impl Iterator<Item = &Encoding> {
+        let later = self.repeated.get(oid).into_iter().flatten();
+        self.first.get(oid).into_iter().chain(later)
     }
 
     /// The base of an encoding, unless a pack outside of the union holds it.
@@ -235,19 +292,41 @@ impl Union {
         })
     }
 
-    /// Choose where the first encoding of an object would close a circle of deltas or
-    /// make a chain too long. Returns `None` if some objects have no other encodings
-    /// than such a circle.
+    /// The objects that a stored union needs in full to end its chains of deltas, and to
+    /// build on at most `outside_bases` objects of other packs.
+    pub(super) fn needs_whole(mut self, outside_bases: usize) -> BTreeSet<ObjectId> {
+        let mut whole = BTreeSet::new();
+        loop {
+            let missing = match self.suppliers(Use::Store) {
+                Ok(suppliers) => {
+                    let bases = self.outside_bases(&suppliers).collect::<BTreeSet<_>>();
+                    bases.into_iter().skip(outside_bases).collect()
+                }
+                Err(missing) => missing,
+            };
+            if missing.is_empty() {
+                return whole;
+            }
+            for oid in missing {
+                self.add(oid, usize::MAX, None);
+                whole.insert(oid);
+            }
+        }
+    }
+
+    /// Choose where the first encoding of an object would close a circle of deltas, lead
+    /// out of a stored union or make a chain too long. Fails with the objects that the
+    /// union needs in full. It needs no others once a further source has these.
     ///
     /// The first source of an object wins otherwise. A push can bring the version that
     /// it changed in full, so that rule alone chains such pushes to the first.
-    pub(super) fn suppliers(&self) -> Option<Suppliers> {
+    pub(super) fn suppliers(&self, purpose: Use) -> Result<Suppliers, Vec<ObjectId>> {
         let mut children = HashMap::<_, Vec<_>>::new();
         let mut pending = VecDeque::new();
         for (oid, encoding) in &self.first {
             match self.base(encoding) {
                 Some(base) => children.entry(base).or_default().push(*oid),
-                None => pending.push_back((*oid, 0)),
+                None => pending.push_back((*oid, purpose.end(encoding))),
             }
         }
         // Equal unions have equal results, whatever the order of a map.
@@ -256,59 +335,84 @@ impl Union {
         // Objects whose whole chain is the shortest one, with its length.
         let mut shortened = HashMap::new();
         let mut suppliers = Suppliers::new();
-        while let Some((oid, mut depth)) = pending.pop_front() {
-            if depth > UNION_DEPTH && !self.repeated.is_empty() {
-                let shortest = shortest.get_or_insert_with(|| self.shortest_chains());
-                self.shorten(oid, shortest, &mut shortened, &mut suppliers);
+        while let Some((oid, mut length)) = pending.pop_front() {
+            let has_choice = length > Length::SHORT && !self.repeated.is_empty();
+            if has_choice || !length.leaves && length.deltas > purpose.longest() {
+                let shortest = match &shortest {
+                    Some(shortest) => shortest,
+                    None => shortest.insert(self.shortest_chains(purpose)?),
+                };
+                self.shorten(oid, purpose, shortest, &mut shortened, &mut suppliers);
             }
             if let Some(shortened) = shortened.get(&oid) {
-                depth = *shortened;
+                length = *shortened;
             }
             let mut children = children.remove(&oid).unwrap_or_default();
             children.sort_unstable();
-            pending.extend(children.into_iter().map(|child| (child, depth + 1)));
+            pending.extend(children.into_iter().map(|child| (child, length.extended())));
         }
         // What is left builds on a circle, or is part of one.
         let mut left = children.into_values().flatten().collect::<Vec<_>>();
         if !left.is_empty() {
             left.sort_unstable();
-            let shortest = shortest.unwrap_or_else(|| self.shortest_chains());
+            let shortest = match shortest {
+                Some(shortest) => shortest,
+                None => self.shortest_chains(purpose)?,
+            };
             for oid in left {
-                shortest.get(&oid)?;
-                self.shorten(oid, &shortest, &mut shortened, &mut suppliers);
+                self.shorten(oid, purpose, &shortest, &mut shortened, &mut suppliers);
             }
         }
-        Some(suppliers)
+        Ok(suppliers)
     }
 
-    /// Count the deltas between each object and a full one, if every encoding is
-    /// usable. A chain that leaves the union ends there.
-    fn shortest_chains(&self) -> HashMap<ObjectId, u32> {
-        let mut children = HashMap::<_, Vec<_>>::new();
-        let mut depths = HashMap::with_capacity(self.first.len());
-        let mut pending = VecDeque::new();
-        let repeated = self.repeated.iter();
-        let repeated =
-            repeated.flat_map(|(oid, later)| later.iter().map(move |later| (oid, later)));
-        for (oid, encoding) in self.first.iter().chain(repeated) {
+    /// Find the shortest chain of each object, if every encoding is usable. Fails with the
+    /// objects that the union needs in full.
+    fn shortest_chains(
+        &self,
+        purpose: Use,
+    ) -> Result<HashMap<ObjectId, Length>, Vec<ObjectId>> {
+        let mut chains = Chains {
+            deltas: HashMap::new(),
+            lengths: HashMap::with_capacity(self.first.len()),
+            whole: Vec::new(),
+            longest: purpose.longest(),
+        };
+        let mut ends = Vec::new();
+        for (oid, encoding) in self.encodings() {
             match self.base(encoding) {
-                Some(base) => children.entry(base).or_default().push(*oid),
-                None => {
-                    if depths.insert(*oid, 0).is_none() {
-                        pending.push_back((*oid, 0));
-                    }
-                }
+                Some(base) => chains.deltas.entry(base).or_default().push(*oid),
+                None => ends.push((purpose.end(encoding), *oid)),
             }
         }
-        while let Some((oid, depth)) = pending.pop_front() {
-            for child in children.remove(&oid).into_iter().flatten() {
-                if let Entry::Vacant(slot) = depths.entry(child) {
-                    slot.insert(depth + 1);
-                    pending.push_back((child, depth + 1));
-                }
-            }
+        ends.sort_unstable();
+        let leaving = ends.split_off(ends.partition_point(|(length, _)| !length.leaves));
+        chains.grow(ends);
+        // Chains can rely on each base of an object that has no end here.
+        let has_several = |oid: &&ObjectId| {
+            let mut bases = self.encodings_of(oid).map(|encoding| encoding.base);
+            let first = bases.next();
+            bases.any(|base| Some(base) != first)
+        };
+        let split = self.repeated.keys().filter(has_several);
+        for oid in chains.unknown(split) {
+            chains.end_at(oid);
         }
-        depths
+        chains.grow(leaving);
+        // What is left has one base, and so leads to a circle.
+        for mut oid in chains.unknown(self.first.keys()) {
+            let mut passed = HashSet::new();
+            while !chains.lengths.contains_key(&oid) && passed.insert(oid) {
+                let first = self.first.get(&oid);
+                oid = first.and_then(|first| self.base(first)).unwrap_or(oid);
+            }
+            chains.end_at(oid);
+        }
+        if chains.whole.is_empty() {
+            return Ok(chains.lengths);
+        }
+        chains.whole.sort_unstable();
+        Err(chains.whole)
     }
 
     /// Take the shortest chain of `oid`. All objects in it change together, so no
@@ -316,24 +420,26 @@ impl Union {
     fn shorten(
         &self,
         oid: ObjectId,
-        shortest: &HashMap<ObjectId, u32>,
-        shortened: &mut HashMap<ObjectId, u32>,
+        purpose: Use,
+        shortest: &HashMap<ObjectId, Length>,
+        shortened: &mut HashMap<ObjectId, Length>,
         suppliers: &mut Suppliers,
     ) {
         let mut next = Some(oid);
         while let Some(oid) = next.take() {
-            let Some(depth) = shortest.get(&oid) else {
+            let Some(length) = shortest.get(&oid) else {
                 return;
             };
-            if shortened.insert(oid, *depth).is_some() {
+            if shortened.insert(oid, *length).is_some() {
                 return;
             }
-            let first = self.first.get(&oid);
-            let repeated = self.repeated.get(&oid).into_iter().flatten();
-            for (position, encoding) in first.into_iter().chain(repeated).enumerate() {
+            for (position, encoding) in self.encodings_of(&oid).enumerate() {
                 let base = self.base(encoding);
-                let length = base.map_or(Some(0), |base| shortest.get(&base).map(|base| base + 1));
-                if length == Some(*depth) {
+                let offered = match &base {
+                    Some(base) => shortest.get(base).map(|base| base.extended()),
+                    None => Some(purpose.end(encoding)),
+                };
+                if offered == Some(*length) {
                     if position > 0 {
                         suppliers.insert(oid, Some(encoding.source));
                     }
@@ -341,6 +447,52 @@ impl Union {
                     break;
                 }
             }
+        }
+    }
+}
+
+/// The shortest chains in a union, as far as they are known.
+struct Chains {
+    /// The deltas of each object whose own chain is not known yet.
+    deltas: HashMap<ObjectId, Vec<ObjectId>>,
+    lengths: HashMap<ObjectId, Length>,
+    /// The objects that the union needs in full.
+    whole: Vec<ObjectId>,
+    /// How many deltas a chain may have that ends in the union.
+    longest: u32,
+}
+
+impl Chains {
+    /// Follow the deltas of objects whose chains are known. The shortest come first.
+    fn grow(&mut self, known: impl IntoIterator<Item = (Length, ObjectId)>) {
+        let mut pending = known.into_iter().collect::<VecDeque<_>>();
+        while let Some((mut length, oid)) = pending.pop_front() {
+            let Entry::Vacant(slot) = self.lengths.entry(oid) else {
+                continue;
+            };
+            if !length.leaves && length.deltas > self.longest {
+                self.whole.push(oid);
+                length = Length::FULL;
+            }
+            slot.insert(length);
+            let deltas = self.deltas.remove(&oid).into_iter().flatten();
+            pending.extend(deltas.map(|delta| (length.extended(), delta)));
+        }
+    }
+
+    /// Those of `objects` whose chains are not known, in the order of their IDs.
+    fn unknown<'a>(&self, objects: impl Iterator<Item = &'a ObjectId>) -> Vec<ObjectId> {
+        let unknown = objects.filter(|oid| !self.lengths.contains_key(*oid));
+        let mut unknown = unknown.copied().collect::<Vec<_>>();
+        unknown.sort_unstable();
+        unknown
+    }
+
+    /// End the chain of `oid` with a full copy, unless it is known.
+    fn end_at(&mut self, oid: ObjectId) {
+        if !self.lengths.contains_key(&oid) {
+            self.whole.push(oid);
+            self.grow([(Length::FULL, oid)]);
         }
     }
 }

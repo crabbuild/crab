@@ -15,16 +15,24 @@ async fn publish_dependent_blob(
 
 /// Pack `target` as a delta against a blob that the pack leaves out.
 fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
+    let (mut targets, pack) = dependent_blobs_pack(&[(base.to_vec(), target.to_vec())]);
+    (targets.remove(0), pack)
+}
+
+/// Pack the second blob of each pair as a delta against the first one, which the pack
+/// leaves out.
+fn dependent_blobs_pack(blobs: &[(Vec<u8>, Vec<u8>)]) -> (Vec<String>, CapsuleGitPack) {
     let kind = gix_object::Kind::Blob;
-    let base_oid = crab_remote::objects::object_id(kind, base).unwrap();
-    let target_oid = crab_remote::objects::object_id(kind, target).unwrap();
+    let oid = |data: &[u8]| crab_remote::objects::object_id(kind, data).unwrap();
+    let blobs = blobs.iter().map(|(base, target)| ((oid(base), base), (oid(target), target)));
+    let blobs = blobs.collect::<Vec<_>>();
     let directory = tempfile::tempdir().unwrap();
     let incoming = IncomingPack::from_generated_objects(
-        [(kind, target.to_vec())],
+        blobs.iter().map(|(_, (_, target))| (kind, target.to_vec())),
         directory.path(),
         ReceiveLimits {
             max_pack_bytes: LIMIT,
-            max_objects: 2,
+            max_objects: 2 * blobs.len() as u32,
             max_object_bytes: LIMIT as usize,
             max_inflated_bytes: LIMIT,
             max_delta_depth: 8,
@@ -32,22 +40,26 @@ fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
         || false,
     )
     .unwrap();
+    let bases = blobs.iter().map(|((base, _), (target, _))| (*target, *base));
+    let bodies = blobs.iter().map(|((base, data), (target, _))| {
+        let base = ExternalDeltaBase::new(*base, kind, data.to_vec(), 0);
+        (*target, base)
+    });
     let prepared = incoming
         .prepare_with_external_delta_bases(
             directory.path(),
             LIMIT,
             &AtomicBool::new(false),
-            &BTreeMap::from([(target_oid, base_oid)]),
-            &BTreeMap::from([(
-                target_oid,
-                ExternalDeltaBase::new(base_oid, kind, base.to_vec(), 0),
-            )]),
+            &bases.collect(),
+            &bodies.collect(),
             8,
             LIMIT as usize,
         )
         .unwrap()
         .unwrap();
-    assert_eq!(prepared.external_delta_bases(), &[base_oid]);
+    let bases = prepared.external_delta_bases().iter();
+    let bases = bases.map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(bases.len(), blobs.len());
     let pack = CapsuleGitPack::new_with_external_delta_bases(
         prepared.body().read().unwrap(),
         prepared.index().clone(),
@@ -55,10 +67,93 @@ fn dependent_blob_pack(base: &[u8], target: &[u8]) -> (String, CapsuleGitPack) {
         prepared.kinds().clone(),
         prepared.git_sha1().to_string(),
         u64::from(prepared.object_count()),
-        vec![base_oid.to_string()],
+        bases,
     )
     .unwrap();
-    (target_oid.to_string(), pack)
+    let targets = blobs.iter().map(|(_, (target, _))| target.to_string());
+    (targets.collect(), pack)
+}
+
+/// Every push needs so many objects of the first one that a checkpoint can't name them
+/// all. Neighbours of a push hold none of them, and the first pack can be too large to
+/// merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_stores_the_bases_that_it_has_no_room_to_name() {
+    const BLOBS: u32 = 48 * 1024;
+    let version = |blob: u32, push: u8| {
+        let mut data = vec![0; 96];
+        let seed = blake3::Hasher::new().update(&blob.to_be_bytes()).finalize_xof();
+        { seed }.fill(&mut data);
+        data.push(push);
+        data
+    };
+    let (layout, _) = empty_fixture().await;
+    let publish = async |name: &str, oids: Vec<String>, pack| {
+        let evidence = GitVisibilityEdit::from_replacement_objects(None, oids[0].clone(), oids);
+        publish_prepared(&layout, tag_capsule_with(&layout, name, evidence, vec![pack]).await)
+            .await;
+    };
+    let first = (0..BLOBS).map(|blob| version(blob, 0)).collect::<Vec<_>>();
+    let oid = |data: &Vec<u8>| crab_remote::objects::object_id(gix_object::Kind::Blob, data);
+    let oids = first.iter().map(|data| oid(data).unwrap().to_string());
+    let pack = blob_group_pack(&first.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    publish("first", oids.collect(), pack).await;
+    for push in 1..5 {
+        let blobs = first.iter().zip(0..).map(|(base, blob)| (base.clone(), version(blob, push)));
+        let (oids, pack) = dependent_blobs_pack(&blobs.collect::<Vec<_>>());
+        publish(&format!("push-{push}"), oids, pack).await;
+    }
+
+    let maximum = 64 * LIMIT;
+    let limits = CapsuleReadLimits {
+        max_capsule_bytes: maximum,
+        max_frontier_bytes: maximum,
+    };
+    let open = async || {
+        let root = crab_write::capsule_protocol::open_root(&layout).await.unwrap();
+        crab_read::capsule_protocol::open_view_from_root_with_metadata(&layout, root, limits)
+            .await
+            .unwrap()
+    };
+    let before = open().await;
+    let cancel = CancellationToken::new();
+    let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
+        &layout, &before, 0, maximum, &cancel,
+    )
+    .await
+    .unwrap();
+    assert!(outcome.published);
+
+    let after = open().await;
+    let sources = after.layered_checkpoint().unwrap().sources();
+    assert_eq!(sources[0], before.capsule_run_sources()[0], "the first pack was copied");
+    let named = sources.iter().flat_map(|source| source.members());
+    let named = named.map(|member| member.external_delta_bases().len());
+    assert_eq!(named.collect::<Vec<_>>(), [0, 0, 0, 0, BLOBS as usize]);
+
+    let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
+    let reader = after
+        .git_repository_from_store(
+            layout.clone(),
+            crab_remote_git::RepositoryIdentity::new("memory", "many-bases", 1).unwrap(),
+            Arc::clone(&runtime),
+            crab_remote_git::RepositoryOptions::default(),
+            maximum,
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap();
+    let operation = reader.operation(crab_remote_git::OperationKind::Repository, &cancel);
+    let operation = operation.await.unwrap();
+    let blobs = (0..BLOBS).step_by(997);
+    let expected = blobs.flat_map(|blob| (0..5).map(move |push| version(blob, push)));
+    let expected = expected.collect::<Vec<_>>();
+    let oids = expected.iter().map(|data| oid(data).unwrap()).collect::<Vec<_>>();
+    let read = operation.read_objects(&oids).await;
+    let read = operation.finish(read).await.unwrap();
+    assert!(read.iter().map(|blob| &*blob.data).eq(expected.iter().map(Vec::as_slice)));
+    runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -489,19 +584,67 @@ async fn external_base_repack_verifies_bytes_and_fails_closed_on_corruption_or_c
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn suffix_aliases_keep_an_acyclic_pack_when_the_full_anchor_is_stable() {
-    let (layout, _) = empty_fixture().await;
+/// Two pushes store each object of 1 MiB as a delta of the other. The pack that has one of
+/// them in full stays out of the merge.
+async fn checkpoint_of_a_circle(
+    layout: &StoreLayout<Store>,
+) -> crab_read::capsule_protocol::CapsuleRepositoryView {
     let base = (0..32768_u32)
         .flat_map(|ordinal| *blake3::hash(&ordinal.to_le_bytes()).as_bytes())
         .collect::<Vec<_>>();
     let mut changed = base.clone();
     changed[..16].fill(b'x');
-    publish_blobs(&layout, &[("base", &base)]).await;
-    publish_dependent_blob(&layout, "changed", &base, &changed).await;
-    publish_dependent_blob(&layout, "revisited", &changed, &base).await;
-    let before = checkpoint(&layout).await;
-    let deferred = crab_remote::checkpoint::repack_capsule_checkpoint_from_root_with_scratch_limit(
+    publish_blobs(layout, &[("base", &base)]).await;
+    publish_dependent_blob(layout, "changed", &base, &changed).await;
+    publish_dependent_blob(layout, "revisited", &changed, &base).await;
+    checkpoint(layout).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_merge_needs_room_for_the_objects_that_it_stores_in_full() {
+    let mib = 1024 * 1024;
+    // Beside the fixed 32 MiB, the packs of the two small deltas need far less than 1 MiB.
+    for (scratch, is_merged) in [(34 * mib, false), (36 * mib, true)] {
+        for is_whole_pass in [false, true] {
+            let (layout, _) = empty_fixture().await;
+            let before = checkpoint_of_a_circle(&layout).await;
+            let is_due = crab_remote::checkpoint::maintenance_is_due(
+                before.layered_checkpoint().unwrap(),
+                LIMIT,
+                scratch,
+            );
+            assert!(is_due.unwrap());
+
+            let cancel = CancellationToken::new();
+            let outcome = if is_whole_pass {
+                crab_remote::checkpoint::maintain_capsule_repository(
+                    &layout, 32, LIMIT, scratch, &cancel,
+                )
+                .await
+            } else {
+                crab_remote::checkpoint::repack_capsule_checkpoint_from_root_with_scratch_limit(
+                    &layout,
+                    before.root_snapshot().clone(),
+                    LIMIT,
+                    scratch,
+                    &cancel,
+                )
+                .await
+            };
+
+            assert_eq!(outcome.unwrap().published, is_merged, "{scratch}");
+            let after = view(&layout).await;
+            let is_same = after.root().digest() == before.root().digest();
+            assert_eq!(is_same, !is_merged, "{scratch}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_of_deltas_in_a_circle_stores_one_object_in_full() {
+    let (layout, _) = empty_fixture().await;
+    let before = checkpoint_of_a_circle(&layout).await;
+    let merged = crab_remote::checkpoint::repack_capsule_checkpoint_from_root_with_scratch_limit(
         &layout,
         before.root_snapshot().clone(),
         LIMIT,
@@ -510,19 +653,7 @@ async fn suffix_aliases_keep_an_acyclic_pack_when_the_full_anchor_is_stable() {
     )
     .await
     .unwrap();
-    assert!(
-        !deferred.published,
-        "cyclic aliases still require a verified rewrite"
-    );
-    assert_eq!(view(&layout).await.root().digest(), before.root().digest());
-    crab_remote::checkpoint::repack_capsule_checkpoint_from_root(
-        &layout,
-        before.root_snapshot().clone(),
-        LIMIT,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    assert!(merged.published);
     let after = view(&layout).await;
     let source = after
         .layered_checkpoint()

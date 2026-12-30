@@ -51,6 +51,10 @@ struct HostOptions {
     webhooks: bool,
 }
 
+/// A harness whose accounts a host shares. With a number, the host is a worker with that
+/// much memory, and serves the repositories of the harness, too.
+type Shared<'a> = (&'a crate::tests::http::Harness, Option<u64>);
+
 pub(crate) struct Host {
     /// Where peers reach this node.
     address: SocketAddr,
@@ -121,10 +125,7 @@ impl Host {
         files: &crate::tests::tls::IdentityFiles,
         buckets: (Bucket, Bucket),
         durability: crate::CellDurabilityMode,
-        root: Option<(
-            crate::storage_root::StorageRoot,
-            Option<(&crate::tests::http::Harness, Option<u64>)>,
-        )>,
+        root: Option<(crate::storage_root::StorageRoot, Option<Shared<'_>>)>,
         options: HostOptions,
     ) -> Self {
         let any = SocketAddr::from(([127, 0, 0, 1], 0));

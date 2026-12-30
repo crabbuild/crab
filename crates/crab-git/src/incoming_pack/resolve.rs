@@ -332,9 +332,12 @@ impl<C: Fn() -> bool> Quarantine<C> {
         // that itself builds on the object, it would hide the older copy, and a read would
         // go round in a circle.
         let is_received = |oid: &ObjectId| self.objects.get(oid).is_some_and(|object| !object.base);
+        let mut outside = 0;
         let stored = self.stored.iter().map(|chain| {
             let chain = chain.as_ref()?;
-            (!chain.iter().any(is_received)).then_some(chain.len() as u32)
+            let is_usable = outside < MAX_OUTSIDE_BASES && !chain.iter().any(is_received);
+            outside += usize::from(is_usable);
+            is_usable.then_some(chain.len() as u32)
         });
         let stored = stored.collect::<Vec<_>>();
         let entries = self.entries.into_iter().map(|entry| {

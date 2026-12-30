@@ -566,7 +566,12 @@ impl<'a> FetchNegotiation<'a> {
             commits,
         };
         let mut lacked = Selected::default();
-        if !walk.run(&self.wants, &haves, &mut lacked).await? {
+        let is_complete = match walk.run(&self.wants, &haves, &mut lacked).await {
+            // Other requests leave too little memory for what is not required.
+            Err(error) if error.is_short_of_memory() => false,
+            is_complete => is_complete?,
+        };
+        if !is_complete {
             return Ok(false);
         }
         if haves.is_empty() {
@@ -948,6 +953,7 @@ impl Walk<'_> {
         open.retain(|oid| met.insert(*oid));
         let mut queue = BinaryHeap::new();
         let (mut unsought, mut sought) = (Vec::new(), 0);
+        let (mut newest, mut trusted) = (self.newest, SOUGHT_OBJECTS);
         let mut past = 0;
         loop {
             // The walk ends at these commits, so it need not read them.
@@ -967,7 +973,7 @@ impl Walk<'_> {
                     let commit = Commit::parse(object)?;
                     links += commit.parents.len();
                     queue.push((commit.time, oid));
-                    if commit.time <= self.newest && !held.contains(&oid) {
+                    if commit.time <= newest && !held.contains(&oid) {
                         unsought.push(oid);
                     }
                     commits.insert(oid, commit);
@@ -979,6 +985,19 @@ impl Walk<'_> {
                 return Ok(None);
             }
             open.clear();
+            if commits.len() > trusted {
+                // If a tip of the client has a date that is too old, the walk passes by all
+                // that the client has. So look up now and then where it got to.
+                trusted *= 4;
+                let ahead = queue.iter().map(|(_, oid)| *oid);
+                let ahead = ahead.filter(|oid| !held.contains(oid)).collect::<Vec<_>>();
+                let found = self.negotiation.holds(self.held, &ahead).await?;
+                if found.contains(&true) {
+                    newest = i64::MAX;
+                    let passed = commits.keys().filter(|oid| !held.contains(*oid));
+                    unsought = passed.copied().collect();
+                }
+            }
             let is_past = |held: &HashSet<_>, queue: &BinaryHeap<(i64, Oid)>| {
                 queue.iter().all(|(_, oid)| held.contains(oid))
             };

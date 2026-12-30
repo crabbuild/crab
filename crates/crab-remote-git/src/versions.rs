@@ -108,16 +108,23 @@ pub(crate) async fn relate(
             let _expanded_room = room.take(batch.bytes, cancellation).await?;
             let oids = batch.objects.iter().map(|at| entries[*at].oid);
             let oids = oids.collect::<Vec<_>>();
-            let objects = operation.materialize_packed_entries(entries.to_vec(), &oids);
-            let objects = match objects.await {
-                // Other requests leave too little memory for what is not required.
-                Err(error) if error.is_short_of_memory() => break,
-                objects => objects?,
+            let encoded = async {
+                let objects = operation.materialize_packed_entries(entries.to_vec(), &oids);
+                let objects = objects.await?;
+                let pairs = batch.links.iter().map(pair).collect();
+                let encode = move || encode(pairs, &objects);
+                runtime.run_sized(batch.bytes, cancellation, encode).await
             };
-            let pairs = batch.links.iter().map(pair).collect();
-            let encode = move || encode(pairs, &objects);
-            let encoded = runtime.run_sized(batch.bytes, cancellation, encode).await?;
-            deltas.extend(runtime.cache_deltas(identity, &encoded));
+            match encoded.await {
+                Ok(encoded) => deltas.extend(runtime.cache_deltas(identity, &encoded)),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // No client needs these deltas. Other requests can leave too little memory
+                // for them, and one of their stored bases can be unreadable.
+                Err(error) => {
+                    tracing::warn!(%error, "a response goes out without new deltas");
+                    break;
+                }
+            }
         }
     }
     let related = links.iter().filter_map(|link| {

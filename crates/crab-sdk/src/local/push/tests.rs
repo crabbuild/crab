@@ -346,6 +346,69 @@ async fn direct_push_publishes_generated_pack_without_remote_helper() {
     client.close().await.unwrap();
 }
 
+/// Until a prepared push resumes, another one can store its bases as deltas of its own
+/// objects. The resumed push then has to store these in full.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_push_resumes_after_another_one_brought_its_objects() {
+    let git_path = std::path::PathBuf::from("/usr/bin/git");
+    let tools = crate::LocalTools::new(&git_path, &git_path).unwrap();
+    let client = crate::client::memory_local_client(tools);
+    let locator = crate::RepositoryLocator::new("repository").unwrap();
+    let initialized = client.initialize_remote(locator, "refs/heads/main").await;
+    initialized.unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    git(&root, &["init", "--initial-branch=main"]);
+    let origin = "crab://bucket/repository";
+    git(&root, &["remote", "add", "origin", origin]);
+    let checkout = LocalRepository {
+        client: client.clone(),
+        root: root.clone(),
+        git_dir: root.join(".git"),
+        common_dir: root.join(".git"),
+    };
+    let commit = |file: &str| {
+        std::fs::write(root.join("file.txt"), file).unwrap();
+        git(&root, &["add", "file.txt"]);
+        git(&root, &["commit", "-m", "change"]);
+    };
+    let push = async |branch: &str| {
+        let options = PushOptions::default().with_destination(branch).unwrap();
+        checkout.prepare_push(options).await.unwrap()
+    };
+    let lines = (0..2_000_u32).map(|line| blake3::hash(&line.to_le_bytes()));
+    let old = lines.map(|line| format!("{line}\n")).collect::<String>();
+    let new = format!("{old}one more line\n");
+
+    commit(&old);
+    push("refs/heads/main").await.execute().await.unwrap();
+    let store = client.0.store.clone();
+    let layout = crab_storage::StoreLayout::new(store, "repository".to_owned());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let limit = 1024 * 1024;
+    crab_remote::checkpoint::publish_capsule_checkpoint(&layout, 1, limit, &cancel)
+        .await
+        .unwrap();
+    git(&root, &["switch", "--create", "topic"]);
+    commit(&new);
+    // Git sends the new file as a delta of the old one.
+    let prepared = push("refs/heads/topic").await;
+    let saved = prepared.recovery_token().clone();
+    drop(prepared);
+    git(&root, &["switch", "main"]);
+    commit("other\n");
+    push("refs/heads/main").await.execute().await.unwrap();
+    commit(&old);
+    commit(&new);
+    // Here it sends both, and the old one as a delta.
+    push("refs/heads/main").await.execute().await.unwrap();
+
+    let resumed = client.resume_push(saved, root.clone(), OperationOptions::default());
+    let resumed = resumed.await.unwrap();
+    assert!(matches!(resumed, LocalPushOutcome::Committed { .. }));
+    client.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn direct_push_publishes_staged_pointer_dependencies_first() {
     let checkout = tempfile::tempdir().unwrap();

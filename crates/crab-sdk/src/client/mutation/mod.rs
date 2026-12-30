@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::BufReader,
+    io::{BufReader, Seek as _},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -727,36 +727,35 @@ async fn prepare_batch(
         .iter()
         .map(crate::RefUpdate::owner)
         .collect::<Result<Vec<_>>>()?;
-    let expected_pack = match &input {
-        PackInput::Staged { pack_id, size, .. } => Some((pack_id.clone(), *size)),
-        PackInput::Empty | PackInput::Local(_) => None,
-    };
     let recovery_plan_id = match &input {
         PackInput::Staged { plan_id, .. } => Some(plan_id.clone()),
         PackInput::Empty | PackInput::Local(_) => None,
     };
     let input = match input {
         PackInput::Staged {
-            pack_id: _,
+            pack_id,
             size,
             plan_id,
         } => {
             let path = directory.path().join("recovery.pack");
-            let remote_path = layout.capsule_plan_recovery_pack_path(&plan_id);
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(Error::new(ErrorKind::Cancelled, "mutation recovery cancelled")),
-                result = client.0.store.download_to_path_bounded(&remote_path, &path, size) => {
-                    let downloaded = result.map_err(|source| Failure::Prepare(crab_remote::prepare::Error::Storage(source)))?;
-                    if downloaded != size {
-                        return Err(Error::new(ErrorKind::Corruption, "prepared pack size changed"));
-                    }
-                }
+            let remote = layout.capsule_plan_recovery_pack_path(&plan_id);
+            recover_artifact(client, &remote, &path, size, cancel).await?;
+            let read = tokio::task::spawn_blocking(move || {
+                let mut file = File::open(path)?;
+                let mut hasher = blake3::Hasher::new();
+                hasher.update_reader(&file)?;
+                file.rewind()?;
+                Ok::<_, std::io::Error>((file, hasher.finalize()))
+            });
+            let (file, hash) = read.await.map_err(Failure::from)?.map_err(Failure::from)?;
+            // The pack prepared from it can differ from the saved one. Its deltas depend on
+            // those that the repository stores now.
+            if hash.to_hex().as_str() != pack_id {
+                return Err(Error::new(
+                    ErrorKind::Corruption,
+                    "prepared pack does not match recovery token",
+                ));
             }
-            let file = tokio::task::spawn_blocking(move || File::open(path))
-                .await
-                .map_err(Failure::from)?
-                .map_err(Failure::from)?;
             Some(BufReader::new(file))
         }
         PackInput::Local(path) => {
@@ -814,20 +813,6 @@ async fn prepare_batch(
     )
     .await
     .map_err(Failure::from)?;
-    if let Some((pack_id, size)) = expected_pack {
-        let Some(binding) = prepared.pack_binding() else {
-            return Err(Error::new(
-                ErrorKind::Corruption,
-                "prepared pack became empty",
-            ));
-        };
-        if binding.pack_id() != pack_id || binding.size() != size {
-            return Err(Error::new(
-                ErrorKind::Corruption,
-                "prepared pack does not match recovery token",
-            ));
-        }
-    }
     if let Some(content) = content {
         let plan_id = recovery_plan_id.as_deref().ok_or_else(|| {
             Error::new(

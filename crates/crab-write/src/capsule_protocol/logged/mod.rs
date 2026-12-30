@@ -17,9 +17,15 @@ use super::{
 mod order;
 use order::{Entry, Step, groups, parts, rounds};
 
-/// Independent refs that one installation writes at a time.
-const INSTALL_CONCURRENCY: usize = 8;
-/// Runs that it uploads at a time for each of them.
+/// Independent parts that one installation writes at a time.
+///
+/// The pushes of many developers mostly move a branch each, and share nothing. Every such
+/// branch waits for a run and then for its head. Accepted pushes that wait longer than new
+/// ones arrive fill the log's room, and then every push waits for the origin.
+const PART_CONCURRENCY: usize = 32;
+/// Refs of one part that it writes at a time.
+const REF_CONCURRENCY: usize = 8;
+/// Runs of one part that it uploads at a time.
 const UPLOAD_CONCURRENCY: usize = 4;
 /// Heads that a log owner remembers. Forgetting one costs a read.
 const KNOWN_HEADS: usize = 1024;
@@ -172,7 +178,7 @@ pub async fn install_logged(
     });
     // Finish every part that started. Dropping a conditional write loses its outcome.
     let results = stream::iter(work.collect::<Vec<_>>())
-        .buffer_unordered(INSTALL_CONCURRENCY)
+        .buffer_unordered(PART_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
     let mut failure = None;
@@ -225,8 +231,7 @@ async fn install_part(
             Ok::<_, WriteError>((name, origin, count, state))
         })
     });
-    let mut located =
-        stream::iter(located.collect::<Vec<_>>()).buffer_unordered(INSTALL_CONCURRENCY);
+    let mut located = stream::iter(located.collect::<Vec<_>>()).buffer_unordered(REF_CONCURRENCY);
     while let Some((name, origin, count, state)) = located.try_next().await? {
         shown.insert(name, count);
         states.extend(state.map(|state| (name, state)));
@@ -289,7 +294,7 @@ async fn install_part(
         }
         // Finish every write that started. Dropping one loses its outcome.
         let results = stream::iter(work)
-            .buffer_unordered(INSTALL_CONCURRENCY)
+            .buffer_unordered(REF_CONCURRENCY)
             .collect::<Vec<_>>()
             .await;
         for heads in results.into_iter().collect::<Result<Vec<_>>>()? {

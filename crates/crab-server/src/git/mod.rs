@@ -666,11 +666,11 @@ async fn fetch(
                 let _ = whole.send(reply);
                 return Ok(());
             }
-            wire::write_all_cancellable(&mut writer, &response, &cancel).await?;
-            response.clear();
+            let head = std::mem::take(&mut response);
             let staging = &server.local_staging;
             match ready {
                 Ready::Finished(pack) => {
+                    wire::write_all_cancellable(&mut writer, &head, &cancel).await?;
                     let taken = writer.taken();
                     tokio::select! {
                         sent = pack.write_sideband(&mut writer, &cancel) => sent?,
@@ -681,7 +681,7 @@ async fn fetch(
                     }
                 }
                 Ready::Growing(pack, _) => {
-                    send_growing(&mut writer, pack, build, staging, &cancel).await?;
+                    send_growing(&mut writer, &head, pack, build, staging, &cancel).await?;
                 }
             }
             wire::write_flush(&mut writer, &cancel).await?;
@@ -725,12 +725,13 @@ enum Ready {
     Growing(GrowingPack, Vec<gix_hash::ObjectId>),
 }
 
-/// Send a pack while `build` writes the rest of it.
+/// Send `head` and then a pack while `build` writes the rest of it.
 ///
 /// If the build fails, this sends the packets that it completed first, so that a message
 /// can follow them. The build ends early if the client is gone.
 async fn send_growing(
     writer: &mut StallLimit<impl AsyncWrite + Unpin>,
+    head: &[u8],
     pack: GrowingPack,
     build: impl Future<Output = Result<GeneratedPack, GitError>>,
     staging: &LocalStaging,
@@ -749,8 +750,13 @@ async fn send_growing(
             built.cancelled().await;
             give_way(taken, staging).await;
         };
+        let sent = async {
+            wire::write_all_cancellable(writer, head, cancel).await?;
+            pack.write_sideband(writer, keepalive::INTERVAL, cancel).await?;
+            Ok(())
+        };
         tokio::select! {
-            sent = pack.write_sideband(writer, keepalive::INTERVAL, cancel) => Ok(sent?),
+            sent = sent => sent,
             () = is_slow => Err(GitError::GaveWay),
         }
     };

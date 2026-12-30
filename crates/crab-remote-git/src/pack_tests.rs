@@ -578,12 +578,12 @@ async fn packs_that_are_generated_together_wait_for_their_share_of_memory() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
+/// The smallest number of versions of a blob that a response relates, with the newest one
+/// first. One is stored as a delta of another object, which the pack holds too.
+fn related_versions() -> (SourcePack, Vec<ObjectId>, Vec<VersionPair>, ObjectId) {
     const VERSIONS: usize = 100;
     let mut content = vec![0; 4096];
     blake3::Hasher::new().finalize_xof().fill(&mut content);
-    // The newest version comes first. The response leaves out the last one.
     let versions = (0..=VERSIONS).map(|version| {
         content[32 * version] ^= 1;
         content.clone()
@@ -599,13 +599,17 @@ async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
     let delta = crab_git::delta::encode(base, &versions[at]).unwrap();
     let header = Header::RefDelta { base_id };
     entries[at] = valid_packed_entry(oids[at], header, &delta, Some(base_id));
-    let pack = SourcePack::new(entries);
     let pairs = oids.windows(2).map(|pair| VersionPair {
         newer: pair[0],
         older: pair[1],
     });
-    let pairs = pairs.collect::<Vec<_>>();
+    let pairs = pairs.collect();
+    (SourcePack::new(entries), oids, pairs, base_id)
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
+    let (pack, oids, pairs, _) = related_versions();
     let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
     let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
     let path = layout.pack_path(&pack.inventory.pack_id);
@@ -640,6 +644,37 @@ async fn a_large_response_sends_versions_as_deltas_of_newer_ones() {
     let (stored, _) = generate(fewer, &[]).await;
     let (unrelated, _) = generate(fewer, &pairs).await;
     assert_eq!(unrelated.checksum(), stored.checksum());
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_response_goes_out_as_it_is_stored_if_its_versions_are_unreadable() {
+    let (pack, oids, pairs, base) = related_versions();
+    // Only the client can still read what one of the versions builds on.
+    let mut stored = pack.bytes.clone();
+    stored[pack.locators[base.as_bytes()].location.pack_offset as usize + 100] ^= 1;
+    let store = crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let layout = crab_storage::StoreLayout::new(store.clone(), "repository".to_owned());
+    let path = layout.pack_path(&pack.inventory.pack_id);
+    store.put(&path, stored.into()).await.unwrap();
+    let runtime = Arc::new(crate::RemoteGitRuntime::default());
+    let limits = crate::OperationLimits::default();
+    let repository = pack.repository(store, HashMap::new(), runtime.clone(), limits);
+    let selected = oids.iter().copied().collect::<HashSet<_>>();
+    let generate = async |versions: &[VersionPair]| {
+        let cancel = CancellationToken::new();
+        let operation = repository.operation(OperationKind::UploadPack, &cancel);
+        let operation = operation.await.unwrap();
+        let bases = ThinBases {
+            held: HashSet::from([base]),
+            completed: None,
+        };
+        let pack =
+            copy_packed_entries(&operation, &oids, &selected, bases, versions, None, &cancel);
+        let pack = pack.await;
+        operation.finish(pack).await.unwrap().checksum()
+    };
+    assert_eq!(generate(&pairs).await, generate(&[]).await);
     runtime.shutdown().await;
 }
 

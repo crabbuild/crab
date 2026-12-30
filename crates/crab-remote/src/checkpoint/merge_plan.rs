@@ -2,7 +2,8 @@
 //!
 //! A delta's base is in its own source or an earlier one, and replacing neighbours in
 //! place keeps that order. So a merge that drops a repeated encoding of an object never
-//! drops the last one that can be decoded.
+//! drops the last one that can be decoded. How it keeps chains of deltas short is told
+//! at [`crab_git::repack::objects_to_store_whole`].
 use super::*;
 
 // A pack is four files. Block rounding makes many tiny packs cost far more
@@ -16,21 +17,36 @@ const SIMILAR_SIZE: u64 = 4;
 
 /// Room for the temporary Git directory beside the pack copies.
 pub(super) const FIXED_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
-/// Scratch copies of the input when Git may have to rewrite it.
-pub(super) const REWRITE_COPIES: u64 = 4;
-/// Scratch copies when compressed entries are only concatenated.
-pub(super) const COMPRESSED_COPIES: u64 = 3;
+/// How much scratch a merge may use, in copies of its input. The sources and the merged
+/// pack take two, and their sidecars no more than another. The last one is for objects
+/// that the merge stores in full, see [`room_for_full_copies`].
+const SCRATCH_COPIES: u64 = 4;
 
 /// Largest input for one merge that fits the caller's memory and scratch space.
 ///
 /// Memory holds the merged pack twice while it is published.
-pub(super) fn merge_limit(maximum_bytes: u64, scratch_bytes: u64, scratch_copies: u64) -> u64 {
+pub(super) fn merge_limit(maximum_bytes: u64, scratch_bytes: u64) -> u64 {
     let memory = if maximum_bytes == 0 {
         u64::MAX
     } else {
         maximum_bytes / 2
     };
-    memory.min(scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES) / scratch_copies)
+    memory.min(scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES) / SCRATCH_COPIES)
+}
+
+/// How many bytes the objects may take that a merge of `sources` stores in full.
+///
+/// A small delta can stand for a large object, so the size of the input doesn't tell what
+/// they take. They need it twice, in packs of their own and in the merged one.
+pub(super) fn room_for_full_copies(
+    sources: &[PackSourceDescriptor],
+    scratch_bytes: u64,
+) -> Result<u64, CheckpointError> {
+    let costs = source_costs(sources)?.into_iter();
+    let input = costs.fold(0_u64, |input, cost| input.saturating_add(cost.footprint));
+    let packs = input.saturating_mul(SCRATCH_COPIES - 1);
+    let left = scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES);
+    Ok(left.saturating_sub(packs) / 2)
 }
 
 /// Merges that let `sources` fit one checkpoint.

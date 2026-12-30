@@ -156,6 +156,10 @@ fn a_new_session_deletes_those_of_ended_processes() {
     };
     let _running = open("running", 7);
     drop(open("ended", 11));
+    // A program that another test is starting still shares the lock. An unlock ends it for both.
+    let ended = File::open(sessions.join("ended").join(OWNER)).unwrap();
+    ended.lock().unwrap();
+    ended.unlock().unwrap();
     let staging = open("new", 0);
     assert_eq!(staging.restart_inventory_usage(), Some((7, 1)));
     assert!(sessions.join("running/transfers/body").exists());

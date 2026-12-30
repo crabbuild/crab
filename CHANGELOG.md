@@ -23,6 +23,10 @@ integration surfaces should be recorded here before release.
   preparing one no longer takes longer with every push since the last checkpoint.
   Checkpoints of a busy repository run less often, but before large pushes add up
   to more than the server can open.
+- Hundreds of clients can use one repository of Crab Server at the same moment.
+  Fetches that arrived together were sometimes refused with status 503. Pushes to
+  many different branches waited for seconds, because the server stored too few
+  branches at a time.
 - Pushes to a repository with more than 64 branches stay fast when they bring
   files that another branch already has. Each one used to read what every branch
   of the repository reaches. Fetches by clients that still have a deleted branch

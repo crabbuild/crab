@@ -1,6 +1,6 @@
 //! Optional physical maintenance must fit without borrowing foreground scratch.
 use super::*;
-use merge_plan::{COMPRESSED_COPIES, FIXED_SCRATCH_BYTES};
+use merge_plan::FIXED_SCRATCH_BYTES;
 
 /// Whether bounded physical maintenance would merge packs of this checkpoint.
 ///
@@ -10,16 +10,16 @@ pub fn maintenance_is_due(
     maximum_bytes: u64,
     maximum_scratch_bytes: u64,
 ) -> Result<bool, CheckpointError> {
-    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, COMPRESSED_COPIES);
+    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes);
     Ok(maintenance_merge(checkpoint.sources(), limit)?.is_some())
 }
 
-/// Repack a captured checkpoint using a conservative compressed-copy budget.
+/// Repack a captured checkpoint within a conservative scratch budget.
 ///
-/// The budget covers source fetch/install, replacement body/sidecars and fixed
-/// workspace overhead. It bounds which packs the pass may select. Native
-/// rewrites and footer fallback are left to foreground admission, which has its
-/// own budget.
+/// The budget covers source fetch/install, replacement body/sidecars, objects that
+/// the merge stores in full and fixed workspace overhead. It bounds which packs the
+/// pass may select, and packs whose objects need more stay as they are. Footer
+/// fallback is left to foreground admission, which has its own budget.
 pub async fn repack_capsule_checkpoint_from_root_with_scratch_limit(
     layout: &StoreLayout<Store>,
     root: crab_metadata::capsule_protocol::RootSnapshot,
@@ -92,26 +92,21 @@ async fn repack_compacted_view_with_scratch_limit(
     let checkpoint = view.layered_checkpoint().ok_or_else(|| {
         layered_admission_error("bounded physical maintenance requires a checkpoint")
     })?;
-    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, COMPRESSED_COPIES);
+    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes);
     let Some(merge) = maintenance_merge(checkpoint.sources(), limit)? else {
         return Ok(CheckpointOutcome::default());
     };
-    let merged = match merge_sources(
+    let merged = merge_sources(
         layout,
         view,
         checkpoint.sources().to_vec(),
         vec![merge],
-        MergePolicy {
-            maximum_bytes,
-            cancel,
-            compressed_only: true,
-        },
+        MergePolicy::new(maximum_bytes, maximum_scratch_bytes, cancel),
     )
-    .await
-    {
-        Ok(merged) => merged,
-        Err(CheckpointError::MaintenanceRequiresRewrite) => return Ok(CheckpointOutcome::default()),
-        Err(error) => return Err(error),
+    .await;
+    let merged = match merged {
+        Err(CheckpointError::ScratchLimit { .. }) => return Ok(CheckpointOutcome::default()),
+        merged => merged?,
     };
     let publication = publish_layered_sources(
         layout,

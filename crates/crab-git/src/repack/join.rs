@@ -9,7 +9,7 @@ use gix_hash::ObjectId;
 use sha1::{Digest as _, Sha1};
 
 use super::RepackError;
-use super::deduplicate::{Union, UnionSource, invalid, visit_entries, write_body};
+use super::deduplicate::{Union, UnionSource, Use, invalid, visit_entries, write_body};
 use crate::pack::VerifiedPackIdentity;
 use crate::pack_locator::{
     PackLocationIter, decode_pack_kind_metadata_records, encode_pack_index_v2,
@@ -89,8 +89,8 @@ impl UnionSource for JoinSource<'_> {
 /// A merge of many small packs then writes the files of one pack instead of those of
 /// each. Every pack is verified against its index, its sidecars and its descriptor.
 /// Entries keep their compressed bytes, and deltas what they build on, even if no source
-/// holds it. Returns `None` if there are no objects, or if some build on each other in a
-/// circle that only another pack can end.
+/// holds it. Returns `None` if there are no objects, or if the join needs some of them in
+/// full that the sources only have as deltas. Other packs of the merge can have these.
 pub fn join_packs(sources: &[JoinSource<'_>]) -> Result<Option<JoinedPack>, RepackError> {
     let mut union = Union::default();
     let mut kinds = HashMap::new();
@@ -110,7 +110,10 @@ pub fn join_packs(sources: &[JoinSource<'_>]) -> Result<Option<JoinedPack>, Repa
             Ok(())
         })?;
     }
-    let Some(suppliers) = union.suppliers().filter(|_| !kinds.is_empty()) else {
+    if kinds.is_empty() {
+        return Ok(None);
+    }
+    let Ok(suppliers) = union.suppliers(Use::Store) else {
         return Ok(None);
     };
     let refused = |reason: &str| RepackError::SourceIntegrity {

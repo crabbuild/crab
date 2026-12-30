@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
@@ -53,15 +54,12 @@ proptest! {
             }
         }
         let [union, same] = unions;
-        let suppliers = union.suppliers().expect("closed sources have no cycles");
-        prop_assert_eq!(&suppliers, &same.suppliers().unwrap());
+        let suppliers = union.suppliers(Use::Store).expect("closed sources have no cycles");
+        prop_assert_eq!(&suppliers, &same.suppliers(Use::Store).unwrap());
         for (oid, depth) in alone {
             let mut chain = 0;
             let mut current = oid;
-            loop {
-                let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)] else {
-                    break;
-                };
+            while let Some(base) = stored[&(chosen(&union, &suppliers, &current), current)] {
                 chain += 1;
                 prop_assert!(chain <= depth.max(UNION_DEPTH), "{oid} has a longer chain");
                 current = base;
@@ -77,9 +75,9 @@ proptest! {
             for (object, base) in objects {
                 let oid = ObjectId::from([*object; 20]);
                 // A pack has one entry for each object.
-                if !stored.contains_key(&(source, oid)) {
+                if let Entry::Vacant(entry) = stored.entry((source, oid)) {
                     let base = base.map(|base| ObjectId::from([base; 20]));
-                    stored.insert((source, oid), base);
+                    entry.insert(base);
                     union.add(oid, source, base);
                 }
             }
@@ -96,9 +94,9 @@ proptest! {
             }
             readable = found;
         }
-        let suppliers = union.suppliers();
-        prop_assert_eq!(suppliers.is_some(), readable == held);
-        if let Some(suppliers) = suppliers {
+        let suppliers = union.suppliers(Use::Install);
+        prop_assert_eq!(suppliers.is_ok(), readable == held);
+        if let Ok(suppliers) = suppliers {
             for oid in &held {
                 let mut current = *oid;
                 let mut links = 0;
@@ -112,6 +110,141 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn a_stored_union_lengthens_no_chain(sources in thin_sources(), bases in 0..6_usize) {
+        let oid = |object| ObjectId::from([object; 20]);
+        let sources = sources.into_iter().map(|objects| {
+            // A pack has one entry for each object.
+            let objects = objects.into_iter().rev();
+            objects.map(|(object, base)| (oid(object), base.map(oid))).collect()
+        });
+        let sources = sources.collect::<Vec<Stored>>();
+        let stored = merged(&sources, bases);
+        let outside = stored.values().flatten().filter(|base| !stored.contains_key(*base));
+        prop_assert!(outside.collect::<HashSet<_>>().len() <= bases);
+        for (oid, base) in &stored {
+            let length = chain(&stored, *oid);
+            prop_assert!(length.is_some(), "the deltas of {oid} form a circle");
+            let length = length.unwrap();
+            let holders = sources.iter().filter(|source| source.contains_key(oid));
+            let ended = holders.clone().filter_map(|source| chain(source, *oid));
+            let ended = ended.filter(|length| !length.leaves).min();
+            if let Some(ended) = ended {
+                prop_assert!(length <= ended.max(Length::SHORT), "{oid} has a longer chain");
+            } else if length.leaves {
+                let mut bases = holders.map(|source| source[oid]);
+                prop_assert!(bases.all(|other| other == *base), "{oid} lost a way to read it");
+            }
+        }
+    }
+}
+
+/// The objects of a source, each with the base of its delta.
+type Stored = BTreeMap<ObjectId, Option<ObjectId>>;
+
+/// Merges sources as the repository does, and so stores some objects in full.
+fn merged(sources: &[Stored], outside_bases: usize) -> Stored {
+    let whole = union_of(sources).needs_whole(outside_bases);
+    let whole = whole.into_iter().map(|oid| (oid, None)).collect();
+    let sources = [sources, &[whole]].concat();
+    let union = union_of(&sources);
+    let suppliers = union.suppliers(Use::Store).expect("one more source is enough");
+    let objects = union.objects().into_iter();
+    let objects = objects.map(|oid| (oid, sources[chosen(&union, &suppliers, &oid)][&oid]));
+    objects.collect()
+}
+
+fn union_of(sources: &[Stored]) -> Union {
+    let mut union = Union::default();
+    for (position, source) in sources.iter().enumerate() {
+        for (oid, base) in source {
+            union.add(*oid, position, *base);
+        }
+    }
+    union
+}
+
+/// Follows the deltas of an object within one source, unless they form a circle.
+fn chain(source: &Stored, mut oid: ObjectId) -> Option<Length> {
+    let mut length = Length::FULL;
+    while let Some(base) = source.get(&oid) {
+        let Some(base) = base else {
+            return Some(length);
+        };
+        length = length.extended();
+        if length.deltas as usize > source.len() {
+            return None;
+        }
+        oid = *base;
+    }
+    length.leaves = true;
+    Some(length)
+}
+
+/// How many deltas each object takes to read, if a reader finds its best copies.
+fn reads(sources: &[Stored]) -> HashMap<ObjectId, u32> {
+    let mut reads = HashMap::<ObjectId, u32>::new();
+    let mut is_changed = true;
+    while is_changed {
+        is_changed = false;
+        for (oid, base) in sources.iter().flatten() {
+            let length = match base {
+                Some(base) => reads.get(base).map(|length| length + 1),
+                None => Some(0),
+            };
+            if let Some(length) = length
+                && reads.get(oid).is_none_or(|known| length < *known)
+            {
+                reads.insert(*oid, length);
+                is_changed = true;
+            }
+        }
+    }
+    reads
+}
+
+/// The names of the versions of one file.
+fn version(number: u32) -> ObjectId {
+    let mut name = [0; 20];
+    name[..4].copy_from_slice(&number.to_be_bytes());
+    ObjectId::from(name)
+}
+
+#[test]
+fn chains_stay_short_when_merges_run_beside_pushes() {
+    let mut sources = vec![Stored::from([(version(0), None)])];
+    for newest in 1..=400 {
+        // A push stores a delta of the version before it, and a full copy of that one if
+        // it takes many deltas already.
+        let base = version(newest - 1);
+        let mut push = Stored::from([(version(newest), Some(base))]);
+        if reads(&sources)[&base] + 1 >= UNION_DEPTH {
+            push.insert(base, None);
+        }
+        sources.push(push);
+        // The two newest ones arrived while a merge was running.
+        if newest % 4 == 0 {
+            let end = sources.len() - 2;
+            let group = end.saturating_sub(4)..end;
+            let stored = merged(&sources[group.clone()], usize::MAX);
+            sources.splice(group, [stored]);
+        }
+    }
+    let longest = reads(&sources).into_values().max();
+    assert!(longest <= Some(UNION_DEPTH), "{longest:?} deltas");
+}
+
+#[test]
+fn a_stored_union_ends_chains_that_are_too_long() {
+    let sources = (0..200_u32).map(|number| {
+        let base = number.checked_sub(1);
+        Stored::from([(version(number), base.map(version))])
+    });
+    let stored = merged(&sources.collect::<Vec<_>>(), usize::MAX);
+    let chains = stored.keys().filter_map(|oid| chain(&stored, *oid));
+    let longest = chains.map(|length| length.deltas).max();
+    assert_eq!(longest, Some(MAX_KEPT_DEPTH));
 }
 
 /// Lists of objects, some of them as deltas of objects that any source or none holds.

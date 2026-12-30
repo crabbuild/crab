@@ -43,6 +43,12 @@ footer admission includes that tail with the newest member-heavy run within the
 existing 512 MiB suffix budget, avoiding repeated small roll-ups and delta-base
 reads.
 
+The footer also names every object that a source needs from another one. Pushes that change
+very many files can fill it with these names, and a merge of their packs can keep them all.
+If the names take half of the room, the sources that name the most are written again, each
+by itself and with full copies of those objects. The footer then has room for later
+checkpoints too, and the large packs that hold the objects stay as they are.
+
 ## Choose a merge size
 
 Only neighbouring sources merge. A delta's base is in its own source or an
@@ -57,11 +63,16 @@ Each merge must fit the caller's memory and scratch disk.
 | Limit | Largest merge input |
 | --- | --- |
 | Memory, because publication holds the merged pack twice | Half of `maximum_bytes` |
-| Scratch, when Git may rewrite the packs | A quarter of `maximum_scratch_bytes`, after 32 MiB of fixed overhead |
-| Scratch, when a background job only joins compressed packs | A third of the same space |
+| Scratch, for the packs, the merged one, and full copies | A quarter of `maximum_scratch_bytes`, after 32 MiB of fixed overhead |
 
 The S3 gateway passes the free space it measured. Crab Server and the CLI do
 not measure their disk, so only memory limits their merges.
+
+A small delta can stand for a large object, so the input doesn't tell how much the
+objects take that a merge stores in full. They may use what three times the input leaves,
+and they need their space twice. If that is too little, a background merge stops and
+leaves its packs as they are. A checkpoint that can't do without the merge fails with
+`CheckpointError::ScratchLimit`.
 
 Only merges that shrink an oversized footer may exceed these limits, because no
 checkpoint can be published without them.
@@ -135,20 +146,26 @@ history. Installation is restricted to the selected sources. Descriptors and
 member positions of the other sources remain unchanged, even when a selected
 source contains identical pack bytes.
 
-Bases already present in the selected pack inventory remain compressed in
-those bodies. Only outside bases and the additional REF bases required by an
-overlapping or cyclic alias rewrite are reconstructed from the pinned view.
+A merge copies compressed entries. It reads objects from the pinned view in two cases
+only, in groups that it drops again:
 
-A merge that keeps its entries compressed checks its outside bases in groups and
-drops each group again. Only a rewrite by Git keeps all of them in memory.
+- It stores some objects in full, so that
+  [chains of deltas stay short](../../crab-git/docs/receive.md#keep-chains-of-deltas-short)
+  and the footer has room to name the others.
+- It checks the outside bases that no checkpoint vouches for, and those whose packs
+  would take more reads than the merge.
+
+It has 417 MiB of memory for that. If one object doesn't fit with everything that it is
+built from, the merge fails, and so does the next one. That can happen to a file of
+about 100 MiB that changes often, unless Git LFS or Crab stores it outside of Git.
 
 ## Verify replacement metadata
 
 Replacement
 kind metadata comes from the authenticated source sidecars retained by the
 installer. This avoids reinflating historical objects just to query their kinds;
-conflicting kinds fail publication. Temporary external bases never enter the
-selected or published object universe.
+conflicting kinds fail publication. A merge stores only objects in full that the
+repository holds already, so the published object universe stays the same.
 
 If logical publication loses its CAS, maintenance stops without attempting a
 physical rewrite of that known-stale root. Already-completed logical work stays
