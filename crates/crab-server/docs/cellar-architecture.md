@@ -148,8 +148,9 @@ The participant alarm keeps committed
 and in-flight pages, then clears obsolete pages in batches after the
 generation advances. A reader that loses an old page recaptures the current
 view. Audit pages live in separate partitions and are retained before the
-audit entry is published. Cellar's LTX compaction controls retention of
-historical copies in object storage.
+audit entry is published. Cellar's [LTX compaction](../CELLAR.md#replication-and-paged-replicas)
+controls retention of historical copies in object storage.
+[Pinned history cleanup rules](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar-logic/history.rs#L13-L28),
 [Serving catalog](../src/catalog/cellar.rs),
 [Page lifecycle](../src/cells/catalog/snapshot.rs),
 [Performance and qualification](catalog-performance.md)
@@ -213,7 +214,7 @@ the Git publication boundary as well as the Cell dispatch boundary. The
 publication path must prevent a displaced owner from committing a new ref
 update across takeover. Keep Git's ref leases and publication proofs in force.
 [Cell failover](#when-the-owner-dies-during-an-issue-write),
-[Git publication leases](../src/git/receive/publish.rs), [Pinned streamed dispatch behavior](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/node/mod.rs#L1642-L1676)
+[Git publication leases](../src/git/receive/publish.rs), [Pinned streamed upload retry rule](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/node/mod.rs#L1695-L1703)
 
 **Serving path.** Crab resolves the name against a materialized Cellar catalog
 snapshot. A native query confirms the active Repository Cell owner and epoch.
