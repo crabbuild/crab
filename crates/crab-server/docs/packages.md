@@ -304,7 +304,7 @@ cargo test -p crab-server --locked --lib registry_handoff_and_isolated_backup --
 
 The backup fixture copies a quiescent development metadata bucket and
 payload store independently. The RustFS handoff uses two nodes on the same
-build with object durability. It pauses writes before handoff, checks refusal
+build with bucket durability. It pauses writes before handoff, checks refusal
 on the surviving node, resumes and replays a lost response. The backup drill
 also checks the pause, short-lived writer policy, quota, charged bytes,
 revocations, receipts, tags and payload bytes after restore.

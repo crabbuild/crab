@@ -32,7 +32,7 @@ async fn git_publication_decisions_survive_handoff_and_reject_displaced_epoch() 
     let bucket = Bucket::open_dev(&local.path().join("cellar.sqlite")).unwrap();
     let buckets = (bucket.clone(), bucket);
     let files = crate::tests::tls::IdentityFiles::generate();
-    let durability = crate::CellDurabilityMode::Object;
+    let durability = crate::CellDurabilityMode::Bucket;
     let (store, provider) = hold_activation_commit();
     let root = StorageRoot::memory(store, "git-publication-handoff");
     let first = Host::start_with_catalog(

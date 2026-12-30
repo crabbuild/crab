@@ -1,11 +1,17 @@
 use super::*;
 
 #[test]
-fn setup_preserves_the_peer_identity() {
+fn setup_refreshes_object_config_without_changing_peer_identity() {
     let directory = tempfile::tempdir().unwrap();
     prepare(directory.path(), "first-bucket", "eu-central-1").unwrap();
     let identity = fs::read(directory.path().join("peer/peer.key")).unwrap();
+    let path = directory.path().join("server.toml");
+    let generated = fs::read_to_string(&path).unwrap();
+    let previous = generated.replace(r#"durability = "bucket""#, r#"durability = "object""#);
+    assert_ne!(previous, generated);
+    fs::write(&path, previous).unwrap();
     prepare(directory.path(), "first-bucket", "eu-central-1").unwrap();
+    assert_eq!(fs::read_to_string(path).unwrap(), generated);
     assert_eq!(
         fs::read(directory.path().join("peer/peer.key")).unwrap(),
         identity
@@ -50,6 +56,6 @@ fn generated_config_retains_region_and_local_trust_boundary() {
             && config.listen.ip().is_loopback()
             && config.management_listen.ip().is_loopback()
             && config.auth.is_none()
-            && config.cells.durability == crab_server::CellDurabilityMode::Object
+            && config.cells.durability == crab_server::CellDurabilityMode::Bucket
     );
 }

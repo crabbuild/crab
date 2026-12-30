@@ -339,7 +339,7 @@ with open(run / "commands.log", "w") as log:
     [storage]
     url = "{storage_url}"
     [cells]
-    durability = "object"
+    durability = "bucket"
     data_dir = "{run}/cells"
     local_disk_limit_bytes = 34359738368
     peer_advertise = "https://127.0.0.1:{private}"
@@ -878,7 +878,7 @@ with open(run / "commands.log", "w") as log:
             assert request(path + "/milestone")["milestone"]["number"] == milestone["number"]
         if args.recovery:
             # Isolate the only storage service without stopping the writer.
-            # No mutation may acknowledge without object durability; the pinned
+            # No mutation may acknowledge without bucket durability; the pinned
             # runtime must fence itself when it cannot renew its node lease.
             partition_body = {"request_id": str(uuid.uuid4()), "title": "Storage partition submission", "body": "Recover the exact uncertain write"}
             log_offset = (run / "server.log").stat().st_size
@@ -892,7 +892,7 @@ with open(run / "commands.log", "w") as log:
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
                     pass
                 else:
-                    raise AssertionError("A partitioned object-durable mutation acknowledged success")
+                    raise AssertionError("A partitioned bucket-durable mutation acknowledged success")
                 partition_status = server.wait(timeout=140)
                 server = None
                 assert partition_status != 0, "Storage partition must not look like a clean stop"
@@ -1003,7 +1003,7 @@ with open(run / "commands.log", "w") as log:
             "harness_sha256": harness_sha256,
             "build": build,
             "provider": {"name": "rustfs", "image": object_store_image, "synthetic_credentials": True},
-            "durability": "object",
+            "durability": "bucket",
             "process_restart_application_verified_seconds": restart_verified_seconds,
             "repository_creation": True,
             "repository_identity_precondition": True,

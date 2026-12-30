@@ -7,8 +7,10 @@ commands and a Git pack. Crab Server validates the update and prepares the
 capsule. The Repository Cell then decides the exact update under the owner
 epoch. An uploaded pack alone cannot advance a branch.
 
-An ordinary branch or tag push commits in the Cell, with its objects. The server
-answers Git and writes object storage right afterwards. Every other publication
+An ordinary branch or tag push commits in the Cell, with its objects. By
+default Cellule writes this transaction to the bucket before the server
+answers Git. The server then publishes the refs and capsules for direct
+`crab://` readers. Every other publication
 uploads its objects and shows the refs in object storage before it reports
 success. [The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) lists
 which pushes take which path. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
@@ -27,7 +29,7 @@ Renaming a repository can leave its storage prefix unchanged.
 | Git browse history and attribution | A verified Git snapshot. Background maintenance can rebuild the [browse indexes](browser.md#browse-indexing) |
 | Repository identity, grants, pending decisions, issues and reviews | Durable [Cellar state](../CELLAR.md#object-storage-layout), including the catalog. Git history alone cannot reproduce these records |
 
-For a replacement node with `cells.durability = "object"`, preserve the
+For a replacement node with `cells.durability = "bucket"`, preserve the
 complete storage root, deployment configuration and keys. Cellar restores
 its durable state into the new local data directory. For an offline Git-only restore,
 stop direct writers and [adopt the existing repository](development.md#create-or-adopt-repositories)

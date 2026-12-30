@@ -12,7 +12,7 @@ persists its generated config, signing region and peer identity in
 `/var/lib/crab/server` on its named volume. Preserve that directory during cache
 cleanup and replacement; incomplete identity or a changed bucket binding fails
 startup. Peer certificates have a ten-year lifetime and require explicit
-rotation before expiry. Object durability keeps cloud storage authoritative.
+rotation before expiry. Bucket durability keeps cloud storage authoritative.
 Keep publication on host loopback, and allow 180 seconds for container stop so
 the proxy and native server drain together. Managed `--config` deployments
 bypass this bootstrap and retain their own identity and lifecycle configuration.
@@ -107,7 +107,7 @@ crab-server --config /etc/crab/server.toml cells runtime
 ```
 
 Create or adopt repositories through the catalog CLI. Initialization publishes
-the empty repository Cell with object durability before marking it ready.
+the empty repository Cell with bucket durability before marking it ready.
 Serving verifies every ready repository's existing schema before opening the
 public listener; missing application state is an error.
 
@@ -301,7 +301,7 @@ qualified protocols; this procedure does not promise them.
 
 The isolated process harness exercises SIGKILL, an object-store outage with
 native lease-expiry fencing, complete-root SHA-256/metadata copy verification
-and restoration into an empty cache. It selects object durability explicitly;
+and restoration into an empty cache. It selects bucket durability explicitly;
 a mutation during the outage must not acknowledge success. After storage returns,
 the exact uncertain submission must recover without duplication. This is a
 single-process storage partition, not a peer/zone partition or cloud-provider proof.
@@ -406,9 +406,10 @@ The receipt also records the complete chart source hash and the observed
 crash/restore intervals through a verified application read. Chart source identity
 does not replace an OCI chart digest or exact previous/candidate upgrade evidence.
 
-The default durability profile remains Fleet. Pass `--durability object` to
-also pause only this fixture's captured RustFS container, while all three native
-pods run against that provider. The phase requires no successful acknowledgement
+The default `bucket` profile also pauses this fixture's captured RustFS
+container while all three pods run against that provider. Pass
+`--durability fleet` to qualify follower durability and skip this outage phase.
+The phase requires no successful acknowledgement
 of its new immutable issue submission, native lease-expiry fencing in each old
 container's logs, and an ordinary nonzero process exit before the 140-second
 observation deadline. Signal exits (including 137/143), OOM, kubelet termination,

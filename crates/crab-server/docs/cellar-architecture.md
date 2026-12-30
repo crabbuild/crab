@@ -37,8 +37,8 @@ defines the transaction boundary.
 
 Crab explicitly prepares a pending repository's Cell before catalog readiness.
 Serving nodes prepare new repositories through the active Cellar runtime.
-Offline CLI commands start an object-durable maintenance node and wait for
-its lease to expire after shutdown.
+Offline CLI commands start a maintenance node in bucket mode and wait
+for its lease to expire after shutdown.
 
 Before installing a
 catalog revision or opening public traffic at startup, the server verifies the
@@ -49,7 +49,7 @@ an error. Existing schema changes use explicit preparation. [Initializer](../src
 ### Cellar-backed catalog
 
 Fresh storage starts with empty catalog partitions. The server and CLI use
-the same Cellar authority. In object durability mode, Cellar acknowledges
+the same Cellar authority. In bucket durability mode, Cellar acknowledges
 each prepared value and commit decision after its LTX state reaches storage.
 [Native persistence and output gate](../CELLAR.md#runtime-and-persistence)
 
@@ -355,7 +355,7 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
    write while the outer transaction records its outcome. [Application dispatch](../src/cells/application/mod.rs),
    [Issue writer](../src/cells/repository/issues/mod.rs), [Index flush](../src/cells/repository/dispatch.rs)
 3. The Cellar output gate checks ownership and waits for the required durability
-   proof before releasing the reply. In `object` mode the proof is bucket
+   proof before releasing the reply. In `bucket` mode the proof is bucket
    publication. In `fleet` mode eligible follower fsyncs can satisfy the gate,
    with bucket proof also available. Application revisions are Crab read
    watermarks. Cellar durability positions are internal storage proofs.

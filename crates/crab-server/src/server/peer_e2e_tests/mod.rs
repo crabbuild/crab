@@ -351,7 +351,7 @@ async fn cellar_routes_repository_commands_over_mutual_tls_and_restores_after_ow
     qualify_handoff(
         local.path(),
         (bucket.clone(), bucket),
-        crate::CellDurabilityMode::Object,
+        crate::CellDurabilityMode::Bucket,
     )
     .await;
 }
@@ -390,7 +390,7 @@ fn named_buckets(id: Uuid) -> impl Fn() -> (Bucket, Bucket) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn cellar_default_fleet_durability_supports_peer_routing_and_handoff() {
+async fn cellar_fleet_durability_supports_peer_routing_and_handoff() {
     let local = tempfile::TempDir::new().unwrap();
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
     qualify_handoff(
@@ -408,7 +408,7 @@ async fn a_starting_node_waits_for_the_lease_of_a_stopped_owner() {
     let files = crate::tests::tls::IdentityFiles::generate();
     let start = async |name| {
         let buckets = (bucket.clone(), bucket.clone());
-        let durability = crate::CellDurabilityMode::Object;
+        let durability = crate::CellDurabilityMode::Bucket;
         Host::start(local.path(), name, &files, buckets, durability).await
     };
     let owner = start("stopped-owner").await;
@@ -695,7 +695,7 @@ pub(crate) async fn query_cluster_on(
     let mode = if rustfs {
         crate::CellDurabilityMode::Fleet
     } else {
-        crate::CellDurabilityMode::Object
+        crate::CellDurabilityMode::Bucket
     };
     let mut first = Host::start(local.path(), "query-owner", &files, buckets(), mode).await;
     let fleet = crate::iceberg::scheduler::Fleet::new(

@@ -23,7 +23,7 @@ pub(crate) async fn with_maintenance<T>(
     maintenance.cells.data_dir = local.path().to_owned();
     // The process has no persistent replica. Its acknowledged state must
     // reach object storage before it closes or releases a lease.
-    maintenance.cells.durability = crate::CellDurabilityMode::Object;
+    maintenance.cells.durability = crate::CellDurabilityMode::Bucket;
     maintenance
         .cells
         .peer_advertise

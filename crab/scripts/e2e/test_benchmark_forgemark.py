@@ -14,7 +14,7 @@ from unittest.mock import patch
 import qualify_forgemark
 from benchmark_forgemark import (
     accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
-    receive_slices, server_events, stock_sessions, successful_level, verify_branch_progress,
+    receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
 from hosted_git import port
@@ -22,6 +22,24 @@ from qualify_forgemark import CONTROLS, evaluate, evaluate_sweep
 
 
 class PushCostsTest(unittest.TestCase):
+    def test_a_delay_trial_cannot_bypass_its_proxy(self):
+        upstream = "http://127.0.0.1:1"
+        env = {"AWS_ENDPOINT_URL_S3": upstream}
+        with self.assertRaisesRegex(RuntimeError, "missed traffic"):
+            with storage_delay(env, 0):
+                self.assertNotEqual(env["AWS_ENDPOINT_URL_S3"], upstream)
+        self.assertEqual(env["AWS_ENDPOINT_URL_S3"], upstream)
+
+    def test_bucket_durability_reaches_a_three_node_fixture(self):
+        args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
+                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None)
+        with (
+            patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
+            patch("benchmark_forgemark.hosted_round_trip") as run,
+        ):
+            hosted(None, {}, None, scenario=None, run_client=None, args=args)
+        self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
     def test_push_intervals_keep_idle_time_and_exclude_warmup_and_partial_windows(self):
         requests = [("git-receive-pack", 3, end, 200) for end in (4.99, 5, 14.99, 25, 35)]
         requests.extend([("refs", 1, 15, 200), ("git-receive-pack", 100, 19, 503)])
@@ -89,7 +107,7 @@ class PushCostsTest(unittest.TestCase):
             server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
 
         args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False,
-                               nodes=3, node_workers=None, cellar_disk_gib=32)
+                               nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip", round_trip),

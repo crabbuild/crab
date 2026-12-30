@@ -36,7 +36,7 @@ critical repositories or a server release.
    before the cloud server starts.
 
 The bucket contains the catalog, Git objects, and native collaboration state.
-Local container disk is disposable: `durability = "object"` is required.
+Local container disk is disposable: `durability = "bucket"` is required.
 
 ## Build and deploy
 

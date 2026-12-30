@@ -558,7 +558,7 @@ replays, logical reads, bytes and end-to-end p50, p95 and p99 in milliseconds.
 The latency includes polling and the access check for saved results.
 Use the history timing lines to evaluate control-plane latency separately.
 
-By default the tests use Cellar’s development bucket and object durability.
+By default the tests use Cellule’s development bucket and `bucket` durability.
 For fleet durability, use a dedicated local RustFS bucket with at least
 three replicas in the test. Set `CRAB_HTTP_CELL_TEST_BUCKET`,
 `CRAB_HTTP_CELL_TEST_ENDPOINT` and a nonempty `CRAB_HTTP_CELL_TEST_PREFIX`

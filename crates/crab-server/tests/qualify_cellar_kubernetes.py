@@ -70,8 +70,8 @@ def arguments(argv=None):
     parser.add_argument("--source-revision", required=True)
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--large-file-bytes", type=int, default=3 * 1024**3)
-    parser.add_argument("--durability", choices=["object", "fleet"], default="fleet",
-                        help="Native durability profile; Object also exercises owned-provider outage")
+    parser.add_argument("--durability", choices=["bucket", "fleet"], default="bucket",
+                        help="Native durability profile; Bucket also exercises owned-provider outage")
     args = parser.parse_args(argv)
     if args.large_file_bytes < 2:
         parser.error("--large-file-bytes must be at least two")
@@ -364,8 +364,8 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             large_files.verify(cmd, run, origin, content, "kubernetes-crash", client_env)
             (run / "crashed-container.log").write_text(output(kubectl("logs", pod, "--previous")))
 
-            outage = {"scope": "whole_owned_provider", "status": "not_run", "reason": "requires_object_durability"}
-            if args.durability == "object":
+            outage = {"scope": "whole_owned_provider", "status": "not_run", "reason": "requires_bucket_durability"}
+            if args.durability == "bucket":
                 # This case freezes only the fixture's own RustFS process. It
                 # proves a whole-provider outage, not owner-only peer failover.
                 current = ready()

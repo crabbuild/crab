@@ -534,7 +534,7 @@ management_listen = "127.0.0.1:{private}"
 [storage]
 url = "s3://{args.bucket}/{prefix}"
 [cells]
-durability = "object"
+durability = "bucket"
 data_dir = {json.dumps(str(root / 'cells'))}
 local_disk_limit_bytes = 34359738368
 peer_advertise = "https://127.0.0.1:{private}"

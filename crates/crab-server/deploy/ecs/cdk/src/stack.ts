@@ -194,7 +194,7 @@ peer_advertise = "https://localhost:8789"
 peer_certificate = "${scratch}/peer.crt"
 peer_private_key = "${scratch}/peer.key"
 peer_ca = "${scratch}/peer-ca.crt"
-durability = "object"
+durability = "bucket"
 
 [auth]
 ${authConfig.join("\n")}

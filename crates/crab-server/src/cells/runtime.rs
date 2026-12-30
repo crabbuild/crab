@@ -500,7 +500,7 @@ async fn start_test_node(
             peer_certificate: directory.join("peer.crt"),
             peer_private_key: directory.join("peer.key"),
             peer_ca: directory.join("ca.crt"),
-            durability: CellDurabilityMode::Object,
+            durability: CellDurabilityMode::Bucket,
         },
         import: Default::default(),
         auth: None,

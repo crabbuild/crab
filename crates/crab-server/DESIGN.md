@@ -1097,9 +1097,9 @@ in place of a ref name. Mixed peers reject mismatched command inputs.
 
 ### Log branch and tag pushes in the Cell
 
-[The push log](src/git/receive/push_log/mod.rs) commits a push before object
-storage has it. Object storage stays the source that every owner can rebuild
-Git from. It no longer decides when Git gets its answer.
+[The push log](src/git/receive/push_log/mod.rs) commits a push in the
+Repository Cell before publishing its Git refs and capsules. By default,
+Cellule stores the transaction in the bucket before Git gets its answer.
 
 ```text
 git push
@@ -1117,8 +1117,8 @@ before the reply. Only Cellar's own durability remains.
 
 | `cells.durability` | What proves the push before the reply |
 | --- | --- |
-| `fleet` with two or more live nodes | An fsync on the ensemble members |
-| `object`, or a single live node | One Cellar group commit in object storage, shared by concurrent pushes |
+| `bucket` (default), or a node without followers | One Cellule group commit in object storage, shared by concurrent pushes |
+| `fleet` with followers | The required follower flushes or bucket publication |
 
 #### Choose the path
 

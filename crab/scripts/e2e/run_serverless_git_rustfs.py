@@ -338,7 +338,7 @@ if __name__ == "__main__":
         hosted = None
         if args.scenario == "node-loss":
             from hosted_git import hosted_round_trip
-            hosted = partial(hosted_round_trip, nodes=3)
+            hosted = partial(hosted_round_trip, nodes=3, durability="fleet")
         main(Path(directory), args.crab.resolve(strict=True), server, args.moto, args.scenario, hosted=hosted)
     if args.scenario == "interop":
         print("Direct and hosted recovery of Git, native Xet and LFS history passed")

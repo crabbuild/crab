@@ -24,7 +24,7 @@ async fn start(
         "fence-requests",
         files,
         (bucket.clone(), bucket),
-        crate::CellDurabilityMode::Object,
+        crate::CellDurabilityMode::Bucket,
         Some(StorageRoot::memory(
             Store::new(requests.clone()),
             "fence-requests",
