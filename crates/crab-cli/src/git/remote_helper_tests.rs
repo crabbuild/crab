@@ -2497,7 +2497,8 @@ async fn native_depth_and_filter_clones_match_git() {
         (Some(1_050), Some("blob:none")),
     ];
     // The side history puts these walks past the budget; a shallower
-    // depth stays with the object planner.
+    // depth stays with the object planner. So does a complete history
+    // without blobs, because the packs record the kind of every object.
     let requests = cases
         .iter()
         .chain(&[(Some(3), None)])
@@ -2513,7 +2514,7 @@ async fn native_depth_and_filter_clones_match_git() {
         .collect::<Vec<_>>();
     assert_eq!(
         native_selections(&store, &router, &requests).await,
-        [true, true, true, false]
+        [true, false, true, false]
     );
 
     let layout = crab_storage::StoreLayout::with_global_prefix(
