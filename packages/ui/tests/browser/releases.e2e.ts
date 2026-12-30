@@ -34,6 +34,10 @@ test("publishes and browses GitHub-style releases and source tags", async ({
 
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname.endsWith("/settings/releases"))
+      return route.fulfill({
+        json: { version: 0, lock_future_releases: false },
+      });
     if (url.pathname === "/api/session")
       return route.fulfill({
         json: { authenticated: true, mode: "local", user: null, csrf: null },
@@ -453,6 +457,10 @@ test("attaches binaries from New release and shows Latest release on repository 
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith("/settings/releases"))
+      return route.fulfill({
+        json: { version: 0, lock_future_releases: false },
+      });
     if (url.pathname === "/api/session")
       return route.fulfill({
         json: {

@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub(super) struct NewRelease {
+    pub policy_version: Option<u64>,
     pub submission_id: String,
     pub author: Identity,
     pub tag_name: String,
@@ -30,6 +31,7 @@ pub(super) struct NewRelease {
 }
 
 pub(super) struct ReleaseUpdate {
+    pub policy_version: Option<u64>,
     pub version: u64,
     pub title: String,
     pub body: String,
@@ -119,34 +121,70 @@ pub(super) async fn list(
     ))
 }
 
+use crate::cells::repository::releases::protection::Refusal;
+
+async fn reserve_publication<M: crate::cells::application::Mutation>(
+    server: &Server,
+    repo: &Repository,
+    input: M::Input,
+    busy: fn(&M::Output) -> bool,
+) -> Result<M::Output>
+where
+    M::Input: Clone,
+{
+    let routed = crate::app::repository_cell(server, repo)?;
+    let submit = async |data| {
+        crate::app::command_output(
+            routed
+                .client
+                .command::<M>(&routed.target, crate::app::mutation_identity()?, data)
+                .await,
+        )
+    };
+    let result = submit(input.clone()).await?;
+    if !busy(&result) {
+        return Ok(result);
+    }
+    // Only a refused reservation needs to drain accepted pushes. Drop the
+    // direct hold before ensure_tag acquires its own Git publication turn.
+    let _hold = crate::git::receive::fence::Fence::start(server, None, repo, &server.cancellation)
+        .await
+        .map_err(super::publication_error)?;
+    submit(input).await
+}
+
+fn refused(reason: Refusal) -> Error {
+    match reason {
+        Refusal::Busy => Error::ReleaseBusy,
+        Refusal::AssetsPending => Error::ReleaseAssetsPending,
+        Refusal::PolicyChanged => Error::Conflict,
+    }
+}
+
 pub(super) async fn create(
     server: &Server,
     repo: &Repository,
     input: NewRelease,
-) -> Result<ReleaseMutation> {
-    let routed = crate::app::repository_cell(server, repo)?;
-    match crate::app::command_output(
-        routed
-            .client
-            .command::<CreateRelease>(
-                &routed.target,
-                crate::app::mutation_identity()?,
-                CreateReleaseInput {
-                    submission_id: submission_id(&input.submission_id)?,
-                    author: crate::cells::repository::RepositoryAuthor::from(&input.author),
-                    tag_name: input.tag_name,
-                    target_oid: input.target_oid,
-                    title: input.title,
-                    body: input.body,
-                    prerelease: input.prerelease,
-                    draft: input.draft,
-                },
-            )
-            .await,
-    )? {
-        CreateReleaseOutcome::Created(value) => Ok(ReleaseMutation::Ready(from_release(*value))),
-        CreateReleaseOutcome::PublicationPending(value) => {
-            Ok(ReleaseMutation::PublicationPending(from_release(*value)))
+) -> Result<Release> {
+    let input = CreateReleaseInput {
+        policy_version: input.policy_version,
+        submission_id: submission_id(&input.submission_id)?,
+        author: crate::cells::repository::RepositoryAuthor::from(&input.author),
+        tag_name: input.tag_name,
+        target_oid: input.target_oid,
+        title: input.title,
+        body: input.body,
+        prerelease: input.prerelease,
+        draft: input.draft,
+    };
+    match reserve_publication::<CreateRelease>(server, repo, input, |result| {
+        matches!(result, CreateReleaseOutcome::Refused(Refusal::Busy))
+    })
+    .await?
+    {
+        CreateReleaseOutcome::Refused(reason) => Err(refused(reason)),
+        CreateReleaseOutcome::Created(value) | CreateReleaseOutcome::PublicationPending(value) => {
+            Ok(from_release(*value))
         }
         CreateReleaseOutcome::RequestConflict => Err(Error::RequestConflict),
         CreateReleaseOutcome::ReleaseConflict => Err(Error::ReleaseConflict),
@@ -159,31 +197,44 @@ pub(super) async fn update(
     number: u64,
     input: ReleaseUpdate,
 ) -> Result<ReleaseMutation> {
-    let routed = crate::app::repository_cell(server, repo)?;
-    match crate::app::command_output(
-        routed
-            .client
-            .command::<UpdateRelease>(
-                &routed.target,
-                crate::app::mutation_identity()?,
-                UpdateReleaseInput {
-                    number,
-                    version: input.version,
-                    title: input.title,
-                    body: input.body,
-                    prerelease: input.prerelease,
-                    draft: input.draft,
-                },
-            )
-            .await,
-    )? {
+    let input = UpdateReleaseInput {
+        policy_version: input.policy_version,
+        number,
+        version: input.version,
+        title: input.title,
+        body: input.body,
+        prerelease: input.prerelease,
+        draft: input.draft,
+    };
+    match reserve_publication::<UpdateRelease>(server, repo, input, |result| {
+        matches!(result, UpdateReleaseOutcome::Refused(Refusal::Busy))
+    })
+    .await?
+    {
+        UpdateReleaseOutcome::Refused(reason) => Err(refused(reason)),
         UpdateReleaseOutcome::Updated(value) => Ok(ReleaseMutation::Ready(from_release(*value))),
         UpdateReleaseOutcome::PublicationPending(value) => {
             Ok(ReleaseMutation::PublicationPending(from_release(*value)))
         }
+        UpdateReleaseOutcome::Locked => Err(Error::ReleaseLocked),
         UpdateReleaseOutcome::NotFound => Err(Error::ReleaseNotFound),
         UpdateReleaseOutcome::Conflict => Err(Error::Conflict),
     }
+}
+
+pub(super) async fn abort(
+    server: &Server,
+    repo: &Repository,
+    attempt: super::Attempt,
+) -> Result<()> {
+    use crate::cells::repository::releases::protection::Abort;
+    let routed = crate::app::repository_cell(server, repo)?;
+    crate::app::command_output(
+        routed
+            .client
+            .command::<Abort>(&routed.target, crate::app::mutation_identity()?, attempt)
+            .await,
+    )
 }
 
 pub(super) async fn complete_publication(
@@ -237,6 +288,7 @@ pub(super) async fn delete(
             .await,
     )? {
         DeleteReleaseOutcome::Deleted => Ok(()),
+        DeleteReleaseOutcome::Locked => Err(Error::ReleaseLocked),
         DeleteReleaseOutcome::NotFound => Err(Error::ReleaseNotFound),
         DeleteReleaseOutcome::Conflict => Err(Error::Conflict),
         DeleteReleaseOutcome::PublicationPending => Err(Error::ReleaseConflict),
@@ -270,6 +322,7 @@ pub(super) async fn reserve_asset(
         ReserveReleaseAssetOutcome::Removed => Err(Error::ReleaseAssetRemoved),
         ReserveReleaseAssetOutcome::Retired => Err(Error::ReleaseAssetRetired),
         ReserveReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
+        ReserveReleaseAssetOutcome::Locked => Err(Error::ReleaseLocked),
         ReserveReleaseAssetOutcome::NotFound => Err(Error::ReleaseNotFound),
         ReserveReleaseAssetOutcome::Conflict => Err(Error::Conflict),
         ReserveReleaseAssetOutcome::NameConflict => Err(Error::ReleaseAssetConflict),
@@ -306,6 +359,7 @@ pub(super) async fn attach_asset(
         AttachReleaseAssetOutcome::Removed => Err(Error::ReleaseAssetRemoved),
         AttachReleaseAssetOutcome::Retired => Err(Error::ReleaseAssetRetired),
         AttachReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
+        AttachReleaseAssetOutcome::Locked => Err(Error::ReleaseLocked),
         AttachReleaseAssetOutcome::NotFound => Err(Error::ReleaseNotFound),
         AttachReleaseAssetOutcome::Conflict => Err(Error::Conflict),
         AttachReleaseAssetOutcome::NameConflict => Err(Error::ReleaseAssetConflict),
@@ -340,6 +394,7 @@ pub(super) async fn delete_asset(
     )? {
         DeleteReleaseAssetOutcome::Deleted(value) => Ok(from_release(*value)),
         DeleteReleaseAssetOutcome::PublicationPending => Err(Error::ReleaseConflict),
+        DeleteReleaseAssetOutcome::Locked => Err(Error::ReleaseLocked),
         DeleteReleaseAssetOutcome::NotFound => Err(Error::ReleaseAssetNotFound),
         DeleteReleaseAssetOutcome::Conflict => Err(Error::Conflict),
     }
@@ -370,10 +425,12 @@ fn from_release(value: ReleaseRecord) -> Release {
         body: value.body,
         prerelease: value.prerelease,
         draft: value.draft,
+        immutable: value.immutable,
         publication_pending: value
             .publication_pending
             .map(|pending| super::ReleasePublication {
                 expected_version: pending.expected_version,
+                sealing: pending.sealing,
             }),
         version: value.version,
         created_at: value.created_at_ms,

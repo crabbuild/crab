@@ -139,6 +139,7 @@ fn native_plan_id(
 
 pub(super) enum Publication {
     NativePush,
+    ReleaseTag(crate::cells::repository::releases::protection::Attempt),
     FileCommand(Box<super::FilePublication>),
     IssueBranch(super::IssueBranchPublication),
     PullBranch(super::PullBranchPublication),
@@ -165,7 +166,7 @@ impl Publication {
 
     fn plan_id(&self) -> Option<String> {
         match self {
-            Self::NativePush => None,
+            Self::NativePush | Self::ReleaseTag(_) => None,
             Self::FileCommand(file) => Some(file.intended.plan_id.clone()),
             Self::IssueBranch(branch) => Some(branch.request.plan(branch.source.id)),
             Self::PullBranch(edit) => Some(edit.plan_id.clone()),
@@ -182,6 +183,7 @@ impl Publication {
     ) -> &'a CancellationToken {
         match self {
             Self::NativePush
+            | Self::ReleaseTag(_)
             | Self::FileCommand(_)
             | Self::IssueBranch(_)
             | Self::PullBranch(_)
@@ -706,6 +708,45 @@ async fn run_request(
         }
         fence
     };
+    if !input.defer_readiness && log.is_none() {
+        use crate::cells::repository::releases::protection::{CheckTags, TagEdit};
+        let mut edits = Vec::new();
+        for update in &request.updates {
+            if let Some(tag) = update.name.strip_prefix("refs/tags/") {
+                let publication = match (&input.publication, update.old, update.new) {
+                    (Publication::ReleaseTag(attempt), None, Some(target)) => {
+                        Some((*attempt, target.to_string()))
+                    }
+                    _ => None,
+                };
+                edits.push(TagEdit {
+                    tag: tag.to_owned(),
+                    publication,
+                });
+            }
+        }
+        if !edits.is_empty() {
+            // Give Git a useful denial before staging. Decide checks again
+            // inside the transaction in case a release has since sealed.
+            let repo = crate::app::repository_cell(server, &entry)?;
+            if !crate::app::query_output(
+                repo.client
+                    .query::<CheckTags>(&repo.target, None, edits.clone())
+                    .await,
+            )? {
+                return report_rejection(
+                    server,
+                    principal,
+                    &request,
+                    ReceiveError::RefRule(super::RELEASE_LOCKED),
+                )
+                .await;
+            }
+            if let Some(fence) = &mut fence {
+                fence.events.observed.tag_edits = edits;
+            }
+        }
+    }
     let stack = if let (Publication::PullBranch(edit), [update]) =
         (&input.publication, request.updates.as_slice())
         && update.new.is_none()
@@ -857,6 +898,7 @@ async fn run_request(
         )
         .chain(match &input.publication {
             Publication::NativePush
+            | Publication::ReleaseTag(_)
             | Publication::FileCommand(_)
             | Publication::IssueBranch(_)
             | Publication::PullBranch(_)

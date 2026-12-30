@@ -28,6 +28,7 @@ to see what stays fixed during a read. Then compare
 | [Crab Server](../../../crates/crab-server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
 | [Organizations and teams](../../../crates/crab-server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
 | [Client compatibility](../../../crates/crab-server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
+| [Immutable releases](crab-immutable-releases.md) | Proposed publication policy, permanent tag and asset protection, recovery and rollout |
 | [Crab Server and serverless CLI commands](crab-server-cli.md) | Proposed command ownership, conflicts, namespace migration and API coverage |
 | [Crab CLI implementation plan](crab-server-cli-implementation.md) | Hosted and direct Git routing, credentials, end-to-end tests and rollout |
 | [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |

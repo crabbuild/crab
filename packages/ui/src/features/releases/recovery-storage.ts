@@ -45,6 +45,7 @@ export interface ReleaseAssetIntent {
   files: ReleaseAssetFile[];
 }
 export interface ReleaseEditBody {
+  policy_version?: number;
   version: number;
   title: string;
   body: string;
@@ -226,6 +227,12 @@ export const releaseEditDraftKey = (
   id: string,
   number: number,
 ) => `${releaseDraftKey(account, id)}:edit:${number}`;
+function validPolicyVersion(value: unknown) {
+  return (
+    value === undefined || (Number.isSafeInteger(value) && Number(value) >= 0)
+  );
+}
+
 function editBody(value: unknown): value is ReleaseEditBody {
   return (
     object(value) &&
@@ -235,7 +242,15 @@ function editBody(value: unknown): value is ReleaseEditBody {
     typeof value.body === "string" &&
     typeof value.prerelease === "boolean" &&
     typeof value.draft === "boolean" &&
-    keys(value, ["version", "title", "body", "prerelease", "draft"])
+    validPolicyVersion(value.policy_version) &&
+    keys(value, [
+      "version",
+      "title",
+      "body",
+      "prerelease",
+      "draft",
+      "policy_version",
+    ])
   );
 }
 function parseEditDraft(
@@ -461,7 +476,9 @@ export const releaseJournal = submissionJournal<ReleaseIntent>(
       typeof body.body !== "string" ||
       typeof body.prerelease !== "boolean" ||
       typeof body.draft !== "boolean" ||
+      !validPolicyVersion(body.policy_version) ||
       !keys(body, [
+        "policy_version",
         "request_id",
         "tag_name",
         "target_oid",

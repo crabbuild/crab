@@ -71,6 +71,9 @@ impl Mutation for ReserveReleaseAsset {
                     ReserveReleaseAssetOutcome::Attached(Box::new(release)),
                 ));
             }
+            if release.immutable {
+                return Ok(MutationResult::Rejected(ReserveReleaseAssetOutcome::Locked));
+            }
             if release.publication_pending.is_some() {
                 return Ok(MutationResult::Rejected(
                     ReserveReleaseAssetOutcome::PublicationPending,
@@ -84,6 +87,9 @@ impl Mutation for ReserveReleaseAsset {
             return Ok(MutationResult::Success(
                 ReserveReleaseAssetOutcome::Reserved(reservation),
             ));
+        }
+        if release.immutable {
+            return Ok(MutationResult::Rejected(ReserveReleaseAssetOutcome::Locked));
         }
         if release.publication_pending.is_some() {
             return Ok(MutationResult::Rejected(
@@ -199,6 +205,9 @@ impl Mutation for AttachReleaseAsset {
                 ))
             };
         }
+        if release.immutable {
+            return Ok(MutationResult::Rejected(AttachReleaseAssetOutcome::Locked));
+        }
         if release.publication_pending.is_some() {
             return Ok(MutationResult::Rejected(
                 AttachReleaseAssetOutcome::PublicationPending,
@@ -294,6 +303,9 @@ impl Mutation for DeleteReleaseAsset {
             return Ok(MutationResult::Success(DeleteReleaseAssetOutcome::Deleted(
                 Box::new(release),
             )));
+        }
+        if release.immutable {
+            return Ok(MutationResult::Rejected(DeleteReleaseAssetOutcome::Locked));
         }
         if release.version != input.version {
             return Ok(MutationResult::Rejected(

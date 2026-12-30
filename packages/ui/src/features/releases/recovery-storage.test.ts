@@ -168,6 +168,8 @@ it("accepts the immutable creation receipt when current release metadata changed
     version: 9,
     author: "Renamed author",
     created_at: 1,
+    immutable: false,
+    locked_at_ms: null,
     published_at: 2,
     updated_at: 3,
     assets: [],

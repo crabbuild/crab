@@ -18,7 +18,7 @@ import {
   buildAssetManifest,
 } from "./form";
 import { ReleaseNotesGenerator } from "./generate-notes";
-import { refName } from "./api";
+import { refName, useReleasePolicy } from "./api";
 import { useReleaseCommands } from "./recovery";
 import {
   readReleaseDraft,
@@ -103,6 +103,9 @@ function NewReleaseForm({
     }
   });
   const [stagedFiles, setStagedFiles] = useState<File[]>([]);
+  const policy = useReleasePolicy(repo);
+  const lock = policy.data?.lock_future_releases;
+  const canPublish = !!policy.data && !(lock && stagedFiles.length > 0);
   const [assetError, setAssetError] = useState<string>();
   const [dragging, setDragging] = useState(false);
   const { tag, branch, title, body, prerelease } = state.data;
@@ -202,7 +205,7 @@ function NewReleaseForm({
   }, [tag, title, body, state.error]);
 
   const submit = async (draft: boolean) => {
-    if (!account || !target || pending) return;
+    if (!account || !target || pending || (!draft && !canPublish)) return;
     const lifetime = capture();
     const data = {
       ...state.data,
@@ -211,6 +214,7 @@ function NewReleaseForm({
     const checkpoint = save(data);
     if (!checkpoint) return;
     const input = {
+      policy_version: draft ? undefined : policy.data?.version,
       request_id: crypto.randomUUID(),
       tag_name: tag.trim(),
       target_oid: target,
@@ -514,6 +518,14 @@ function NewReleaseForm({
               </ul>
             )}
           </section>
+          <Failure message={policy.error} />
+          {lock && (
+            <p role="status">
+              {stagedFiles.length
+                ? "Save a draft to upload these files, then publish it from Edit release."
+                : "Publishing permanently locks this release and tag. Save a draft first to attach files."}
+            </p>
+          )}
           <Failure message={commands.error} />
           {commands.locked && (
             <p role="status">
@@ -543,11 +555,13 @@ function NewReleaseForm({
                 type="submit"
                 variant="default"
                 className="release-publish-btn"
-                disabled={pending || !target}
+                disabled={pending || !target || !canPublish}
               >
                 {pendingAction === "publish"
                   ? "Publishing…"
-                  : "Publish release"}
+                  : lock
+                    ? "Publish and lock release"
+                    : "Publish release"}
               </Button>
             </div>
           </div>

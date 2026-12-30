@@ -276,6 +276,7 @@ pub(crate) struct Submission {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Outcome {
+    ReleaseLocked,
     Accepted {
         sequence: u64,
         /// Whether webhook deliveries of the repository wait for their sender.
@@ -540,9 +541,20 @@ impl Mutation for Append {
         // Earliest end of an authority that an accepted push relies on.
         let mut granted: Option<Authority> = None;
         for (push, names) in group.pushes.into_iter().zip(names) {
+            let mut locked = false;
+            for edit in push.transaction.edits() {
+                if let Some(tag) = edit.ref_name().strip_prefix("refs/tags/")
+                    && !super::releases::protection::permits(context, tag, None, false)?
+                {
+                    locked = true;
+                    break;
+                }
+            }
             let authority = push.authority;
             // One authority that ends before the commit would refuse the whole group.
-            outcomes.push(if !authority.can_append() {
+            outcomes.push(if locked {
+                Outcome::ReleaseLocked
+            } else if !authority.can_append() {
                 Outcome::Expired
             } else if state.next - state.applied > MAX_PENDING {
                 Outcome::Busy

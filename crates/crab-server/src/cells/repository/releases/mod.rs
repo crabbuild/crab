@@ -8,6 +8,8 @@ const MAX_PAGE_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReleasePublication {
+    #[serde(default)]
+    pub sealing: bool,
     pub expected_version: u64,
     pub result_version: u64,
     pub title: String,
@@ -40,6 +42,8 @@ pub(crate) struct ReleaseRecord {
     pub body: String,
     pub prerelease: bool,
     pub draft: bool,
+    #[serde(default)]
+    pub immutable: bool,
     pub publication_pending: Option<ReleasePublication>,
     pub version: u64,
     pub created_at_ms: u64,
@@ -52,6 +56,8 @@ pub(crate) struct ReleaseRecord {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateReleaseInput {
+    #[serde(default)]
+    pub policy_version: Option<u64>,
     pub submission_id: [u8; 16],
     pub author: RepositoryAuthor,
     pub tag_name: String,
@@ -64,6 +70,7 @@ pub(crate) struct CreateReleaseInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum CreateReleaseOutcome {
+    Refused(protection::Refusal),
     Created(Box<ReleaseRecord>),
     PublicationPending(Box<ReleaseRecord>),
     RequestConflict,
@@ -73,6 +80,8 @@ pub(crate) enum CreateReleaseOutcome {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpdateReleaseInput {
+    #[serde(default)]
+    pub policy_version: Option<u64>,
     pub number: u64,
     pub version: u64,
     pub title: String,
@@ -83,6 +92,8 @@ pub(crate) struct UpdateReleaseInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum UpdateReleaseOutcome {
+    Locked,
+    Refused(protection::Refusal),
     Updated(Box<ReleaseRecord>),
     PublicationPending(Box<ReleaseRecord>),
     NotFound,
@@ -114,6 +125,7 @@ pub(crate) struct DeleteReleaseInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum DeleteReleaseOutcome {
+    Locked,
     Deleted,
     NotFound,
     Conflict,
@@ -141,6 +153,7 @@ pub(crate) struct ReserveReleaseAssetInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum ReserveReleaseAssetOutcome {
+    Locked,
     Reserved(ReleaseAssetReservation),
     Attached(Box<ReleaseRecord>),
     NotFound,
@@ -163,6 +176,7 @@ pub(crate) struct AttachReleaseAssetInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum AttachReleaseAssetOutcome {
+    Locked,
     Attached(Box<ReleaseRecord>),
     NotFound,
     Conflict,
@@ -184,6 +198,7 @@ pub(crate) struct DeleteReleaseAssetInput {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) enum DeleteReleaseAssetOutcome {
+    Locked,
     Deleted(Box<ReleaseRecord>),
     NotFound,
     Conflict,
@@ -213,6 +228,7 @@ pub(crate) struct ReleaseSubmissionKey {
 }
 
 mod operations;
+pub(crate) mod protection;
 pub(crate) use operations::{
     CompleteReleasePublication, CreateRelease, DeleteRelease, GetRelease, GetReleaseByTag,
     GetReleaseSubmission, ListReleases, UpdateRelease,
@@ -231,7 +247,7 @@ use validation::{
 
 mod storage;
 use storage::{
-    bounded_release_page, insert_release, load_release, load_release_query, update_release_row,
+    bounded_release_page, insert_release, load_release, update_release_row,
     update_release_statement,
 };
 

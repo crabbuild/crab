@@ -1850,6 +1850,7 @@ fn observe(
 
     let attempt = decision.attempt;
     let observed = Observed {
+        tag_edits: vec![],
         tags: vec![],
         pulls: None,
         continuity,
@@ -1968,6 +1969,7 @@ fn shared(ctx: &mut Transaction<'_>, repository: Uuid, workflow: Uuid) -> Result
                 transaction,
                 decision,
                 observed: Observed {
+                    tag_edits: vec![],
                     tags: vec![],
                     pulls: Some(refresh::Changes {
                         reference: BRANCH.into(),

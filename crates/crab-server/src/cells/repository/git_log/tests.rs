@@ -684,6 +684,54 @@ async fn an_unfiled_push_is_recent_for_a_day() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn sealing_rejects_the_whole_logged_push_without_blocking_other_tags() {
+    use crate::cells::repository::{
+        CreateRelease, CreateReleaseInput, CreateReleaseOutcome,
+        releases::protection::{Change, SetPolicy},
+    };
+    let owner = Owner::start().await;
+    let actor = RepositoryAuthor {
+        issuer: "issuer".into(),
+        subject: "subject".into(),
+        name: "Writer".into(),
+    };
+    owner
+        .write::<SetPolicy>(Change {
+            request_id: *Uuid::now_v7().as_bytes(),
+            expected_version: 0,
+            lock_future_releases: true,
+            actor: actor.clone(),
+        })
+        .await
+        .unwrap();
+    let reserved = owner
+        .write::<CreateRelease>(CreateReleaseInput {
+            policy_version: Some(1),
+            submission_id: *Uuid::now_v7().as_bytes(),
+            author: actor,
+            tag_name: "v1".into(),
+            target_oid: oid(1),
+            title: "Release".into(),
+            body: String::new(),
+            prerelease: false,
+            draft: false,
+        })
+        .await;
+    assert!(matches!(
+        reserved,
+        CreateReleaseOutcome::PublicationPending(_)
+    ));
+    let mixed = owner
+        .change(1, &[(MAIN, Some(1)), ("refs/tags/v1", Some(1))])
+        .await;
+    assert_eq!(owner.append(mixed).await, Outcome::ReleaseLocked);
+    assert!(owner.load(0).await.entries.is_empty());
+    let other = owner.change(2, &[("refs/tags/V1", Some(2))]).await;
+    assert_eq!(owner.append(other).await, accepted_at(1));
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_entry_changes_several_refs_together() {
     let mut owner = Owner::start().await;
     let (topic, tag) = ("refs/heads/topic", "refs/tags/v1");

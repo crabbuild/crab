@@ -57,13 +57,15 @@ pub(super) async fn capture(
     let changed = updates.iter().filter(|u| u.old != u.new && u.new.is_some());
     // GitHub suppresses tag events for a bulk push. The branch event of
     // the same publication is independent of this limit.
-    let tags = matches!(publication, Publication::NativePush)
-        && changed
-            .clone()
-            .filter(|u| u.name.starts_with("refs/tags/"))
-            .take(4)
-            .count()
-            <= 3;
+    let tags = matches!(
+        publication,
+        Publication::NativePush | Publication::ReleaseTag(_)
+    ) && changed
+        .clone()
+        .filter(|u| u.name.starts_with("refs/tags/"))
+        .take(4)
+        .count()
+        <= 3;
     for update in changed {
         let workflows = if update.name == policy.reference {
             policy.select(now, |workflow| workflow.on_push)
@@ -108,7 +110,7 @@ pub(super) async fn capture(
             // another command would stay unfinished if its runs could refuse it.
             refusable: matches!(
                 publication,
-                Publication::NativePush | Publication::FileCommand(_)
+                Publication::NativePush | Publication::ReleaseTag(_) | Publication::FileCommand(_)
             ),
         };
         if update.name == policy.reference {

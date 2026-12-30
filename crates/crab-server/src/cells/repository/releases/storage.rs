@@ -134,26 +134,12 @@ pub(super) fn load_release(
     result[0]
         .rows
         .first()
-        .map(|row| release_from_rows(row, &result[1].rows))
-        .transpose()
-}
-
-pub(super) fn load_release_query(
-    context: &Transaction<'_>,
-    number: u64,
-) -> crate::cells::Result<Option<ReleaseRecord>> {
-    let result = context.sql(&SqlBatch { statements: vec![
-        statement(release_select(), vec![integer(number)?]),
-        statement("SELECT request_id, name, content_type, size, digest, uploader_issuer, uploader_subject, uploader_name, created_at_ms FROM repository_release_assets WHERE release_number = ? ORDER BY name", vec![integer(number)?]),
-    ] })?;
-    result[0]
-        .rows
-        .first()
-        .map(|row| release_from_rows(row, &result[1].rows))
+        .map(|row| release_from_rows(context, row, &result[1].rows))
         .transpose()
 }
 
 fn release_from_rows(
+    context: &Transaction<'_>,
     row: &[SqlValue],
     asset_rows: &[Vec<SqlValue>],
 ) -> crate::cells::Result<ReleaseRecord> {
@@ -163,11 +149,14 @@ fn release_from_rows(
         .iter()
         .map(|row| asset_from_row(row))
         .collect::<crate::cells::Result<Vec<_>>>()?;
+    let number = result_u64_from_row(row, 0)?;
+    let tag_name = result_text(row, 5)?;
     Ok(ReleaseRecord {
-        number: result_u64_from_row(row, 0)?,
+        number,
+        immutable: protection::locked(context, &tag_name, number)?,
         create_submission_id: submission,
         author: author_from_row(row, 2)?,
-        tag_name: result_text(row, 5)?,
+        tag_name,
         tag_oid: optional_text(row, 6)?,
         target_oid: result_text(row, 7)?,
         title: result_text(row, 8)?,

@@ -27,7 +27,14 @@ impl Mutation for CreateRelease {
             let release = load_release(context, result_u64_from_row(row, 1)?)?.ok_or(
                 crate::cells::Error::Invalid("repository release submission has no release"),
             )?;
-            if release.deleted {
+            // A create retry must never finish a later draft publication.
+            if release.deleted
+                || (!input.draft && release.draft)
+                || release
+                    .publication_pending
+                    .as_ref()
+                    .is_some_and(|p| p.expected_version != 0)
+            {
                 return Ok(MutationResult::Rejected(
                     CreateReleaseOutcome::ReleaseConflict,
                 ));
@@ -60,6 +67,7 @@ impl Mutation for CreateRelease {
             None
         } else {
             Some(ReleasePublication {
+                sealing: false,
                 expected_version: 0,
                 result_version: publication_result_version(0)?,
                 title: input.title.clone(),
@@ -67,7 +75,7 @@ impl Mutation for CreateRelease {
                 prerelease: input.prerelease,
             })
         };
-        let release = ReleaseRecord {
+        let mut release = ReleaseRecord {
             number,
             create_submission_id: input.submission_id,
             author: input.author,
@@ -78,6 +86,7 @@ impl Mutation for CreateRelease {
             body: input.body,
             prerelease: input.prerelease,
             draft: input.draft,
+            immutable: false,
             publication_pending: pending,
             version: 1,
             created_at_ms: now,
@@ -86,6 +95,13 @@ impl Mutation for CreateRelease {
             deleted: false,
             assets: vec![],
         };
+        if !release.draft
+            && let Some(reason) = protection::reserve(context, &mut release, input.policy_version)?
+        {
+            return Ok(MutationResult::Rejected(CreateReleaseOutcome::Refused(
+                reason,
+            )));
+        }
         context.sql(&SqlBatch { statements: vec![
             statement("INSERT INTO repository_release_submissions(request_id, payload_digest, release_number) VALUES (?, ?, ?)", vec![SqlValue::Blob(release.create_submission_id.to_vec()), SqlValue::Blob(digest.as_bytes().to_vec()), integer(release.number)?]),
             insert_release(&release)?,
@@ -129,6 +145,9 @@ impl Mutation for UpdateRelease {
         if release.deleted {
             return Ok(MutationResult::Rejected(UpdateReleaseOutcome::NotFound));
         }
+        if release.immutable {
+            return Ok(MutationResult::Rejected(UpdateReleaseOutcome::Locked));
+        }
         if let Some(pending) = &release.publication_pending {
             let same = pending.expected_version == input.version
                 && pending.title == input.title
@@ -153,12 +172,19 @@ impl Mutation for UpdateRelease {
             // publication clears the stored proof so the Git tag is verified again.
             release.tag_oid = None;
             release.publication_pending = Some(ReleasePublication {
+                sealing: false,
                 expected_version: input.version,
                 result_version: next_version(input.version)?,
                 title: input.title,
                 body: input.body,
                 prerelease: input.prerelease,
             });
+            if let Some(reason) = protection::reserve(context, &mut release, input.policy_version)?
+            {
+                return Ok(MutationResult::Rejected(UpdateReleaseOutcome::Refused(
+                    reason,
+                )));
+            }
             release.updated_at_ms = now;
             update_release_row(context, &release, old_version)?;
             advance_revision(context)?;
@@ -246,6 +272,7 @@ impl Mutation for CompleteReleasePublication {
         }
         let old_version = release.version;
         let now = timestamp(context.now_ms())?;
+        release.immutable = protection::finish(context, &release, &input.publisher)?;
         release.title = pending.title;
         release.body = pending.body;
         release.prerelease = pending.prerelease;
@@ -292,6 +319,9 @@ impl Mutation for DeleteRelease {
                 Ok(MutationResult::Rejected(DeleteReleaseOutcome::NotFound))
             };
         }
+        if release.immutable {
+            return Ok(MutationResult::Rejected(DeleteReleaseOutcome::Locked));
+        }
         if release.publication_pending.is_some() {
             return Ok(MutationResult::Rejected(
                 DeleteReleaseOutcome::PublicationPending,
@@ -330,7 +360,7 @@ impl Read for GetRelease {
         number: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
         validate_number(number)?;
-        load_release_query(context, number)
+        load_release(context, number)
     }
 }
 
@@ -347,7 +377,7 @@ impl Read for GetReleaseByTag {
         tag: Self::Input,
     ) -> crate::cells::Result<Self::Output> {
         number_by_tag(context, &tag)?
-            .map(|number| load_release_query(context, number))
+            .map(|number| load_release(context, number))
             .transpose()
             .map(Option::flatten)
     }
@@ -376,7 +406,7 @@ impl Read for GetReleaseSubmission {
             .first()
             .map(|row| result_u64_from_row(row, 0))
             .transpose()?
-            .map(|number| load_release_query(context, number))
+            .map(|number| load_release(context, number))
             .transpose()
             .map(Option::flatten)
     }
@@ -404,9 +434,9 @@ impl Read for ListReleases {
         for row in &result[0].rows {
             let number = result_u64_from_row(row, 0)?;
             last_examined = Some(number);
-            let release = load_release_query(context, number)?.ok_or(
-                crate::cells::Error::Invalid("repository release list row disappeared"),
-            )?;
+            let release = load_release(context, number)?.ok_or(crate::cells::Error::Invalid(
+                "repository release list row disappeared",
+            ))?;
             let visible = !release.deleted
                 && (input.include_drafts
                     || (!release.draft && release.publication_pending.is_none()));

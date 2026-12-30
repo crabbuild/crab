@@ -38,6 +38,7 @@ async fn create(cell: &RepositoryCell, draft: bool) -> ReleaseRecord {
     match write::<CreateRelease>(
         cell,
         CreateReleaseInput {
+            policy_version: None,
             submission_id: *Uuid::now_v7().as_bytes(),
             author: author(),
             tag_name: "v1.0.0".into(),
@@ -127,6 +128,7 @@ async fn edit(cell: &RepositoryCell, version: u64, draft: bool) -> UpdateRelease
     write::<UpdateRelease>(
         cell,
         UpdateReleaseInput {
+            policy_version: None,
             number: 1,
             version,
             title: "Edited".into(),
@@ -439,5 +441,122 @@ async fn invalid_legacy_asset_join_cannot_mark_preparation_ready() {
         LifecycleStatus::Outdated
     );
     assert_eq!(read::<GetRelease>(&cell, 1).await.unwrap(), before);
+    fixtures::close(&server).await;
+}
+
+#[tokio::test]
+async fn abort_invalidates_only_the_refused_publication_attempt() {
+    use protection::{Abort, Change, CheckTags, SetPolicy, TagEdit};
+    let server = fixtures::fixture().await;
+    let repo = server.repositories.values()[0].clone();
+    let cell = crate::app::repository_cell(&server, &repo).unwrap();
+    write::<SetPolicy>(
+        &cell,
+        Change {
+            request_id: *Uuid::now_v7().as_bytes(),
+            expected_version: 0,
+            lock_future_releases: true,
+            actor: author(),
+        },
+    )
+    .await
+    .unwrap();
+    let release = create(&cell, false).await;
+    let attempt = |expected_version| protection::Attempt {
+        number: 1,
+        expected_version,
+    };
+    let edits = |version| {
+        vec![TagEdit {
+            tag: release.tag_name.clone(),
+            publication: Some((attempt(version), release.target_oid.clone())),
+        }]
+    };
+    assert!(read::<CheckTags>(&cell, edits(0)).await);
+    write::<Abort>(&cell, attempt(0)).await;
+    assert!(!read::<CheckTags>(&cell, edits(0)).await);
+    let draft = read::<GetRelease>(&cell, 1).await.unwrap();
+    assert!(draft.draft && draft.publication_pending.is_none());
+    assert!(matches!(
+        edit(&cell, draft.version, false).await,
+        UpdateReleaseOutcome::PublicationPending(_)
+    ));
+    write::<Abort>(&cell, attempt(0)).await;
+    assert!(!read::<CheckTags>(&cell, edits(0)).await);
+    assert!(read::<CheckTags>(&cell, edits(draft.version)).await);
+    let locked = complete(&cell, draft.version).await;
+    assert!(locked.immutable);
+    assert!(!read::<CheckTags>(&cell, edits(draft.version)).await);
+    fixtures::close(&server).await;
+}
+
+#[tokio::test]
+async fn locking_waits_for_uploads_and_survives_policy_changes() {
+    use protection::{Change, Refusal, SetPolicy};
+    let server = fixtures::fixture().await;
+    let repo = server.repositories.values()[0].clone();
+    let cell = crate::app::repository_cell(&server, &repo).unwrap();
+    create(&cell, true).await;
+    let enable = Change {
+        request_id: *Uuid::now_v7().as_bytes(),
+        expected_version: 0,
+        lock_future_releases: true,
+        actor: author(),
+    };
+    let first = write::<SetPolicy>(&cell, enable.clone()).await.unwrap();
+    let file = reservation(1, "artifact.bin");
+    assert!(matches!(
+        reserve(&cell, &file).await,
+        ReserveReleaseAssetOutcome::Reserved(_)
+    ));
+    assert_eq!(
+        edit(&cell, 1, false).await,
+        UpdateReleaseOutcome::Refused(Refusal::AssetsPending)
+    );
+    assert!(matches!(
+        attach(&cell, &file).await,
+        AttachReleaseAssetOutcome::Attached(_)
+    ));
+    assert!(matches!(
+        edit(&cell, 2, false).await,
+        UpdateReleaseOutcome::PublicationPending(_)
+    ));
+    let disable = Change {
+        request_id: *Uuid::now_v7().as_bytes(),
+        expected_version: first.version,
+        lock_future_releases: false,
+        actor: author(),
+    };
+    let second = write::<SetPolicy>(&cell, disable).await.unwrap();
+    assert_eq!(write::<SetPolicy>(&cell, enable).await, Some(first));
+    assert_eq!(read::<protection::GetPolicy>(&cell, ()).await, second);
+    let locked = complete(&cell, 2).await;
+    assert!(locked.immutable);
+    assert_eq!(complete(&cell, 2).await, locked);
+    assert_eq!(
+        edit(&cell, locked.version, true).await,
+        UpdateReleaseOutcome::Locked
+    );
+    assert_eq!(
+        reserve(&cell, &reservation(locked.version, "new")).await,
+        ReserveReleaseAssetOutcome::Locked
+    );
+    assert_eq!(
+        attach(&cell, &file).await,
+        AttachReleaseAssetOutcome::Attached(Box::new(locked.clone()))
+    );
+    assert_eq!(
+        write::<DeleteReleaseAsset>(
+            &cell,
+            DeleteReleaseAssetInput {
+                release: 1,
+                request_id: file.request_id,
+                version: locked.version
+            }
+        )
+        .await,
+        DeleteReleaseAssetOutcome::Locked
+    );
+    assert_eq!(workspace(&cell).await.release, locked);
     fixtures::close(&server).await;
 }

@@ -1250,6 +1250,7 @@ async fn writer_workspace_refreshes_catalog_grant_before_disclosing_pending_requ
     assert!(admitted.can_write(repo.id));
     let cell = crate::app::repository_cell(&h.server, &repo).unwrap();
     let create = releases::CreateReleaseInput {
+        policy_version: None,
         submission_id: *uuid::Uuid::now_v7().as_bytes(),
         author: (&identity).into(),
         tag_name: "v-workspace".into(),
@@ -1339,5 +1340,167 @@ async fn writer_workspace_refreshes_catalog_grant_before_disclosing_pending_requ
         .await,
         Err(crate::app::Error::NotFound)
     ));
+    h.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn published_release_keeps_its_tag_after_locking_is_disabled() {
+    use crate::tests::git;
+    use reqwest::Method;
+    use uuid::Uuid;
+
+    const SETTINGS: &str = "/api/repos/team/private/settings/releases";
+    let h = Harness::new(false).await;
+    let alice = h.login().await;
+    let token: Value = h
+        .write(
+            Method::POST,
+            "/api/git-token",
+            &alice,
+            json!({"owner":"team","repository":"private","access":"write"}),
+        )
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = token["token"].as_str().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let path = source.path();
+    git::success(
+        path,
+        &["init", "--initial-branch=main", "--object-format=sha1", "."],
+    )
+    .await;
+    git::success(path, &["commit", "--allow-empty", "-m", "base"]).await;
+    let target = git::success(path, &["rev-parse", "HEAD"]).await;
+    let remote = format!("{}/git/team/private.git", h.origin);
+    assert!(git::with_http_token(path, token, &["push", &remote, "main"]).await);
+    let change = |version, lock| json!({"request_id":Uuid::now_v7(), "expected_version":version, "lock_future_releases":lock});
+    assert_eq!(
+        h.json(SETTINGS, &alice).await["lock_future_releases"],
+        false
+    );
+    h.write(Method::PUT, SETTINGS, &alice, change(0, true))
+        .await
+        .error_for_status()
+        .unwrap();
+    assert_eq!(
+        h.write(Method::PUT, SETTINGS, &alice, change(0, false))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let mut input = json!({
+        "request_id":Uuid::now_v7(), "tag_name":"stable/v1", "target_oid":target,
+        "title":"Release", "body":"Notes", "prerelease":false, "draft":false,
+        "policy_version":0
+    });
+    assert_eq!(
+        h.write(Method::POST, RELEASES, &alice, input.clone())
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    input["policy_version"] = json!(1);
+    let created: Value = h
+        .write(Method::POST, RELEASES, &alice, input.clone())
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["immutable"], true);
+    assert_eq!(created["locked_at_ms"], created["published_at"]);
+    let number = created["number"].as_u64().unwrap();
+    git::success(path, &["tag", "-a", "signed-off", "-m", "reviewed"]).await;
+    let outer = git::success(path, &["rev-parse", "refs/tags/signed-off"]).await;
+    assert!(git::with_http_token(path, token, &["push", &remote, "refs/tags/signed-off"]).await);
+    let mut annotated = input.clone();
+    annotated["request_id"] = json!(Uuid::now_v7());
+    annotated["tag_name"] = json!("signed-off");
+    let adopted: Value = h
+        .write(Method::POST, RELEASES, &alice, annotated)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(adopted["tag_oid"], outer);
+    assert_eq!(adopted["target_oid"], target);
+    h.write(Method::PUT, SETTINGS, &alice, change(1, false))
+        .await
+        .error_for_status()
+        .unwrap();
+    let retry: Value = h
+        .write(Method::POST, RELEASES, &alice, input)
+        .await
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created, retry);
+    let path_by_number = format!("{RELEASES}/{number}");
+    for (method, body) in [
+        (
+            Method::PATCH,
+            json!({"version":1,"title":"Replaced","body":"","draft":true,"prerelease":false}),
+        ),
+        (Method::DELETE, json!({"version":1})),
+    ] {
+        let response = h.write(method, &path_by_number, &alice, body).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "release_locked"
+        );
+    }
+    assert!(
+        !git::with_http_token(
+            path,
+            token,
+            &[
+                "push",
+                "--atomic",
+                &remote,
+                "HEAD:refs/heads/rejected",
+                ":refs/tags/stable/v1"
+            ]
+        )
+        .await
+    );
+    // Replacing an annotated tag with its peeled commit still changes its identity.
+    assert!(
+        !git::with_http_token(
+            path,
+            token,
+            &["push", "--force", &remote, "HEAD:refs/tags/signed-off"]
+        )
+        .await
+    );
+    let refs = git::output_with_http_token(path, token, &["ls-remote", &remote]).await;
+    assert!(refs.status.success());
+    let names = String::from_utf8(refs.stdout).unwrap();
+    assert!(names.contains(&format!("{outer}\trefs/tags/signed-off")));
+    assert!(!names.contains("refs/heads/rejected"));
+    assert!(names.contains(&format!("{target}\trefs/tags/stable/v1")));
+    assert!(
+        git::with_http_token(path, token, &["push", &remote, "HEAD:refs/tags/unrelated"]).await
+    );
+    let current = h.json(&format!("{RELEASES}/tag/stable/v1"), &alice).await;
+    assert_eq!(current["immutable"], true);
+    assert_eq!(current["tag_oid"], target);
+    *h.provider.mode.lock().await = "member".into();
+    let reader = h.login().await;
+    assert_eq!(
+        h.write(Method::PUT, SETTINGS, &reader, change(2, true))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     h.close().await;
 }

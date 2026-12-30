@@ -18,6 +18,7 @@ fn maximum_release_fits_the_registered_output_bound() {
         body: "\u{1}".repeat(64 * 1024),
         prerelease: false,
         draft: false,
+        immutable: true,
         publication_pending: None,
         version: 97,
         created_at_ms: 1,

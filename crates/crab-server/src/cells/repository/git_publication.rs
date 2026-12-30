@@ -149,11 +149,13 @@ pub(crate) struct Events {
     pub(crate) observed: Observed,
 }
 
-/// What a publisher tells Actions about its update. The Cell saves only what
+/// Ref protections and Actions observations. The Cell saves only what
 /// the completion needs, outside of the decision.
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Observed {
+    // Includes deletions and updates for repositories without Actions.
+    pub(crate) tag_edits: Vec<super::releases::protection::TagEdit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) tags: Vec<super::actions::push::Push>,
     pub(crate) pulls: Option<super::actions::refresh::Changes>,
@@ -434,6 +436,18 @@ fn decide(
     }
     // A queued owner may only commit the exact policy it evaluated. Receipt
     // replay above must still finish if the repository has since been archived.
+    for update in &observed {
+        for edit in &update.tag_edits {
+            if !super::releases::protection::permits(
+                context,
+                &edit.tag,
+                edit.publication.as_ref(),
+                true,
+            )? {
+                return Ok(MutationResult::Rejected(false));
+            }
+        }
+    }
     if members.iter().any(|m| m.policy.is_some()) {
         let current = current_policy(context)?;
         if current.is_none() || members.iter().any(|m| m.policy != current) {
