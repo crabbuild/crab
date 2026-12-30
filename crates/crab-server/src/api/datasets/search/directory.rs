@@ -198,6 +198,9 @@ impl Root {
                     QueryInput::Vector { vector, .. } | QueryInput::Namespace { vector, .. } => {
                         vector
                     }
+                    QueryInput::Text(_) => {
+                        return Err(input("Text search requires complete postings"));
+                    }
                     QueryInput::Row { row_idx } => {
                         let i = self
                             .segments

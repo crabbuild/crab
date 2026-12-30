@@ -42,6 +42,8 @@ pub(super) struct Posting {
     pub center: Vec<f32>,
     pub rows: Vec<u16>,
     pub block: Artifact,
+    #[serde(default)]
+    pub fields: hybrid::Fields,
     // Complete low-cardinality tuples allow pruning before the GET. If the
     // summary would exceed its budget, evaluate filters on the probed list.
     pub tuples: Option<Vec<Value>>,
@@ -83,6 +85,10 @@ impl Partition {
             }
             remaining = remaining
                 .checked_sub(list.block.bytes)
+                .ok_or(Error::Invalid)?;
+            list.fields.validate(self.file.bytes - remaining)?;
+            remaining = remaining
+                .checked_sub(list.fields.size())
                 .ok_or(Error::Invalid)?;
             for &row in &list.rows {
                 let slot = seen.get_mut(usize::from(row)).ok_or(Error::Invalid)?;
@@ -138,6 +144,16 @@ pub(super) fn restore(
             return Err(Error::Invalid.into());
         }
         offset = end;
+        for (start, a) in list.fields.pages.values() {
+            let end = offset + a.bytes as usize;
+            if *start != offset as u64
+                || blake3::hash(data.get(offset..end).ok_or(Error::Invalid)?).as_bytes()
+                    != &a.digest
+            {
+                return Err(Error::Invalid.into());
+            }
+            offset = end;
+        }
     }
     if offset != start {
         return Err(Error::Invalid.into());
@@ -189,7 +205,7 @@ pub(super) fn routes<'a>(
                 list,
                 start,
             });
-            offset += list.block.bytes;
+            offset += list.block.bytes + list.fields.size();
         }
         start += part.rows();
     }

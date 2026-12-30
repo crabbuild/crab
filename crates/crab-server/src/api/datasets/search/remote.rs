@@ -72,6 +72,7 @@ pub(in crate::api::datasets) async fn query_table(
         return Err(input("Expected one release ID"));
     }
     let request = Request {
+        text: None,
         release,
         rev: selector.rev,
         config: selector.config,

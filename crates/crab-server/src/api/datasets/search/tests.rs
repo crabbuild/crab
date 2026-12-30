@@ -148,6 +148,7 @@ async fn routed(
             };
             packed.extend_from_slice(&group.body);
             lists.push(ivf::Posting {
+                fields: Default::default(),
                 center: group.center,
                 rows: group.rows,
                 block,
@@ -163,14 +164,22 @@ async fn routed(
         payloads.insert(file.digest, packed);
     }
     let mut reads = 0;
-    let selected = select(&mut request, spec, &partitions, count, |route| {
-        reads += 1;
-        let data = &payloads[&route.file.digest];
-        let bytes = &data[route.offset as usize..(route.offset + route.list.block.bytes) as usize];
-        assert_eq!(blake3::hash(bytes).as_bytes(), &route.list.block.digest);
-        let mut stream = arrow_ipc::reader::StreamReader::try_new(bytes, None).unwrap();
-        std::future::ready(Block::decode(stream.next().unwrap().unwrap(), spec))
-    })
+    let selected = select(
+        &mut request,
+        spec,
+        &partitions,
+        count,
+        Default::default(),
+        |route| {
+            reads += 1;
+            let data = &payloads[&route.file.digest];
+            let bytes =
+                &data[route.offset as usize..(route.offset + route.list.block.bytes) as usize];
+            assert_eq!(blake3::hash(bytes).as_bytes(), &route.list.block.digest);
+            let mut stream = arrow_ipc::reader::StreamReader::try_new(bytes, None).unwrap();
+            std::future::ready(Block::decode(stream.next().unwrap().unwrap(), spec))
+        },
+    )
     .await?;
     assert_eq!(reads, selected.lists_read);
     rank(uuid::Uuid::nil(), request, spec.clone(), selected)
@@ -234,6 +243,7 @@ fn invalid_routing_fails_before_opening_vector_files() {
             digest: [0; 32],
         },
         lists: vec![ivf::Posting {
+            fields: Default::default(),
             center: vec![1.0],
             rows: vec![0, 1],
             tuples: None,
@@ -266,6 +276,7 @@ fn checkpoint_restore_rejects_changed_blocks_or_truncated_directory() {
         digest: *blake3::hash(bytes).as_bytes(),
     };
     let list = ivf::Posting {
+        fields: Default::default(),
         center: vec![1.0],
         rows: vec![0],
         tuples: None,

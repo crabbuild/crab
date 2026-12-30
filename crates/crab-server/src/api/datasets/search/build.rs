@@ -66,7 +66,7 @@ impl Source<'_> {
         spec: &SearchSpec,
     ) -> Result<blake3::Hash, Problem> {
         let mut hash =
-            blake3::Hasher::new_derive_key("Crab IVF search partition v3 routed Lance 11 file 2.0");
+            blake3::Hasher::new_derive_key("Crab IVF search partition v4 hybrid Lance 11 file 2.0");
         hash.update(&serde_json::to_vec(&(index::scope(reader.repo), spec)).map_err(Error::from)?);
         let (path, kind) = match self {
             Self::Converted(artifact, _) => {
@@ -159,6 +159,7 @@ pub(super) struct Group {
     pub rows: Vec<u16>,
     pub tuples: Option<Vec<Value>>,
     pub body: Vec<u8>,
+    pub batch: RecordBatch,
 }
 
 pub(super) fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<Group>, Error> {
@@ -246,6 +247,7 @@ pub(super) fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<Gro
             rows,
             tuples,
             body,
+            batch: group,
         });
     }
     Ok(blocks)
@@ -302,7 +304,8 @@ async fn partition(
     }
     let batch = source.batch(reader, spec).await?;
     let spec = spec.clone();
-    let groups = tokio::task::spawn_blocking(move || canonical(batch, &spec))
+    let build_spec = spec.clone();
+    let groups = tokio::task::spawn_blocking(move || canonical(batch, &build_spec))
         .await
         .map_err(Error::from)??;
     let mut packed = Vec::new();
@@ -312,6 +315,7 @@ async fn partition(
         rows,
         tuples,
         body,
+        batch,
     } in groups
     {
         let (count, bytes) = scan(reader, None, Scan::Seal(&body)).await?;
@@ -326,7 +330,16 @@ async fn partition(
             digest: *blake3::hash(&bytes).as_bytes(),
         };
         packed.extend_from_slice(&bytes);
+        let search = spec.clone();
+        let (data, fields) = tokio::task::spawn_blocking(move || {
+            let fields = hybrid::Fields::build(&batch, &search, &mut packed)?;
+            Ok::<_, Error>((packed, fields))
+        })
+        .await
+        .map_err(Error::from)??;
+        packed = data;
         lists.push(ivf::Posting {
+            fields,
             center,
             rows,
             block,

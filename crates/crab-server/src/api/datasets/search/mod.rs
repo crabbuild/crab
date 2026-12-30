@@ -14,6 +14,7 @@ use sharded::store;
 
 mod build;
 mod directory;
+mod hybrid;
 mod ivf;
 mod peers;
 mod remote;
@@ -47,6 +48,7 @@ struct Request {
     split: String,
     spec: String,
     query: QueryInput,
+    text: Option<hybrid::Text>,
     k: usize,
     #[serde(default)]
     conditions: Vec<rows::Predicate>,
@@ -67,6 +69,7 @@ enum QueryInput {
         version: Option<u64>,
         offset: usize,
     },
+    Text(hybrid::Text),
     Row {
         row_idx: u64,
     },
@@ -196,6 +199,14 @@ async fn execute(
     } else {
         "application/json"
     };
+    if request.lexical().is_some()
+        && (request.release.is_some()
+            || request.unique_key.is_some()
+            || request.nprobes.is_some()
+            || (request.text.is_some() && !matches!(request.query, QueryInput::Vector { .. })))
+    {
+        return Err(input("Text search requires an unpinned, complete profile"));
+    }
     if !(1..=100).contains(&request.k)
         || request.conditions.len() > 8
         || request
@@ -283,14 +294,25 @@ async fn execute(
             })
             .await
             .map_err(Error::from)??;
-            let partitions = directory.open(&reader, &request).await?;
-            let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT);
+            let mut partitions = directory.open(&reader, &request).await?;
+            let lexical =
+                hybrid::prepare(&reader, &mut partitions, &request, &item.spec, item.rows).await?;
+            let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT)
+                && request.lexical().is_none()
+                && request.conditions.is_empty();
             let mut request = request;
-            let mut selected = select(&mut request, &item.spec, &partitions, item.rows, |route| {
-                load(&reader, route, &item.spec, exhaustive)
-            })
+            let mut selected = select(
+                &mut request,
+                &item.spec,
+                &partitions,
+                item.rows,
+                lexical,
+                |route| load(&reader, route, &item.spec, exhaustive),
+            )
             .await?;
-            selected.scores = peers::dispatch(&server, &selected, &item.spec.metric).await;
+            if !selected.query.is_empty() {
+                selected.scores = peers::dispatch(&server, &selected, &item.spec.metric).await;
+            }
             let repository = repo.id;
             tokio::task::spawn_blocking(move || rank(repository, request, item.spec, selected))
                 .await
@@ -429,6 +451,7 @@ struct Candidates {
     records: Vec<Value>,
     lists_read: usize,
     scores: Vec<Option<Vec<f64>>>,
+    lexical: std::collections::HashMap<usize, f64>,
 }
 
 async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
@@ -436,6 +459,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
     spec: &SearchSpec,
     partitions: &'a [ivf::Partition],
     total: u64,
+    lexical: std::collections::HashMap<usize, f64>,
     mut fetch: impl FnMut(ivf::Route<'a>) -> F,
 ) -> Result<Candidates, Problem> {
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
@@ -456,6 +480,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
     let first = *routes.first().ok_or(Error::Invalid)?;
     let mut seed = None;
     let (query, exclude) = match &request.query {
+        QueryInput::Text(_) => (vec![], None),
         QueryInput::Namespace {
             vector,
             column,
@@ -499,6 +524,12 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         predicates: std::mem::take(&mut request.conditions),
         sort: None,
     };
+    routes.retain(|r| {
+        r.indices().enumerate().any(|(i, ordinal)| {
+            r.list.fields.matches.as_ref().is_none_or(|mask| mask[i])
+                && (!query.is_empty() || lexical.contains_key(&ordinal))
+        })
+    });
     let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
     if let Some(limit) = probes {
         ivf::order(&mut routes, &query, &spec.metric, exclude, &selection);
@@ -525,6 +556,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         batches: vec![],
         records: vec![],
         scores: vec![],
+        lexical,
         lists_read: usize::from(seed.is_some()),
     };
     let mut decoded = 0;
@@ -565,6 +597,7 @@ fn rank(
         records,
         lists_read,
         scores,
+        lexical,
     } = selected;
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
     // Exact judgment queries include every list, even outside the filter.
@@ -581,13 +614,16 @@ fn rank(
     let mut rows = records.into_iter().enumerate();
     for (leaf, batch) in batches.iter().enumerate() {
         for offset in 0..batch.num_rows() {
-            let (i, mut row) = rows.next().ok_or(Error::Invalid)?;
+            let (i, row) = rows.next().ok_or(Error::Invalid)?;
             if Some(ordinals[i]) == exclude || !rows::matches_row(&row, &selection) {
                 continue;
             }
-            row.as_object_mut()
-                .ok_or(Error::Invalid)?
-                .retain(|name, _| columns.contains(name));
+            if query.is_empty() {
+                if let Some(score) = lexical.get(&ordinals[i]) {
+                    hits.push((-*score, i, row));
+                }
+                continue;
+            }
             // Failed or incomplete peer work is retried once, locally, from the
             // same verified batch. Never merge a partial list.
             let score = match scores.get(leaf).and_then(Option::as_ref) {
@@ -601,6 +637,9 @@ fn rank(
     // the original split ordinals even after a subset of lists was loaded.
     hits.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(ordinals[a.1].cmp(&ordinals[b.1])));
 
+    if let Some(text) = request.lexical() {
+        hybrid::fuse(&mut hits, &ordinals, &lexical, text, request.text.is_some());
+    }
     let candidates = hits.len();
     if let QueryInput::Namespace { offset, .. } = request.query {
         let start = offset.min(hits.len());
@@ -608,6 +647,11 @@ fn rank(
         return remote::encode(columns, &batches, &hits[start..end]);
     }
     hits.truncate(request.k);
+    for (_, _, row) in &mut hits {
+        row.as_object_mut()
+            .ok_or(Error::Invalid)?
+            .retain(|name, _| columns.contains(name));
+    }
     let rows: Vec<_> = hits
         .into_iter()
         .map(|(distance, i, row)| json!({"row_idx":ordinals[i],"distance":distance,"row":row}))
@@ -616,6 +660,15 @@ fn rank(
         "commit":request.rev, "config":request.config, "split":request.split,
         "spec":request.spec, "mode":"exact", "search":spec, "rows":rows
     });
+    if let Some(text) = request.lexical() {
+        result["mode"] = json!(if request.text.is_some() {
+            "rrf-60-v1"
+        } else {
+            "bm25"
+        });
+        result["reranker"] = json!(text.reranker);
+        result["lists_read"] = json!(lists_read);
+    }
     if let Some(probes) = request.nprobes {
         result["mode"] = json!("ivf_flat");
         result["nprobes"] = json!(probes);
