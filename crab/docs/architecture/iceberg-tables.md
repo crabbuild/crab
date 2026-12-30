@@ -736,6 +736,10 @@ subject to [normal cleanup](#maintenance-and-cleanup).
 Once catalog submission starts, recovery checks the current branch for
 the original receipt. With a journal, the client can also replay the
 exact request. It never stages a new transaction for an uncertain commit.
+If the owner disappears while PyIceberg refreshes after a confirmed
+conflict, the writer can reconnect without replaying the rejected request.
+Any replacement proposal has its own key and remains in the journal until
+confirmed or rejected. A failed refresh cannot override zero conflict retries.
 
 Use `during_handoff` only for repeatable operations. It makes at most eight
 attempts with up to 31.5 seconds of jittered waits plus request time. Each

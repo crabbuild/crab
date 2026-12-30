@@ -218,11 +218,15 @@ class TableAppender:
             ) if self._journal else nullcontext()
             with capture:
                 transaction.commit_transaction()
-        except (CommitFailedException, ValidationException):
+        except (CommitFailedException, ValidationException) as rejected:
             # PyIceberg guarantees that these rejections did not publish.
-            # Refresh the stale parent before accepting another batch.
-            self._table.refresh()
             self._pending = None
+            try:
+                self._table.refresh()
+            except (RequestException, ServerError, ServiceUnavailableError) as error:
+                # A failed refresh cannot grant a retry after the configured
+                # conflict budget has already run out.
+                raise rejected from error
             raise
         except (CommitStateUnknownException, ConnectionError, Timeout, ChunkedEncodingError):
             # Reopen on the survivor instead of waiting on a second request
@@ -239,6 +243,11 @@ class TableAppender:
             snapshot = self._confirmed()
             if snapshot is None:
                 raise RuntimeError(f"Could not confirm crab.append-id={self._pending} in snapshot history")
+        finally:
+            # PyIceberg refreshes between proposals. If that read loses the
+            # owner, the last rejected request has already left the journal.
+            if self._journal and self._journal.rejected_batch == batch_id:
+                self._pending = None
         return self._finish(snapshot)
 
     def _confirmed(self) -> Snapshot | None:

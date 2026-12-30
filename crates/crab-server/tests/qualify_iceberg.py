@@ -1688,6 +1688,17 @@ def append_recovery_gate(tables):
         raise AssertionError("stale append passed with retries disabled")
     writer.append(rows(4))
 
+    # Failure to refresh a rejected parent must not bypass zero retries.
+    exhausted = TableAppender(current)
+    with (patch.object(current, "refresh", side_effect=requests.ConnectionError("owner unavailable")),
+          patch.object(tables, "commit_table", wraps=commit) as send):
+        try:
+            exhausted.append(rows(3), reconnect=lambda: tables.load_table("qualification.recovery"))
+        except CommitFailedException:
+            assert send.call_count == 1 and exhausted.pending_id is None
+        else:
+            raise AssertionError("refresh failure bypassed the table's conflict retry limit")
+
     separate = tables.create_table("qualification.rollback", schema=SCHEMA)
     separate.append(rows(0))
     rollback_base = separate.current_snapshot().snapshot_id
@@ -1968,6 +1979,39 @@ def durable_append_gate(tables, path):
         committed = coordinated.append(rows(12))
     assert len(turns) == 1 and len(attempts) == 3 and len(set(attempts)) == 1
     assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+    # A failed refresh after a definite conflict must not cause a replay
+    # of a proposal the journal has already discarded.
+    parent = tables.load_table(name)
+    writer = TableAppender(parent, journal=path)
+    tables.load_table(name).append(rows(13))
+    with (patch.object(parent, "refresh", side_effect=requests.ConnectionError("owner lost after rejection")),
+          patch.object(tables._session, "post", wraps=send) as post,
+          patch("iceberg_append.time.sleep")):
+        committed = writer.append(rows(14), reconnect=lambda: tables.load_table(name))
+    assert post.call_count == 2 and writer.pending_id is None and reopen().last_confirmed == committed
+
+    # A transport failure on the next proposal, even for the same batch,
+    # must keep that exact key and body recoverable across a restart.
+    stale = reopen()
+    tables.load_table(name).append(rows(15))
+    replacements = []
+
+    def interrupt_replacement(url, **kwargs):
+        replacements.append((kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+        if len(replacements) == 2:
+            raise requests.Timeout("replacement interrupted")
+        return send(url, **kwargs)
+
+    with patch.object(tables._session, "post", side_effect=interrupt_replacement):
+        try:
+            stale.append(rows(16))
+        except requests.Timeout:
+            assert stale.pending_id and stale.pending_id == reopen().pending_id
+        else:
+            raise AssertionError("missing replacement reply was acknowledged")
+        committed = reopen().recover()
+    assert len(replacements) == 3 and replacements[0][0] != replacements[1][0]
+    assert replacements[1] == replacements[2] and reopen().last_confirmed == committed
     crash(reopen(), 10, True)
     tables.load_table(name).manage_snapshots().rollback_to_snapshot(committed).commit()
     try:
@@ -1976,7 +2020,7 @@ def durable_append_gate(tables, path):
         assert reopen().pending_id
     else:
         raise AssertionError("stored response confirmed a rolled-back row")
-    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12])
+    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16])
     print("Verified producer restart before and after commit, exact replay and durable rejection", flush=True)
 
 
