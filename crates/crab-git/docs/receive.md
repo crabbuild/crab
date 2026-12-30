@@ -221,13 +221,18 @@ command section to 1,024 refs and 1 MiB, and rejects malformed refs, duplicate
 destinations and unadvertised capabilities. Call its synchronous reader on a
 blocking worker with a transport deadline.
 
+Git can ask to delete a full ref name that the advertisement lacks, for example when it
+repeats a deletion whose reply was lost. `ReceiveRequest::absent` keeps these names apart
+from the updates, because they change nothing. The caller checks that the refs are still
+absent.
+
 The caller must validate pack presence
 and completeness, authorize writes and determine the actual publication outcome
 before emitting status. An uncertain commit must fail the transport rather than
 reporting a ref rejection.
 
-Shallow pushes, certificates, sidebands and push options
-are not advertised. Framing alone does not enable HTTP push.
+Shallow pushes, certificates and push options are not advertised.
+Framing alone does not enable HTTP push.
 
 `receive_plan::GraphSource` supplies committed objects and says which of them are
 proven. A trusted kind must come from a generation-bound proof of the object's

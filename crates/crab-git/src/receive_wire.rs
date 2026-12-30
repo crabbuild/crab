@@ -1,6 +1,6 @@
 //! Bounded native receive-pack command framing and exact status responses.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
 };
 
@@ -23,10 +23,16 @@ const CAPABILITIES: &str =
     "report-status side-band-64k delete-refs ofs-delta atomic object-format=sha1 agent=crab";
 
 /// A complete command section, with the input positioned at the pack boundary.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct ReceiveRequest {
     /// Exact commands in client order; validation/publication must retain their OIDs.
     pub updates: Vec<RefUpdate>,
+    /// Refs to delete that the client did not see in the advertisement.
+    ///
+    /// Git asks for this if a push names a full ref, for example again after the reply to
+    /// the first deletion was lost. It changes nothing, so it is no update. The receiver
+    /// must check that these refs are absent before it reports success.
+    pub absent: BTreeSet<String>,
     /// Whether the client negotiated per-ref status output.
     pub report_status: bool,
     /// Whether the client reads the reply from sideband packets.
@@ -89,11 +95,7 @@ pub fn read_request_with_limits(
     reader: &mut impl Read,
     limits: ReceiveRequestLimits,
 ) -> Result<ReceiveRequest> {
-    let mut request = ReceiveRequest {
-        updates: Vec::new(),
-        report_status: false,
-        sideband: false,
-    };
+    let mut request = ReceiveRequest::default();
     let mut total = 0usize;
     let mut records = 0usize;
     let mut saw_shallow = false;
@@ -103,7 +105,7 @@ pub fn read_request_with_limits(
         reader.read_exact(&mut prefix)?;
         let len = match gix_packetline::decode::hex_prefix(&prefix)? {
             PacketLineOrWantedSize::Line(PacketLineRef::Flush) => {
-                if saw_shallow && request.updates.is_empty() {
+                if saw_shallow && names.is_empty() {
                     return Err(ReceiveWireError::Protocol(
                         "shallow declarations require a receive command",
                     ));
@@ -132,7 +134,7 @@ pub fn read_request_with_limits(
         let line = std::str::from_utf8(&packet)?;
         let line = line.strip_suffix('\n').unwrap_or(line);
         if let Some(value) = line.strip_prefix("shallow ") {
-            if !request.updates.is_empty() {
+            if !names.is_empty() {
                 return Err(ReceiveWireError::Protocol(
                     "shallow declarations must precede receive commands",
                 ));
@@ -147,7 +149,7 @@ pub fn read_request_with_limits(
             saw_shallow = true;
             continue;
         }
-        let command = if request.updates.is_empty() {
+        let command = if names.is_empty() {
             let (command, capabilities) = line.split_once('\0').ok_or(
                 ReceiveWireError::Protocol("first receive command must include capabilities"),
             )?;
@@ -200,18 +202,21 @@ pub fn read_request_with_limits(
         if !names.insert(name.to_owned()) {
             return Err(ReceiveWireError::Protocol("duplicate receive destination"));
         }
-        let old = parse_oid(old)?;
-        let new = parse_oid(new)?;
-        if old == new {
-            return Err(ReceiveWireError::Protocol(
-                "receive command does not change the ref",
-            ));
+        match (parse_oid(old)?, parse_oid(new)?) {
+            (None, None) => {
+                request.absent.insert(name.to_owned());
+            }
+            (old, new) if old == new => {
+                return Err(ReceiveWireError::Protocol(
+                    "receive command does not change the ref",
+                ));
+            }
+            (old, new) => request.updates.push(RefUpdate {
+                name: name.to_owned(),
+                old,
+                new,
+            }),
         }
-        request.updates.push(RefUpdate {
-            name: name.to_owned(),
-            old,
-            new,
-        });
     }
 }
 
@@ -268,7 +273,17 @@ pub fn advertise(writer: &mut impl Write, refs: &BTreeMap<String, ObjectId>) -> 
 }
 
 /// Carry a finished reply to a client that negotiated `side-band-64k`.
-pub fn sideband(writer: &mut impl Write, reply: &[u8]) -> Result<()> {
+///
+/// Git shows the `warning`, if any, before the result of the push.
+pub fn sideband(writer: &mut impl Write, warning: Option<&str>, reply: &[u8]) -> Result<()> {
+    if let Some(warning) = warning {
+        let text = format!("warning: {warning}\n");
+        encode::band_to_write(
+            gix_packetline::Channel::Progress,
+            text.as_bytes(),
+            &mut *writer,
+        )?;
+    }
     for data in reply.chunks(MAX_PACKET_DATA - 1) {
         encode::band_to_write(gix_packetline::Channel::Data, data, &mut *writer)?;
     }
@@ -285,15 +300,17 @@ pub fn sideband(writer: &mut impl Write, reply: &[u8]) -> Result<()> {
 /// Call only when the client requested `report-status`.
 pub fn report(
     writer: &mut impl Write,
-    updates: &[RefUpdate],
+    request: &ReceiveRequest,
     unpack_error: Option<&str>,
     rejection: Option<&str>,
 ) -> Result<()> {
     let reason = rejection.or(unpack_error);
-    for update in updates {
-        gix_validate::reference::name(update.name.as_bytes().as_bstr())?;
+    let updated = request.updates.iter().map(|update| &update.name);
+    let names = updated.chain(&request.absent);
+    for name in names.clone() {
+        gix_validate::reference::name(name.as_bytes().as_bstr())?;
         let suffix = reason.map_or(0, |message| 1 + message.len());
-        if !update.name.starts_with("refs/") || 4 + update.name.len() + suffix > MAX_PACKET_DATA {
+        if !name.starts_with("refs/") || 4 + name.len() + suffix > MAX_PACKET_DATA {
             return Err(ReceiveWireError::Protocol("invalid status ref"));
         }
     }
@@ -310,10 +327,10 @@ pub fn report(
         format!("unpack {}\n", unpack_error.unwrap_or("ok")).as_bytes(),
         &mut *writer,
     )?;
-    for update in updates {
+    for name in names {
         let line = match reason {
-            Some(reason) => format!("ng {} {reason}\n", update.name),
-            None => format!("ok {}\n", update.name),
+            Some(reason) => format!("ng {name} {reason}\n"),
+            None => format!("ok {name}\n"),
         };
         encode::data_to_write(line.as_bytes(), &mut *writer)?;
     }

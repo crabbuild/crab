@@ -2497,7 +2497,8 @@ async fn native_depth_and_filter_clones_match_git() {
         (Some(1_050), Some("blob:none")),
     ];
     // The side history puts these walks past the budget; a shallower
-    // depth stays with the object planner.
+    // depth stays with the object planner. So does a complete history
+    // without blobs, because the packs record the kind of every object.
     let requests = cases
         .iter()
         .chain(&[(Some(3), None)])

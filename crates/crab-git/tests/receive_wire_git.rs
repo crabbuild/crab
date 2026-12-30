@@ -91,6 +91,15 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
             Some(2),
         ),
         (true, vec![":refs/heads/main"], None, None, None),
+        // Git deletes a ref by its full name even if the advertisement lacks it.
+        (true, vec![":refs/heads/gone"], None, None, None),
+        (
+            true,
+            vec![":refs/heads/gone", ":refs/heads/main"],
+            None,
+            None,
+            None,
+        ),
         (true, vec!["main:refs/tags/new"], None, None, Some(0)),
         (
             false,
@@ -147,7 +156,10 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
         let request = receive_wire::read_request(&mut pack_bytes).unwrap();
         assert!(request.report_status);
         assert!(request.sideband);
-        assert_eq!(request.updates.len(), refspecs.len());
+        let gone = refspecs.contains(&":refs/heads/gone");
+        let absent = gone.then(|| "refs/heads/gone".to_owned());
+        assert_eq!(request.absent, absent.into_iter().collect());
+        assert_eq!(request.updates.len() + request.absent.len(), refspecs.len());
         for update in &request.updates {
             assert_eq!(update.old, refs.get(&update.name).copied());
             assert_eq!(update.new, expected_objects.map(|_| oid));
@@ -182,8 +194,9 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
         // A server that is still working sends empty packets before its report.
         input.write_all(b"0005\x010005\x01").unwrap();
         let mut report = Vec::new();
-        receive_wire::report(&mut report, &request.updates, unpack, rejection).unwrap();
-        receive_wire::sideband(&mut input, &report).unwrap();
+        receive_wire::report(&mut report, &request, unpack, rejection).unwrap();
+        let warning = gone.then_some("deleting a non-existent ref");
+        receive_wire::sideband(&mut input, warning, &report).unwrap();
         drop(input);
         let mut stderr = String::new();
         child
@@ -198,8 +211,8 @@ fn native_git_negotiates_exact_commands_packs_and_failure_status() {
             unpack.is_none() && rejection.is_none(),
             "{stderr}"
         );
-        if let Some(reason) = rejection.or(unpack) {
-            assert!(stderr.contains(reason), "{stderr}");
+        for text in [rejection, unpack, warning].into_iter().flatten() {
+            assert!(stderr.contains(text), "{stderr}");
         }
     }
 }

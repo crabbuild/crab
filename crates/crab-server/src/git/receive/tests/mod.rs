@@ -831,8 +831,11 @@ async fn exercise(server: Arc<Server>, branch: &str) {
         assert!(String::from_utf8_lossy(&rejected.stderr).contains("deletion is prohibited"));
     }
     success(path, &["push", &url, "HEAD:refs/heads/temporary"]).await;
-    success(path, &["push", &url, ":refs/heads/temporary"]).await;
-    success(path, &["push", &url, "HEAD:refs/tags/existing-object"]).await;
+    let (deletion, tag) = (":refs/heads/temporary", "HEAD:refs/tags/existing-object");
+    success(path, &["push", &url, deletion]).await;
+    // A client that lost the reply deletes the ref again, alone or with other updates.
+    success(path, &["push", &url, deletion]).await;
+    success(path, &["push", &url, deletion, tag]).await;
     success(
         path,
         &["push", &url, ":refs/tags/existing-object", ":refs/tags/v1"],

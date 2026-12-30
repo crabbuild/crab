@@ -3,7 +3,7 @@ use std::{
     io::{Cursor, Read},
 };
 
-use crab_git::receive_wire::{self, ReceiveWireError};
+use crab_git::receive_wire::{self, ReceiveRequest, ReceiveWireError};
 use gix_hash::ObjectId;
 use gix_packetline::blocking_io::encode;
 
@@ -18,6 +18,19 @@ fn command(old: &str, new: &str, name: &str, capabilities: Option<&str>) -> Vec<
         line.push_str(capabilities);
     }
     line.into_bytes()
+}
+
+/// A request that creates one ref.
+fn pushing(name: &str) -> ReceiveRequest {
+    let update = crab_git::receive_plan::RefUpdate {
+        name: name.to_owned(),
+        old: None,
+        new: Some(ObjectId::from([0xab; 20])),
+    };
+    ReceiveRequest {
+        updates: vec![update],
+        ..Default::default()
+    }
 }
 
 #[test]
@@ -94,7 +107,6 @@ fn malformed_or_unadvertised_commands_are_rejected_before_pack_reads() {
         command(&zero, &a, "HEAD", Some("report-status")),
         command(&zero, &a, "refs/heads/../bad", Some("report-status")),
         command(&zero, &a, "refs/heads/new extra", Some("report-status")),
-        command(&zero, &zero, "refs/heads/new", Some("report-status")),
         command(&a, &a, "refs/heads/new", Some("report-status")),
         command("abcd", &a, "refs/heads/new", Some("report-status")),
         command(&"g".repeat(40), &a, "refs/heads/new", Some("report-status")),
@@ -273,11 +285,7 @@ fn advertisement_and_status_are_native_packet_lines() {
             .windows(b"refs/heads/main\0report-status".len())
             .any(|s| s == b"refs/heads/main\0report-status")
     );
-    let updates = vec![crab_git::receive_plan::RefUpdate {
-        name: "refs/heads/main".into(),
-        old: None,
-        new: Some(ObjectId::from([0xab; 20])),
-    }];
+    let request = pushing("refs/heads/main");
     for (unpack, reject, expected) in [
         (None, None, "ok refs/heads/main\n"),
         (None, Some("stale info"), "ng refs/heads/main stale info\n"),
@@ -288,7 +296,7 @@ fn advertisement_and_status_are_native_packet_lines() {
         ),
     ] {
         let mut report = Vec::new();
-        receive_wire::report(&mut report, &updates, unpack, reject).unwrap();
+        receive_wire::report(&mut report, &request, unpack, reject).unwrap();
         let mut oracle = Vec::new();
         packet(
             format!("unpack {}\n", unpack.unwrap_or("ok")).as_bytes(),
@@ -340,17 +348,14 @@ fn invalid_output_is_rejected_before_writing_partial_status() {
         let refs = BTreeMap::from([(name.clone(), ObjectId::from([0xab; 20]))]);
         assert!(receive_wire::advertise(&mut output, &refs).is_err());
         assert!(output.is_empty());
-        let updates = [crab_git::receive_plan::RefUpdate {
-            name,
-            old: None,
-            new: Some(ObjectId::from([0xab; 20])),
-        }];
-        assert!(receive_wire::report(&mut output, &updates, None, None).is_err());
+        let request = pushing(&name);
+        assert!(receive_wire::report(&mut output, &request, None, None).is_err());
         assert!(output.is_empty());
     }
     for message in ["", "ok", "bad\nline", "bad\0line"] {
         let mut output = Vec::new();
-        assert!(receive_wire::report(&mut output, &[], None, Some(message)).is_err());
+        let request = ReceiveRequest::default();
+        assert!(receive_wire::report(&mut output, &request, None, Some(message)).is_err());
         assert!(output.is_empty());
     }
 }

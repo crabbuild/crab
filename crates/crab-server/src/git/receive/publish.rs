@@ -322,9 +322,10 @@ pub(super) async fn run(
     let staging = Arc::new(staging);
     let mut parsed = read_native_request(&body, defer_readiness).await?;
     let (request, _) = &parsed;
-    if request.updates.is_empty() {
+    if request.updates.is_empty() && request.absent.is_empty() {
         return Ok(vec![]);
     }
+    let warning = (!request.absent.is_empty()).then_some("deleting a non-existent ref");
     let sideband = request.sideband;
     if sideband {
         // The client may already have disconnected.
@@ -381,7 +382,7 @@ pub(super) async fn run(
             }
             Ok(report) if sideband => {
                 let mut reply = Vec::with_capacity(report.len() + 16);
-                receive_wire::sideband(&mut reply, &report)?;
+                receive_wire::sideband(&mut reply, warning, &report)?;
                 return Ok(reply);
             }
             result => return result,
@@ -441,8 +442,7 @@ pub(crate) async fn publish_existing_objects(
     let staging = server.local_staging.reserve(1, cancel)?;
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
-        report_status: false,
-        sideband: false,
+        ..Default::default()
     };
     run_request(
         server,
@@ -576,8 +576,7 @@ pub(super) async fn publish_pack(
         .unwrap_or_default();
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
-        report_status: false,
-        sideband: false,
+        ..Default::default()
     };
     run_request(
         server,
@@ -659,6 +658,15 @@ async fn run_request(
         return Ok(vec![]);
     }
     let (access, _) = writer(server, principal, &entry).await?;
+    if request.updates.is_empty() && !request.absent.is_empty() {
+        let refs = entry.ref_oids(&request.absent).await?;
+        if let Err(error) = confirm_absent(&refs, &request.absent) {
+            return report_rejection(server, principal, &request, error).await;
+        }
+        // No commit proves that these refs came from the owner.
+        fence::confirm_owner(server, principal).await?;
+        return report_success(&request);
+    }
     let pushed = input.wire && matches!(input.publication, Publication::NativePush);
     // Inherited organization policy and import grants have separate
     // authorities and cannot be captured by a single Repository Cell read.
@@ -675,9 +683,9 @@ async fn run_request(
         && let Some(owner) = principal.repository_owner()
         && let Some(epoch) = owner.epoch_for(entry.id)
     {
-        let refs = request.updates.iter().map(|update| update.name.clone());
+        let refs = request.updates.iter().map(|update| &update.name);
         let log = &entry.push_log;
-        let refs = refs.collect();
+        let refs = refs.chain(&request.absent).cloned().collect();
         log.enter(server, &entry, epoch, refs, hold, wire.clone(), cancel)
             .await?
     } else {
@@ -839,7 +847,9 @@ async fn run_request(
     let names: Vec<_> = request
         .updates
         .iter()
-        .map(|update| update.name.clone())
+        .map(|update| &update.name)
+        .chain(&request.absent)
+        .cloned()
         .chain(
             attempt
                 .stacks()
@@ -1067,6 +1077,22 @@ async fn run_request(
     }
 }
 
+/// Refuse to delete a ref that exists, if the client found none with its name.
+fn confirm_absent(refs: &BTreeMap<String, String>, absent: &BTreeSet<String>) -> Result<()> {
+    // The client cannot know about a ref that the listing hides.
+    let mut shown = absent
+        .iter()
+        .filter(|name| !crate::git::actions_event_ref(name));
+    match shown.find(|name| refs.contains_key(*name)) {
+        Some(name) => Err(crab_git::receive_plan::ReceivePlanError::Ref {
+            name: name.clone(),
+            reason: "ref exists; fetch and retry",
+        }
+        .into()),
+        None => Ok(()),
+    }
+}
+
 /// Tell Git why its push was refused. Errors that prove no refusal pass through.
 async fn report_rejection(
     server: &Server,
@@ -1111,7 +1137,7 @@ async fn report_rejection(
     tracing::warn!(?error, "Git push refused");
     super::fence::confirm_owner(server, principal).await?;
     let mut bytes = Vec::new();
-    receive_wire::report(&mut bytes, &request.updates, unpack, Some(&reason))?;
+    receive_wire::report(&mut bytes, request, unpack, Some(&reason))?;
     Ok(bytes)
 }
 
@@ -1438,6 +1464,7 @@ async fn publish_attempt(
         .into());
     }
     let refs = view.refs().clone();
+    confirm_absent(&refs, &request.absent)?;
     if input
         .native_repeat
         .as_ref()
@@ -1947,7 +1974,7 @@ async fn publish_attempt(
             let mut bytes = Vec::new();
             receive_wire::report(
                 &mut bytes,
-                &request.updates,
+                request,
                 None,
                 Some("path is locked by another user"),
             )?;
@@ -2067,9 +2094,13 @@ async fn report_committed(
     if !logged {
         webhooks::wake(server, entry);
     }
+    report_success(request)
+}
+
+fn report_success(request: &receive_wire::ReceiveRequest) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if request.report_status {
-        receive_wire::report(&mut bytes, &request.updates, None, None)?;
+        receive_wire::report(&mut bytes, request, None, None)?;
     }
     Ok(bytes)
 }

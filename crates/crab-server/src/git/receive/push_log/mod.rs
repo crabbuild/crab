@@ -1286,7 +1286,7 @@ pub(super) struct Turn {
     view: Arc<CapsuleRepositoryCapture>,
     /// When the push began to build on them.
     opened: Instant,
-    /// Refs that the push changes.
+    /// Refs that the push changes, or that have to stay absent.
     refs: BTreeSet<String>,
     /// Refs that stay as they are until this push ends.
     tips: Option<Tips>,

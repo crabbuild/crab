@@ -368,10 +368,7 @@ impl Union {
 
     /// Find the shortest chain of each object, if every encoding is usable. Fails with the
     /// objects that the union needs in full.
-    fn shortest_chains(
-        &self,
-        purpose: Use,
-    ) -> Result<HashMap<ObjectId, Length>, Vec<ObjectId>> {
+    fn shortest_chains(&self, purpose: Use) -> Result<HashMap<ObjectId, Length>, Vec<ObjectId>> {
         let mut chains = Chains {
             deltas: HashMap::new(),
             lengths: HashMap::with_capacity(self.first.len()),

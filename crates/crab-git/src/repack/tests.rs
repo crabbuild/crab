@@ -1416,7 +1416,10 @@ fn a_merge_ends_a_circle_of_deltas_with_a_full_copy() -> Result<(), RepackError>
     git_with_stdin(&[&git_dir[..], &["index-pack", "--stdin"]].concat(), &pack);
     for version in &versions {
         let read = ["cat-file", "blob", &named(version).to_string()];
-        assert_eq!(git_with_stdin(&[&git_dir[..], &read].concat(), b""), *version);
+        assert_eq!(
+            git_with_stdin(&[&git_dir[..], &read].concat(), b""),
+            *version
+        );
     }
     Ok(())
 }
