@@ -243,21 +243,25 @@ impl Host {
             {
                 let lose = lose_partial.clone();
                 peers = peers.merge(
-                    crate::iceberg::scheduler::router(server.clone()).route_layer(
-                        axum::middleware::from_fn(move |request, next: axum::middleware::Next| {
-                            let lose = lose.clone();
-                            async move {
-                                let response = next.run(request).await;
-                                if response.status().is_success()
-                                    && lose.swap(false, Ordering::AcqRel)
-                                {
-                                    // Lose the reply only after the peer has finished computing.
-                                    return axum::response::Response::new(axum::body::Body::empty());
+                    crate::iceberg::scheduler::router(server.clone())
+                        .merge(crate::api::datasets::scoring_router(server.clone()))
+                        .route_layer(axum::middleware::from_fn(
+                            move |request, next: axum::middleware::Next| {
+                                let lose = lose.clone();
+                                async move {
+                                    let response = next.run(request).await;
+                                    if response.status().is_success()
+                                        && lose.swap(false, Ordering::AcqRel)
+                                    {
+                                        // Lose the reply only after the peer has finished computing.
+                                        return axum::response::Response::new(
+                                            axum::body::Body::empty(),
+                                        );
+                                    }
+                                    response
                                 }
-                                response
-                            }
-                        }),
-                    ),
+                            },
+                        )),
                 );
             }
             let app = super::http::router(server.clone());

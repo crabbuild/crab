@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub(super) struct Text {
     column: String,
     query: String,
-    reranker: Option<String>,
+    pub(super) reranker: Option<String>,
 }
 
 impl Request {

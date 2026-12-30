@@ -138,9 +138,18 @@ def verify(browser, base, repo, writer, reader, actor):
     retention = grants.removesuffix("grants") + "retention"
     dry = browser.post(retention, json={"keep": 1}, timeout=15).json()
     assert dry["head"] == 5 and dry["bytes"] == 0 and not dry["files"]
-    assert browser.post(
-        retention, json={"keep": 1, "confirm": dry}, timeout=15
-    ).status_code == 409
+    assert (
+        browser.post(
+            retention, json={"keep": 1, "confirm": dry}, timeout=15
+        ).status_code
+        == 409
+    )
+    rights(["select", "insert"])
+    for version in range(5, 14):
+        assert insert(version, writer) == 200
+    assert len(rows(14)) == 9
+    assert int(client(14).describe_table(describe).properties["crab.segments"]) < 8
+    assert rows(5) == []
     rights([])
     denied = requests.get(
         path + "/rows", headers={"Authorization": token(reader)}, timeout=15

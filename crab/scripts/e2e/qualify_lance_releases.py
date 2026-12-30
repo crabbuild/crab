@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -84,7 +85,7 @@ def run(config, ci):
         return token
 
     writer, reader = issue("write"), issue("read")
-    builds, runs = {}, {}
+    builds, runs, other_builds, other_runs = {}, {}, {}, {}
     remote = origin + "/git/team/private.git"
     git("init", "-q", "-b", "main")
     vectors = pa.array(
@@ -94,6 +95,8 @@ def run(config, ci):
         pa.table({"id": [0, 4, 5, 7, 9], "vector": vectors}), "data.lance"
     )
     table.delete("id = 5")
+
+    shutil.copytree("data.lance", "mirror.lance")
 
     def publish(branch, version, title):
         manifest(
@@ -105,6 +108,11 @@ def run(config, ci):
             },
             3,
         )
+        definition = Path("crab-datasets.json")
+        content = json.loads(definition.read_text())
+        splits = content["configurations"][0]["splits"]
+        splits.append(dict(splits[0], name="mirror", path="mirror.lance"))
+        definition.write_text(json.dumps(content))
         Path("README.md").write_text(title)
         git("add", ".")
         git("commit", "-qm", title)
@@ -131,6 +139,10 @@ def run(config, ci):
         status = browser.get(base + "/datasets/jobs/" + job, timeout=15).json()
         assert status["state"] == "ready", status["state"]
         builds[rev] = job
+        other_builds[rev] = write(
+            "/datasets/jobs", dict(body, request_id=uid(), split="mirror")
+        )["id"]
+        step("prepare")
         return rev
 
     initial = publish("main", 2, "baseline")
@@ -157,6 +169,28 @@ def run(config, ci):
         },
     }
     token = write("/settings/integrations/configure", setup)["ci_token"]
+    mirror_policy = Path(".git/mirror-policy.json").resolve()
+    mirror_policy.write_text(
+        json.dumps(dict(json.loads(POLICY.read_text()), split="mirror"))
+    )
+    mirror_pin = json.loads(
+        subprocess.check_output(
+            [sys.executable, "-B", RUNNER, "--print-pin", mirror_policy]
+        )
+    )
+    mirror_id = uid()
+    mirror_setup = dict(
+        setup, id=mirror_id, name="Mirror quality", retrieval=mirror_pin
+    )
+    mirror_setup["configuration"] = dict(
+        setup["configuration"],
+        job=dict(
+            setup["configuration"]["job"],
+            revision=mirror_pin["policy_sha256"],
+            job="mirror",
+        ),
+    )
+    mirror_token = write("/settings/integrations/configure", mirror_setup)["ci_token"]
     write(
         "/settings/branch-protections",
         {
@@ -166,7 +200,7 @@ def run(config, ci):
                     "branch": "main",
                     "required_approvals": 0,
                     "require_merge_queue": False,
-                    "required_integrations": [connection],
+                    "required_integrations": [connection, mirror_id],
                 }
             ],
         },
@@ -174,15 +208,18 @@ def run(config, ci):
     )
 
     def confirm(job):
+        mirror = job["job"] == "mirror"
+        policy = mirror_policy if mirror else POLICY
+        indexes = other_builds if mirror else builds
         event = job["inputs"]
         old, new = event["CRAB_BASE_SHA"], event["CRAB_HEAD_SHA"]
         env = {
             **os.environ,
             "CRAB_READ_TOKEN": reader,
-            "CRAB_CI_TOKEN": token,
+            "CRAB_CI_TOKEN": mirror_token if mirror else token,
             "CRAB_ORIGIN": origin,
             "CRAB_RETRIEVAL_POLICY_SHA256": hashlib.sha256(
-                POLICY.read_bytes()
+                policy.read_bytes()
             ).hexdigest(),
             **{k: event[k] for k in ("CRAB_RUN_URL", "CRAB_HEAD_SHA", "CRAB_BASE_SHA")},
         }
@@ -199,12 +236,12 @@ def run(config, ci):
                 "--base",
                 old,
                 "--base-spec",
-                builds[old],
+                indexes[old],
                 "--candidate",
                 new,
                 "--candidate-spec",
-                builds[new],
-                POLICY,
+                indexes[new],
+                policy,
             ],
             capture_output=True,
             env=env,
@@ -212,7 +249,7 @@ def run(config, ci):
             check=False,
         )
         assert check.returncode == (2 if new == failed else 0), check.returncode
-        runs[new] = job["dispatch_id"]
+        (other_runs if mirror else runs)[new] = job["dispatch_id"]
 
     ci.confirm = confirm
 
@@ -439,6 +476,29 @@ def run(config, ci):
     transition(8, stage)
     live = transition(9, dict(advance, basis_points=10000))
     assert live["manifest"] == current["manifest"] and live["rollout"] is None
+    transition(10, {"kind": "rollback", "release": first["id"]})
+    mirror = dict(
+        candidate, split="mirror", spec=other_builds[second], run=other_runs[second]
+    )
+    bundle = dict(stage, basis_points=10000, tables=[candidate, mirror])
+    transition(
+        11, dict(bundle, tables=[candidate, dict(mirror, run=runs[second])]), 409
+    )
+    live = transition(11, bundle)
+    assert live["additional"][0]["data"]["split"] == "mirror"
+    for member in (candidate, mirror):
+        actual = write(
+            "/datasets/retrieve",
+            dict(
+                ranking,
+                release=live["id"],
+                rev=second,
+                split=member["split"],
+                spec=member["spec"],
+            ),
+        )
+        assert actual["rows"][0]["row"]["id"] == 4
+    transition(12, {"kind": "rollback", "release": first["id"]})
     merge(fixed)
     assert browser.get(base + "/pulls/1", timeout=15).json()["state"] == "merged"
 

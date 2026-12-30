@@ -244,7 +244,21 @@ impl Root {
                     order.sort_unstable();
                 }
             }
-        } else if self.segments.iter().map(|s| s.bytes).sum::<u64>() > MAX_TOTAL {
+        } else if !matches!(request.query, QueryInput::Text(_))
+            && self.segments.iter().map(|s| s.bytes).sum::<u64>() > MAX_TOTAL
+        {
+            return Err(Problem::Budget);
+        }
+        // Pure BM25 can skip vector files entirely. Bound metadata separately
+        // so a sparse hit never permits an unbounded scan of route pages.
+        let metadata = order
+            .iter()
+            .map(|&i| match &self.segments[i].page {
+                Page::Stored(page) => page.bytes,
+                Page::Inline(_) => 0,
+            })
+            .sum::<u64>();
+        if metadata > MAX_TOTAL {
             return Err(Problem::Budget);
         }
         let mut parts = Vec::new();

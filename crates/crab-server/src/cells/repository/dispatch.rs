@@ -375,6 +375,10 @@ pub(in crate::cells) fn dispatch_mutation(
         lance::ReplaceGrants::ID => invoke_mutation::<lance::ReplaceGrants>(context, input),
         lance::namespace::Commit::ID => invoke_mutation::<lance::namespace::Commit>(context, input),
         #[cfg(test)]
+        lance::tests::AgeVersions::ID => {
+            invoke_mutation::<lance::tests::AgeVersions>(context, input)
+        }
+        #[cfg(test)]
         lance::tests::SeedLedger::ID => invoke_mutation::<lance::tests::SeedLedger>(context, input),
         lance::retention::Retire::ID => invoke_mutation::<lance::retention::Retire>(context, input),
         lance::Change::ID => invoke_mutation::<lance::Change>(context, input),

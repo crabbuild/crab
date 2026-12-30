@@ -74,6 +74,7 @@ impl Mutation for Retire {
     const ID: u32 = 551;
     type Input = (Scope, Uuid, IdentityKey, Request);
     type Output = Option<Inventory>;
+
     fn execute(
         cx: &mut Transaction<'_>,
         (scope, table, actor, request): Self::Input,

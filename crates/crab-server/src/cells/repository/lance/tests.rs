@@ -645,3 +645,134 @@ async fn concurrent_replacement_and_revocation_fence_namespace_commits() {
     );
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }
+
+pub(in crate::cells::repository) struct AgeVersions;
+
+impl Mutation for AgeVersions {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 552;
+    type Input = Uuid;
+    type Output = ();
+
+    fn execute(cx: &mut Transaction<'_>, table: Uuid) -> Result<MutationResult<()>> {
+        for version in 1..=9 {
+            let key = format!("{}/version/{table}/{version}", namespace::ROOT);
+            let mut receipt = cx.document::<namespace::Receipt>(&key)?.unwrap();
+            receipt.created_ms = cx.now_ms() - DAY - 1;
+            cx.put_document(&key, &receipt)?;
+        }
+        Ok(MutationResult::Success(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_reclaims_only_detached_segments_after_grace_and_confirmation() {
+    use namespace::{Commit, Intent, Open, Snapshot, Subject, Write};
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let scope = Scope {
+        repository,
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let table = Uuid::now_v7();
+    let open = Open {
+        name: ["default".into(), "test".into()],
+        version: None,
+        subject: Subject {
+            scope,
+            identity: actor(),
+            admin: true,
+        },
+        intent: None,
+    };
+    for expected in 0..9 {
+        let intent = Intent {
+            request: if expected == 0 { table } else { Uuid::now_v7() },
+            expected,
+            right: Right::Insert,
+            digest: [1; 32],
+        };
+        let write = Write {
+            open: Open {
+                intent: Some(intent),
+                ..open.clone()
+            },
+            file: "YWJj".into(),
+            rows: if expected == 8 { 9 } else { 1 },
+            affected: 1,
+        };
+        let result = node
+            .client
+            .command::<Commit>(repository, app::mutation_identity().unwrap(), write)
+            .await
+            .unwrap()
+            .output;
+        assert!(matches!(result, Snapshot::Applied(_)));
+    }
+    let retire = |request| {
+        node.client.command::<retention::Retire>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (
+                scope,
+                table,
+                actor(),
+                serde_json::from_value(request).unwrap(),
+            ),
+        )
+    };
+    let preview = || async {
+        serde_json::to_value(
+            retire(serde_json::json!({"keep":1}))
+                .await
+                .unwrap()
+                .output
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let early = preview().await;
+    assert_eq!(early["bytes"], 0);
+    node.client
+        .command::<AgeVersions>(repository, app::mutation_identity().unwrap(), table)
+        .await
+        .unwrap();
+    assert!(
+        retire(serde_json::json!({"keep":1,"confirm":early}))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    let dry = preview().await;
+    assert_eq!(dry["bytes"], 24);
+    let applied = retire(serde_json::json!({"keep":1,"confirm":dry}))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(serde_json::to_value(applied).unwrap(), dry);
+    assert_eq!(preview().await["bytes"], 0);
+    for version in [1, 8, 9] {
+        let read = Open {
+            version: Some(version),
+            ..open.clone()
+        };
+        let result = node
+            .client
+            .query::<namespace::Load>(repository, None, read)
+            .await
+            .unwrap()
+            .output;
+        assert!(match result {
+            Snapshot::Missing => version != 9,
+            Snapshot::Current(receipt, files) =>
+                version == 9 && receipt.rows == 9 && files.len() == 1,
+            _ => false,
+        });
+    }
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}

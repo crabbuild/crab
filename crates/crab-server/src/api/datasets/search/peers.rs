@@ -174,6 +174,62 @@ pub(super) async fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_loss_recomputes_the_missing_leaf_without_changing_the_ranking() {
+        use crate::server::peer_e2e_tests::{Host, query_cluster};
+        use arrow_array::types::Float32Type;
+        use std::sync::atomic::Ordering;
+
+        async fn verify(h: crate::tests::http::Harness, hosts: &mut Vec<Host>) {
+            let search: SearchSpec=serde_json::from_value(json!({
+                "field":"vector","dimension":1,"metric":"l2","model":"survey","revision":"1","columns":[]
+            })).unwrap();
+            let candidates = || Candidates {
+                query: vec![4.0],
+                selection: rows::Selection::Rows,
+                total: 3,
+                ordinals: vec![0, 1, 2],
+                batches: [2.0, 5.0, 3.0]
+                    .into_iter()
+                    .map(|x| {
+                        let list = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                            [Some([Some(x)])],
+                            1,
+                        );
+                        RecordBatch::try_from_iter([(
+                            "vector",
+                            Arc::new(list) as arrow_array::ArrayRef,
+                        )])
+                        .unwrap()
+                    })
+                    .collect(),
+                records: vec![json!({}); 3],
+                scores: vec![],
+                lexical: Default::default(),
+                lists_read: 3,
+            };
+            let ranked = |c| {
+                let request = serde_json::from_value(json!({
+                    "rev":"a".repeat(40),"config":"default","split":"train","spec":"b".repeat(64),
+                    "query":{"vector":[4.0],"model":"survey","revision":"1"},"k":2
+                }))
+                .unwrap();
+                rank(uuid::Uuid::nil(), request, search.clone(), c).unwrap()
+            };
+            let local = ranked(candidates());
+            for lose in [false, true] {
+                hosts[0].lose_partial.store(lose, Ordering::Release);
+                let mut c = candidates();
+                c.scores = dispatch(&h.server, &c, "l2").await;
+                assert_eq!(c.scores.iter().flatten().count(), 3 - usize::from(lose));
+                assert_eq!(ranked(c), local);
+            }
+            h.close().await;
+        }
+        query_cluster(&[2 << 30], verify).await;
+    }
+
     #[test]
     fn scores_are_bound_to_one_complete_leaf_and_query() {
         let mut data = vec![0];
