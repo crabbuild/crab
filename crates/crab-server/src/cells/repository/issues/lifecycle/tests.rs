@@ -502,8 +502,8 @@ async fn reason_search_counts_boolean_expressions_and_cursors_use_canonical_meta
 #[tokio::test(flavor = "multi_thread")]
 async fn preparation_cursor_and_original_command_bytes_survive_native_restart() {
     use crate::cells::runtime;
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
-    async fn stop(node: cellar::sdk::Node) {
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
+    async fn stop(node: cellule::sdk::Node) {
         let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap()
         else {
             panic!("node did not stop")

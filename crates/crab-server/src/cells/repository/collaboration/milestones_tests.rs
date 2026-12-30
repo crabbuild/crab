@@ -303,7 +303,7 @@ async fn invalid_calendar_dates_do_not_allocate_numbers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn milestone_documents_and_sql_state_survive_native_restart() {
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let repository = Uuid::now_v7();

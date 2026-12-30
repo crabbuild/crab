@@ -94,7 +94,7 @@ async fn an_expiry_cas_fences_a_delayed_claim_without_inventing_rejection() {
     ));
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -252,7 +252,7 @@ async fn rejection_survives_sink_outage_restart_and_lost_ack_without_an_identity
     assert_eq!(ack.sequence, 1);
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

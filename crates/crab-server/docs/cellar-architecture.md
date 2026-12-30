@@ -28,7 +28,7 @@ defines the transaction boundary.
    [Repository materialization](../src/repository/catalog.rs), [Typed address](../src/cells/address.rs),
    [Repository schema bootstrap](../src/cells/repository/schema.rs)
 3. **Route and persist the Cell.** Each `crab-server` process starts one native
-   node from the `cellar-main` SDK. Cellar routes a request to
+   node from the `cellule` SDK. Cellar routes a request to
    the active owner, which may be on another server reached through private
    mTLS. It manages ownership leases, activation, recovery, and the local
    SQLite/LTX state. The durable Cellar namespace sits below
@@ -150,7 +150,7 @@ generation advances. A reader that loses an old page recaptures the current
 view. Audit pages live in separate partitions and are retained before the
 audit entry is published. Cellar's [LTX compaction](../CELLAR.md#replication-and-paged-replicas)
 controls retention of historical copies in object storage.
-[Pinned history cleanup rules](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar-logic/history.rs#L13-L28),
+[Pinned history cleanup rules](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule-logic/history.rs#L13-L28),
 [Serving catalog](../src/catalog/cellar.rs),
 [Page lifecycle](../src/cells/catalog/snapshot.rs),
 [Performance and qualification](catalog-performance.md)
@@ -193,7 +193,7 @@ grants. Cellar resolves live node ownership from the repository UUID.
    250 ms skips the check before it. If it refuses the push, it first proves
    that it is still the owner. Lists of refs and fetches use a proof that the
    owner got within the last 100 ms, and [the next owner](../DESIGN.md#read-from-the-live-view)
-   shows no newer refs in that time. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/runtime/cells/dispatch.rs)
+   shows no newer refs in that time. [Grant composition](../src/app.rs), [Pinned Cellar dispatch](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/runtime/cells/dispatch.rs)
 3. **Execute and relay.** The repository owner runs the scoped Crab handlers
    for collaboration, browser reads, Git, LFS, and the repository-specific
    S3 API. It uses the Repository Cell for collaboration transactions and the
@@ -214,7 +214,7 @@ the Git publication boundary as well as the Cell dispatch boundary. The
 publication path must prevent a displaced owner from committing a new ref
 update across takeover. Keep Git's ref leases and publication proofs in force.
 [Cell failover](#when-the-owner-dies-during-an-issue-write),
-[Git publication leases](../src/git/receive/publish.rs), [Pinned streamed upload retry rule](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/node/mod.rs#L1695-L1703)
+[Git publication leases](../src/git/receive/publish.rs), [Pinned streamed upload retry rule](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/node/mod.rs#L1695-L1703)
 
 **Serving path.** Crab resolves the name against a materialized Cellar catalog
 snapshot. A native query confirms the active Repository Cell owner and epoch.
@@ -360,8 +360,8 @@ The API resolves those definitions for presentation. [Issue models](../src/cells
    with bucket proof also available. Application revisions are Crab read
    watermarks. Cellar durability positions are internal storage proofs.
    [Durability modes](../src/config.rs),
-   [Pinned SDK fleet contract](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/node/embedded.rs#L261-L272),
-   [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/actor/mod.rs#L1650-L1691)
+   [Pinned SDK fleet contract](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/node/embedded.rs#L261-L272),
+   [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/actor/mod.rs#L1650-L1691)
 4. The handler queries `GetIssueDetail` with the returned target/revision
    receipt as its minimum read. The Cell returns the canonical row, lifecycle,
    labels, blocked state, and issue-type assignment from one snapshot. The
@@ -390,7 +390,7 @@ moved. A conflicting payload fails. [Typed client](../src/cells/client.rs),
    submission reservation, and native receipt are recoverable but the reply is
    lost. Cellar holds the reply behind its output gate. A timeout or disconnect
    leaves the caller with an uncertain outcome. [Cell transaction](../src/cells/application/mod.rs),
-   [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/actor/mod.rs#L1650-L1691)
+   [Pinned SDK output gate](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/actor/mod.rs#L1650-L1691)
 2. **A surviving node takes over.** When routing observes A's expired node
    lease, Cellar first recovers A's fleet log if needed. A surviving node wins
    ownership through a conditional write against the observed ownership record
@@ -398,9 +398,9 @@ moved. A conflicting payload fails. [Typed client](../src/cells/client.rs),
    restores the same Cell from the recovered LTX chain before serving the
    command. Recovery can outlast a request deadline, leaving an early retry
    pending.
-   [Pinned lease fencing](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar-logic/lib.rs#L3547-L3571),
-   [Pinned takeover decision](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar-logic/lib.rs#L5314-L5369),
-   [Pinned LTX activation](https://github.com/crabbuild/cellar/blob/6c128a3b35af6251afcbec01c6a61b9d11dae477/crates/cellar/durability/replication/backend.rs#L2697-L2736)
+   [Pinned lease fencing](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule-logic/lib.rs#L3547-L3571),
+   [Pinned takeover decision](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule-logic/lib.rs#L5314-L5369),
+   [Pinned LTX activation](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/replication/backend.rs#L2697-L2736)
 3. **The retry uses the original submission.** The diagram follows a browser
    retry using the same repository UUID, public `request_id`, and payload. The
    HTTP handler issues a new native mutation identity. If the submission row

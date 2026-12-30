@@ -146,7 +146,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn competing_writers_recover_only_the_winning_turn_after_restart() {
         use crate::{app, cells::runtime};
-        use cellar::sdk::ShutdownMode;
+        use cellule::sdk::ShutdownMode;
 
         let path = tempfile::tempdir().unwrap();
         let address = "127.0.0.1:8788".parse().unwrap();

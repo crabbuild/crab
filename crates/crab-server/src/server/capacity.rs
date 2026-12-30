@@ -95,8 +95,8 @@ impl CellRuntimeBudget {
         crate::local_disk::DiskBudget::new(self.local_disk_bytes - caches)
     }
 
-    pub(crate) fn pressure(self) -> cellar::sdk::PressureConfig {
-        cellar::sdk::PressureConfig::from_limits(Some(self.memory_limit_bytes), None)
+    pub(crate) fn pressure(self) -> cellule::sdk::PressureConfig {
+        cellule::sdk::PressureConfig::from_limits(Some(self.memory_limit_bytes), None)
     }
 }
 

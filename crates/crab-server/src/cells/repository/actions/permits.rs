@@ -1,6 +1,6 @@
 //! Repository capacity remains charged across the executor's start and cleanup gates.
 use super::*;
-use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Assignment {

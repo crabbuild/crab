@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 use crab_metadata::capsule_protocol::XorbChunkEntry;
 use tokio::{
     io::{AsyncBufReadExt as _, BufReader},

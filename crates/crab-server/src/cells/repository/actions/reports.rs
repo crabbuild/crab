@@ -159,7 +159,7 @@ impl Mutation for Report {
     type Output = Option<i64>;
 
     fn execute(ctx: &mut Transaction<'_>, input: Self) -> Result<MutationResult<Self::Output>> {
-        use cellar::sdk::containers::SandboxAllocationState;
+        use cellule::sdk::containers::SandboxAllocationState;
         let id = input.assignment.run.key.run;
         let job = input.assignment.job;
         let permit = ctx

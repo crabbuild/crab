@@ -49,15 +49,15 @@ fn a_runner_image_has_no_entrypoint_and_an_unprivileged_user() {
 #[test]
 fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
     let id = "a".repeat(64);
-    let row = json!({"Id":id,"Labels":{"cellar.cell":"scope","cellar.class":CLASS},"ImageID":"image","State":"running"});
+    let row = json!({"Id":id,"Labels":{"cellule.cell":"scope","cellule.class":CLASS},"ImageID":"image","State":"running"});
     assert_eq!(target(&json!([row]), "scope", "image").unwrap(), id);
     for rows in [json!([]), json!([row, row])] {
         assert!(target(&rows, "scope", "image").is_err());
     }
     for path in [
         "/Id",
-        "/Labels/cellar.cell",
-        "/Labels/cellar.class",
+        "/Labels/cellule.cell",
+        "/Labels/cellule.class",
         "/ImageID",
         "/State",
     ] {
@@ -148,11 +148,11 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
             "--cap-drop=ALL",
             "--runtime=runsc",
             "--label",
-            "cellar.class=ActionSandbox",
+            "cellule.class=ActionSandbox",
             "--label",
-            &format!("cellar.cell={scope}"),
+            &format!("cellule.cell={scope}"),
             "--label",
-            &format!("cellar.user.approval={approval}"),
+            &format!("cellule.user.approval={approval}"),
             "--entrypoint",
             "/bin/sleep",
             &runner,

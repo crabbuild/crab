@@ -23,7 +23,7 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use cellar::sdk::{
+use cellule::sdk::{
     Context,
     containers::{SandboxAllocation, SandboxCatalog, SandboxFailure, SandboxFailureKind},
 };

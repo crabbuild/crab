@@ -1,0 +1,7142 @@
+{
+  "base": "91f2791859090cb95b4a5cb4c65984146fabff72",
+  "platform": "macOS-26.5.2-arm64-arm-64bit-Mach-O",
+  "cellar": "f104f93858d2877ca4ff40c5dee4701af2e67c56",
+  "cellule_version": "0.5.0+f104f9385",
+  "server_sha256": "3b81da828b36eb861071ecc53613a94fac0126d4736fa5ade6707eee9cf51192",
+  "cli_sha256": "8da88751799909eb8ea1fa965e3788acf4d40c1bd626eddfa168b96b01e385a4",
+  "git": "git version 2.50.1 (Apple Git-155)",
+  "git_sha256": "be4afb2b003904725826250de9fb76567bbacf82323457b5a1ec26706b66bcae",
+  "enroute": "b21941e7664c0c88ff97c6aeb989d13c132f32f9",
+  "enroute_sha256": "6a57f326bc771e49e54fdecbeaad83f96c381dcf739c9d9de3772f9c5c2ee70a",
+  "forgemark": "e5a1eb0d8f43",
+  "forgemark_sha256": "a9fb74f5b9e3145f7d210638a2a06f8318dd53296948ac32ce023eb5b5c660e3",
+  "rustfs": "ghcr.io/rustfs/rustfs:1.0.0-glibc@sha256:bffcab0c9d647aab0055d1c69d340b202d0909966b385932d4ead1aeb7602858",
+  "nodes": 3,
+  "node_workers": 2,
+  "cellar_disk_gib": 20,
+  "stock_checks": [
+    {
+      "target": "crab",
+      "round": 0,
+      "started": 1798639945.46924,
+      "load_at_start": [
+        7.3798828125,
+        7.39208984375,
+        8.3984375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "stock",
+          "writers": [
+            1,
+            4
+          ],
+          "refs_per_push": 1,
+          "storage": {
+            "GET": 59,
+            "path_cellar": 21,
+            "service_us_cellar": 49579,
+            "verb_us_GET": 62707,
+            "out_bytes": 91364,
+            "in_bytes": 78250,
+            "PUT": 37,
+            "verb_us_PUT": 142837,
+            "cellar_put_other": 1,
+            "puts_cellar": 6,
+            "creates_cellar": 1,
+            "LIST": 15,
+            "verb_us_LIST": 18874,
+            "cellar_put_wake": 4,
+            "updates_cellar": 4,
+            "DELETE": 4,
+            "verb_us_DELETE": 13536,
+            "RANGE": 1,
+            "verb_us_RANGE": 1532,
+            "cellar_put_node": 1,
+            "path_other_lock": 2,
+            "service_us_other_lock": 5964,
+            "puts_other_lock": 2,
+            "creates_other_lock": 1,
+            "updates_other_lock": 1,
+            "path_auth": 4,
+            "service_us_auth": 3565,
+            "path_accounts": 1,
+            "service_us_accounts": 839,
+            "HEAD": 6,
+            "verb_us_HEAD": 5085,
+            "path_root": 9,
+            "service_us_root": 7291,
+            "v2_GET": 22,
+            "v2_PUT": 12,
+            "path_other_v2": 22,
+            "service_us_other_v2": 41787,
+            "path_refs": 18,
+            "service_us_refs": 26206,
+            "v2_LIST": 14,
+            "path_gc": 28,
+            "service_us_gc": 40322,
+            "puts_gc": 10,
+            "updates_gc": 4,
+            "puts_other_v2": 10,
+            "creates_other_v2": 6,
+            "git_payload": 2,
+            "puts_refs": 2,
+            "creates_refs": 2,
+            "clock_requests": 12,
+            "clock_us": 19040,
+            "v2_RANGE": 1,
+            "git_ranges": 1,
+            "git_range_bytes": 11822,
+            "path_metadata": 7,
+            "service_us_metadata": 29707,
+            "puts_metadata": 3,
+            "creates_metadata": 3,
+            "path_manifests": 10,
+            "service_us_manifests": 39311,
+            "puts_manifests": 4,
+            "creates_manifests": 4,
+            "updates_other_v2": 4
+          },
+          "verified_branches": 6
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 6,
+          "http_errors": {
+            "401": 9
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "strategy": "stock",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798639960.402261,
+      "load_at_end": [
+        6.66748046875,
+        7.23974609375,
+        8.32666015625
+      ],
+      "workload": "stock",
+      "load_range": [
+        7.1,
+        7.4
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 146000,
+      "max_node_pctcpu": 39.5
+    },
+    {
+      "target": "crab",
+      "round": 0,
+      "started": 1798639960.402883,
+      "load_at_start": [
+        6.66748046875,
+        7.23974609375,
+        8.32666015625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "stock-session",
+          "clients": 1,
+          "verified_pushes": 5,
+          "deleted": 1
+        },
+        {
+          "target": "crab",
+          "strategy": "stock-session",
+          "clients": 4,
+          "verified_pushes": 20,
+          "deleted": 4
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 31,
+          "http_errors": {
+            "401": 64
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "strategy": "stock-session",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798639973.3804018,
+      "load_at_end": [
+        6.6572265625,
+        7.21533203125,
+        8.30517578125
+      ],
+      "workload": "stock-session",
+      "load_range": [
+        6.5,
+        6.7
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 180752,
+      "max_node_pctcpu": 18.0
+    }
+  ],
+  "comparison": [
+    {
+      "target": "git",
+      "round": 3,
+      "started": 1798640447.222369,
+      "load_at_start": [
+        12.53466796875,
+        9.35009765625,
+        8.673828125
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 3816,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                20.486,
+                35.37,
+                47.258
+              ],
+              "git-upload-pack": [
+                22.864,
+                22.864,
+                22.864
+              ],
+              "git-receive-pack": [
+                60.017,
+                167.49,
+                284.822
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                525,
+                51.854,
+                74.633,
+                85.183
+              ],
+              [
+                10,
+                525,
+                52.508,
+                84.94,
+                126.21
+              ],
+              [
+                20,
+                506,
+                52.606,
+                93.371,
+                119.29
+              ],
+              [
+                30,
+                219,
+                125.324,
+                287.125,
+                318.712
+              ],
+              [
+                40,
+                266,
+                96.334,
+                275.599,
+                431.426
+              ],
+              [
+                50,
+                414,
+                60.081,
+                142.167,
+                315.196
+              ],
+              [
+                60,
+                371,
+                59.784,
+                216.566,
+                474.313
+              ],
+              [
+                70,
+                390,
+                72.146,
+                106.163,
+                141.834
+              ],
+              [
+                80,
+                414,
+                67.514,
+                102.888,
+                125.794
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 90,
+          "pushes": 3628,
+          "ok": 3628,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 40.31111111111111,
+          "p50_ms": 81.181583,
+          "p95_ms": 200.545833,
+          "p99_ms": 321.411459,
+          "p999_ms": 549.963833,
+          "max_ms": 660.576
+        },
+        {
+          "target": "git",
+          "verified_branches": 5
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798640544.744334,
+      "load_at_end": [
+        11.71533203125,
+        9.9443359375,
+        8.9755859375
+      ],
+      "workload": "sustained",
+      "load_range": [
+        11.0,
+        13.5
+      ],
+      "max_rustc": 3
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 3,
+      "started": 1798640544.753608,
+      "load_at_start": [
+        11.71533203125,
+        9.9443359375,
+        8.9755859375
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 5375,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                20.5,
+                75.366,
+                135.445
+              ],
+              "git-upload-pack": [
+                0.912,
+                0.912,
+                0.912
+              ],
+              "git-receive-pack": [
+                31.611,
+                108.014,
+                167.136
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                659,
+                27.761,
+                100.682,
+                134.789
+              ],
+              [
+                10,
+                511,
+                35.692,
+                83.962,
+                170.681
+              ],
+              [
+                20,
+                596,
+                32.245,
+                74.662,
+                115.57
+              ],
+              [
+                30,
+                351,
+                47.716,
+                160.355,
+                193.287
+              ],
+              [
+                40,
+                370,
+                36.539,
+                169.02,
+                253.174
+              ],
+              [
+                50,
+                884,
+                25.013,
+                46.119,
+                61.669
+              ],
+              [
+                60,
+                544,
+                40.084,
+                73.987,
+                95.796
+              ],
+              [
+                70,
+                734,
+                30.574,
+                55.391,
+                70.57
+              ],
+              [
+                80,
+                614,
+                30.679,
+                95.729,
+                145.091
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 90,
+          "pushes": 5260,
+          "ok": 5260,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 58.44444444444444,
+          "p50_ms": 53.454417,
+          "p95_ms": 170.832125,
+          "p99_ms": 267.538166,
+          "p999_ms": 421.311209,
+          "max_ms": 803.316083
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 5
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798640648.566284,
+      "load_at_end": [
+        7.7353515625,
+        8.95068359375,
+        8.685546875
+      ],
+      "workload": "sustained",
+      "load_range": [
+        7.7,
+        11.7
+      ],
+      "max_rustc": 3,
+      "max_node_rss_kib": 60544,
+      "max_node_pctcpu": 13.0
+    },
+    {
+      "target": "crab",
+      "round": 3,
+      "started": 1798640648.572172,
+      "load_at_start": [
+        7.7353515625,
+        8.95068359375,
+        8.685546875
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 11812,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                1.093,
+                9.006,
+                15.691
+              ],
+              "git-upload-pack": [
+                0.506,
+                0.506,
+                0.506
+              ],
+              "git-receive-pack": [
+                21.838,
+                63.818,
+                116.36
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                1408,
+                20.087,
+                56.399,
+                130.344
+              ],
+              [
+                10,
+                1161,
+                23.582,
+                75.209,
+                141.921
+              ],
+              [
+                20,
+                1684,
+                18.869,
+                38.689,
+                55.791
+              ],
+              [
+                30,
+                1675,
+                19.088,
+                39.429,
+                51.991
+              ],
+              [
+                40,
+                1816,
+                17.394,
+                36.652,
+                54.968
+              ],
+              [
+                50,
+                832,
+                41.579,
+                72.708,
+                134.082
+              ],
+              [
+                60,
+                804,
+                41.856,
+                78.542,
+                115.954
+              ],
+              [
+                70,
+                684,
+                45.496,
+                110.33,
+                182.857
+              ],
+              [
+                80,
+                821,
+                40.898,
+                74.59,
+                138.53
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 1275,
+            "path_cellar": 809,
+            "service_us_cellar": 12546685,
+            "verb_us_GET": 12899834,
+            "out_bytes": 303230725,
+            "in_bytes": 441896535,
+            "PUT": 1056,
+            "verb_us_PUT": 31225432,
+            "cellar_put_other": 48,
+            "puts_cellar": 277,
+            "creates_cellar": 7,
+            "LIST": 468,
+            "verb_us_LIST": 1903748,
+            "cellar_put_wake": 14,
+            "preconditions": 1,
+            "preconditions_cellar": 1,
+            "precondition_us": 3325,
+            "updates_cellar": 178,
+            "DELETE": 8,
+            "verb_us_DELETE": 149537,
+            "RANGE": 471,
+            "verb_us_RANGE": 12077251,
+            "cellar_put_node": 144,
+            "cellar_put_capacity": 30,
+            "path_other": 4,
+            "service_us_other": 78151,
+            "path_other_lock": 9,
+            "service_us_other_lock": 21255,
+            "cellar_put_ltx": 41,
+            "path_auth": 677,
+            "service_us_auth": 1503898,
+            "path_accounts": 151,
+            "service_us_accounts": 443596,
+            "HEAD": 60,
+            "verb_us_HEAD": 120639,
+            "path_root": 33,
+            "service_us_root": 265467,
+            "v2_GET": 499,
+            "v2_PUT": 779,
+            "puts_root": 9,
+            "path_other_v2": 1112,
+            "service_us_other_v2": 39656191,
+            "path_refs": 504,
+            "service_us_refs": 3623506,
+            "v2_LIST": 44,
+            "path_pins": 27,
+            "service_us_pins": 298222,
+            "path_gc": 16,
+            "service_us_gc": 17621,
+            "puts_other_v2": 396,
+            "creates_other_v2": 396,
+            "git_payload": 1050,
+            "puts_refs": 374,
+            "creates_refs": 4,
+            "updates_refs": 370,
+            "v2_RANGE": 327,
+            "git_ranges": 327,
+            "git_range_bytes": 85734762,
+            "POST": 4,
+            "verb_us_POST": 78151,
+            "updates_root": 9,
+            "phase_ms": {
+              "body": [
+                0.003,
+                0.011,
+                0.023
+              ],
+              "graph": [
+                0.138,
+                0.232,
+                0.364
+              ],
+              "visibility": [
+                0.016,
+                0.032,
+                0.053
+              ],
+              "capsule_input": [
+                0.021,
+                0.035,
+                0.062
+              ],
+              "capsule_encode": [
+                0.024,
+                0.031,
+                0.054
+              ],
+              "append": [
+                14.598,
+                43.622,
+                80.427
+              ],
+              "owner": [
+                3.265,
+                7.442,
+                7.442
+              ],
+              "origin": [
+                76.004,
+                159.932,
+                415.949
+              ]
+            },
+            "log_appends": {
+              "1": 11808,
+              "2": 2
+            },
+            "origin_batches": {
+              "182": 1,
+              "209": 2,
+              "192": 2,
+              "202": 2,
+              "200": 1,
+              "215": 1,
+              "191": 1,
+              "165": 1,
+              "145": 2,
+              "141": 2,
+              "53": 1,
+              "50": 2,
+              "136": 1,
+              "128": 1,
+              "101": 2,
+              "122": 1,
+              "179": 2,
+              "193": 1,
+              "243": 1,
+              "196": 1,
+              "49": 1,
+              "168": 1,
+              "21": 1,
+              "17": 1,
+              "44": 1,
+              "184": 1,
+              "161": 1,
+              "174": 1,
+              "150": 1,
+              "172": 1,
+              "126": 1,
+              "146": 1,
+              "205": 1,
+              "204": 1,
+              "203": 2,
+              "188": 1,
+              "214": 2,
+              "206": 1,
+              "219": 1,
+              "199": 1,
+              "235": 1,
+              "211": 1,
+              "90": 1,
+              "180": 1,
+              "39": 2,
+              "10": 1,
+              "2": 1,
+              "104": 2,
+              "111": 1,
+              "78": 2,
+              "62": 1,
+              "100": 1,
+              "88": 3,
+              "95": 3,
+              "89": 2,
+              "69": 1,
+              "76": 2,
+              "91": 1,
+              "94": 2,
+              "108": 1,
+              "73": 1,
+              "38": 1,
+              "79": 2,
+              "86": 1,
+              "85": 1,
+              "59": 1,
+              "71": 1,
+              "35": 1,
+              "96": 1,
+              "99": 1,
+              "68": 1,
+              "103": 1,
+              "102": 1
+            },
+            "lease_attempts": {
+              "applied": 144
+            },
+            "slowest_lease_ms": 237.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              5.322,
+              66.721,
+              138.247
+            ],
+            "longest_storage_gap_s": 1.195,
+            "active_requests": 3342,
+            "total_requests": 3342,
+            "total_puts": 1056,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 90,
+          "pushes": 10880,
+          "ok": 10880,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 120.88888888888889,
+          "p50_ms": 25.406958,
+          "p95_ms": 70.944417,
+          "p99_ms": 130.995,
+          "p999_ms": 193.85175,
+          "max_ms": 235.853291
+        },
+        {
+          "target": "crab",
+          "verified_branches": 5
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 11813,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798640755.0291672,
+      "load_at_end": [
+        4.51953125,
+        7.37451171875,
+        8.0947265625
+      ],
+      "workload": "sustained",
+      "load_range": [
+        4.1,
+        7.7
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 977088,
+      "max_node_pctcpu": 114.8
+    },
+    {
+      "target": "crab",
+      "round": 4,
+      "started": 1798640755.159487,
+      "load_at_start": [
+        4.51953125,
+        7.37451171875,
+        8.0947265625
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 9287,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                1.976,
+                10.394,
+                19.967
+              ],
+              "git-upload-pack": [
+                17.905,
+                17.905,
+                17.905
+              ],
+              "git-receive-pack": [
+                31.694,
+                75.994,
+                117.223
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                769,
+                43.185,
+                89.008,
+                120.504
+              ],
+              [
+                10,
+                792,
+                43.408,
+                76.46,
+                91.318
+              ],
+              [
+                20,
+                579,
+                56.525,
+                132.064,
+                179.323
+              ],
+              [
+                30,
+                775,
+                44.094,
+                78.779,
+                102.439
+              ],
+              [
+                40,
+                1640,
+                18.298,
+                42.108,
+                63.828
+              ],
+              [
+                50,
+                1918,
+                16.754,
+                31.213,
+                46.871
+              ],
+              [
+                60,
+                1006,
+                31.492,
+                66.182,
+                97.23
+              ],
+              [
+                70,
+                627,
+                49.68,
+                116.953,
+                173.419
+              ],
+              [
+                80,
+                771,
+                45.094,
+                75.335,
+                88.465
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 1239,
+            "path_cellar": 641,
+            "service_us_cellar": 6734333,
+            "verb_us_GET": 7245382,
+            "out_bytes": 229082073,
+            "in_bytes": 344193005,
+            "PUT": 990,
+            "verb_us_PUT": 22867275,
+            "cellar_put_other": 48,
+            "puts_cellar": 267,
+            "creates_cellar": 6,
+            "LIST": 432,
+            "verb_us_LIST": 1194446,
+            "cellar_put_wake": 12,
+            "updates_cellar": 180,
+            "DELETE": 7,
+            "verb_us_DELETE": 44910,
+            "RANGE": 244,
+            "verb_us_RANGE": 2814108,
+            "cellar_put_node": 144,
+            "cellar_put_capacity": 32,
+            "path_other": 3,
+            "service_us_other": 78517,
+            "path_other_lock": 9,
+            "service_us_other_lock": 29538,
+            "cellar_put_ltx": 31,
+            "path_auth": 677,
+            "service_us_auth": 1387254,
+            "path_accounts": 151,
+            "service_us_accounts": 384329,
+            "HEAD": 60,
+            "verb_us_HEAD": 110105,
+            "path_root": 24,
+            "service_us_root": 67062,
+            "v2_GET": 465,
+            "v2_PUT": 723,
+            "puts_root": 5,
+            "path_other_v2": 971,
+            "service_us_other_v2": 22664720,
+            "path_refs": 456,
+            "service_us_refs": 2784152,
+            "v2_LIST": 35,
+            "path_pins": 27,
+            "service_us_pins": 180231,
+            "path_gc": 16,
+            "service_us_gc": 44607,
+            "puts_other_v2": 366,
+            "creates_other_v2": 366,
+            "git_payload": 923,
+            "puts_refs": 352,
+            "creates_refs": 4,
+            "updates_refs": 348,
+            "v2_RANGE": 228,
+            "git_ranges": 228,
+            "git_range_bytes": 69801262,
+            "POST": 3,
+            "verb_us_POST": 78517,
+            "updates_root": 5,
+            "phase_ms": {
+              "body": [
+                0.004,
+                0.014,
+                0.036
+              ],
+              "graph": [
+                0.155,
+                0.398,
+                0.614
+              ],
+              "visibility": [
+                0.019,
+                0.057,
+                0.114
+              ],
+              "capsule_input": [
+                0.025,
+                0.066,
+                0.101
+              ],
+              "capsule_encode": [
+                0.026,
+                0.066,
+                0.113
+              ],
+              "append": [
+                19.754,
+                53.676,
+                79.952
+              ],
+              "owner": [
+                13.29,
+                14.248,
+                14.248
+              ],
+              "origin": [
+                70.592,
+                105.907,
+                118.812
+              ]
+            },
+            "log_appends": {
+              "1": 9225,
+              "2": 31
+            },
+            "origin_batches": {
+              "89": 2,
+              "88": 5,
+              "99": 1,
+              "83": 2,
+              "85": 5,
+              "45": 1,
+              "82": 3,
+              "101": 1,
+              "95": 3,
+              "90": 5,
+              "75": 4,
+              "72": 1,
+              "100": 1,
+              "87": 3,
+              "84": 4,
+              "105": 1,
+              "94": 2,
+              "70": 3,
+              "65": 2,
+              "79": 1,
+              "61": 1,
+              "57": 1,
+              "68": 1,
+              "37": 1,
+              "49": 1,
+              "86": 3,
+              "77": 2,
+              "151": 1,
+              "177": 1,
+              "214": 2,
+              "212": 2,
+              "219": 2,
+              "199": 1,
+              "211": 1,
+              "203": 1,
+              "227": 1,
+              "193": 1,
+              "176": 1,
+              "222": 1,
+              "167": 2,
+              "183": 1,
+              "185": 1,
+              "96": 1,
+              "66": 1,
+              "81": 1,
+              "63": 1,
+              "33": 1,
+              "44": 1,
+              "80": 2,
+              "78": 1
+            },
+            "lease_attempts": {
+              "applied": 144
+            },
+            "slowest_lease_ms": 41.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              4.465,
+              48.379,
+              68.599
+            ],
+            "longest_storage_gap_s": 1.046,
+            "active_requests": 2975,
+            "total_requests": 2975,
+            "total_puts": 990,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 90,
+          "pushes": 8868,
+          "ok": 8868,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 98.53333333333333,
+          "p50_ms": 35.262542,
+          "p95_ms": 83.449083,
+          "p99_ms": 127.730125,
+          "p999_ms": 206.736625,
+          "max_ms": 285.733458
+        },
+        {
+          "target": "crab",
+          "verified_branches": 5
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 9288,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798640861.730006,
+      "load_at_end": [
+        5.19775390625,
+        6.68994140625,
+        7.73779296875
+      ],
+      "workload": "sustained",
+      "load_range": [
+        4.0,
+        5.4
+      ],
+      "max_rustc": 5,
+      "max_node_rss_kib": 860672,
+      "max_node_pctcpu": 51.6
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 4,
+      "started": 1798640861.730985,
+      "load_at_start": [
+        5.19775390625,
+        6.68994140625,
+        7.73779296875
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 6554,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                21.116,
+                38.492,
+                50.088
+              ],
+              "git-upload-pack": [
+                2.137,
+                2.137,
+                2.137
+              ],
+              "git-receive-pack": [
+                32.744,
+                53.549,
+                66.043
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                576,
+                43.386,
+                55.447,
+                67.681
+              ],
+              [
+                10,
+                581,
+                42.914,
+                54.598,
+                61.037
+              ],
+              [
+                20,
+                571,
+                42.755,
+                59.566,
+                84.141
+              ],
+              [
+                30,
+                572,
+                42.97,
+                55.413,
+                76.438
+              ],
+              [
+                40,
+                721,
+                31.004,
+                52.994,
+                61.974
+              ],
+              [
+                50,
+                948,
+                24.879,
+                36.403,
+                45.977
+              ],
+              [
+                60,
+                960,
+                23.693,
+                36.088,
+                50.12
+              ],
+              [
+                70,
+                765,
+                28.015,
+                52.46,
+                74.904
+              ],
+              [
+                80,
+                559,
+                44.711,
+                60.604,
+                75.839
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 90,
+          "pushes": 6248,
+          "ok": 6248,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 69.42222222222222,
+          "p50_ms": 56.043167,
+          "p95_ms": 87.792792,
+          "p99_ms": 102.889542,
+          "p999_ms": 152.456292,
+          "max_ms": 178.016083
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 5
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798640962.4369888,
+      "load_at_end": [
+        8.46435546875,
+        7.49609375,
+        7.9375
+      ],
+      "workload": "sustained",
+      "load_range": [
+        5.2,
+        8.9
+      ],
+      "max_rustc": 5,
+      "max_node_rss_kib": 124096,
+      "max_node_pctcpu": 16.5
+    },
+    {
+      "target": "git",
+      "round": 4,
+      "started": 1798640962.439971,
+      "load_at_start": [
+        8.46435546875,
+        7.49609375,
+        7.9375
+      ],
+      "writers": [
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 3847,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                24.703,
+                40.33,
+                51.535
+              ],
+              "git-upload-pack": [
+                21.907,
+                21.907,
+                21.907
+              ],
+              "git-receive-pack": [
+                66.848,
+                119.423,
+                165.749
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                341,
+                81.131,
+                133.227,
+                161.511
+              ],
+              [
+                10,
+                364,
+                76.229,
+                117.619,
+                152.558
+              ],
+              [
+                20,
+                341,
+                73.477,
+                138.132,
+                157.39
+              ],
+              [
+                30,
+                276,
+                95.721,
+                197.084,
+                357.346
+              ],
+              [
+                40,
+                328,
+                84.044,
+                120.431,
+                149.782
+              ],
+              [
+                50,
+                369,
+                73.893,
+                120.988,
+                154.541
+              ],
+              [
+                60,
+                439,
+                59.377,
+                94.877,
+                160.808
+              ],
+              [
+                70,
+                608,
+                46.44,
+                53.416,
+                76.845
+              ],
+              [
+                80,
+                600,
+                47.31,
+                54.602,
+                63.51
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 90,
+          "pushes": 3662,
+          "ok": 3662,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 40.68888888888889,
+          "p50_ms": 94.025,
+          "p95_ms": 157.602333,
+          "p99_ms": 202.064875,
+          "p999_ms": 365.731042,
+          "max_ms": 409.94075
+        },
+        {
+          "target": "git",
+          "verified_branches": 5
+        }
+      ],
+      "seconds": 90,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641059.8376079,
+      "load_at_end": [
+        17.3203125,
+        11.44384765625,
+        9.45166015625
+      ],
+      "workload": "sustained",
+      "load_range": [
+        8.5,
+        22.2
+      ],
+      "max_rustc": 4
+    },
+    {
+      "target": "git",
+      "round": 3,
+      "started": 1798641059.947406,
+      "load_at_start": [
+        17.3203125,
+        11.44384765625,
+        9.45166015625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 609,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                16.01,
+                17.185,
+                18.134
+              ],
+              "git-upload-pack": [
+                15.994,
+                15.994,
+                15.994
+              ],
+              "git-receive-pack": [
+                39.943,
+                42.45,
+                50.989
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                177,
+                39.581,
+                41.944,
+                50.989
+              ],
+              [
+                10,
+                175,
+                39.99,
+                41.926,
+                44.946
+              ],
+              [
+                20,
+                170,
+                40.784,
+                43.714,
+                55.352
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 520,
+          "ok": 520,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 17.333333333333332,
+          "p50_ms": 57.06275,
+          "p95_ms": 60.326375,
+          "p99_ms": 68.600083,
+          "p999_ms": 102.498958,
+          "max_ms": 102.498958
+        },
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 2194,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                16.876,
+                18.952,
+                20.907
+              ],
+              "git-upload-pack": [
+                16.459,
+                16.459,
+                16.459
+              ],
+              "git-receive-pack": [
+                45.247,
+                50.004,
+                55.865
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                635,
+                45.018,
+                48.503,
+                50.859
+              ],
+              [
+                10,
+                630,
+                45.252,
+                49.942,
+                57.215
+              ],
+              [
+                20,
+                625,
+                45.37,
+                52.018,
+                57.344
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 1886,
+          "ok": 1886,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 62.86666666666667,
+          "p50_ms": 62.930167,
+          "p95_ms": 69.005334,
+          "p99_ms": 75.409459,
+          "p999_ms": 93.066042,
+          "max_ms": 93.372541
+        },
+        {
+          "target": "git",
+          "verified_branches": 6
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641132.6296692,
+      "load_at_end": [
+        9.515625,
+        10.220703125,
+        9.13818359375
+      ],
+      "workload": "branch",
+      "load_range": [
+        9.6,
+        17.3
+      ],
+      "max_rustc": 2
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 3,
+      "started": 1798641132.630498,
+      "load_at_start": [
+        9.515625,
+        10.220703125,
+        9.13818359375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 2938,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                4.578,
+                7.7,
+                10.655
+              ],
+              "git-upload-pack": [
+                1.618,
+                1.618,
+                1.618
+              ],
+              "git-receive-pack": [
+                5.318,
+                7.622,
+                9.605
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                829,
+                5.296,
+                7.755,
+                9.347
+              ],
+              [
+                10,
+                868,
+                5.228,
+                7.473,
+                11.465
+              ],
+              [
+                20,
+                818,
+                5.516,
+                7.783,
+                10.306
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 2513,
+          "ok": 2513,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 83.76666666666667,
+          "p50_ms": 11.520791,
+          "p95_ms": 16.203875,
+          "p99_ms": 22.817416,
+          "p999_ms": 41.228708,
+          "max_ms": 65.391708
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 4303,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                11.254,
+                22.663,
+                29.825
+              ],
+              "git-upload-pack": [
+                0.476,
+                0.476,
+                0.476
+              ],
+              "git-receive-pack": [
+                17.637,
+                31.181,
+                35.687
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                1270,
+                16.673,
+                29.964,
+                35.209
+              ],
+              [
+                10,
+                1048,
+                21.95,
+                33.142,
+                39.266
+              ],
+              [
+                20,
+                1279,
+                17.099,
+                29.476,
+                34.794
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 3591,
+          "ok": 3591,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 119.7,
+          "p50_ms": 32.319125,
+          "p95_ms": 51.021125,
+          "p99_ms": 59.089625,
+          "p999_ms": 76.964167,
+          "max_ms": 95.860917
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 6
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641207.950052,
+      "load_at_end": [
+        6.923828125,
+        9.19384765625,
+        8.83251953125
+      ],
+      "workload": "branch",
+      "load_range": [
+        6.9,
+        9.5
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 114720,
+      "max_node_pctcpu": 22.4
+    },
+    {
+      "target": "crab",
+      "round": 3,
+      "started": 1798641207.950903,
+      "load_at_start": [
+        6.923828125,
+        9.19384765625,
+        8.83251953125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 4249,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.3,
+                1.819,
+                3.099
+              ],
+              "git-upload-pack": [
+                0.836,
+                0.836,
+                0.836
+              ],
+              "git-receive-pack": [
+                6.233,
+                12.907,
+                21.486
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                1324,
+                5.979,
+                12.149,
+                17.821
+              ],
+              [
+                10,
+                1193,
+                6.273,
+                13.151,
+                22.059
+              ],
+              [
+                20,
+                1123,
+                7.002,
+                14.076,
+                22.465
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 516,
+            "path_cellar": 279,
+            "service_us_cellar": 4365053,
+            "verb_us_GET": 3424647,
+            "out_bytes": 117549024,
+            "in_bytes": 161661180,
+            "PUT": 280,
+            "verb_us_PUT": 7686987,
+            "cellar_put_other": 17,
+            "puts_cellar": 107,
+            "creates_cellar": 4,
+            "LIST": 231,
+            "verb_us_LIST": 1271912,
+            "cellar_put_wake": 10,
+            "updates_cellar": 66,
+            "DELETE": 7,
+            "verb_us_DELETE": 30125,
+            "RANGE": 116,
+            "verb_us_RANGE": 2265403,
+            "cellar_put_node": 53,
+            "cellar_put_capacity": 10,
+            "path_other": 1,
+            "service_us_other": 12495,
+            "path_other_lock": 3,
+            "service_us_other_lock": 45317,
+            "cellar_put_ltx": 17,
+            "path_auth": 299,
+            "service_us_auth": 1533580,
+            "path_accounts": 67,
+            "service_us_accounts": 326439,
+            "HEAD": 24,
+            "verb_us_HEAD": 102458,
+            "path_root": 40,
+            "service_us_root": 247931,
+            "v2_GET": 190,
+            "v2_PUT": 173,
+            "puts_root": 14,
+            "path_other_v2": 356,
+            "service_us_other_v2": 7662852,
+            "path_refs": 115,
+            "service_us_refs": 517595,
+            "v2_LIST": 48,
+            "path_pins": 9,
+            "service_us_pins": 77071,
+            "path_gc": 6,
+            "service_us_gc": 5694,
+            "puts_other_v2": 116,
+            "creates_other_v2": 116,
+            "git_payload": 276,
+            "puts_refs": 43,
+            "creates_refs": 1,
+            "updates_refs": 42,
+            "updates_root": 14,
+            "v2_RANGE": 100,
+            "git_ranges": 100,
+            "git_range_bytes": 31066674,
+            "POST": 1,
+            "verb_us_POST": 12495,
+            "phase_ms": {
+              "body": [
+                0.003,
+                0.01,
+                0.019
+              ],
+              "graph": [
+                0.115,
+                0.183,
+                0.286
+              ],
+              "visibility": [
+                0.013,
+                0.018,
+                0.03
+              ],
+              "capsule_input": [
+                0.018,
+                0.029,
+                0.043
+              ],
+              "capsule_encode": [
+                0.023,
+                0.027,
+                0.043
+              ],
+              "append": [
+                5.225,
+                9.24,
+                14.5
+              ],
+              "owner": [
+                0.277,
+                0.283,
+                0.283
+              ],
+              "origin": [
+                57.096,
+                107.466,
+                202.898
+              ]
+            },
+            "log_appends": {
+              "1": 4249
+            },
+            "origin_batches": {
+              "120": 1,
+              "141": 1,
+              "132": 2,
+              "115": 2,
+              "152": 2,
+              "154": 2,
+              "156": 1,
+              "54": 1,
+              "43": 1,
+              "157": 1,
+              "164": 1,
+              "118": 1,
+              "114": 1,
+              "103": 1,
+              "19": 1,
+              "38": 1,
+              "3": 1,
+              "12": 2,
+              "121": 1,
+              "126": 2,
+              "128": 1,
+              "129": 3,
+              "119": 2,
+              "127": 1,
+              "130": 1,
+              "44": 1,
+              "4": 1,
+              "122": 1,
+              "125": 1,
+              "117": 1,
+              "30": 1,
+              "36": 1,
+              "2": 1,
+              "11": 1
+            },
+            "lease_attempts": {
+              "applied": 53
+            },
+            "slowest_lease_ms": 86.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              3.943,
+              58.984,
+              97.295
+            ],
+            "longest_storage_gap_s": 0.812,
+            "active_requests": 1175,
+            "total_requests": 1175,
+            "total_puts": 280,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 3638,
+          "ok": 3638,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 121.26666666666667,
+          "p50_ms": 7.263833,
+          "p95_ms": 14.833375,
+          "p99_ms": 23.122458,
+          "p999_ms": 31.923208,
+          "max_ms": 34.51325
+        },
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 3994,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                1.169,
+                8.991,
+                17.348
+              ],
+              "git-upload-pack": [
+                8.114,
+                8.114,
+                8.114
+              ],
+              "git-receive-pack": [
+                24.175,
+                65.401,
+                87.822
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                1557,
+                19.86,
+                38.866,
+                58.562
+              ],
+              [
+                10,
+                683,
+                46.314,
+                87.106,
+                193.361
+              ],
+              [
+                20,
+                858,
+                39.804,
+                68.258,
+                79.904
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 438,
+            "path_cellar": 239,
+            "service_us_cellar": 3103035,
+            "verb_us_GET": 5116792,
+            "out_bytes": 92487317,
+            "in_bytes": 150254925,
+            "PUT": 379,
+            "verb_us_PUT": 10391646,
+            "cellar_put_other": 18,
+            "puts_cellar": 98,
+            "creates_cellar": 3,
+            "LIST": 146,
+            "verb_us_LIST": 495579,
+            "cellar_put_wake": 2,
+            "preconditions": 1,
+            "preconditions_cellar": 1,
+            "precondition_us": 1782,
+            "updates_cellar": 65,
+            "RANGE": 124,
+            "verb_us_RANGE": 1154081,
+            "cellar_put_node": 53,
+            "cellar_put_capacity": 12,
+            "path_other": 1,
+            "service_us_other": 44377,
+            "path_other_lock": 4,
+            "service_us_other_lock": 11860,
+            "cellar_put_ltx": 13,
+            "path_auth": 213,
+            "service_us_auth": 1846351,
+            "path_accounts": 48,
+            "service_us_accounts": 540035,
+            "HEAD": 21,
+            "verb_us_HEAD": 67253,
+            "path_root": 9,
+            "service_us_root": 33156,
+            "v2_GET": 167,
+            "v2_PUT": 281,
+            "puts_root": 2,
+            "path_other_v2": 396,
+            "service_us_other_v2": 10349812,
+            "path_refs": 181,
+            "service_us_refs": 1254678,
+            "v2_LIST": 14,
+            "path_pins": 12,
+            "service_us_pins": 77784,
+            "path_gc": 6,
+            "service_us_gc": 8640,
+            "puts_other_v2": 142,
+            "creates_other_v2": 142,
+            "git_payload": 376,
+            "puts_refs": 137,
+            "creates_refs": 4,
+            "updates_refs": 133,
+            "updates_root": 2,
+            "v2_RANGE": 124,
+            "git_ranges": 124,
+            "git_range_bytes": 34132583,
+            "POST": 1,
+            "verb_us_POST": 44377,
+            "phase_ms": {
+              "body": [
+                0.004,
+                0.013,
+                0.043
+              ],
+              "graph": [
+                0.172,
+                0.43,
+                0.809
+              ],
+              "visibility": [
+                0.02,
+                0.063,
+                0.149
+              ],
+              "capsule_input": [
+                0.026,
+                0.069,
+                0.12
+              ],
+              "capsule_encode": [
+                0.026,
+                0.062,
+                0.116
+              ],
+              "append": [
+                16.212,
+                44.849,
+                62.715
+              ],
+              "origin": [
+                76.57,
+                129.13,
+                143.968
+              ],
+              "owner": [
+                0.948,
+                1.726,
+                1.726
+              ]
+            },
+            "log_appends": {
+              "1": 3978,
+              "2": 8
+            },
+            "origin_batches": {
+              "41": 1,
+              "197": 1,
+              "181": 2,
+              "209": 1,
+              "214": 1,
+              "186": 1,
+              "161": 1,
+              "189": 1,
+              "191": 1,
+              "174": 1,
+              "152": 1,
+              "200": 1,
+              "108": 1,
+              "125": 1,
+              "86": 2,
+              "72": 2,
+              "59": 1,
+              "61": 1,
+              "73": 1,
+              "85": 1,
+              "84": 1,
+              "90": 3,
+              "92": 1,
+              "116": 1,
+              "7": 1,
+              "96": 2,
+              "44": 1,
+              "93": 1
+            },
+            "lease_attempts": {
+              "applied": 53
+            },
+            "slowest_lease_ms": 61.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              5.211,
+              61.848,
+              118.811
+            ],
+            "longest_storage_gap_s": 0.693,
+            "active_requests": 1109,
+            "total_requests": 1109,
+            "total_puts": 379,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 3090,
+          "ok": 3090,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 103,
+          "p50_ms": 32.593,
+          "p95_ms": 74.683875,
+          "p99_ms": 100.743542,
+          "p999_ms": 513.613625,
+          "max_ms": 632.176042
+        },
+        {
+          "target": "crab",
+          "verified_branches": 6
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 8244,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641290.1607969,
+      "load_at_end": [
+        9.78466796875,
+        9.603515625,
+        9.0234375
+      ],
+      "workload": "branch",
+      "load_range": [
+        6.9,
+        10.6
+      ],
+      "max_rustc": 6,
+      "max_node_rss_kib": 736400,
+      "max_node_pctcpu": 73.9
+    },
+    {
+      "target": "crab",
+      "round": 4,
+      "started": 1798641290.3090382,
+      "load_at_start": [
+        9.78466796875,
+        9.603515625,
+        9.0234375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 2564,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.433,
+                3.334,
+                6.645
+              ],
+              "git-upload-pack": [
+                0.985,
+                0.985,
+                0.985
+              ],
+              "git-receive-pack": [
+                8.794,
+                26.014,
+                42.722
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                704,
+                9.279,
+                27.885,
+                45.988
+              ],
+              [
+                10,
+                435,
+                17.317,
+                39.262,
+                57.353
+              ],
+              [
+                20,
+                962,
+                7.79,
+                16.49,
+                25.677
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 581,
+            "path_cellar": 341,
+            "service_us_cellar": 2942707,
+            "verb_us_GET": 3365420,
+            "out_bytes": 60456068,
+            "in_bytes": 87895507,
+            "PUT": 242,
+            "verb_us_PUT": 4467645,
+            "cellar_put_other": 19,
+            "puts_cellar": 105,
+            "creates_cellar": 4,
+            "LIST": 206,
+            "verb_us_LIST": 636316,
+            "cellar_put_wake": 12,
+            "updates_cellar": 69,
+            "DELETE": 8,
+            "verb_us_DELETE": 45587,
+            "RANGE": 113,
+            "verb_us_RANGE": 953971,
+            "cellar_put_node": 53,
+            "cellar_put_capacity": 12,
+            "path_other": 1,
+            "service_us_other": 33335,
+            "path_other_lock": 5,
+            "service_us_other_lock": 16535,
+            "puts_other_lock": 2,
+            "updates_other_lock": 2,
+            "cellar_put_ltx": 9,
+            "path_auth": 298,
+            "service_us_auth": 1175243,
+            "path_accounts": 67,
+            "service_us_accounts": 313994,
+            "HEAD": 30,
+            "verb_us_HEAD": 37290,
+            "path_root": 29,
+            "service_us_root": 85788,
+            "v2_GET": 134,
+            "v2_PUT": 117,
+            "puts_root": 6,
+            "path_other_v2": 277,
+            "service_us_other_v2": 4427221,
+            "path_refs": 100,
+            "service_us_refs": 380986,
+            "v2_LIST": 42,
+            "path_pins": 9,
+            "service_us_pins": 39349,
+            "path_gc": 34,
+            "service_us_gc": 54567,
+            "puts_gc": 10,
+            "updates_gc": 4,
+            "puts_other_v2": 73,
+            "creates_other_v2": 71,
+            "git_payload": 223,
+            "puts_refs": 38,
+            "creates_refs": 1,
+            "clock_requests": 12,
+            "clock_us": 17442,
+            "path_metadata": 10,
+            "service_us_metadata": 33848,
+            "puts_metadata": 4,
+            "creates_metadata": 4,
+            "path_manifests": 10,
+            "service_us_manifests": 35991,
+            "puts_manifests": 4,
+            "creates_manifests": 4,
+            "updates_other_v2": 2,
+            "updates_refs": 37,
+            "v2_RANGE": 113,
+            "git_ranges": 113,
+            "git_range_bytes": 28631811,
+            "updates_root": 6,
+            "POST": 1,
+            "verb_us_POST": 33335,
+            "phase_ms": {
+              "body": [
+                0.004,
+                0.014,
+                0.031
+              ],
+              "graph": [
+                0.159,
+                0.358,
+                0.483
+              ],
+              "visibility": [
+                0.017,
+                0.038,
+                0.059
+              ],
+              "capsule_input": [
+                0.025,
+                0.056,
+                0.079
+              ],
+              "capsule_encode": [
+                0.025,
+                0.05,
+                0.067
+              ],
+              "append": [
+                7.351,
+                18.963,
+                31.32
+              ],
+              "owner": [
+                0.446,
+                0.461,
+                0.461
+              ],
+              "origin": [
+                42.359,
+                128.477,
+                130.962
+              ]
+            },
+            "log_appends": {
+              "1": 2564
+            },
+            "origin_batches": {
+              "78": 1,
+              "98": 3,
+              "112": 1,
+              "104": 2,
+              "96": 1,
+              "88": 1,
+              "80": 1,
+              "107": 1,
+              "90": 2,
+              "69": 1,
+              "4": 1,
+              "22": 1,
+              "3": 2,
+              "13": 1,
+              "56": 1,
+              "51": 1,
+              "36": 1,
+              "40": 1,
+              "55": 2,
+              "47": 1,
+              "52": 1,
+              "43": 1,
+              "46": 2,
+              "50": 1,
+              "103": 1,
+              "110": 1,
+              "106": 1,
+              "33": 1,
+              "11": 1,
+              "109": 1,
+              "87": 1
+            },
+            "lease_attempts": {
+              "applied": 53
+            },
+            "slowest_lease_ms": 63.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              3.155,
+              36.176,
+              88.132
+            ],
+            "longest_storage_gap_s": 0.634,
+            "active_requests": 1181,
+            "total_requests": 1181,
+            "total_puts": 242,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 2102,
+          "ok": 2102,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 70.06666666666666,
+          "p50_ms": 10.70825,
+          "p95_ms": 31.128833,
+          "p99_ms": 49.738041,
+          "p999_ms": 90.775084,
+          "max_ms": 115.037167
+        },
+        {
+          "target": "crab",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 3007,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                1.498,
+                16.297,
+                31.813
+              ],
+              "git-upload-pack": [
+                2.6,
+                2.6,
+                2.6
+              ],
+              "git-receive-pack": [
+                26.536,
+                109.045,
+                179.052
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                737,
+                32.272,
+                114.285,
+                159.884
+              ],
+              [
+                10,
+                474,
+                70.051,
+                128.661,
+                168.179
+              ],
+              [
+                20,
+                1091,
+                22.978,
+                97.09,
+                214.336
+              ]
+            ]
+          },
+          "storage": {
+            "GET": 506,
+            "path_cellar": 310,
+            "service_us_cellar": 5081375,
+            "verb_us_GET": 4148068,
+            "out_bytes": 106500933,
+            "in_bytes": 109358548,
+            "PUT": 356,
+            "verb_us_PUT": 11369366,
+            "cellar_put_other": 20,
+            "puts_cellar": 97,
+            "creates_cellar": 3,
+            "LIST": 145,
+            "verb_us_LIST": 705250,
+            "cellar_put_wake": 2,
+            "preconditions": 1,
+            "preconditions_cellar": 1,
+            "precondition_us": 6589,
+            "updates_cellar": 64,
+            "RANGE": 259,
+            "verb_us_RANGE": 10127915,
+            "cellar_put_node": 54,
+            "cellar_put_capacity": 10,
+            "path_other": 1,
+            "service_us_other": 30634,
+            "path_other_lock": 4,
+            "service_us_other_lock": 17775,
+            "cellar_put_ltx": 11,
+            "path_auth": 207,
+            "service_us_auth": 953332,
+            "path_accounts": 46,
+            "service_us_accounts": 335159,
+            "HEAD": 21,
+            "verb_us_HEAD": 30265,
+            "path_root": 12,
+            "service_us_root": 43040,
+            "v2_GET": 178,
+            "v2_PUT": 259,
+            "puts_root": 2,
+            "path_other_v2": 495,
+            "service_us_other_v2": 18239276,
+            "path_refs": 195,
+            "service_us_refs": 1571423,
+            "v2_LIST": 22,
+            "path_pins": 12,
+            "service_us_pins": 128958,
+            "path_gc": 6,
+            "service_us_gc": 10526,
+            "puts_other_v2": 131,
+            "creates_other_v2": 131,
+            "git_payload": 470,
+            "puts_refs": 126,
+            "creates_refs": 4,
+            "updates_refs": 122,
+            "v2_RANGE": 243,
+            "git_ranges": 243,
+            "git_range_bytes": 54010023,
+            "updates_root": 2,
+            "POST": 1,
+            "verb_us_POST": 30634,
+            "phase_ms": {
+              "body": [
+                0.005,
+                0.022,
+                0.065
+              ],
+              "graph": [
+                0.216,
+                0.492,
+                0.946
+              ],
+              "visibility": [
+                0.028,
+                0.13,
+                0.336
+              ],
+              "capsule_input": [
+                0.033,
+                0.094,
+                0.224
+              ],
+              "capsule_encode": [
+                0.029,
+                0.082,
+                0.165
+              ],
+              "append": [
+                17.396,
+                75.372,
+                118.921
+              ],
+              "origin": [
+                91.32,
+                186.995,
+                227.326
+              ],
+              "owner": [
+                0.391,
+                15.238,
+                15.238
+              ]
+            },
+            "log_appends": {
+              "1": 3005,
+              "2": 1
+            },
+            "origin_batches": {
+              "179": 1,
+              "196": 1,
+              "133": 1,
+              "115": 1,
+              "137": 1,
+              "159": 1,
+              "134": 1,
+              "117": 1,
+              "60": 2,
+              "43": 1,
+              "34": 1,
+              "48": 1,
+              "52": 1,
+              "49": 1,
+              "54": 2,
+              "57": 2,
+              "62": 1,
+              "58": 1,
+              "27": 1,
+              "2": 1,
+              "32": 1,
+              "30": 1,
+              "16": 1,
+              "91": 1,
+              "150": 1,
+              "175": 1,
+              "162": 1,
+              "157": 1,
+              "169": 1
+            },
+            "lease_attempts": {
+              "applied": 54
+            },
+            "slowest_lease_ms": 88.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              6.224,
+              87.596,
+              175.309
+            ],
+            "longest_storage_gap_s": 0.812,
+            "active_requests": 1288,
+            "total_requests": 1288,
+            "total_puts": 356,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 2299,
+          "ok": 2299,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 76.63333333333334,
+          "p50_ms": 34.28,
+          "p95_ms": 132.08575,
+          "p99_ms": 212.64,
+          "p999_ms": 396.736916,
+          "max_ms": 441.226083
+        },
+        {
+          "target": "crab",
+          "verified_branches": 6
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 5572,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641378.623877,
+      "load_at_end": [
+        15.9765625,
+        11.19482421875,
+        9.66259765625
+      ],
+      "workload": "branch",
+      "load_range": [
+        9.8,
+        16.0
+      ],
+      "max_rustc": 7,
+      "max_node_rss_kib": 557552,
+      "max_node_pctcpu": 77.8
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 4,
+      "started": 1798641378.6276648,
+      "load_at_start": [
+        15.9765625,
+        11.19482421875,
+        9.66259765625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 2022,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                7.216,
+                10.555,
+                13.583
+              ],
+              "git-upload-pack": [
+                1.426,
+                1.426,
+                1.426
+              ],
+              "git-receive-pack": [
+                8.058,
+                11.965,
+                17.765
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                544,
+                8.549,
+                12.065,
+                21.41
+              ],
+              [
+                10,
+                563,
+                8.18,
+                12.51,
+                17.738
+              ],
+              [
+                20,
+                624,
+                7.624,
+                10.882,
+                15.657
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 1729,
+          "ok": 1729,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 57.63333333333333,
+          "p50_ms": 16.895916,
+          "p95_ms": 23.062917,
+          "p99_ms": 29.798167,
+          "p999_ms": 52.590958,
+          "max_ms": 175.158167
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 2460,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                20.598,
+                40.257,
+                51.39
+              ],
+              "git-upload-pack": [
+                0.436,
+                0.436,
+                0.436
+              ],
+              "git-receive-pack": [
+                31.565,
+                53.423,
+                67.371
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                795,
+                27.694,
+                47.808,
+                55.436
+              ],
+              [
+                10,
+                599,
+                39.315,
+                53.508,
+                60.863
+              ],
+              [
+                20,
+                571,
+                40.37,
+                64.174,
+                79.476
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 1961,
+          "ok": 1961,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 65.36666666666666,
+          "p50_ms": 62.260625,
+          "p95_ms": 91.2755,
+          "p99_ms": 109.193458,
+          "p999_ms": 139.605666,
+          "max_ms": 143.040083
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 6
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641457.8301718,
+      "load_at_end": [
+        11.64013671875,
+        11.6015625,
+        10.00048828125
+      ],
+      "workload": "branch",
+      "load_range": [
+        11.6,
+        21.6
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 83888,
+      "max_node_pctcpu": 13.5
+    },
+    {
+      "target": "git",
+      "round": 4,
+      "started": 1798641457.831017,
+      "load_at_start": [
+        11.64013671875,
+        11.6015625,
+        10.00048828125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 539,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                17.514,
+                19.679,
+                26.999
+              ],
+              "git-upload-pack": [
+                18.252,
+                18.252,
+                18.252
+              ],
+              "git-receive-pack": [
+                43.668,
+                60.629,
+                84.987
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                146,
+                44.425,
+                68.835,
+                117.208
+              ],
+              [
+                10,
+                162,
+                42.444,
+                48.244,
+                57.938
+              ],
+              [
+                20,
+                157,
+                43.417,
+                53.245,
+                60.886
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 464,
+          "ok": 464,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 15.466666666666667,
+          "p50_ms": 61.861083,
+          "p95_ms": 78.298666,
+          "p99_ms": 106.924625,
+          "p999_ms": 193.070833,
+          "max_ms": 193.070833
+        },
+        {
+          "target": "git",
+          "strategy": "branch",
+          "http": {
+            "receive_pack_http_200": 1773,
+            "upload_pack_http_200": 1,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                18.267,
+                36.162,
+                64.204
+              ],
+              "git-upload-pack": [
+                19.01,
+                19.01,
+                19.01
+              ],
+              "git-receive-pack": [
+                48.304,
+                88.502,
+                144.011
+              ]
+            },
+            "receive_slices": [
+              [
+                0,
+                365,
+                66.947,
+                127.459,
+                167.217
+              ],
+              [
+                10,
+                587,
+                47.183,
+                56.885,
+                72.057
+              ],
+              [
+                20,
+                614,
+                46.228,
+                50.633,
+                59.65
+              ]
+            ]
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 1561,
+          "ok": 1561,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 52.03333333333333,
+          "p50_ms": 66.515042,
+          "p95_ms": 125.714833,
+          "p99_ms": 187.179125,
+          "p999_ms": 267.965541,
+          "max_ms": 268.627375
+        },
+        {
+          "target": "git",
+          "verified_branches": 6
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "status": 0,
+      "ended": 1798641530.6889758,
+      "load_at_end": [
+        10.62451171875,
+        11.31689453125,
+        10.0244140625
+      ],
+      "workload": "branch",
+      "load_range": [
+        9.8,
+        12.4
+      ],
+      "max_rustc": 6
+    },
+    {
+      "target": "git",
+      "round": 3,
+      "started": 1798641530.8112059,
+      "load_at_start": [
+        10.62451171875,
+        11.31689453125,
+        10.0244140625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 967,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                17.616,
+                20.925,
+                24.946
+              ],
+              "git-upload-pack": [
+                25.195,
+                30.618,
+                36.428
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 412,
+          "ok": 412,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 13.733333333333333,
+          "p50_ms": 71.210291,
+          "p95_ms": 83.597125,
+          "p99_ms": 94.748834,
+          "p999_ms": 137.26325,
+          "max_ms": 137.26325,
+          "clones": 412,
+          "clone_ok": 412,
+          "clone_p50_ms": 71.210291,
+          "clone_p95_ms": 83.597125,
+          "clone_p99_ms": 94.748834
+        },
+        {
+          "target": "git",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 2935,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                22.382,
+                31.426,
+                41.338
+              ],
+              "git-upload-pack": [
+                32.137,
+                45.137,
+                62.19
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 1298,
+          "ok": 1298,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 43.266666666666666,
+          "p50_ms": 90.476333,
+          "p95_ms": 105.778792,
+          "p99_ms": 128.161917,
+          "p999_ms": 156.5175,
+          "max_ms": 162.129334,
+          "clones": 1298,
+          "clone_ok": 1298,
+          "clone_p50_ms": 90.476333,
+          "clone_p95_ms": 105.778792,
+          "clone_p99_ms": 128.161917
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641603.587782,
+      "load_at_end": [
+        10.373046875,
+        10.89794921875,
+        9.953125
+      ],
+      "workload": "clone",
+      "load_range": [
+        7.7,
+        10.6
+      ],
+      "max_rustc": 2
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 3,
+      "started": 1798641603.589331,
+      "load_at_start": [
+        10.373046875,
+        10.89794921875,
+        9.953125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 6197,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.259,
+                0.533,
+                0.892
+              ],
+              "git-upload-pack": [
+                1.295,
+                2.632,
+                3.813
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 2596,
+          "ok": 2596,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 86.53333333333333,
+          "p50_ms": 10.805042,
+          "p95_ms": 16.139791,
+          "p99_ms": 23.147417,
+          "p999_ms": 54.624833,
+          "max_ms": 87.72675,
+          "clones": 2596,
+          "clone_ok": 2596,
+          "clone_p50_ms": 10.805042,
+          "clone_p95_ms": 16.139791,
+          "clone_p99_ms": 23.147417
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 19495,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.195,
+                0.604,
+                1.376
+              ],
+              "git-upload-pack": [
+                1.414,
+                3.423,
+                4.758
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 8354,
+          "ok": 8354,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 278.46666666666664,
+          "p50_ms": 13.718541,
+          "p95_ms": 19.383208,
+          "p99_ms": 24.390167,
+          "p999_ms": 53.082208,
+          "max_ms": 140.821334,
+          "clones": 8354,
+          "clone_ok": 8354,
+          "clone_p50_ms": 13.718541,
+          "clone_p95_ms": 19.383208,
+          "clone_p99_ms": 24.390167
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641679.013351,
+      "load_at_end": [
+        13.7685546875,
+        11.73095703125,
+        10.34033203125
+      ],
+      "workload": "clone",
+      "load_range": [
+        10.0,
+        13.8
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 34800,
+      "max_node_pctcpu": 25.1
+    },
+    {
+      "target": "crab",
+      "round": 3,
+      "started": 1798641679.0163488,
+      "load_at_start": [
+        13.7685546875,
+        11.73095703125,
+        10.34033203125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 6893,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.307,
+                0.649,
+                3.479
+              ],
+              "git-upload-pack": [
+                1.002,
+                2.054,
+                2.931
+              ]
+            }
+          },
+          "storage": {
+            "GET": 462,
+            "path_cellar": 153,
+            "service_us_cellar": 887966,
+            "verb_us_GET": 1277946,
+            "out_bytes": 2602199,
+            "in_bytes": 113808,
+            "PUT": 71,
+            "verb_us_PUT": 626965,
+            "cellar_put_other": 3,
+            "puts_cellar": 70,
+            "creates_cellar": 1,
+            "LIST": 137,
+            "verb_us_LIST": 437345,
+            "cellar_put_wake": 4,
+            "updates_cellar": 66,
+            "DELETE": 4,
+            "verb_us_DELETE": 22241,
+            "RANGE": 11,
+            "verb_us_RANGE": 95482,
+            "cellar_put_node": 53,
+            "cellar_put_capacity": 10,
+            "path_auth": 377,
+            "service_us_auth": 975642,
+            "path_accounts": 96,
+            "service_us_accounts": 288595,
+            "HEAD": 23,
+            "verb_us_HEAD": 37035,
+            "path_root": 10,
+            "service_us_root": 34450,
+            "v2_GET": 28,
+            "v2_PUT": 1,
+            "path_other_v2": 24,
+            "service_us_other_v2": 139956,
+            "path_refs": 18,
+            "service_us_refs": 69058,
+            "v2_LIST": 16,
+            "path_pins": 9,
+            "service_us_pins": 45228,
+            "path_gc": 6,
+            "service_us_gc": 27258,
+            "puts_other_v2": 1,
+            "creates_other_v2": 1,
+            "git_payload": 7,
+            "v2_RANGE": 7,
+            "git_ranges": 7,
+            "git_range_bytes": 2214135,
+            "path_metadata": 4,
+            "service_us_metadata": 8559,
+            "path_manifests": 11,
+            "service_us_manifests": 20302,
+            "phase_ms": {
+              "owner": [
+                0.328,
+                0.52,
+                0.52
+              ]
+            },
+            "log_appends": {},
+            "origin_batches": {},
+            "lease_attempts": {
+              "applied": 53
+            },
+            "slowest_lease_ms": 22.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              2.711,
+              8.827,
+              16.025
+            ],
+            "longest_storage_gap_s": 1.075,
+            "active_requests": 708,
+            "total_requests": 708,
+            "total_puts": 71,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 2968,
+          "ok": 2968,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 98.93333333333334,
+          "p50_ms": 9.675709,
+          "p95_ms": 12.733833,
+          "p99_ms": 16.764,
+          "p999_ms": 30.154584,
+          "max_ms": 34.873292,
+          "clones": 2968,
+          "clone_ok": 2968,
+          "clone_p50_ms": 9.675709,
+          "clone_p95_ms": 12.733833,
+          "clone_p99_ms": 16.764
+        },
+        {
+          "target": "crab",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 22041,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.328,
+                0.649,
+                1.198
+              ],
+              "git-upload-pack": [
+                1.152,
+                2.394,
+                3.27
+              ]
+            }
+          },
+          "storage": {
+            "GET": 386,
+            "path_cellar": 159,
+            "service_us_cellar": 1150328,
+            "verb_us_GET": 1409499,
+            "out_bytes": 274269,
+            "in_bytes": 104077,
+            "PUT": 71,
+            "verb_us_PUT": 783768,
+            "cellar_put_other": 3,
+            "puts_cellar": 71,
+            "creates_cellar": 3,
+            "LIST": 90,
+            "verb_us_LIST": 402188,
+            "cellar_put_wake": 2,
+            "preconditions": 1,
+            "preconditions_cellar": 1,
+            "precondition_us": 5466,
+            "updates_cellar": 66,
+            "cellar_put_node": 54,
+            "cellar_put_capacity": 12,
+            "path_auth": 309,
+            "service_us_auth": 1054090,
+            "path_accounts": 80,
+            "service_us_accounts": 320515,
+            "HEAD": 21,
+            "verb_us_HEAD": 52571,
+            "path_pins": 12,
+            "service_us_pins": 81609,
+            "path_gc": 8,
+            "service_us_gc": 41484,
+            "phase_ms": {
+              "owner": [
+                0.349,
+                0.773,
+                0.773
+              ]
+            },
+            "log_appends": {},
+            "origin_batches": {},
+            "lease_attempts": {
+              "applied": 54
+            },
+            "slowest_lease_ms": 24.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              3.466,
+              11.995,
+              16.415
+            ],
+            "longest_storage_gap_s": 0.648,
+            "active_requests": 568,
+            "total_requests": 568,
+            "total_puts": 71,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 9543,
+          "ok": 9543,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 318.1,
+          "p50_ms": 12.125875,
+          "p95_ms": 16.462084,
+          "p99_ms": 19.304542,
+          "p999_ms": 23.492334,
+          "max_ms": 35.973583,
+          "clones": 9543,
+          "clone_ok": 9543,
+          "clone_p50_ms": 12.125875,
+          "clone_p95_ms": 16.462084,
+          "clone_p99_ms": 19.304542
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 1,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641765.58467,
+      "load_at_end": [
+        12.2001953125,
+        11.67578125,
+        10.4501953125
+      ],
+      "workload": "clone",
+      "load_range": [
+        11.5,
+        13.8
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 133952,
+      "max_node_pctcpu": 46.8
+    },
+    {
+      "target": "crab",
+      "round": 4,
+      "started": 1798641765.721911,
+      "load_at_start": [
+        12.2001953125,
+        11.67578125,
+        10.4501953125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 7703,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.253,
+                0.353,
+                3.006
+              ],
+              "git-upload-pack": [
+                0.836,
+                1.336,
+                2.178
+              ]
+            }
+          },
+          "storage": {
+            "GET": 491,
+            "path_cellar": 186,
+            "service_us_cellar": 780727,
+            "verb_us_GET": 976891,
+            "out_bytes": 2616163,
+            "in_bytes": 116839,
+            "PUT": 83,
+            "verb_us_PUT": 538750,
+            "cellar_put_other": 2,
+            "puts_cellar": 82,
+            "creates_cellar": 4,
+            "LIST": 143,
+            "verb_us_LIST": 323953,
+            "cellar_put_wake": 12,
+            "updates_cellar": 69,
+            "DELETE": 8,
+            "verb_us_DELETE": 42777,
+            "RANGE": 11,
+            "verb_us_RANGE": 46179,
+            "cellar_put_node": 55,
+            "cellar_put_capacity": 10,
+            "cellar_put_ltx": 3,
+            "path_auth": 404,
+            "service_us_auth": 757861,
+            "path_accounts": 102,
+            "service_us_accounts": 233474,
+            "HEAD": 24,
+            "verb_us_HEAD": 28176,
+            "path_root": 7,
+            "service_us_root": 16591,
+            "v2_GET": 20,
+            "v2_PUT": 1,
+            "path_other_v2": 19,
+            "service_us_other_v2": 70850,
+            "path_refs": 12,
+            "service_us_refs": 29436,
+            "v2_LIST": 10,
+            "path_pins": 9,
+            "service_us_pins": 35025,
+            "path_gc": 6,
+            "service_us_gc": 13098,
+            "puts_other_v2": 1,
+            "creates_other_v2": 1,
+            "git_payload": 7,
+            "v2_RANGE": 7,
+            "git_ranges": 7,
+            "git_range_bytes": 2214144,
+            "path_metadata": 4,
+            "service_us_metadata": 4887,
+            "path_manifests": 11,
+            "service_us_manifests": 14777,
+            "phase_ms": {
+              "owner": [
+                0.235,
+                0.235,
+                0.235
+              ]
+            },
+            "log_appends": {},
+            "origin_batches": {},
+            "lease_attempts": {
+              "applied": 55
+            },
+            "slowest_lease_ms": 11.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              2.15,
+              6.693,
+              8.338
+            ],
+            "longest_storage_gap_s": 1.023,
+            "active_requests": 760,
+            "total_requests": 760,
+            "total_puts": 83,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 3333,
+          "ok": 3333,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 111.1,
+          "p50_ms": 8.865291,
+          "p95_ms": 10.102375,
+          "p99_ms": 12.510208,
+          "p999_ms": 16.711667,
+          "max_ms": 19.526208,
+          "clones": 3333,
+          "clone_ok": 3333,
+          "clone_p50_ms": 8.865291,
+          "clone_p95_ms": 10.102375,
+          "clone_p99_ms": 12.510208
+        },
+        {
+          "target": "crab",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 25559,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.228,
+                0.493,
+                0.856
+              ],
+              "git-upload-pack": [
+                0.871,
+                2.053,
+                2.787
+              ]
+            }
+          },
+          "storage": {
+            "GET": 382,
+            "path_cellar": 159,
+            "service_us_cellar": 853602,
+            "verb_us_GET": 1032877,
+            "out_bytes": 271433,
+            "in_bytes": 104077,
+            "PUT": 71,
+            "verb_us_PUT": 550104,
+            "cellar_put_other": 3,
+            "puts_cellar": 71,
+            "creates_cellar": 3,
+            "LIST": 90,
+            "verb_us_LIST": 299698,
+            "cellar_put_wake": 2,
+            "preconditions": 1,
+            "preconditions_cellar": 1,
+            "precondition_us": 4017,
+            "updates_cellar": 66,
+            "cellar_put_node": 54,
+            "cellar_put_capacity": 12,
+            "path_auth": 306,
+            "service_us_auth": 769808,
+            "path_accounts": 79,
+            "service_us_accounts": 226092,
+            "HEAD": 21,
+            "verb_us_HEAD": 39102,
+            "path_pins": 12,
+            "service_us_pins": 51380,
+            "path_gc": 8,
+            "service_us_gc": 20899,
+            "phase_ms": {
+              "owner": [
+                0.361,
+                0.735,
+                0.735
+              ]
+            },
+            "log_appends": {},
+            "origin_batches": {},
+            "lease_attempts": {
+              "applied": 54
+            },
+            "slowest_lease_ms": 14.0,
+            "fenced": 0,
+            "expired_authority": 0,
+            "cell_saturation_events": 0,
+            "queue_expirations": 0,
+            "skipped_append_pushes": 0,
+            "storage_ms": [
+              2.726,
+              7.853,
+              11.148
+            ],
+            "longest_storage_gap_s": 1.011,
+            "active_requests": 564,
+            "total_requests": 564,
+            "total_puts": 71,
+            "grouped_receives": 0,
+            "group_commits": 0
+          },
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 10738,
+          "ok": 10738,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 357.93333333333334,
+          "p50_ms": 10.693833,
+          "p95_ms": 14.893792,
+          "p99_ms": 17.822458,
+          "p999_ms": 20.552291,
+          "max_ms": 27.884375,
+          "clones": 10738,
+          "clone_ok": 10738,
+          "clone_p50_ms": 10.693833,
+          "clone_p95_ms": 14.893792,
+          "clone_p99_ms": 17.822458
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 1,
+          "http_errors": {
+            "401": 3
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641846.9522848,
+      "load_at_end": [
+        11.1923828125,
+        11.29541015625,
+        10.40087890625
+      ],
+      "workload": "clone",
+      "load_range": [
+        9.6,
+        12.2
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 148368,
+      "max_node_pctcpu": 34.0
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 4,
+      "started": 1798641846.954423,
+      "load_at_start": [
+        11.1923828125,
+        11.29541015625,
+        10.40087890625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 7699,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.187,
+                0.272,
+                0.436
+              ],
+              "git-upload-pack": [
+                1.134,
+                1.684,
+                2.247
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 3283,
+          "ok": 3283,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 109.43333333333334,
+          "p50_ms": 8.903916,
+          "p95_ms": 10.648375,
+          "p99_ms": 13.067583,
+          "p999_ms": 25.331583,
+          "max_ms": 41.261083,
+          "clones": 3283,
+          "clone_ok": 3283,
+          "clone_p50_ms": 8.903916,
+          "clone_p95_ms": 10.648375,
+          "clone_p99_ms": 13.067583
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 21915,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                0.162,
+                0.347,
+                0.795
+              ],
+              "git-upload-pack": [
+                1.218,
+                2.697,
+                3.475
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 3,
+          "window_sec": 30,
+          "pushes": 9422,
+          "ok": 9422,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 314.06666666666666,
+          "p50_ms": 12.467125,
+          "p95_ms": 15.56825,
+          "p99_ms": 17.628584,
+          "p999_ms": 35.966833,
+          "max_ms": 98.299625,
+          "clones": 9422,
+          "clone_ok": 9422,
+          "clone_p50_ms": 12.467125,
+          "clone_p95_ms": 15.56825,
+          "clone_p99_ms": 17.628584
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641922.170126,
+      "load_at_end": [
+        12.66162109375,
+        11.49267578125,
+        10.5341796875
+      ],
+      "workload": "clone",
+      "load_range": [
+        9.9,
+        11.8
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 48304,
+      "max_node_pctcpu": 24.9
+    },
+    {
+      "target": "git",
+      "round": 4,
+      "started": 1798641922.171156,
+      "load_at_start": [
+        12.66162109375,
+        11.49267578125,
+        10.5341796875
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 935,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                18.334,
+                21.211,
+                24.441
+              ],
+              "git-upload-pack": [
+                26.21,
+                31.487,
+                35.861
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 1,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 401,
+          "ok": 401,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 13.366666666666667,
+          "p50_ms": 73.623125,
+          "p95_ms": 83.035083,
+          "p99_ms": 90.957334,
+          "p999_ms": 121.155583,
+          "max_ms": 121.155583,
+          "clones": 401,
+          "clone_ok": 401,
+          "clone_p50_ms": 73.623125,
+          "clone_p95_ms": 83.035083,
+          "clone_p99_ms": 90.957334
+        },
+        {
+          "target": "git",
+          "strategy": "clone",
+          "http": {
+            "receive_pack_http_200": 0,
+            "upload_pack_http_200": 2503,
+            "http_errors": {},
+            "git_ms": {
+              "refs": [
+                24.345,
+                43.917,
+                55.898
+              ],
+              "git-upload-pack": [
+                33.955,
+                74.714,
+                95.394
+              ]
+            }
+          },
+          "storage": null,
+          "concurrency": 4,
+          "repos": 1,
+          "nodes": 1,
+          "window_sec": 30,
+          "pushes": 1020,
+          "ok": 1020,
+          "cas_failures": 0,
+          "other_errors": 0,
+          "cancelled": 0,
+          "ops_per_sec": 34,
+          "p50_ms": 107.00725,
+          "p95_ms": 183.513208,
+          "p99_ms": 200.562041,
+          "p999_ms": 229.568792,
+          "max_ms": 248.186333,
+          "clones": 1020,
+          "clone_ok": 1020,
+          "clone_p50_ms": 107.00725,
+          "clone_p95_ms": 183.513208,
+          "clone_p99_ms": 200.562041
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "seconds": 30,
+      "warmup_seconds": 5,
+      "strategy": "clone",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798641995.27519,
+      "load_at_end": [
+        16.4912109375,
+        12.37646484375,
+        10.9111328125
+      ],
+      "workload": "clone",
+      "load_range": [
+        10.8,
+        16.5
+      ],
+      "max_rustc": 7
+    },
+    {
+      "target": "git",
+      "round": 3,
+      "started": 1798641995.5979,
+      "load_at_start": [
+        18.21337890625,
+        12.8017578125,
+        11.06982421875
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 7.87850726998088,
+          "p50_ms": 121.12,
+          "p95_ms": 168.669,
+          "p99_ms": 190.262,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            26.651,
+            39.249,
+            43.873
+          ]
+        },
+        {
+          "target": "git",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 24.924515850056157,
+          "p50_ms": 140.42,
+          "p95_ms": 260.876,
+          "p99_ms": 310.333,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            30.188,
+            53.779,
+            69.724
+          ]
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642063.335449,
+      "load_at_end": [
+        12.80810546875,
+        12.26220703125,
+        10.99365234375
+      ],
+      "workload": "fetch",
+      "load_range": [
+        12.8,
+        18.2
+      ],
+      "max_rustc": 7
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 3,
+      "started": 1798642063.336231,
+      "load_at_start": [
+        12.80810546875,
+        12.26220703125,
+        10.99365234375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 20.085289308420947,
+          "p50_ms": 47.592,
+          "p95_ms": 59.326,
+          "p99_ms": 66.379,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.5,
+            0.776,
+            0.881
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 71.46817560957078,
+          "p50_ms": 53.53,
+          "p95_ms": 65.503,
+          "p99_ms": 78.564,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.586,
+            1.106,
+            1.655
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642099.499111,
+      "load_at_end": [
+        10.0341796875,
+        11.63037109375,
+        10.8134765625
+      ],
+      "workload": "fetch",
+      "load_range": [
+        10.0,
+        12.8
+      ],
+      "max_rustc": 3,
+      "max_node_rss_kib": 45824,
+      "max_node_pctcpu": 2.9
+    },
+    {
+      "target": "crab",
+      "round": 3,
+      "started": 1798642099.500895,
+      "load_at_start": [
+        10.0341796875,
+        11.63037109375,
+        10.8134765625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 13.703304826124537,
+          "p50_ms": 71.722,
+          "p95_ms": 87.867,
+          "p99_ms": 97.065,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.888,
+            1.756,
+            5.899
+          ]
+        },
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 40.529313666795844,
+          "p50_ms": 92.741,
+          "p95_ms": 113.037,
+          "p99_ms": 126.579,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.894,
+            1.782,
+            2.3
+          ]
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642155.822808,
+      "load_at_end": [
+        9.59375,
+        11.13818359375,
+        10.6787109375
+      ],
+      "workload": "fetch",
+      "load_range": [
+        8.8,
+        10.0
+      ],
+      "max_rustc": 3,
+      "max_node_rss_kib": 184496,
+      "max_node_pctcpu": 50.7
+    },
+    {
+      "target": "crab",
+      "round": 4,
+      "started": 1798642155.94436,
+      "load_at_start": [
+        9.59375,
+        11.13818359375,
+        10.6787109375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 13.78350630878854,
+          "p50_ms": 71.351,
+          "p95_ms": 80.676,
+          "p99_ms": 95.568,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.931,
+            2.598,
+            4.891
+          ]
+        },
+        {
+          "target": "crab",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 50.78222210565686,
+          "p50_ms": 76.7,
+          "p95_ms": 85.231,
+          "p99_ms": 91.087,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.693,
+            1.371,
+            2.176
+          ]
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642203.0817878,
+      "load_at_end": [
+        7.58544921875,
+        10.39990234375,
+        10.4296875
+      ],
+      "workload": "fetch",
+      "load_range": [
+        7.6,
+        9.6
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 210368,
+      "max_node_pctcpu": 44.4
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 4,
+      "started": 1798642203.1340292,
+      "load_at_start": [
+        7.58544921875,
+        10.39990234375,
+        10.4296875
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 21.839063955316792,
+          "p50_ms": 45.123,
+          "p95_ms": 50.596,
+          "p99_ms": 52.801,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.487,
+            0.723,
+            0.922
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 67.8162912013087,
+          "p50_ms": 55.293,
+          "p95_ms": 65.882,
+          "p99_ms": 72.646,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.629,
+            1.214,
+            1.795
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642238.261677,
+      "load_at_end": [
+        7.9228515625,
+        10.1533203125,
+        10.3359375
+      ],
+      "workload": "fetch",
+      "load_range": [
+        7.3,
+        7.9
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 49152,
+      "max_node_pctcpu": 3.1
+    },
+    {
+      "target": "git",
+      "round": 4,
+      "started": 1798642238.263564,
+      "load_at_start": [
+        7.9228515625,
+        10.1533203125,
+        10.3359375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "fetch",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 9.386282493402424,
+          "p50_ms": 105.487,
+          "p95_ms": 115.457,
+          "p99_ms": 133.042,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            23.369,
+            27.94,
+            30.506
+          ]
+        },
+        {
+          "target": "git",
+          "strategy": "fetch",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 30.70997126169328,
+          "p50_ms": 123.25,
+          "p95_ms": 137.041,
+          "p99_ms": 153.08,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            26.124,
+            33.752,
+            37.812
+          ]
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "fetch",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642295.67462,
+      "load_at_end": [
+        8.5439453125,
+        9.90087890625,
+        10.22607421875
+      ],
+      "workload": "fetch",
+      "load_range": [
+        7.8,
+        8.7
+      ],
+      "max_rustc": 2
+    },
+    {
+      "target": "git",
+      "round": 3,
+      "started": 1798642295.7925482,
+      "load_at_start": [
+        8.5439453125,
+        9.90087890625,
+        10.22607421875
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 8.388437062289091,
+          "p50_ms": 119.992,
+          "p95_ms": 129.282,
+          "p99_ms": 130.926,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            20.378,
+            26.796,
+            27.53
+          ]
+        },
+        {
+          "target": "git",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 25.82155680775456,
+          "p50_ms": 145.739,
+          "p95_ms": 205.777,
+          "p99_ms": 254.281,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            24.87,
+            35.574,
+            56.291
+          ]
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642356.4687538,
+      "load_at_end": [
+        7.681640625,
+        9.37744140625,
+        10.0048828125
+      ],
+      "workload": "pull",
+      "load_range": [
+        7.4,
+        8.5
+      ],
+      "max_rustc": 4
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 3,
+      "started": 1798642356.4696221,
+      "load_at_start": [
+        7.681640625,
+        9.37744140625,
+        10.0048828125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 15.197504973554373,
+          "p50_ms": 65.048,
+          "p95_ms": 73.175,
+          "p99_ms": 80.732,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.484,
+            0.743,
+            0.834
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 50.227475246125216,
+          "p50_ms": 75.049,
+          "p95_ms": 93.292,
+          "p99_ms": 101.553,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.568,
+            1.071,
+            1.485
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642397.490392,
+      "load_at_end": [
+        7.24169921875,
+        9.04736328125,
+        9.853515625
+      ],
+      "workload": "pull",
+      "load_range": [
+        7.1,
+        7.7
+      ],
+      "max_rustc": 4,
+      "max_node_rss_kib": 45680,
+      "max_node_pctcpu": 4.6
+    },
+    {
+      "target": "crab",
+      "round": 3,
+      "started": 1798642397.491095,
+      "load_at_start": [
+        7.24169921875,
+        9.04736328125,
+        9.853515625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 11.56746985899082,
+          "p50_ms": 86.123,
+          "p95_ms": 94.81,
+          "p99_ms": 95.221,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.828,
+            1.374,
+            1.592
+          ]
+        },
+        {
+          "target": "crab",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 39.21297981219265,
+          "p50_ms": 99.99,
+          "p95_ms": 111.401,
+          "p99_ms": 117.98,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.639,
+            1.287,
+            1.413
+          ]
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642453.6778922,
+      "load_at_end": [
+        6.74951171875,
+        8.5830078125,
+        9.62744140625
+      ],
+      "workload": "pull",
+      "load_range": [
+        6.5,
+        7.2
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 172144,
+      "max_node_pctcpu": 23.2
+    },
+    {
+      "target": "crab",
+      "round": 4,
+      "started": 1798642453.792025,
+      "load_at_start": [
+        6.74951171875,
+        8.5830078125,
+        9.62744140625
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "crab",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 11.839504500972573,
+          "p50_ms": 83.316,
+          "p95_ms": 95.786,
+          "p99_ms": 104.582,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.833,
+            1.264,
+            1.632
+          ]
+        },
+        {
+          "target": "crab",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 39.44912988296907,
+          "p50_ms": 98.715,
+          "p95_ms": 112.152,
+          "p99_ms": 136.677,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.633,
+            1.233,
+            1.385
+          ]
+        },
+        {
+          "target": "crab",
+          "verified_branches": 1
+        },
+        {
+          "target": "crab",
+          "runtime": "cellar",
+          "version": "0.5.0+f104f9385"
+        },
+        {
+          "target": "crab",
+          "accepted_groups": {},
+          "failures": {},
+          "receive_pack_http_200": 203,
+          "http_errors": {
+            "401": 715
+          },
+          "git_server_errors": {}
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642501.888143,
+      "load_at_end": [
+        6.7080078125,
+        8.25341796875,
+        9.4423828125
+      ],
+      "workload": "pull",
+      "load_range": [
+        5.9,
+        7.2
+      ],
+      "max_rustc": 2,
+      "max_node_rss_kib": 183520,
+      "max_node_pctcpu": 20.2
+    },
+    {
+      "target": "enroute-fleet",
+      "round": 4,
+      "started": 1798642501.8902888,
+      "load_at_start": [
+        6.7080078125,
+        8.25341796875,
+        9.4423828125
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "enroute-fleet",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 14.317279026334997,
+          "p50_ms": 72.882,
+          "p95_ms": 77.158,
+          "p99_ms": 82.287,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            0.554,
+            0.899,
+            1.012
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 41.264139795185194,
+          "p50_ms": 89.588,
+          "p95_ms": 133.845,
+          "p99_ms": 160.006,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            0.633,
+            1.597,
+            2.859
+          ]
+        },
+        {
+          "target": "enroute-fleet",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642545.983503,
+      "load_at_end": [
+        8.17529296875,
+        8.50830078125,
+        9.47802734375
+      ],
+      "workload": "pull",
+      "load_range": [
+        6.4,
+        9.7
+      ],
+      "max_rustc": 1,
+      "max_node_rss_kib": 49248,
+      "max_node_pctcpu": 2.2
+    },
+    {
+      "target": "git",
+      "round": 4,
+      "started": 1798642545.9846778,
+      "load_at_start": [
+        8.17529296875,
+        8.50830078125,
+        9.47802734375
+      ],
+      "writers": [
+        1,
+        4
+      ],
+      "results": [
+        {
+          "target": "git",
+          "strategy": "pull",
+          "concurrency": 1,
+          "ok": 100,
+          "reads": 100,
+          "ops_per_sec": 8.124583640100544,
+          "p50_ms": 123.909,
+          "p95_ms": 132.155,
+          "p99_ms": 137.65,
+          "upload_pack_http_200": 200,
+          "upload_pack_ms": [
+            19.668,
+            26.568,
+            27.585
+          ]
+        },
+        {
+          "target": "git",
+          "strategy": "pull",
+          "concurrency": 4,
+          "ok": 400,
+          "reads": 400,
+          "ops_per_sec": 22.41800065676641,
+          "p50_ms": 132.106,
+          "p95_ms": 331.24,
+          "p99_ms": 363.23,
+          "upload_pack_http_200": 800,
+          "upload_pack_ms": [
+            23.989,
+            36.12,
+            43.409
+          ]
+        },
+        {
+          "target": "git",
+          "verified_branches": 1
+        }
+      ],
+      "read_rounds": 100,
+      "warmup_rounds": 1,
+      "strategy": "pull",
+      "seed_files": 256,
+      "seed_bytes": 4096,
+      "clone_depth": 0,
+      "status": 0,
+      "ended": 1798642613.387889,
+      "load_at_end": [
+        6.27294921875,
+        7.80615234375,
+        9.13720703125
+      ],
+      "workload": "pull",
+      "load_range": [
+        5.8,
+        8.2
+      ],
+      "max_rustc": 1
+    }
+  ],
+  "failures": [
+    {
+      "workload": "clone",
+      "round": 4,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 3,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 3,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 4,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 4,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 3,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 3,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 4,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 4,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 3,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 3,
+      "clients": 4,
+      "control": "git",
+      "missed": [
+        "p95_ms",
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 3,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p50_ms",
+        "p95_ms",
+        "p99_ms",
+        "ops_per_sec"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 4,
+      "clients": 1,
+      "control": "enroute-fleet",
+      "missed": [
+        "p95_ms",
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 4,
+      "clients": 4,
+      "control": "git",
+      "missed": [
+        "p95_ms",
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 4,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p95_ms",
+        "p99_ms"
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 4,
+      "clients": 4,
+      "control": "enroute-fleet",
+      "missed": [
+        "p99_ms"
+      ]
+    }
+  ],
+  "passed": false,
+  "wins": {
+    "git": {
+      "ops_per_sec": 18,
+      "p50_ms": 18,
+      "p95_ms": 16,
+      "p99_ms": 16,
+      "all": 16
+    },
+    "enroute-fleet": {
+      "ops_per_sec": 9,
+      "p50_ms": 9,
+      "p95_ms": 8,
+      "p99_ms": 5,
+      "all": 4
+    }
+  },
+  "comparisons_per_control": 18,
+  "build_input_paths": [
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates/crab-server/build.rs",
+    "crates/crab-server/Cargo.toml",
+    "crates/crab-server/src"
+  ],
+  "build_diff_sha256": "c3c51a94780a3fc4d79bb8a4edfff6645fd713b559091084aae9683139821850",
+  "host": "Shared Apple M2 Max, 12 cores, 32 GiB, local SSD",
+  "caddy": "2.11.7",
+  "enroute_version": "0.4.2",
+  "order": {
+    "3": [
+      "git",
+      "enroute-fleet",
+      "crab"
+    ],
+    "4": [
+      "crab",
+      "enroute-fleet",
+      "git"
+    ]
+  },
+  "diagnostics": [
+    {
+      "workload": "fetch",
+      "round": 1,
+      "target": "git",
+      "started": 1798614972.710557,
+      "ended": 1798615094.25193,
+      "load_range": [
+        17.7,
+        23.7
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 2.9843568550050272,
+          "p50_ms": 310.869,
+          "p95_ms": 560.506,
+          "p99_ms": 661.416
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 23.76375559283116,
+          "p50_ms": 151.456,
+          "p95_ms": 239.955,
+          "p99_ms": 258.286
+        }
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 1,
+      "target": "git",
+      "started": 1798615094.2551801,
+      "ended": 1798615185.9642482,
+      "load_range": [
+        18.0,
+        70.5
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 4.4176675542343435,
+          "p50_ms": 203.843,
+          "p95_ms": 409.908,
+          "p99_ms": 494.46
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 20.73328659321754,
+          "p50_ms": 173.326,
+          "p95_ms": 279.678,
+          "p99_ms": 326.906
+        }
+      ]
+    },
+    {
+      "workload": "clone",
+      "round": 1,
+      "target": "git",
+      "started": 1798615185.96516,
+      "ended": 1798615259.295485,
+      "load_range": [
+        42.5,
+        80.1
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 308,
+          "ops_per_sec": 10.266666666666667,
+          "p50_ms": 87.435167,
+          "p95_ms": 162.3915,
+          "p99_ms": 203.481584
+        },
+        {
+          "concurrency": 4,
+          "ok": 513,
+          "ops_per_sec": 17.1,
+          "p50_ms": 216.552416,
+          "p95_ms": 371.067375,
+          "p99_ms": 445.820958
+        }
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 1,
+      "target": "git",
+      "started": 1798615259.2993112,
+      "ended": 1798615333.4719858,
+      "load_range": [
+        38.4,
+        85.4
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 302,
+          "ops_per_sec": 10.066666666666666,
+          "p50_ms": 81.315417,
+          "p95_ms": 189.618042,
+          "p99_ms": 257.721667
+        },
+        {
+          "concurrency": 4,
+          "ok": 926,
+          "ops_per_sec": 30.866666666666667,
+          "p50_ms": 106.175375,
+          "p95_ms": 228.339584,
+          "p99_ms": 267.428667
+        }
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 1,
+      "target": "git",
+      "started": 1798615333.4753642,
+      "ended": 1798615431.1619341,
+      "load_range": [
+        28.2,
+        38.4
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 4,
+          "ok": 1954,
+          "ops_per_sec": 21.711111111111112,
+          "p50_ms": 168.711375,
+          "p95_ms": 293.884167,
+          "p99_ms": 359.297209
+        }
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 1,
+      "target": "enroute-fleet",
+      "started": 1798615431.162905,
+      "ended": 1798615509.17424,
+      "load_range": [
+        26.9,
+        38.3
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 9.262526053538842,
+          "p50_ms": 94.995,
+          "p95_ms": 181.159,
+          "p99_ms": 215.438
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 29.885058524485466,
+          "p50_ms": 112.856,
+          "p95_ms": 195.238,
+          "p99_ms": 238.216
+        }
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 1,
+      "target": "enroute-fleet",
+      "started": 1798615509.1848571,
+      "ended": 1798615581.463983,
+      "load_range": [
+        20.3,
+        26.6
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 8.28310164037896,
+          "p50_ms": 113.526,
+          "p95_ms": 170.386,
+          "p99_ms": 211.215
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 23.56730087129217,
+          "p50_ms": 150.043,
+          "p95_ms": 228.805,
+          "p99_ms": 270.321
+        }
+      ]
+    },
+    {
+      "workload": "clone",
+      "round": 1,
+      "target": "enroute-fleet",
+      "started": 1798615581.467991,
+      "ended": 1798615658.336737,
+      "load_range": [
+        18.3,
+        21.7
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 2201,
+          "ops_per_sec": 73.36666666666666,
+          "p50_ms": 12.183666,
+          "p95_ms": 22.650291,
+          "p99_ms": 32.166875
+        },
+        {
+          "concurrency": 4,
+          "ok": 5193,
+          "ops_per_sec": 173.1,
+          "p50_ms": 20.399458,
+          "p95_ms": 41.524584,
+          "p99_ms": 65.441625
+        }
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 1,
+      "target": "enroute-fleet",
+      "started": 1798615658.337883,
+      "ended": 1798615734.853793,
+      "load_range": [
+        13.5,
+        21.8
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 2665,
+          "ops_per_sec": 88.83333333333333,
+          "p50_ms": 10.753875,
+          "p95_ms": 15.904041,
+          "p99_ms": 20.971875
+        },
+        {
+          "concurrency": 4,
+          "ok": 4059,
+          "ops_per_sec": 135.3,
+          "p50_ms": 28.918875,
+          "p95_ms": 42.638042,
+          "p99_ms": 54.449459
+        }
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 1,
+      "target": "enroute-fleet",
+      "started": 1798615734.8561249,
+      "ended": 1798615835.47721,
+      "load_range": [
+        8.2,
+        13.5
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 4,
+          "ok": 5798,
+          "ops_per_sec": 64.42222222222222,
+          "p50_ms": 60.721875,
+          "p95_ms": 102.515208,
+          "p99_ms": 188.335375
+        }
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 2,
+      "target": "git",
+      "started": 1798615850.50602,
+      "ended": 1798615948.183369,
+      "load_range": [
+        10.2,
+        29.9
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 4,
+          "ok": 3048,
+          "ops_per_sec": 33.86666666666667,
+          "p50_ms": 119.353083,
+          "p95_ms": 170.413708,
+          "p99_ms": 223.571875
+        }
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 2,
+      "target": "git",
+      "started": 1798615948.1848052,
+      "ended": 1798616021.3977978,
+      "load_range": [
+        17.2,
+        30.5
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 354,
+          "ops_per_sec": 11.8,
+          "p50_ms": 67.7615,
+          "p95_ms": 156.1225,
+          "p99_ms": 191.506
+        },
+        {
+          "concurrency": 4,
+          "ok": 1647,
+          "ops_per_sec": 54.9,
+          "p50_ms": 69.470958,
+          "p95_ms": 88.981042,
+          "p99_ms": 113.235958
+        }
+      ]
+    },
+    {
+      "workload": "clone",
+      "round": 2,
+      "target": "git",
+      "started": 1798616021.399997,
+      "ended": 1798616094.2660239,
+      "load_range": [
+        13.9,
+        16.8
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 364,
+          "ops_per_sec": 12.133333333333333,
+          "p50_ms": 78.738584,
+          "p95_ms": 100.429583,
+          "p99_ms": 128.883958
+        },
+        {
+          "concurrency": 4,
+          "ok": 1216,
+          "ops_per_sec": 40.53333333333333,
+          "p50_ms": 92.162667,
+          "p95_ms": 155.261334,
+          "p99_ms": 206.224875
+        }
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 2,
+      "target": "git",
+      "started": 1798616094.2670069,
+      "ended": 1798616152.5719821,
+      "load_range": [
+        10.6,
+        14.4
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 9.274539851209694,
+          "p50_ms": 103.604,
+          "p95_ms": 121.702,
+          "p99_ms": 159.539
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 30.309337662436963,
+          "p50_ms": 125.316,
+          "p95_ms": 158.081,
+          "p99_ms": 178.781
+        }
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 2,
+      "target": "git",
+      "started": 1798616152.58889,
+      "ended": 1798616223.179936,
+      "load_range": [
+        9.8,
+        12.2
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 6.943407310690958,
+          "p50_ms": 134.814,
+          "p95_ms": 193.679,
+          "p99_ms": 278.009
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 21.811865553540436,
+          "p50_ms": 163.351,
+          "p95_ms": 252.149,
+          "p99_ms": 333.91
+        }
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 2,
+      "target": "enroute-fleet",
+      "started": 1798616223.1808178,
+      "ended": 1798616324.105419,
+      "load_range": [
+        10.1,
+        13.1
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 4,
+          "ok": 6899,
+          "ops_per_sec": 76.65555555555555,
+          "p50_ms": 43.735042,
+          "p95_ms": 92.241541,
+          "p99_ms": 186.168375
+        }
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 2,
+      "target": "enroute-fleet",
+      "started": 1798616324.106751,
+      "ended": 1798616405.652964,
+      "load_range": [
+        9.9,
+        13.9
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 711,
+          "ops_per_sec": 23.7,
+          "p50_ms": 32.938875,
+          "p95_ms": 86.261958,
+          "p99_ms": 136.461833
+        },
+        {
+          "concurrency": 4,
+          "ok": 1028,
+          "ops_per_sec": 34.266666666666666,
+          "p50_ms": 90.727,
+          "p95_ms": 250.528458,
+          "p99_ms": 355.775667
+        }
+      ]
+    },
+    {
+      "workload": "clone",
+      "round": 2,
+      "target": "enroute-fleet",
+      "started": 1798616405.6544929,
+      "ended": 1798616490.231161,
+      "load_range": [
+        10.9,
+        13.2
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 2628,
+          "ops_per_sec": 87.6,
+          "p50_ms": 10.714833,
+          "p95_ms": 15.669208,
+          "p99_ms": 20.894833
+        },
+        {
+          "concurrency": 4,
+          "ok": 7962,
+          "ops_per_sec": 265.4,
+          "p50_ms": 14.430292,
+          "p95_ms": 21.4485,
+          "p99_ms": 28.607333
+        }
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 2,
+      "target": "enroute-fleet",
+      "started": 1798616490.233394,
+      "ended": 1798616540.679859,
+      "load_range": [
+        11.0,
+        12.1
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 17.46053997683507,
+          "p50_ms": 54.65,
+          "p95_ms": 72.494,
+          "p99_ms": 80.354
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 48.66211448216785,
+          "p50_ms": 74.236,
+          "p95_ms": 103.177,
+          "p99_ms": 122.767
+        }
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 2,
+      "target": "enroute-fleet",
+      "started": 1798616540.683188,
+      "ended": 1798616599.000366,
+      "load_range": [
+        10.4,
+        11.4
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 11.520544379571039,
+          "p50_ms": 82.734,
+          "p95_ms": 107.823,
+          "p99_ms": 125.946
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 29.089380481243733,
+          "p50_ms": 118.946,
+          "p95_ms": 213.268,
+          "p99_ms": 304.239
+        }
+      ]
+    },
+    {
+      "workload": "sustained",
+      "round": 1,
+      "target": "crab",
+      "started": 1798639973.513237,
+      "ended": 1798640081.23022,
+      "load_range": [
+        4.8,
+        7.1
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 4,
+          "ok": 7033,
+          "ops_per_sec": 78.14444444444445,
+          "p50_ms": 30.99575,
+          "p95_ms": 149.160167,
+          "p99_ms": 222.064083
+        }
+      ]
+    },
+    {
+      "workload": "branch",
+      "round": 1,
+      "target": "crab",
+      "started": 1798640081.2322078,
+      "ended": 1798640175.814961,
+      "load_range": [
+        5.7,
+        8.3
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 2510,
+          "ops_per_sec": 83.66666666666667,
+          "p50_ms": 9.057125,
+          "p95_ms": 27.990417,
+          "p99_ms": 44.096084
+        },
+        {
+          "concurrency": 4,
+          "ok": 2292,
+          "ops_per_sec": 76.4,
+          "p50_ms": 47.146375,
+          "p95_ms": 95.4255,
+          "p99_ms": 153.249667
+        }
+      ]
+    },
+    {
+      "workload": "clone",
+      "round": 1,
+      "target": "crab",
+      "started": 1798640175.817446,
+      "ended": 1798640259.264974,
+      "load_range": [
+        6.7,
+        11.3
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 3254,
+          "ops_per_sec": 108.46666666666667,
+          "p50_ms": 8.845042,
+          "p95_ms": 11.834334,
+          "p99_ms": 15.590667
+        },
+        {
+          "concurrency": 4,
+          "ok": 9514,
+          "ops_per_sec": 317.1333333333333,
+          "p50_ms": 10.106375,
+          "p95_ms": 26.861708,
+          "p99_ms": 39.54875
+        }
+      ]
+    },
+    {
+      "workload": "fetch",
+      "round": 1,
+      "target": "crab",
+      "started": 1798640259.2659771,
+      "ended": 1798640338.557249,
+      "load_range": [
+        6.7,
+        10.8
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 8.153626135894356,
+          "p50_ms": 108.87,
+          "p95_ms": 226.899,
+          "p99_ms": 362.69
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 32.38996231535113,
+          "p50_ms": 101.25,
+          "p95_ms": 195.337,
+          "p99_ms": 444.132
+        }
+      ]
+    },
+    {
+      "workload": "pull",
+      "round": 1,
+      "target": "crab",
+      "started": 1798640338.56431,
+      "ended": 1798640446.889981,
+      "load_range": [
+        9.7,
+        12.5
+      ],
+      "status": 0,
+      "results": [
+        {
+          "concurrency": 1,
+          "ok": 100,
+          "ops_per_sec": 4.6441011027452275,
+          "p50_ms": 128.111,
+          "p95_ms": 671.941,
+          "p99_ms": 1057.112
+        },
+        {
+          "concurrency": 4,
+          "ok": 400,
+          "ops_per_sec": 19.74425212181784,
+          "p50_ms": 173.514,
+          "p95_ms": 322.713,
+          "p99_ms": 357.062
+        }
+      ]
+    }
+  ],
+  "replication_trace_push": [
+    {
+      "target": "crab",
+      "strategy": "branch",
+      "http": {
+        "receive_pack_http_200": 7708,
+        "upload_pack_http_200": 1,
+        "http_errors": {},
+        "git_ms": {
+          "refs": [
+            1.98,
+            13.66,
+            31.558
+          ],
+          "git-upload-pack": [
+            0.924,
+            0.924,
+            0.924
+          ],
+          "git-receive-pack": [
+            30.039,
+            116.172,
+            254.993
+          ]
+        },
+        "receive_slices": [
+          [
+            0,
+            1672,
+            18.9,
+            39.217,
+            61.838
+          ],
+          [
+            10,
+            1720,
+            18.334,
+            38.39,
+            52.495
+          ],
+          [
+            20,
+            507,
+            48.69,
+            229.205,
+            330.086
+          ],
+          [
+            30,
+            223,
+            119.788,
+            339.742,
+            877.424
+          ],
+          [
+            40,
+            455,
+            61.365,
+            219.755,
+            313.319
+          ],
+          [
+            50,
+            560,
+            54.407,
+            140.143,
+            283.734
+          ],
+          [
+            60,
+            720,
+            45.681,
+            97.271,
+            130.276
+          ],
+          [
+            70,
+            678,
+            46.541,
+            96.65,
+            211.799
+          ],
+          [
+            80,
+            729,
+            43.982,
+            99.931,
+            153.212
+          ]
+        ]
+      },
+      "storage": {
+        "GET": 1265,
+        "path_cellar": 638,
+        "service_us_cellar": 9291170,
+        "verb_us_GET": 7131907,
+        "out_bytes": 205222574,
+        "in_bytes": 276291160,
+        "PUT": 1015,
+        "verb_us_PUT": 22775718,
+        "cellar_put_other": 48,
+        "puts_cellar": 252,
+        "creates_cellar": 3,
+        "LIST": 413,
+        "verb_us_LIST": 1300013,
+        "cellar_put_wake": 4,
+        "preconditions": 1,
+        "preconditions_cellar": 1,
+        "precondition_us": 3741,
+        "updates_cellar": 176,
+        "DELETE": 2,
+        "verb_us_DELETE": 10203,
+        "RANGE": 425,
+        "verb_us_RANGE": 6958011,
+        "cellar_put_node": 144,
+        "cellar_put_capacity": 30,
+        "path_other": 3,
+        "service_us_other": 79571,
+        "path_other_lock": 9,
+        "service_us_other_lock": 31753,
+        "cellar_put_ltx": 26,
+        "path_auth": 655,
+        "service_us_auth": 1523573,
+        "path_accounts": 147,
+        "service_us_accounts": 447969,
+        "HEAD": 59,
+        "verb_us_HEAD": 105627,
+        "path_root": 32,
+        "service_us_root": 90361,
+        "v2_GET": 514,
+        "v2_PUT": 763,
+        "puts_root": 7,
+        "path_other_v2": 1147,
+        "service_us_other_v2": 23325338,
+        "path_refs": 505,
+        "service_us_refs": 3349083,
+        "v2_LIST": 46,
+        "path_pins": 28,
+        "service_us_pins": 179847,
+        "path_gc": 18,
+        "service_us_gc": 42385,
+        "puts_other_v2": 387,
+        "creates_other_v2": 387,
+        "git_payload": 1086,
+        "puts_refs": 369,
+        "creates_refs": 4,
+        "updates_refs": 365,
+        "v2_RANGE": 361,
+        "git_ranges": 361,
+        "git_range_bytes": 75737385,
+        "POST": 3,
+        "verb_us_POST": 79571,
+        "updates_root": 7,
+        "phase_ms": {
+          "follower_fsync": [
+            5.642,
+            15.082,
+            20.82
+          ],
+          "follower_rtt": [
+            6.0,
+            22.0,
+            41.0
+          ],
+          "sync": [
+            1.0,
+            15.0,
+            27.0
+          ],
+          "lock": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "gap": [
+            8.0,
+            46.0,
+            99.0
+          ],
+          "ckpt": [
+            0.0,
+            0.001,
+            0.001
+          ],
+          "read": [
+            0.001,
+            0.003,
+            0.098
+          ],
+          "pool_wait": [
+            0.001,
+            0.003,
+            0.005
+          ],
+          "prep": [
+            0.012,
+            0.046,
+            0.089
+          ],
+          "verify": [
+            0.003,
+            0.011,
+            0.056
+          ],
+          "encode": [
+            1.527,
+            14.978,
+            27.337
+          ],
+          "capture": [
+            1.0,
+            15.0,
+            29.0
+          ],
+          "capture_fsync": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "ship": [
+            11.0,
+            45.0,
+            84.0
+          ],
+          "body": [
+            0.004,
+            0.014,
+            0.049
+          ],
+          "graph": [
+            0.163,
+            0.462,
+            1.28
+          ],
+          "owner": [
+            0.545,
+            4.313,
+            4.313
+          ],
+          "visibility": [
+            0.02,
+            0.072,
+            0.162
+          ],
+          "capsule_input": [
+            0.026,
+            0.077,
+            0.137
+          ],
+          "capsule_encode": [
+            0.026,
+            0.067,
+            0.127
+          ],
+          "append": [
+            19.692,
+            82.221,
+            167.626
+          ],
+          "origin": [
+            74.99,
+            147.433,
+            190.17
+          ],
+          "capture_write": [
+            1.306,
+            14.83,
+            27.079
+          ]
+        },
+        "log_appends": {
+          "1": 7656,
+          "2": 26
+        },
+        "origin_batches": {
+          "78": 3,
+          "69": 2,
+          "62": 1,
+          "139": 1,
+          "147": 1,
+          "155": 1,
+          "192": 1,
+          "181": 2,
+          "194": 2,
+          "184": 1,
+          "177": 1,
+          "187": 2,
+          "165": 1,
+          "168": 1,
+          "200": 1,
+          "180": 1,
+          "179": 1,
+          "195": 1,
+          "221": 1,
+          "193": 1,
+          "127": 1,
+          "73": 5,
+          "48": 1,
+          "66": 2,
+          "14": 1,
+          "6": 1,
+          "1": 1,
+          "28": 1,
+          "59": 1,
+          "21": 1,
+          "16": 2,
+          "32": 1,
+          "24": 2,
+          "8": 1,
+          "25": 2,
+          "30": 1,
+          "9": 1,
+          "31": 2,
+          "38": 3,
+          "35": 1,
+          "42": 1,
+          "41": 1,
+          "36": 1,
+          "52": 1,
+          "26": 1,
+          "80": 1,
+          "61": 1,
+          "68": 2,
+          "81": 4,
+          "71": 1,
+          "4": 1,
+          "54": 1,
+          "57": 1,
+          "83": 2,
+          "79": 4,
+          "91": 1,
+          "74": 1,
+          "85": 1,
+          "76": 1,
+          "82": 1,
+          "77": 1,
+          "88": 1,
+          "75": 1,
+          "86": 1,
+          "64": 1,
+          "11": 1,
+          "89": 1,
+          "70": 1
+        },
+        "lease_attempts": {
+          "applied": 144
+        },
+        "slowest_lease_ms": 77.0,
+        "fenced": 0,
+        "expired_authority": 3,
+        "cell_saturation_events": 0,
+        "queue_expirations": 0,
+        "skipped_append_pushes": 0,
+        "storage_ms": [
+          4.479,
+          49.56,
+          78.66
+        ],
+        "longest_storage_gap_s": 0.834,
+        "active_requests": 3182,
+        "total_requests": 3182,
+        "total_puts": 1015,
+        "grouped_receives": 0,
+        "group_commits": 0
+      },
+      "concurrency": 4,
+      "repos": 1,
+      "nodes": 3,
+      "window_sec": 90,
+      "pushes": 7246,
+      "ok": 7246,
+      "cas_failures": 0,
+      "other_errors": 0,
+      "cancelled": 0,
+      "ops_per_sec": 80.5111111111111,
+      "p50_ms": 34.159958,
+      "p95_ms": 127.847959,
+      "p99_ms": 284.9755,
+      "p999_ms": 552.033416,
+      "max_ms": 941.618
+    },
+    {
+      "target": "crab",
+      "verified_branches": 5
+    },
+    {
+      "target": "crab",
+      "runtime": "cellar",
+      "version": "0.5.0+f104f9385"
+    },
+    {
+      "target": "crab",
+      "accepted_groups": {},
+      "failures": {
+        "Git push authority expired": 3
+      },
+      "receive_pack_http_200": 7709,
+      "http_errors": {
+        "401": 3
+      },
+      "git_server_errors": {}
+    }
+  ],
+  "replication_trace_branch": [
+    {
+      "target": "crab",
+      "strategy": "branch",
+      "http": {
+        "receive_pack_http_200": 2792,
+        "upload_pack_http_200": 1,
+        "http_errors": {},
+        "git_ms": {
+          "refs": [
+            0.418,
+            2.402,
+            4.991
+          ],
+          "git-upload-pack": [
+            0.536,
+            0.536,
+            0.536
+          ],
+          "git-receive-pack": [
+            8.745,
+            22.534,
+            37.598
+          ]
+        },
+        "receive_slices": [
+          [
+            0,
+            699,
+            9.633,
+            23.705,
+            42.232
+          ],
+          [
+            10,
+            910,
+            7.873,
+            20.011,
+            30.748
+          ],
+          [
+            20,
+            837,
+            8.423,
+            22.745,
+            36.992
+          ]
+        ]
+      },
+      "storage": {
+        "GET": 442,
+        "path_cellar": 238,
+        "service_us_cellar": 2201210,
+        "verb_us_GET": 3195787,
+        "out_bytes": 61369797,
+        "in_bytes": 95223813,
+        "PUT": 222,
+        "verb_us_PUT": 4185818,
+        "cellar_put_other": 17,
+        "puts_cellar": 102,
+        "creates_cellar": 4,
+        "LIST": 198,
+        "verb_us_LIST": 658058,
+        "cellar_put_wake": 12,
+        "updates_cellar": 67,
+        "DELETE": 8,
+        "verb_us_DELETE": 27702,
+        "RANGE": 102,
+        "verb_us_RANGE": 874243,
+        "cellar_put_node": 53,
+        "cellar_put_capacity": 10,
+        "path_other": 1,
+        "service_us_other": 30333,
+        "path_other_lock": 3,
+        "service_us_other_lock": 8273,
+        "cellar_put_ltx": 10,
+        "path_auth": 299,
+        "service_us_auth": 753124,
+        "path_accounts": 67,
+        "service_us_accounts": 193738,
+        "HEAD": 25,
+        "verb_us_HEAD": 44017,
+        "path_root": 23,
+        "service_us_root": 66728,
+        "v2_GET": 119,
+        "v2_PUT": 120,
+        "puts_root": 5,
+        "path_other_v2": 262,
+        "service_us_other_v2": 5380677,
+        "path_refs": 90,
+        "service_us_refs": 298045,
+        "v2_LIST": 34,
+        "path_pins": 9,
+        "service_us_pins": 76456,
+        "path_gc": 6,
+        "service_us_gc": 7374,
+        "puts_other_v2": 77,
+        "creates_other_v2": 77,
+        "git_payload": 218,
+        "puts_refs": 38,
+        "creates_refs": 1,
+        "updates_refs": 37,
+        "v2_RANGE": 102,
+        "git_ranges": 102,
+        "git_range_bytes": 27552062,
+        "updates_root": 5,
+        "POST": 1,
+        "verb_us_POST": 30333,
+        "phase_ms": {
+          "body": [
+            0.004,
+            0.006,
+            0.016
+          ],
+          "graph": [
+            0.159,
+            0.218,
+            0.359
+          ],
+          "visibility": [
+            0.017,
+            0.027,
+            0.046
+          ],
+          "capsule_input": [
+            0.025,
+            0.038,
+            0.07
+          ],
+          "capsule_encode": [
+            0.025,
+            0.03,
+            0.053
+          ],
+          "follower_fsync": [
+            3.763,
+            7.965,
+            11.89
+          ],
+          "follower_rtt": [
+            5.0,
+            10.0,
+            15.0
+          ],
+          "capture": [
+            0.0,
+            3.0,
+            9.0
+          ],
+          "capture_fsync": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "capture_write": [
+            0.285,
+            3.067,
+            8.53
+          ],
+          "ship": [
+            5.0,
+            11.0,
+            17.0
+          ],
+          "append": [
+            7.291,
+            16.659,
+            27.764
+          ],
+          "origin": [
+            45.527,
+            65.427,
+            70.633
+          ]
+        },
+        "log_appends": {
+          "1": 2792
+        },
+        "origin_batches": {
+          "70": 1,
+          "72": 2,
+          "63": 1,
+          "84": 1,
+          "82": 2,
+          "67": 2,
+          "61": 1,
+          "73": 1,
+          "85": 1,
+          "87": 2,
+          "50": 1,
+          "91": 2,
+          "27": 1,
+          "2": 1,
+          "1": 1,
+          "86": 1,
+          "107": 2,
+          "78": 1,
+          "124": 1,
+          "98": 1,
+          "83": 1,
+          "99": 1,
+          "43": 1,
+          "24": 1,
+          "3": 1,
+          "19": 1,
+          "89": 1,
+          "92": 1,
+          "88": 1,
+          "95": 2,
+          "96": 1
+        },
+        "lease_attempts": {
+          "applied": 53
+        },
+        "slowest_lease_ms": 49.0,
+        "fenced": 0,
+        "expired_authority": 0,
+        "cell_saturation_events": 0,
+        "queue_expirations": 0,
+        "skipped_append_pushes": 0,
+        "storage_ms": [
+          3.272,
+          40.856,
+          91.839
+        ],
+        "longest_storage_gap_s": 0.608,
+        "active_requests": 998,
+        "total_requests": 998,
+        "total_puts": 222,
+        "grouped_receives": 0,
+        "group_commits": 0
+      },
+      "concurrency": 1,
+      "repos": 1,
+      "nodes": 3,
+      "window_sec": 30,
+      "pushes": 2442,
+      "ok": 2442,
+      "cas_failures": 0,
+      "other_errors": 0,
+      "cancelled": 0,
+      "ops_per_sec": 81.4,
+      "p50_ms": 9.901917,
+      "p95_ms": 25.121458,
+      "p99_ms": 39.621834,
+      "p999_ms": 98.196625,
+      "max_ms": 582.109167
+    },
+    {
+      "target": "crab",
+      "strategy": "branch",
+      "http": {
+        "receive_pack_http_200": 2826,
+        "upload_pack_http_200": 1,
+        "http_errors": {},
+        "git_ms": {
+          "refs": [
+            1.822,
+            12.258,
+            32.242
+          ],
+          "git-upload-pack": [
+            0.816,
+            0.816,
+            0.816
+          ],
+          "git-receive-pack": [
+            21.708,
+            133.381,
+            314.869
+          ]
+        },
+        "receive_slices": [
+          [
+            0,
+            1454,
+            18.789,
+            47.764,
+            89.463
+          ],
+          [
+            10,
+            364,
+            83.384,
+            234.711,
+            827.466
+          ],
+          [
+            20,
+            263,
+            92.812,
+            329.973,
+            976.233
+          ]
+        ]
+      },
+      "storage": {
+        "GET": 383,
+        "path_cellar": 236,
+        "service_us_cellar": 3862451,
+        "verb_us_GET": 3283812,
+        "out_bytes": 72719603,
+        "in_bytes": 108876195,
+        "PUT": 348,
+        "verb_us_PUT": 8962895,
+        "cellar_put_other": 18,
+        "puts_cellar": 93,
+        "creates_cellar": 3,
+        "LIST": 123,
+        "verb_us_LIST": 499407,
+        "cellar_put_wake": 2,
+        "preconditions": 1,
+        "preconditions_cellar": 1,
+        "precondition_us": 1698,
+        "updates_cellar": 63,
+        "RANGE": 18,
+        "verb_us_RANGE": 865987,
+        "cellar_put_node": 53,
+        "cellar_put_capacity": 10,
+        "path_other": 1,
+        "service_us_other": 20751,
+        "path_other_lock": 4,
+        "service_us_other_lock": 21449,
+        "cellar_put_ltx": 10,
+        "path_auth": 207,
+        "service_us_auth": 562568,
+        "path_accounts": 46,
+        "service_us_accounts": 183892,
+        "HEAD": 21,
+        "verb_us_HEAD": 40853,
+        "path_root": 4,
+        "service_us_root": 15755,
+        "v2_GET": 121,
+        "v2_PUT": 255,
+        "puts_root": 2,
+        "path_other_v2": 237,
+        "service_us_other_v2": 7755410,
+        "path_refs": 141,
+        "service_us_refs": 1148194,
+        "v2_LIST": 4,
+        "path_pins": 12,
+        "service_us_pins": 88368,
+        "path_gc": 6,
+        "service_us_gc": 14867,
+        "puts_other_v2": 129,
+        "creates_other_v2": 129,
+        "git_payload": 224,
+        "puts_refs": 124,
+        "creates_refs": 4,
+        "updates_refs": 120,
+        "v2_RANGE": 2,
+        "git_ranges": 2,
+        "git_range_bytes": 7038449,
+        "updates_root": 2,
+        "POST": 1,
+        "verb_us_POST": 20751,
+        "phase_ms": {
+          "body": [
+            0.004,
+            0.013,
+            0.049
+          ],
+          "graph": [
+            0.174,
+            0.43,
+            0.917
+          ],
+          "visibility": [
+            0.022,
+            0.074,
+            0.207
+          ],
+          "capsule_input": [
+            0.026,
+            0.069,
+            0.132
+          ],
+          "capsule_encode": [
+            0.026,
+            0.055,
+            0.102
+          ],
+          "follower_fsync": [
+            5.036,
+            14.922,
+            25.787
+          ],
+          "follower_rtt": [
+            6.0,
+            21.0,
+            48.0
+          ],
+          "capture": [
+            2.0,
+            14.0,
+            31.0
+          ],
+          "capture_fsync": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "capture_write": [
+            1.842,
+            13.857,
+            26.321
+          ],
+          "ship": [
+            9.0,
+            43.0,
+            87.0
+          ],
+          "append": [
+            15.627,
+            90.902,
+            225.687
+          ],
+          "origin": [
+            77.853,
+            184.698,
+            230.171
+          ]
+        },
+        "log_appends": {
+          "1": 2822,
+          "2": 2
+        },
+        "origin_batches": {
+          "179": 2,
+          "160": 1,
+          "172": 1,
+          "151": 1,
+          "156": 1,
+          "209": 1,
+          "152": 1,
+          "195": 1,
+          "188": 1,
+          "190": 1,
+          "132": 1,
+          "128": 1,
+          "36": 2,
+          "57": 1,
+          "43": 1,
+          "46": 1,
+          "8": 1,
+          "61": 1,
+          "42": 1,
+          "31": 1,
+          "25": 1,
+          "45": 1,
+          "47": 1,
+          "41": 2,
+          "22": 1,
+          "6": 1,
+          "20": 1,
+          "10": 1
+        },
+        "lease_attempts": {
+          "applied": 53
+        },
+        "slowest_lease_ms": 71.0,
+        "fenced": 0,
+        "expired_authority": 0,
+        "cell_saturation_events": 0,
+        "queue_expirations": 0,
+        "skipped_append_pushes": 0,
+        "storage_ms": [
+          5.581,
+          64.37,
+          102.866
+        ],
+        "longest_storage_gap_s": 0.754,
+        "active_requests": 894,
+        "total_requests": 894,
+        "total_puts": 348,
+        "grouped_receives": 0,
+        "group_commits": 0
+      },
+      "concurrency": 4,
+      "repos": 1,
+      "nodes": 3,
+      "window_sec": 30,
+      "pushes": 2073,
+      "ok": 2073,
+      "cas_failures": 0,
+      "other_errors": 0,
+      "cancelled": 0,
+      "ops_per_sec": 69.1,
+      "p50_ms": 26.237042,
+      "p95_ms": 173.721958,
+      "p99_ms": 429.814042,
+      "p999_ms": 1033.628375,
+      "max_ms": 1521.238834
+    },
+    {
+      "target": "crab",
+      "verified_branches": 6
+    },
+    {
+      "target": "crab",
+      "runtime": "cellar",
+      "version": "0.5.0+f104f9385"
+    },
+    {
+      "target": "crab",
+      "accepted_groups": {},
+      "failures": {},
+      "receive_pack_http_200": 5619,
+      "http_errors": {
+        "401": 3
+      },
+      "git_server_errors": {}
+    }
+  ],
+  "public_fetch": [
+    {
+      "target": "crab",
+      "strategy": "fetch",
+      "concurrency": 1,
+      "ok": 100,
+      "reads": 100,
+      "ops_per_sec": 12.188738408877562,
+      "p50_ms": 49.497,
+      "p95_ms": 229.578,
+      "p99_ms": 254.825,
+      "anonymous": true,
+      "upload_pack_http_200": 200,
+      "upload_pack_ms": [
+        1.023,
+        26.888,
+        47.571
+      ]
+    },
+    {
+      "target": "crab",
+      "strategy": "fetch",
+      "concurrency": 4,
+      "ok": 400,
+      "reads": 400,
+      "ops_per_sec": 43.074279925210206,
+      "p50_ms": 56.013,
+      "p95_ms": 210.927,
+      "p99_ms": 320.639,
+      "anonymous": true,
+      "upload_pack_http_200": 800,
+      "upload_pack_ms": [
+        0.854,
+        18.393,
+        36.436
+      ]
+    },
+    {
+      "target": "crab",
+      "verified_branches": 1
+    },
+    {
+      "target": "crab",
+      "runtime": "cellar",
+      "version": "0.5.0+f104f9385"
+    },
+    {
+      "target": "crab",
+      "accepted_groups": {},
+      "failures": {},
+      "receive_pack_http_200": 203,
+      "http_errors": {
+        "401": 203
+      },
+      "git_server_errors": {}
+    }
+  ],
+  "public_pull": [
+    {
+      "target": "crab",
+      "strategy": "pull",
+      "concurrency": 1,
+      "ok": 100,
+      "reads": 100,
+      "ops_per_sec": 6.206422527373372,
+      "p50_ms": 95.259,
+      "p95_ms": 491.853,
+      "p99_ms": 550.704,
+      "anonymous": true,
+      "upload_pack_http_200": 200,
+      "upload_pack_ms": [
+        1.323,
+        26.105,
+        43.233
+      ]
+    },
+    {
+      "target": "crab",
+      "strategy": "pull",
+      "concurrency": 4,
+      "ok": 400,
+      "reads": 400,
+      "ops_per_sec": 22.788649566724697,
+      "p50_ms": 103.543,
+      "p95_ms": 498.109,
+      "p99_ms": 711.272,
+      "anonymous": true,
+      "upload_pack_http_200": 800,
+      "upload_pack_ms": [
+        1.136,
+        22.785,
+        80.643
+      ]
+    },
+    {
+      "target": "crab",
+      "verified_branches": 1
+    },
+    {
+      "target": "crab",
+      "runtime": "cellar",
+      "version": "0.5.0+f104f9385"
+    },
+    {
+      "target": "crab",
+      "accepted_groups": {},
+      "failures": {},
+      "receive_pack_http_200": 203,
+      "http_errors": {
+        "401": 203
+      },
+      "git_server_errors": {}
+    }
+  ],
+  "process_smoke": {
+    "runtime": "cellar",
+    "version": "0.5.0+f104f9385",
+    "binary_sha256": "3b81da828b36eb861071ecc53613a94fac0126d4736fa5ade6707eee9cf51192",
+    "harness_sha256": "583b7df6ad2032fb4abc18b8cc80f7746fd3258b8ceeb3a6cf9f50d981850618",
+    "durability": "object",
+    "git_push": true,
+    "process_restart": true,
+    "issue_replay": true
+  },
+  "build_read_ids": {
+    "lance.History": 544,
+    "lance.Unsettled": 545,
+    "iceberg_append.Wait": 553,
+    "iceberg_maintenance.Operations": 554
+  },
+  "final_read_ids": {
+    "lance.History": 555,
+    "lance.Unsettled": 556,
+    "iceberg_append.Wait": 544,
+    "iceberg_maintenance.Operations": 545
+  }
+}

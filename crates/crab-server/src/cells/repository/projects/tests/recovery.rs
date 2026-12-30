@@ -212,7 +212,7 @@ async fn item_revision_preparation_resumes_after_native_restart() {
     use crate::cells::repository::collaboration::lifecycle::{
         LifecycleStatus, PrepareLifecycleInput, PrepareLifecycleOutcome,
     };
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     use integration::{Historical, HistoricalState};
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

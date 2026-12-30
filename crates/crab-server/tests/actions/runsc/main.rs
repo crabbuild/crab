@@ -1,7 +1,7 @@
 //! Live, disposable Linux node only. Built by qualify_cellar.py in Cellar's test harness.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use cellar::sdk::{containers::*, *};
-use cellar_container::ChildExecutor;
+use cellule::sdk::{containers::*, *};
+use cellule_container::ChildExecutor;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{fs, future::Future, io::Write, path::Path, process::Command, sync::Arc, time::Duration};
@@ -13,7 +13,7 @@ use std::{
 mod cleanup;
 mod executor;
 mod host;
-#[path = "../../../cellar-javascript/tests/support/native.rs"]
+#[path = "../../../cellule-javascript/tests/support/native.rs"]
 mod native;
 mod sandbox;
 use cleanup::{docker, finish_test_host};
@@ -893,7 +893,7 @@ fn check_profile(id: &str, image: &str, instance: &str) -> Allocation {
     assert_eq!(pids, "1024");
     Allocation {
         group: dir,
-        host: container["Config"]["Labels"]["cellar.host"]
+        host: container["Config"]["Labels"]["cellule.host"]
             .as_str()
             .unwrap()
             .to_owned(),
@@ -1362,7 +1362,7 @@ fn jobs(image: &str) -> String {
         "--filter",
         &format!("ancestor={image}"),
         "--filter",
-        "label=cellar.class=Sandbox",
+        "label=cellule.class=Sandbox",
     ])
 }
 
@@ -1398,7 +1398,7 @@ async fn workspace_steps(lose_reply: bool) {
         "--filter",
         &format!("ancestor={image}"),
         "--filter",
-        &format!("label=cellar.class={}", sandbox::CLASS),
+        &format!("label=cellule.class={}", sandbox::CLASS),
     ]);
     let allocation = profile(&id, &image);
     if let Some(original) = reserved {
@@ -1446,7 +1446,7 @@ async fn disconnected_collector_stops_the_command_group_without_parent_calls() {
         "--filter",
         &format!("ancestor={image}"),
         "--filter",
-        &format!("label=cellar.class={}", sandbox::CLASS),
+        &format!("label=cellule.class={}", sandbox::CLASS),
     ]);
     let allocation = profile(&id, &image);
     assert_eq!(request("submit").await, true);
@@ -1800,7 +1800,7 @@ async fn abrupt_owner_loss() {
             docker(&[
                 "inspect",
                 "--format",
-                "{{index .Config.Labels \"cellar.host\"}}",
+                "{{index .Config.Labels \"cellule.host\"}}",
                 &id,
             ])
         });

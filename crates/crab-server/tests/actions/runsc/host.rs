@@ -42,9 +42,9 @@ pub(super) fn check_environment(env: &Value) {
                     | "CLOUDFLARE_REGION"
                     | "CLOUDFLARE_APPLICATION_ID"
                     | "CLOUDFLARE_DURABLE_OBJECT_ID"
-                    | "CELLAR_CELL_ID"
-                    | "CELLAR_CELL_CLASS"
-                    | "CELLAR_NODE_ID"
+                    | "CELLULE_CELL_ID"
+                    | "CELLULE_CELL_CLASS"
+                    | "CELLULE_NODE_ID"
             ),
             "unexpected job environment"
         );
@@ -148,9 +148,9 @@ impl Profile {
         let native::Prepared {
             services, graph, ..
         } = host;
-        services.containers = Some(cellar::container::EngineOptions {
+        services.containers = Some(cellule::container::EngineOptions {
             capacity: Some(
-                cellar::container::CapacityLimits::new(resources.slots, resources.memory_bytes)
+                cellule::container::CapacityLimits::new(resources.slots, resources.memory_bytes)
                     .unwrap(),
             ),
             socket: "/var/run/docker.sock".into(),
@@ -159,7 +159,7 @@ impl Profile {
             dns: Vec::new(),
             network_helper: None,
         });
-        graph.primary.containers = vec![cellar::container::ContainerSpec {
+        graph.primary.containers = vec![cellule::container::ContainerSpec {
             class_name: "Sandbox".into(),
             image: image.clone(),
             instance_type: Some(resources.instance.into()),
@@ -359,7 +359,7 @@ async fn hold_sandbox_start(
 
 fn fleet(
     host: &mut native::Prepared,
-    bucket: &cellar::bucket::Bucket,
+    bucket: &cellule::bucket::Bucket,
     core: &tokio::runtime::Runtime,
 ) {
     let native::Prepared {
@@ -444,7 +444,7 @@ fn split_roles(resources: sandbox::Resources, job: &str) {
         let root = directory.path();
         let mut profile = Profile::load();
         profile.resources = resources;
-        let bucket = cellar::bucket::Bucket::open_dev(&root.join("fleet.sqlite")).unwrap();
+        let bucket = cellule::bucket::Bucket::open_dev(&root.join("fleet.sqlite")).unwrap();
         let mut runner = profile.prepare(&root.join("runner"), "runner", false).await;
         let mut api = profile.prepare(&root.join("api"), "api", false).await;
         for host in [&mut runner, &mut api] {
@@ -473,7 +473,7 @@ fn split_roles(resources: sandbox::Resources, job: &str) {
             docker(&[
                 "inspect",
                 "--format",
-                r#"{{index .Config.Labels "cellar.node"}}"#,
+                r#"{{index .Config.Labels "cellule.node"}}"#,
                 &id
             ]),
             "runner"
@@ -611,11 +611,11 @@ fn handoff(scenario: Scenario) {
         };
         host.services.internal_listener = tokio::net::TcpListener::bind(peer).await.unwrap();
         host.config.identity.advertise = peer.into();
-        let bucket = cellar::bucket::Bucket::open(
+        let bucket = cellule::bucket::Bucket::open(
             "s3://actions-fleet/probe",
             Some("http://127.0.0.1:19880"),
             "us-east-1",
-            Some(cellar::bucket::StaticCredentials {
+            Some(cellule::bucket::StaticCredentials {
                 access_key_id: "fixture".into(),
                 secret_access_key: "fixture".into(),
                 session_token: None,
@@ -697,7 +697,7 @@ fn handoff(scenario: Scenario) {
             docker(&[
                 "inspect",
                 "--format",
-                r#"{{index .Config.Labels "cellar.node"}}"#,
+                r#"{{index .Config.Labels "cellule.node"}}"#,
                 &id
             ]),
             "runner"

@@ -237,8 +237,8 @@ async fn rejection_rolls_back_child_numbers_history_and_search_contributions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn state_submission_recovery_survives_restart_and_later_archive() {
     use crate::cells::runtime;
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
-    async fn stop(node: cellar::sdk::Node) {
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
+    async fn stop(node: cellule::sdk::Node) {
         let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap()
         else {
             panic!("node did not stop")

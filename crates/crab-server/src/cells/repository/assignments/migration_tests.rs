@@ -280,8 +280,8 @@ async fn missing_mapping_leaves_source_schema_and_records_untouched() {
 #[tokio::test(flavor = "multi_thread")]
 async fn migration_receipt_and_cursor_survive_native_restart() {
     use crate::cells::runtime;
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
-    async fn stop(node: cellar::sdk::Node) {
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
+    async fn stop(node: cellule::sdk::Node) {
         let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap()
         else {
             panic!("Node did not stop")

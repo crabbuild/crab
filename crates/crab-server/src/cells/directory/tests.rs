@@ -1,8 +1,8 @@
 use super::*;
 use crate::cells::{Address, repository::GetRepositoryLifecycle, runtime};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
+use cellule::sdk::{NodeOutcome, ShutdownMode};
 
-async fn stop(node: cellar::sdk::Node) {
+async fn stop(node: cellule::sdk::Node) {
     let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap() else {
         panic!("Cellar did not stop");
     };

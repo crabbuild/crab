@@ -497,7 +497,7 @@ async fn nodes_that_crash_together_recover_each_others_pushes() {
     let (repo, path) = fleet.repository(&hosts[0]).await;
     let mut first = success(&path, &["rev-parse", "HEAD"]).await;
     // Once other nodes acknowledge its pushes, the owner cannot recover alone.
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let needs_others = async || {
         let lease = domain.run(fleet.cells.get("nodes/node-0.json")).await;
         let lease = lease.unwrap().unwrap().unwrap();
@@ -2934,7 +2934,7 @@ async fn graphql_requests_for_unknown_repositories_create_no_cell() {
     let requests = Arc::new(Requests::default());
     let host = fleet.start("owner", &requests).await;
     let unknown = Uuid::now_v7();
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     // No repository exists, so any Repository Cell belongs to the unknown ID.
     // A listing matches whole path components, so the class is checked here.
     let stored = async || {

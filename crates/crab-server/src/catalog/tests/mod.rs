@@ -90,7 +90,7 @@ async fn native_catalog_keeps_committed_membership_audit_in_cellar() {
     ));
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(::cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -188,7 +188,7 @@ async fn independent_edits_can_commit_from_the_same_catalog_capture() {
     );
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(::cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

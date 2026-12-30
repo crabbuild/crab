@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use cellar::{
+use cellule::{
     bucket::Bucket,
     engine_api::{Compat, WorkerConfigOptions},
     fleet::LoadedDeployment,
@@ -39,8 +39,8 @@ pub(crate) struct RunningCells {
     pub fleet: Arc<dyn crate::iceberg::scheduler::Inventory>,
 }
 
-pub(crate) fn finish_shutdown(outcome: cellar::sdk::NodeOutcome) -> Result<()> {
-    let cellar::sdk::NodeOutcome::Stopped(report) = outcome else {
+pub(crate) fn finish_shutdown(outcome: cellule::sdk::NodeOutcome) -> Result<()> {
+    let cellule::sdk::NodeOutcome::Stopped(report) = outcome else {
         return Err(Error::Invalid("Cellar did not stop gracefully"));
     };
     // Stopped also represents a bounded, incomplete stop. Only completed
@@ -137,9 +137,9 @@ pub(crate) fn bucket(config: &Config, app: &str) -> Result<Bucket> {
                 &region,
                 None,
                 Some(app),
-                cellar::bucket::CloudSources {
+                cellule::bucket::CloudSources {
                     gcs: Default::default(),
-                    azure: cellar::bucket::AzureEnv::from_pairs(variables),
+                    azure: cellule::bucket::AzureEnv::from_pairs(variables),
                 },
             )
             .map_err(Error::sdk)
@@ -209,14 +209,14 @@ pub(crate) async fn start_with_buckets(
     stream_http: reqwest::Client,
     budget: crate::server::capacity::CellRuntimeBudget,
     buckets: (Bucket, Bucket),
-    application: Option<Arc<dyn cellar::sdk::Application>>,
+    application: Option<Arc<dyn cellule::sdk::Application>>,
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
-    let fleet = Arc::new(cellar::fleet::management::FleetClient::new(
+    let fleet = Arc::new(cellule::fleet::management::FleetClient::new(
         bucket.clone(),
         false,
     ));
-    let bootstrap = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let bootstrap = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     let key = bootstrap.run(PeerAuth::load_or_create(&bucket)).await;
     bootstrap.shutdown().await;
     let key = key.map_err(Error::sdk)?.map_err(Error::sdk)?;
@@ -240,7 +240,7 @@ pub(crate) async fn start_with_buckets(
             max_outbound_websockets: 1,
             ownership_on_evict: OwnershipOnEvict::Release,
             require_node_lease: true,
-            peer_protocol: cellar::peer_auth::PROTOCOL_VERSION,
+            peer_protocol: cellule::peer_auth::PROTOCOL_VERSION,
             operation_deadline_ms: Some(30_000),
             owner_log_recovery_backoff_ms: 1_000,
             owner_log_recovery_attempts: 10,
@@ -286,9 +286,9 @@ pub(crate) async fn start_with_buckets(
             // snapshots from spending the proof budget on request round trips.
             part_size: 32 * 1024 * 1024,
             timestamp_metadata_key: if bucket.scheme() == "az" {
-                cellar::sdk::ReplicaTimestampMetadataKey::Underscore
+                cellule::sdk::ReplicaTimestampMetadataKey::Underscore
             } else {
-                cellar::sdk::ReplicaTimestampMetadataKey::Litestream
+                cellule::sdk::ReplicaTimestampMetadataKey::Litestream
             },
         },
     )
@@ -465,7 +465,7 @@ pub(crate) async fn test_node(
 pub(crate) async fn test_node_with_application(
     directory: &std::path::Path,
     public_address: SocketAddr,
-    application: Arc<dyn cellar::sdk::Application>,
+    application: Arc<dyn cellule::sdk::Application>,
 ) -> RunningCells {
     start_test_node(directory, public_address, Some(application), None, None).await
 }
@@ -474,7 +474,7 @@ pub(crate) async fn test_node_with_application(
 async fn start_test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
-    application: Option<Arc<dyn cellar::sdk::Application>>,
+    application: Option<Arc<dyn cellule::sdk::Application>>,
     actions_executor: Option<crate::ActionsExecutorConfig>,
     max_active_cells: Option<usize>,
 ) -> RunningCells {
@@ -625,7 +625,7 @@ impl TestRuntime {
             executor.closing.cancel();
         }
         let outcome = node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .map_err(Error::sdk)?;
         finish_shutdown(outcome)?;
@@ -657,7 +657,7 @@ impl Drop for TestRuntime {
 #[cfg(test)]
 mod shutdown_tests {
     use super::finish_shutdown;
-    use cellar::sdk::{NodeOutcome, ShutdownMode, ShutdownReport};
+    use cellule::sdk::{NodeOutcome, ShutdownMode, ShutdownReport};
 
     fn completed() -> ShutdownReport {
         ShutdownReport {
@@ -713,7 +713,7 @@ mod shutdown_tests {
 
 // Capture SDK services behind one metrics callback so handler thread-safety
 // checks do not traverse the execution domain and its recursive worker graph.
-pub(crate) fn metrics(services: &cellar::sdk::HostServices) -> String {
+pub(crate) fn metrics(services: &cellule::sdk::HostServices) -> String {
     use std::sync::atomic::Ordering;
     let mut body = String::new();
     let work = services.application_work();
@@ -790,7 +790,7 @@ impl TestShutdown for TestRuntime {
 mod lease_tests {
     use std::time::Duration;
 
-    use cellar::{fleet::management::FleetClient, sdk::ExecutionDomain};
+    use cellule::{fleet::management::FleetClient, sdk::ExecutionDomain};
 
     use super::*;
 
@@ -833,7 +833,7 @@ mod lease_tests {
         drop(release);
         server.block_on(async {
             let _ = work.await.unwrap();
-            let _ = node.shutdown(cellar::sdk::ShutdownMode::Preserve).await;
+            let _ = node.shutdown(cellule::sdk::ShutdownMode::Preserve).await;
         });
         observer.block_on(domain.shutdown());
         assert!(renewed.is_ok(), "a blocked worker stopped lease renewal");

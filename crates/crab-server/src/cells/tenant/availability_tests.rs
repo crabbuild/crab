@@ -220,7 +220,7 @@ async fn availability_and_exact_intent_recovery_survive_native_restart() {
         .output;
     let outcome = started
         .node
-        .shutdown(cellar::sdk::ShutdownMode::Preserve)
+        .shutdown(cellule::sdk::ShutdownMode::Preserve)
         .await
         .unwrap();
     runtime::finish_shutdown(outcome).unwrap();
@@ -251,7 +251,7 @@ async fn availability_and_exact_intent_recovery_survive_native_restart() {
     assert_eq!(audit.items.len(), 2);
     let outcome = restored
         .node
-        .shutdown(cellar::sdk::ShutdownMode::Preserve)
+        .shutdown(cellule::sdk::ShutdownMode::Preserve)
         .await
         .unwrap();
     runtime::finish_shutdown(outcome).unwrap();

@@ -79,7 +79,7 @@ pub(crate) fn image(tag: &str) -> String {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn finish_host(info: cellar::sdk::NodeInfo) {
+pub(crate) async fn finish_host(info: cellule::sdk::NodeInfo) {
     // Cellar ResourceNames::new with no explicit namespace. The
     // test node has a private state path, even when node names are reused.
     let mut key = Sha256::new();

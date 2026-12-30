@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use cellar::sdk::{
+use cellule::sdk::{
     Context, HandlerFuture, Storage,
     containers::{
         SandboxAllocation, SandboxAllocationState, SandboxCatalog, SandboxFailure,
@@ -378,7 +378,7 @@ fn delivery_request(path: &str, bytes: &[u8]) -> Value {
 
 #[test]
 fn full_chunk_fits_the_sandbox_message_and_each_linux_argument() {
-    use cellar::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
+    use cellule::sdk::containers::MAX_SANDBOX_MESSAGE_BYTES;
 
     let request = delivery_request(&slot("artifact-7-128"), &vec![0xff; CHUNK_BYTES]);
     assert!(serde_json::to_vec(&request).unwrap().len() <= MAX_SANDBOX_MESSAGE_BYTES);

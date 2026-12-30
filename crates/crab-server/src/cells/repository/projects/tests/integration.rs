@@ -309,7 +309,7 @@ async fn existing_cells_require_explicit_preparation_without_rewriting_issues() 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_restart_retains_projects_items_parent_edges_and_submission_decisions() {
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

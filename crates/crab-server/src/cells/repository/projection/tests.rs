@@ -5,7 +5,7 @@ use crate::cells::repository::collaboration::lifecycle::{
 };
 use crate::cells::repository::{RepositoryAuthor, projects, result_u64_from_row};
 use crate::cells::{MutationIdentity, RepositoryCell, Result};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
+use cellule::sdk::{NodeOutcome, ShutdownMode};
 use uuid::Uuid;
 
 fn identity() -> MutationIdentity {

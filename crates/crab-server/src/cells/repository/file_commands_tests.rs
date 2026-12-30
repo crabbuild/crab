@@ -3,7 +3,7 @@ use crate::{
     app,
     cells::{CellClient, runtime},
 };
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 
 async fn write<M: Mutation>(cells: &CellClient, repository: Uuid, input: M::Input) -> M::Output {
     app::command_output(

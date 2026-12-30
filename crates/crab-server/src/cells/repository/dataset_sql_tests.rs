@@ -3,7 +3,7 @@ use crate::{
     app,
     cells::{repository::dataset_jobs::Split, runtime},
 };
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 
 fn plan(repository: Uuid) -> Plan {
     Plan {

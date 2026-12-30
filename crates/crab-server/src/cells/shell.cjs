@@ -26,7 +26,7 @@ process.env.HOME = home;
 // so that none can change how it works. The sandbox host adds names of its own.
 const defaults = Object.fromEntries(fs.readFileSync(image, "utf8").split("\0")
     .map(entry => /^([^=]+)=(.*)$/s.exec(entry)?.slice(1))
-    .filter(entry => entry && !/^(CELLAR|CLOUDFLARE)_/.test(entry[0])));
+    .filter(entry => entry && !/^(CELLAR|CELLULE|CLOUDFLARE)_/.test(entry[0])));
 // The files of shared actions, in a folder for each commit.
 const actions = join(process.env.TMPDIR, "actions");
 fs.mkdirSync(runnerTemp);

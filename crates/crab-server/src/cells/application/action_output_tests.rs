@@ -10,7 +10,7 @@ use crate::{
     },
     tests::{auth_state::DelayedAuth, http::Harness},
 };
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 use serde_json::json;
 
 type Check = Arc<dyn Fn(Storage) -> HandlerFuture<()> + Send + Sync>;

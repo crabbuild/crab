@@ -43,7 +43,7 @@ def measure(binary, target, writers, seconds, round_number, requests=None, *, st
         run.update(read_rounds=READ_ROUNDS, warmup_rounds=1)
     elif seconds is not None:
         command.extend(["--seconds", str(seconds), "--warmup", "5"])
-        run["warmup_seconds"] = 5
+        run.update(seconds=seconds, warmup_seconds=5)
     if strategy != "branch":
         command.extend(["--strategy", strategy, "--seed-files", str(SEED_FILES),
                         "--seed-bytes", str(SEED_BYTES), "--clone-depth", "0"])
@@ -80,6 +80,7 @@ def verified_levels(runs, strategy="branch"):
         if (run["status"] or mirrors != [expected]
                 or [r["concurrency"] for r in samples] != list(run["writers"])
                 or any(r.get("strategy", "branch") != strategy or not successful_level(r)
+                       or ("seconds" in run and r.get("window_sec") != run["seconds"])
                        or (strategy in ("fetch", "pull") and r["reads"] != r["concurrency"] * READ_ROUNDS)
                        or any(not math.isfinite(r.get(k, 0)) or r.get(k, 0) <= 0 for k in (*latencies, *rates))
                        for r in samples)):
@@ -142,7 +143,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--append-sweep", action="store_true",
                         help="Compare append limits using the handoff measuring build only")
-    parser.add_argument("--strategy", choices=["branch", "clone", "fetch", "pull", "session"], default="branch")
+    parser.add_argument("--strategy", choices=["branch", "clone", "fetch", "pull", "session", "sustained"],
+                        default="branch", help="sustained runs four branch writers for 90s on a fresh repository")
     node_options(parser)
     args = parser.parse_args()
     if args.append_sweep and args.strategy != "branch":
@@ -205,6 +207,11 @@ def main():
         if report["failures"]:
             return 1
     stress = not mac and args.strategy == "branch"
+    strategy = args.strategy
+    if strategy == "sustained":
+        # Keep the stock preflight above. A preceding one-writer level would
+        # change the starting history and hide the initial push rate.
+        strategy, writers, seconds = "branch", [4], 90
     for number in (1, 2):
         runs = []
         schedule = [(target, writers) for target in order]
@@ -212,11 +219,11 @@ def main():
             schedule.append(("crab", [64]))
         for target, levels in schedule:
             print(f"Round {number} {target} {levels}", flush=True)
-            run = trial(target, levels, seconds, number, strategy=args.strategy)
+            run = trial(target, levels, seconds, number, strategy=strategy)
             runs.append(run)
             report["comparison"].append(run)
             args.out.write_text(json.dumps(report, indent=2) + "\n")
-        failures = evaluate(runs, writers, stress=stress, strategy=args.strategy)
+        failures = evaluate(runs, writers, stress=stress, strategy=strategy)
         report["failures"].extend(f"Round {number} {reason}" for reason in failures)
         order.reverse()
     report["passed"] = not report["failures"]

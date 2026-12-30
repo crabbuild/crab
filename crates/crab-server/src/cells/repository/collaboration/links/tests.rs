@@ -650,7 +650,7 @@ async fn missing_invalid_and_archived_links_leave_state_and_activity_unchanged()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_restart_restores_both_indexes_tombstones_and_receipts() {
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

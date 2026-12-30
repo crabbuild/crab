@@ -31,7 +31,7 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use cellar::fleet::management::{FleetClient, NodeView, PageRequest};
+use cellule::fleet::management::{FleetClient, NodeView, PageRequest};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -110,7 +110,7 @@ impl Inventory for FleetClient {
     async fn peers(&self, owner: &str) -> Vec<NodeView> {
         // FleetClient reads the domain clock to judge lease expiry. Public
         // HTTP handlers run outside the node domain, including on retries.
-        let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+        let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
         let listing = self.nodes(PageRequest {
             limit: Some(32),
             ..Default::default()
@@ -123,7 +123,7 @@ impl Inventory for FleetClient {
         page.items.retain(|peer| {
             peer.id != owner
                 && peer.lease_current
-                && peer.protocol == cellar::peer_auth::PROTOCOL_VERSION
+                && peer.protocol == cellule::peer_auth::PROTOCOL_VERSION
                 && peer.load["pressured"] == false
                 && peer.load["draining"] != true
                 && peer.load["memory_headroom"] != false

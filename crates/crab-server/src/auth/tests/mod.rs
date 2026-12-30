@@ -647,7 +647,7 @@ pub(in crate::auth) async fn drain_account_audit(auth: &Authentication) {
     .await;
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

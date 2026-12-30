@@ -10,13 +10,13 @@ integration surfaces should be recorded here before release.
   may now take 256 MiB instead of 128 MiB. A server with the complete Kubernetes takes up
   to 3.1 GB of memory while it checks that index after a start. See
   [the limit](crates/crab-metadata/docs/browse.md#limit-the-size-of-a-graph).
-- Crab Server runs on Cellar main at `6c128a3b3`, including changes to
+- Crab Server uses Cellule 0.5.0 (formerly Cellar) at `f104f9385`, including changes to
   replication and checkpoints. A push to a busy repository no longer waits for
   seconds while Cellar uploads the repository's whole Cell database.
   Cellar merges replication files in the background to shorten restores of
   busy Cells and removes superseded files after checking ownership.
-  `crab-server cells runtime` reports `0.4.1+6c128a3b3`. Drain and upgrade all
-  nodes together. Review the
+  `crab-server cells runtime` reports `0.5.0+f104f9385`. The peer protocol and
+  follower state checksum changed. Use a fresh fleet and review the
   [runtime and upgrade notes](crates/crab-server/CELLAR.md#dependency-pins)
   before changing an existing installation.
 - Clones of the same commit share one pack on Crab Server whatever client makes

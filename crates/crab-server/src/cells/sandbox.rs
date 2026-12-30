@@ -1,5 +1,5 @@
 //! Cellar host wiring shared by serving and the disposable Linux qualification.
-use cellar::sdk::{
+use cellule::sdk::{
     Application, Cell, CellIdentity, Context, DeploymentGraph, HandlerFuture, Invocation, Output,
     containers::SandboxExecutor,
 };
@@ -35,12 +35,12 @@ pub(super) fn engine(
     image: String,
     fence: String,
     resources: Resources,
-) -> SdkResult<cellar::container::EngineOptions> {
+) -> SdkResult<cellule::container::EngineOptions> {
     declare(graph);
     let deployment = &mut graph.primary;
     deployment
         .containers
-        .push(cellar::container::ContainerSpec {
+        .push(cellule::container::ContainerSpec {
             class_name: CLASS.into(),
             image,
             instance_type: Some(resources.instance.into()),
@@ -49,8 +49,8 @@ pub(super) fn engine(
             exposed_ports: Vec::new(),
         });
     deployment.fence_image = Some(fence);
-    Ok(cellar::container::EngineOptions {
-        capacity: Some(cellar::container::CapacityLimits::new(
+    Ok(cellule::container::EngineOptions {
+        capacity: Some(cellule::container::CapacityLimits::new(
             resources.slots,
             resources.memory_bytes,
         )?),
@@ -84,11 +84,11 @@ impl Application for Enrolled {
         (class == CLASS).then(|| self.executor.clone())
     }
 
-    fn validate_deployment(&self, deployment: &cellar::fleet::LoadedDeployment) -> SdkResult<()> {
+    fn validate_deployment(&self, deployment: &cellule::fleet::LoadedDeployment) -> SdkResult<()> {
         self.application.validate_deployment(deployment)
     }
 
-    fn rpc_catalog(&self) -> Option<&cellar::sdk::rpc::Catalog> {
+    fn rpc_catalog(&self) -> Option<&cellule::sdk::rpc::Catalog> {
         self.application.rpc_catalog()
     }
 

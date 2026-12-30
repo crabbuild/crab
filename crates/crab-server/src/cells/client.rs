@@ -13,7 +13,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use cellar::sdk::{IngressHandle, IngressResponse};
+use cellule::sdk::{IngressHandle, IngressResponse};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -206,7 +206,7 @@ impl CellClient {
                         Address::Repository(repository),
                         None,
                         (),
-                        cellar::sdk::RuntimePolicy::default().handler_budget,
+                        cellule::sdk::RuntimePolicy::default().handler_budget,
                     )
                     .await;
                 if !matches!(state, Err(Error::Unavailable)) || started.elapsed() >= patience {
@@ -486,7 +486,7 @@ impl CellClient {
                 let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
                 let status = response.status();
                 let headers = response.headers();
-                let overload = headers.get("x-cellar-overload");
+                let overload = headers.get("x-cellule-overload");
                 let overloaded = overload.is_some();
                 let refused = status == StatusCode::SERVICE_UNAVAILABLE
                     && overload.is_some_and(|value| value == "cell");

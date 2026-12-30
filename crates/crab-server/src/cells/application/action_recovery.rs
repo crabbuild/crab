@@ -305,7 +305,7 @@ async fn retire(
                         pending = true;
                         continue;
                     }
-                    let catalog = cellar::sdk::containers::SandboxCatalog::open(context)
+                    let catalog = cellule::sdk::containers::SandboxCatalog::open(context)
                         .map_err(Error::sdk)?;
                     if jobs.is_some() {
                         // Revocation is durable and Grant rejects cancelled jobs.
@@ -379,7 +379,7 @@ async fn retire(
 // trusting absence. A racing reservation retains its name even after deletion.
 async fn close_unreserved(
     context: &Context,
-    catalog: &cellar::sdk::containers::SandboxCatalog,
+    catalog: &cellule::sdk::containers::SandboxCatalog,
     name: &str,
 ) -> Result<bool> {
     catalog

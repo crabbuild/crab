@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Fixture {
     server: Arc<Server>,
-    node: Option<cellar::sdk::Node>,
+    node: Option<cellule::sdk::Node>,
     local: tempfile::TempDir,
     organization: Uuid,
     owner: Uuid,
@@ -246,7 +246,7 @@ impl Fixture {
             .node
             .take()
             .unwrap()
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap();
         crate::cells::runtime::finish_shutdown(stopped).unwrap();
@@ -267,7 +267,7 @@ impl Fixture {
             self.node
                 .take()
                 .unwrap()
-                .shutdown(cellar::sdk::ShutdownMode::Preserve)
+                .shutdown(cellule::sdk::ShutdownMode::Preserve)
                 .await
                 .unwrap(),
         )

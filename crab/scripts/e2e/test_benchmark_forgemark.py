@@ -75,12 +75,12 @@ class PushCostsTest(unittest.TestCase):
 
     def test_replication_rounds_report_milliseconds_without_peer_names(self):
         events = server_events([
-            b'event="log_ship_round" capture_ms=5 fsync_us=1200 ship_ms=9',
+            b'event="log_ship_round" capture_ms=5 fsync_us=1200 file_write_us=2700 ship_ms=9',
             b'event="log_append_serve" leader=private state_fsync_us=3750',
             b'event="log_append_rtt" member=private rtt_ms=7',
         ])
         self.assertEqual(events["phase_ms"], {
-            "capture": [5] * 3, "capture_fsync": [1.2] * 3, "ship": [9] * 3,
+            "capture": [5] * 3, "capture_fsync": [1.2] * 3, "capture_write": [2.7] * 3, "ship": [9] * 3,
             "follower_fsync": [3.75] * 3, "follower_rtt": [7] * 3,
         })
 
@@ -88,7 +88,8 @@ class PushCostsTest(unittest.TestCase):
         def round_trip(*args, server_stderr, **kwargs):
             server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
 
-        args = SimpleNamespace(strategy="clone", append_requests=None, nodes=3, node_workers=None, cellar_disk_gib=32)
+        args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False,
+                               nodes=3, node_workers=None, cellar_disk_gib=32)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip", round_trip),
@@ -276,6 +277,25 @@ class ReadLevelTest(unittest.TestCase):
 
 
 class QualificationTest(unittest.TestCase):
+    def test_sustained_pushes_start_with_four_writers_in_both_orders(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "crab-server").write_bytes(b"test")
+            report = root / "report.json"
+            argv = ["qualify", "--bin", directory, "--out", str(report), "--strategy", "sustained"]
+            stock = dict(status=0, results=[dict(verified_branches=6)])
+            order = [*CONTROLS, "crab"]
+            targets = order + list(reversed(order))
+            failed = [dict(target=t, writers=[4], status=1, results=[]) for t in targets]
+            with (
+                patch("sys.argv", argv), patch("platform.system", return_value="Darwin"),
+                patch("qualify_forgemark.measure", side_effect=[stock, *failed]) as run,
+            ):
+                self.assertEqual(qualify_forgemark.main(), 1)
+            self.assertEqual(run.call_args_list[0].args[2:4], ([1, 4], None))
+            self.assertEqual([(c.args[1:4], c.kwargs["strategy"]) for c in run.call_args_list[1:]],
+                             [((t, [4], 90), "branch") for t in targets])
+
     def test_clean_mirror_cannot_hide_unverified_session_pushes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -365,6 +385,14 @@ class QualificationTest(unittest.TestCase):
 
     def test_nonfinite_latency_cannot_win(self):
         self.crab["p95_ms"] = float("nan")
+        self.assertTrue(evaluate(self.runs, [1], stress=False))
+
+    def test_short_window_cannot_win_a_sustained_comparison(self):
+        for run in self.runs:
+            run["seconds"] = 90
+            run["results"][0]["window_sec"] = 90
+        self.assertEqual(evaluate(self.runs, [1], stress=False), [])
+        self.crab["window_sec"] = 30
         self.assertTrue(evaluate(self.runs, [1], stress=False))
 
     def test_read_runs_require_all_bursts_and_a_single_verified_branch(self):

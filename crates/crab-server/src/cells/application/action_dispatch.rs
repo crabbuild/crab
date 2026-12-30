@@ -12,7 +12,7 @@ use crate::cells::{
     },
     unix_now_ms,
 };
-use cellar::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFailureKind};
+use cellule::sdk::containers::{SandboxAllocationState, SandboxFailure, SandboxFailureKind};
 use ed25519_dalek::Signer;
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -69,7 +69,7 @@ pub(super) async fn report(
 pub(super) async fn deliver_lease(
     context: &Context,
     host: &Enrollment,
-    child: &cellar::sdk::containers::SandboxAllocation,
+    child: &cellule::sdk::containers::SandboxAllocation,
     until: i64,
 ) -> Result<()> {
     // Only a committed expiry can cross the sandbox boundary. Bind the
@@ -106,7 +106,7 @@ async fn heartbeat(
         // Submit intent alone is ambiguous. Never keep a missing, cancelled
         // or terminated execution alive just because the alarm still runs.
         let input = executor::execution(&permit.assignment.manifest);
-        let status = cellar::sdk::containers::SandboxCatalog::open(context)
+        let status = cellule::sdk::containers::SandboxCatalog::open(context)
             .map_err(Error::sdk)?
             .execute_child(context, child, "container.execution.observe", input)
             .await

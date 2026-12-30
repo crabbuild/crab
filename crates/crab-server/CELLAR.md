@@ -1,17 +1,20 @@
 # Native Cellar runtime
 
-Cellar is the Cell runtime embedded in `crab-server`. The server uses the
-`cellar-main` SDK, imported as `cellar`, at revision
-[`6c128a3b3`](https://github.com/crabbuild/cellar/commit/6c128a3b35af6251afcbec01c6a61b9d11dae477)
+Cellar is the Cell runtime embedded in `crab-server`. Upstream renamed
+the project to Cellule in 0.5.0. Crab uses the `cellule` SDK at revision
+[`f104f9385`](https://github.com/crabbuild/cellar/commit/f104f93858d2877ca4ff40c5dee4701af2e67c56)
 of Cellar's main branch. This revision includes the replication and SQLite
 checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
+See the [three-node Git comparison](../../crab/docs/benchmarks/forgemark-cellule-f104f938-rustfs.md)
+for throughput, latency and restart checks against Git and replicated Enroute.
 
-The matching `cellar-container` adapter supports
+The matching `cellule-container` adapter supports
 [native Actions qualification](../../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
-lockfile, for example `0.4.1+6c128a3b3`.
+lockfile, for example `0.5.0+f104f9385`. The runtime identifier remains
+`cellar`, as do the `crab_cellar_*` metrics and `.crab/cellar/` storage prefix.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
 manages leases, activation, replication, recovery and eviction. It keeps each
@@ -35,6 +38,13 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
 
 ### Dependency pins
 
+**Use a fresh fleet for 0.5.0 qualification.** The SDK changed its
+[peer stream protocol](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/mod.rs#L3173)
+and [follower state checksum](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/follower_state.rs#L52).
+An existing follower can reject its previous state. Keep the old fleet
+and its journals intact until a migration has verified recovery of
+acknowledged pushes. A same-version restart tests only the new format.
+
 - The workspace matches Cellar's exact `rusqlite = 0.40.2` dependency. It
   disables the default features. It keeps bundled SQLite, statement caching and
   checked unsigned integer conversions.
@@ -44,7 +54,7 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   concurrent write/checkpoint connections. This removes the old SQLite
   dependency blocker. Provider, fault, resource and cross-platform
   qualification gates remain.
-- `cellar-main` and `cellar-container` come from the same Git revision. There are
+- `cellule` and `cellule-container` come from the same Git revision. There are
   no dependency patches or vendored changes.
 - Cellar serializes reload capture with checkpoint work. Reload therefore
   keeps only the database position already uploaded to object storage.
@@ -56,8 +66,8 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
   two seconds budgets 30 conditional writes per node per minute, up from
   18 for a ten-second lease. Slow renewals can increase traffic. Check
   renewal latency and false evictions under storage pressure before rollout.
-- Update and drain all peers together. Mixed Cellar runtime versions are not
-  qualified. Do not roll back to 0.4.0: it cannot read the journals in which
+- Mixed Cellar runtime versions are not qualified.
+  Do not roll back to 0.4.0. It cannot read the journals in which
   followers now keep the latest commits.
 - Cellar signs its internal `/do/`, `/cell/` and `/evict/` routes with the
   fleet key and hides handler errors from clients. Crab calls none of those
@@ -961,11 +971,11 @@ ready matrix ranges and their digest changes with that representation.
   do not trigger replay.
 - The Actions repository run lookup and ActionRun inspection may each
   repeat one identical read after a one-second delay. This applies only
-  to HTTP 500 or 503 without `x-cellar-overload` or `Retry-After`. Admission
+  to HTTP 500 or 503 without `x-cellule-overload` or `Retry-After`. Admission
   must remain open. Both attempts share the original 30-second budget
   and the same minimum revision. A second refusal reaches the caller.
 - Cellar marks a pre-dispatch Cell refusal with HTTP 503 and
-  `x-cellar-overload: cell`. Except for the two Actions reads above, the
+  `x-cellule-overload: cell`. Except for the two Actions reads above, the
   client waits one second before one identical retry within the original
   deadline. This consumes the same retry allowance for mutations. Other
   reads fail on ambiguous overload.

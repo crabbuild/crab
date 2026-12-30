@@ -1,4 +1,4 @@
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 
 use super::*;
 use crate::{app, cells::runtime};

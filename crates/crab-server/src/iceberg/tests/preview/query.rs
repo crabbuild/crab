@@ -860,7 +860,7 @@ async fn three_replicas_exchange_rows_and_resume_a_stopped_coordinator() {
             request.clone(),
         )
         .await;
-        stopped.stop(cellar::sdk::ShutdownMode::Preserve).await;
+        stopped.stop(cellule::sdk::ShutdownMode::Preserve).await;
         // Only the Repository owner scans this ledger during maintenance.
         // The HTTP harness holds that Cell while the other peer runs tasks.
         let survivor = h.server.clone();
