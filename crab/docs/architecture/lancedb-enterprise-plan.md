@@ -55,6 +55,68 @@ separate work.
 | [Remote QueryTable](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog) | Pinned retrieval | Read via the Python namespace client using a repository read token alone. Validate Arrow keys and revocation. |
 | [IVF-flat search](../../../crates/crab-server/docs/repository-apis.md#indexed-retrieval) | QueryTable | Count cold range reads for one probe and compare full probes to exact after a shard change. Measure recall and cost before selecting a default. |
 | [Release manifests](../../../crates/crab-server/docs/repository-apis.md#protected-lance-releases) | All four | Promote two compatible releases. Reject stale generation and failed checks. Restore the original manifest and reject a stale reader. |
+| [Replica serving](../../../crates/crab-server/docs/repository-apis.md#query-the-active-release-on-a-replica) | Release manifests | Race promotions, read each listener during cutover, withhold a warm rollback root and verify restored rows under a fresh activation. |
+
+## Replica activation and verification
+
+The owner commits a single decision for all replicas. Only the live query
+route bypasses Git owner forwarding for this workflow. Every replica reads
+the protected pointer from the Repository Cell and verifies the release
+again after merging scores. There is no per-node mutable pointer to reconcile.
+
+```text
+Admin -> owner -> check shared files -> Cell compare-and-swap
+Reader -> replica -> resolve release in Cell
+                  -> route verified batches to scoring peers
+                  -> recheck activation in Cell -> rows or conflict
+```
+
+For the [three-listener test](../../../crates/crab-server/src/api/integrations/pipelines/tests/policies.rs),
+build the UI and [debug decoder](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog).
+Use Python 3.14 with Lance, Lance Namespace, LanceDB, PyArrow, Playwright
+and requests. Put that Python and OpenSSL 3 on PATH for the peer TLS fixture.
+Run from the repository root on macOS or Linux.
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --locked -p crab-server --lib three_nodes_serve_lance_releases -- --ignored --nocapture
+```
+
+The default fixture uses in-memory object storage and local Cell persistence.
+To exercise Fleet durability, set `CRAB_HTTP_CELL_TEST_ENDPOINT` to a loopback
+RustFS URL, `CRAB_HTTP_CELL_TEST_BUCKET` to a disposable bucket and
+`CRAB_HTTP_CELL_TEST_PREFIX` to a fresh prefix. Provide that instance's
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Each run creates unique
+storage prefixes. The fixture deliberately removes and restores a test root.
+
+With the disposable RustFS settings above, run the owner-loss test. It starts
+two [replica processes](../../../crates/crab-server/src/server/peer_e2e_tests/lance_fleet.rs)
+with separate clients, caches, listeners and local directories. The harness
+cancels the owning Cell node without a graceful transfer after rollback.
+Survivors must serve the restored generation and reject stale pins. They
+then submit the same rollback through both listeners and compare receipts.
+The second command uses an in-process Fleet and requires no RustFS settings.
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --locked -p crab-server --lib lance_release_survives_owner_loss_in_separate_processes -- --ignored --nocapture
+RUST_MIN_STACK=16777216 cargo test --locked -p crab-server --lib ten_million_logical_vectors -- --ignored --nocapture
+```
+
+The private release cycle also pushes a native table of 8,161 vectors at
+4,096 dimensions. It builds 33 scan windows across two checkpoints and
+retrieves the last row by its original ordinal. Run it with the same Python
+and decoder setup using the filter `private_lance_retrieval_release_cycle`.
+
+The [routing test](../../../crates/crab-server/src/api/datasets/search/directory_tests.rs)
+covers 10M logical ordinals at 768 dimensions with four distinct selected payloads
+and repeated unselected windows.
+It checks global ties, two peers and loss of a scoring reply. The coordinator
+still reads and decodes selected postings. Workers receive vectors for
+scoring only. One host cannot establish cross-host recovery time or zone
+isolation. Full ingestion, recall, per-tenant load and cold and warm tail
+latency on 10M distinct vectors remain production gates.
+
+Run the [deployment drill](../../../crates/crab-server/docs/repository-apis.md#check-a-deployment-after-promotion-or-rollback)
+on independent hosts before sending traffic to a new generation.
 
 ## Qualification record for the local stack
 
@@ -68,10 +130,30 @@ the trusted runner with a local CI transport.
 | --- | --- |
 | `private_lance_qualification` | Two writers raced. Git recorded one marker per successful append. A missing private part blocked recovery at the new prefix. Restoring the part let the worker recover both appends in order, clear reader grants and serve the last row at the original commit. |
 | `private_lance_qualification` with cold caches | One probe used one root GET and one range GET across three sources. Full probing used four GETs and returned the same nearest row. A documentation change reused the partitions without fetching source data. |
+| `three_nodes_serve_lance_releases` | Three listeners in one macOS process passed with both local persistence and RustFS Fleet durability. Only one competing promotion won. Each node returned keys 9, 11 and 9 at generations 1, 2 and 3. A missing root blocked rollback. Rotating the approval credential blocked serving. |
 | `private_lance_retrieval_release_cycle` | A regression blocked merge and promotion. A tested repair passed. The fixture promoted twice, rejected stale generations, rolled back and queried the restored release through Lance Namespace. |
 | `private_lance_release_requires_verified_promotion_and_rollback` | A green CI response could not override a failed judgment. Promotion and retry succeeded. A new commit restored the prior tree. |
 | `lancedb_transaction_publishes_one_commit` | Chromium followed a changed ranking to the correct row, split and commit. |
 | `private_lance_catalog_pins_the_declared_version` | The native client reopened three pinned commits after branch motion, preserved adjacent 64-bit keys and returned nearest keys 4, 5 and 4. Revoked access failed. |
+
+For the four-row and five-row release fixture, each cold peer read one root
+and one partition (2,821 and 2,868 bytes respectively). Repeating the query
+used zero artifact reads. Promotion verification read 2,868 bytes in two GETs
+and rollback verification read 2,821 bytes in two GETs. Each had zero HEADs
+and range GETs. Counts cover instrumented dataset reads, excluding Cell
+traffic, Git pinning and the losing concurrent request.
+
+In three local RustFS runs, both surviving processes completed the generation
+3 probe within 6.418, 6.378 and 6.428 seconds respectively. Timing starts
+after owner cancellation and includes the pinned read, unpinned replay and
+rejection of the previous UUID. Each pair of writes returned one identical
+generation 4 receipt. Production recovery time still needs a deployment drill.
+
+The 10M routing fixture used 10,000 windows of 1,000 rows. Four probes
+read 9 whole objects and 4 ranges, 13,777,450 bytes with zero HEADs.
+Both warm queries used zero storage reads. Dropping a scoring reply on
+each peer in turn left the same ten global row positions. These figures
+exclude peer transfer and the separate cost of preparing the directory.
 
 The separate 100,000-row run covered 120 cold and warm request waves
 with 1, 8 and 32 clients. Cold Parquet requests shared four derived GETs
@@ -85,7 +167,7 @@ append with a key above the JavaScript safe integer range.
 
 Both production phase gates remain open. Run the [image probe](../../scripts/e2e/check_lance_image.sh)
 in the deployment image, repeat the private suite with the packaged reader,
-and qualify multiple nodes, owner loss during publication, grant revocation
+and qualify independent hosts, owner loss during publication, grant revocation
 during reads and the full scale matrix. Local results do not establish
 service latency or durability guarantees.
 

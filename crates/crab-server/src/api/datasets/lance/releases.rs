@@ -5,12 +5,16 @@ use axum::extract::DefaultBodyLimit;
 use uuid::Uuid;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    Router::new().route(
-        "/api/repos/{owner}/{name}/datasets/lance/releases",
-        get(current)
-            .post(activate)
-            .layer(DefaultBodyLimit::max(16384)),
-    )
+    Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/datasets/lance/releases",
+            get(current)
+                .post(activate)
+                .layer(DefaultBodyLimit::max(16384)),
+        )
+        .route_layer(axum::middleware::from_fn(
+            crate::metrics::DatasetMetrics::measure_query,
+        ))
 }
 
 async fn current(
@@ -195,9 +199,6 @@ async fn activate(
     })
     .await
     .map_err(|_| Problem::Timeout)??;
-    if actor != admin(&server, &principal, &repo).await? {
-        return Err(app::Error::Forbidden.into());
-    }
     let cell = app::repository_cell(&server, &repo)?;
     let command = ledger::Request {
         scope: index::scope(&repo),
@@ -206,9 +207,33 @@ async fn activate(
         request_id: change.request_id,
         expected_generation: change.expected_generation,
     };
+    let plan = cell
+        .client
+        .query::<ledger::Preflight>(cell.target, None, command.clone())
+        .await
+        .map_err(app::Error::Cell)?
+        .output
+        .ok_or(Problem::LanceConflict)?;
+    if let ledger::Plan::Verify(release, roots) = &plan {
+        tokio::time::timeout(DEADLINE, async {
+            for (item, root) in release.members().zip(roots) {
+                search::verify(&server, &repo, item, root).await?;
+            }
+            Ok::<_, Problem>(())
+        })
+        .await
+        .map_err(|_| Problem::Timeout)??;
+    }
+    if command.actor != admin(&server, &principal, &repo).await? {
+        return Err(app::Error::Forbidden.into());
+    }
+    let roots = match plan {
+        ledger::Plan::Replay(receipt) => return Ok(no_store(Json(receipt))),
+        ledger::Plan::Verify(_, roots) => roots,
+    };
     let release = cell
         .client
-        .command::<ledger::Activate>(cell.target, app::mutation_identity()?, command)
+        .command::<ledger::Activate>(cell.target, app::mutation_identity()?, (command, roots))
         .await
         .map_err(app::Error::Cell)?
         .output

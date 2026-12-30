@@ -24,9 +24,80 @@ pub(super) struct Segment {
 enum Page {
     Inline(ivf::Partition),
     Stored(Artifact),
+    Group(Artifact),
 }
 
 impl Segment {
+    // A checkpoint covers consecutive source windows. Keep their global starts
+    // when probing sparse pages so ties and row identities survive a handoff.
+    pub(super) fn group(
+        page: Artifact,
+        leaves: &[Segment],
+        spec: &SearchSpec,
+    ) -> Result<Self, Error> {
+        let first = leaves.first().ok_or(Error::Invalid)?;
+        if leaves.len() > dataset_jobs::CHECKPOINT_SHARDS as usize {
+            return Err(Error::Invalid);
+        }
+        let mut rows = 0;
+        let mut bytes = 0;
+        let mut mean = vec![0f64; spec.dimension as usize];
+        for leaf in leaves {
+            if leaf.start != first.start.checked_add(rows).ok_or(Error::Invalid)?
+                || !(1..=MAX_ROWS).contains(&leaf.rows)
+                || !(1..=MAX_FILE).contains(&leaf.bytes)
+                || !valid_vector(spec, &leaf.center)
+                || !matches!(&leaf.page,Page::Stored(p) if (1..=MAX_ROOT).contains(&p.bytes))
+            {
+                return Err(Error::Invalid);
+            }
+            for (v, c) in mean.iter_mut().zip(&leaf.center) {
+                *v += f64::from(*c) * leaf.rows as f64;
+            }
+            rows += leaf.rows;
+            bytes += leaf.bytes;
+        }
+        let mut center: Vec<_> = mean.into_iter().map(|v| (v / rows as f64) as f32).collect();
+        if !valid_vector(spec, &center) {
+            center.clone_from(&first.center)
+        }
+        Ok(Self {
+            start: first.start,
+            rows,
+            bytes,
+            center,
+            page: Page::Group(page),
+        })
+    }
+
+    async fn leaves(
+        &self,
+        reader: &Decoder<'_>,
+        spec: &SearchSpec,
+        origin: bool,
+    ) -> Result<Vec<Segment>, Problem> {
+        let Page::Group(page) = &self.page else {
+            return Err(Error::Invalid.into());
+        };
+        let cache = &reader.server.dataset_indexes.sharded;
+        let data = if origin {
+            cache.read_origin(reader.repo, page, MAX_ROOT).await?
+        } else {
+            cache.read(reader.repo, page, MAX_ROOT).await?
+        };
+        let leaves: Vec<Self> = tokio::task::spawn_blocking(move || serde_json::from_slice(&data))
+            .await
+            .map_err(Error::from)?
+            .map_err(Error::from)?;
+        let bound = Self::group(page.clone(), &leaves, spec)?;
+        if (bound.start, bound.rows, bound.bytes) != (self.start, self.rows, self.bytes)
+            || bound.center != self.center
+        {
+            return Err(Error::Invalid.into());
+        }
+        Ok(leaves)
+    }
+
     pub(super) async fn seal(
         reader: &sharded::Reader<'_>,
         spec: &SearchSpec,
@@ -78,10 +149,11 @@ impl Segment {
 
     async fn open(
         &self,
-        reader: &sharded::Reader<'_>,
+        reader: &Decoder<'_>,
         spec: &SearchSpec,
     ) -> Result<ivf::Partition, Problem> {
         let part = match &self.page {
+            Page::Group(_) => return Err(Error::Invalid.into()),
             Page::Inline(part) => part.clone(),
             Page::Stored(page) => {
                 reader
@@ -101,6 +173,63 @@ impl Segment {
 }
 
 impl Root {
+    pub(super) async fn verify(&self, reader: &Decoder<'_>) -> Result<(), Problem> {
+        let cache = &reader.server.dataset_indexes.sharded;
+        let small = self.segments.len() <= 32
+            && self.segments.iter().map(|s| s.bytes).sum::<u64>() <= MAX_TOTAL;
+        // Limit origin traffic before opening any pages, even for a valid
+        // directory with many near-limit pages and few live rows.
+        let metadata: u64 = self
+            .segments
+            .iter()
+            .map(|s| match &s.page {
+                Page::Inline(_) => 0,
+                Page::Group(file) | Page::Stored(file) => file.bytes,
+            })
+            .sum();
+        if metadata > 128 << 20 {
+            return Err(Problem::Budget);
+        }
+        // Large releases validate the routing tier, never re-download the corpus
+        // on cutover. Each selected page and posting is authenticated on read.
+        if self.version == 2 {
+            use futures_util::TryStreamExt;
+            return stream::iter(self.segments.iter().map(Ok::<_, Problem>))
+                .try_for_each_concurrent(4, |seg| async move {
+                    seg.leaves(reader, &self.spec, true).await.map(drop)
+                })
+                .await;
+        }
+        for seg in &self.segments {
+            let part = match &seg.page {
+                Page::Group(_) => return Err(Error::Invalid.into()),
+                Page::Inline(part) => part.clone(),
+                Page::Stored(page) => {
+                    let bytes = cache.read_origin(reader.repo, page, MAX_ROOT).await?;
+                    serde_json::from_slice::<ivf::Partition>(&bytes).map_err(Error::from)?
+                }
+            };
+            part.validate(&self.spec)?;
+            if part.rows() != seg.rows || part.file.bytes != seg.bytes {
+                return Err(Error::Invalid.into());
+            }
+            if small {
+                let bytes = cache.read_origin(reader.repo, &part.file, MAX_FILE).await?;
+                let spec = self.spec.clone();
+                tokio::task::spawn_blocking(move || {
+                    let restored = ivf::restore(&bytes, part.file, &spec)?;
+                    if restored.lists != part.lists {
+                        return Err(Error::Invalid.into());
+                    }
+                    Ok::<_, Problem>(())
+                })
+                .await
+                .map_err(Error::from)??;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn decode(bytes: &[u8], spec: &SearchSpec, rows: u64) -> Result<Self, Error> {
         // A release pins the exact bytes of its root. Leave previously
         // approved flat directories immutable until those releases retire.
@@ -134,20 +263,42 @@ impl Root {
 
     pub(super) fn new(spec: &SearchSpec, segments: Vec<Segment>) -> Self {
         Self {
-            version: 1,
+            version: if segments
+                .first()
+                .is_some_and(|s| matches!(s.page, Page::Group(_)))
+            {
+                2
+            } else {
+                1
+            },
             spec: spec.clone(),
             segments,
         }
     }
 
     pub(super) fn validate(&self, spec: &SearchSpec, rows: u64) -> Result<(), Error> {
-        if self.version > 1 || &self.spec != spec || !(1..=MAX_PARTS).contains(&self.segments.len())
+        if self.version > 2 || &self.spec != spec || !(1..=MAX_PARTS).contains(&self.segments.len())
         {
             return Err(Error::Invalid);
         }
         let mut end = 0;
         for seg in &self.segments {
-            if seg.start != end
+            if self.version == 2 {
+                if seg.start != end
+                    || !matches!(&seg.page,Page::Group(p) if (1..=MAX_ROOT).contains(&p.bytes))
+                    || !valid_vector(spec, &seg.center)
+                    || !(1..=MAX_ROWS * dataset_jobs::CHECKPOINT_SHARDS as usize)
+                        .contains(&seg.rows)
+                    || !(1..=MAX_FILE * u64::from(dataset_jobs::CHECKPOINT_SHARDS))
+                        .contains(&seg.bytes)
+                {
+                    return Err(Error::Invalid);
+                }
+                end += seg.rows;
+                continue;
+            }
+            if matches!(seg.page, Page::Group(_))
+                || seg.start != end
                 || !(1..=MAX_ROWS).contains(&seg.rows)
                 || !valid_vector(spec, &seg.center)
                 || !(1..=MAX_FILE).contains(&seg.bytes)
@@ -186,7 +337,47 @@ impl Root {
 
     pub(super) async fn open(
         &self,
-        reader: &sharded::Reader<'_>,
+        reader: &Decoder<'_>,
+        request: &Request,
+    ) -> Result<Vec<ivf::Partition>, Problem> {
+        if self.version != 2 {
+            return self.open_leaves(reader, request).await;
+        }
+        let probes = request
+            .nprobes
+            .filter(|&n| n < ivf::LIMIT)
+            .ok_or(Problem::Budget)?;
+        let query = match &request.query {
+            QueryInput::Vector { vector, .. } | QueryInput::Namespace { vector, .. }
+                if valid_vector(&self.spec, vector) =>
+            {
+                vector
+            }
+            _ => return Err(input("Grouped search requires a valid query vector")),
+        };
+        let order = self.choose(query, probes);
+        let mut remaining = MAX_TOTAL;
+        for &i in &order {
+            let Page::Group(file) = &self.segments[i].page else {
+                return Err(Error::Invalid.into());
+            };
+            remaining = remaining.checked_sub(file.bytes).ok_or(Problem::Budget)?;
+        }
+        let groups = stream::iter(order)
+            .map(|i| self.segments[i].leaves(reader, &self.spec, false))
+            .buffered(4);
+        tokio::pin!(groups);
+        let mut leaves = Vec::new();
+        while let Some(group) = groups.next().await {
+            leaves.extend(group?)
+        }
+        let sparse = Self::new(&self.spec, leaves);
+        sparse.open_leaves(reader, request).await
+    }
+
+    async fn open_leaves(
+        &self,
+        reader: &Decoder<'_>,
         request: &Request,
     ) -> Result<Vec<ivf::Partition>, Problem> {
         let mut seed_page = None;
@@ -254,7 +445,7 @@ impl Root {
         let metadata = order
             .iter()
             .map(|&i| match &self.segments[i].page {
-                Page::Stored(page) => page.bytes,
+                Page::Group(page) | Page::Stored(page) => page.bytes,
                 Page::Inline(_) => 0,
             })
             .sum::<u64>();
@@ -277,35 +468,5 @@ impl Root {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sparse_routes_preserve_positions_and_reject_overlaps_and_spec_drift() {
-        let spec:SearchSpec=serde_json::from_value(json!({
-            "field":"vector","dimension":1,"metric":"l2","model":"survey","revision":"1","columns":[]
-        })).unwrap();
-        let segments = (0..128)
-            .map(|i| Segment {
-                start: i * 1024,
-                rows: 1024,
-                bytes: 128,
-                center: vec![i as f32],
-                page: Page::Stored(Artifact {
-                    bytes: 20,
-                    digest: [1; 32],
-                }),
-            })
-            .collect();
-        let mut root = Root::new(&spec, segments);
-        assert!(root.validate(&spec, 131072).is_ok());
-        assert_eq!(root.choose(&[100.5], 2), vec![100, 101]);
-        let changed = SearchSpec {
-            revision: "2".into(),
-            ..spec.clone()
-        };
-        assert!(root.validate(&changed, 131072).is_err());
-        root.segments[80].start -= 1;
-        assert!(root.validate(&spec, 131072).is_err());
-    }
-}
+#[path = "directory_tests.rs"]
+mod tests;

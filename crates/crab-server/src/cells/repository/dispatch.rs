@@ -850,6 +850,8 @@ pub(in crate::cells) fn dispatch_read(
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
         lance_releases::Current::ID => invoke_read::<lance_releases::Current>(context, input),
         lance_releases::Serving::ID => invoke_read::<lance_releases::Serving>(context, input),
+        lance_releases::Resolve::ID => invoke_read::<lance_releases::Resolve>(context, input),
+        lance_releases::Preflight::ID => invoke_read::<lance_releases::Preflight>(context, input),
         lance::Ancestors::ID => invoke_read::<lance::Ancestors>(context, input),
         lance::Pending::ID => invoke_read::<lance::Pending>(context, input),
         lance::History::ID => invoke_read::<lance::History>(context, input),

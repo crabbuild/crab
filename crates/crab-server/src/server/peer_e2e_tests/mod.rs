@@ -22,6 +22,7 @@ mod flow_audit;
 mod git_publication;
 mod huggingface;
 mod iceberg;
+pub(crate) mod lance_fleet;
 mod package_registry;
 mod pending_credentials;
 mod process;
@@ -41,6 +42,9 @@ use cellar::{
 /// How a host differs from a new node of ordinary size.
 #[derive(Clone, Copy, Default)]
 struct HostOptions {
+    // A subprocess cannot borrow the parent harness. It opens the same
+    // fixture catalog and identity provider over the shared storage endpoint.
+    external_fixture: bool,
     /// Cells that it keeps open at a time. Without a number, its memory decides.
     open_cells: Option<usize>,
     /// Where peers reached this node before it ended.
@@ -65,7 +69,7 @@ pub(crate) struct Host {
     management: tokio::task::JoinHandle<std::io::Result<()>>,
     public: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
     _reserved_public: Option<tokio::net::TcpListener>,
-    origin: String,
+    pub(crate) origin: String,
     pub(crate) server: Option<Arc<super::Server>>,
     owner_requests: Arc<AtomicUsize>,
     pub(crate) lose_partial: Arc<std::sync::atomic::AtomicBool>,
@@ -204,11 +208,19 @@ impl Host {
         let owner_requests = Arc::new(AtomicUsize::new(0));
         let lose_partial = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (server, public, reserved) = if let Some((root, fixture)) = root {
-            let auth = fixture.map(|(h, _)| h.replica_auth_at(&origin, &root));
+            let auth = if options.external_fixture {
+                let issuer = std::env::var("CRAB_TEST_LANCE_ISSUER").unwrap();
+                Some(crate::tests::http::Harness::replica_identity(
+                    &issuer, &origin, &root,
+                ))
+            } else {
+                fixture.map(|(h, _)| h.replica_auth_at(&origin, &root))
+            };
             // A worker with a given memory serves the repositories of its harness. Any
             // other host only has the same accounts.
             let catalog = match fixture {
                 Some((h, Some(_))) => h.server.catalog.clone().unwrap(),
+                None if options.external_fixture => crate::catalog::CatalogStore::new(root),
                 _ => crate::catalog::CatalogStore::with_cells(root, cells.client.clone()),
             };
             let repositories = super::load_repositories(&catalog).await.unwrap();
@@ -355,11 +367,15 @@ async fn rustfs_cellar_routes_over_mutual_tls_and_recovers_after_handoff() {
 // Give each load fixture a unique namespace and each node independent
 // data and lease clients, matching the server's fleet transport pools.
 fn rustfs_buckets() -> impl Fn() -> (Bucket, Bucket) {
+    named_buckets(Uuid::now_v7())
+}
+
+fn named_buckets(id: Uuid) -> impl Fn() -> (Bucket, Bucket) {
     let bucket = std::env::var("CRAB_HTTP_CELL_TEST_BUCKET").unwrap();
     let endpoint = std::env::var("CRAB_HTTP_CELL_TEST_ENDPOINT").unwrap();
     let prefix = std::env::var("CRAB_HTTP_CELL_TEST_PREFIX").unwrap();
     assert!(!prefix.trim_matches('/').is_empty());
-    let specification = format!("s3://{bucket}/{prefix}/cellar-{}", Uuid::now_v7());
+    let specification = format!("s3://{bucket}/{prefix}/cellar-{id}");
     let open = move || {
         Bucket::open(
             &specification,

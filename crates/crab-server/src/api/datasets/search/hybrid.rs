@@ -29,7 +29,7 @@ fn tokens(text: &str) -> impl Iterator<Item = String> + '_ {
 type Terms = BTreeMap<String, Vec<(u16, u32, u32)>>;
 type Bitmaps = Vec<(Value, Vec<(usize, u64)>)>;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Fields {
     // Ordinal in the projection, not a user-controlled file name.
@@ -135,7 +135,7 @@ fn column(spec: &SearchSpec, name: &str) -> Result<usize, Problem> {
 }
 
 pub(super) async fn prepare(
-    reader: &sharded::Reader<'_>,
+    reader: &Decoder<'_>,
     parts: &mut [ivf::Partition],
     request: &Request,
     spec: &SearchSpec,

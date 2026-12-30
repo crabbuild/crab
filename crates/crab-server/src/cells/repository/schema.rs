@@ -108,6 +108,8 @@ pub(in crate::cells) fn ensure_ready(
             | (lance_releases::Activate::ID, true)
             | (lance_releases::Current::ID, false)
             | (lance_releases::Serving::ID, false)
+            | (lance_releases::Resolve::ID, false)
+            | (lance_releases::Preflight::ID, false)
             | (dataset_exports::Inspect::ID, false)
             | (lance::History::ID, false)
             | (lance::Unsettled::ID, false)

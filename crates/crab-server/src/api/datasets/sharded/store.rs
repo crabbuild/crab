@@ -75,20 +75,31 @@ impl Cache {
             return Err(Error::Invalid);
         }
         let key = CacheKey::Derived(artifact.digest, artifact.bytes);
-        self.load(repo, key, async {
-            let path = object_path(repo, artifact);
-            let body = self
-                .store(repo)
-                .get_immutable_bounded(&path, artifact.bytes)
-                .await?;
-            if body.len() as u64 != artifact.bytes
-                || blake3::hash(&body).as_bytes() != &artifact.digest
-            {
-                return Err(Error::Invalid);
-            }
-            Ok(body)
-        })
-        .await
+        self.load(repo, key, self.read_origin(repo, artifact, maximum))
+            .await
+    }
+
+    // Activation must test shared storage even when the initiating host has
+    // all the files in memory. A warm hit cannot prove a cold replica can load.
+    pub(in crate::api::datasets) async fn read_origin(
+        &self,
+        repo: &Repository,
+        artifact: &Artifact,
+        maximum: u64,
+    ) -> Result<Bytes, Error> {
+        if artifact.bytes == 0 || artifact.bytes > maximum {
+            return Err(Error::Invalid);
+        }
+        let path = object_path(repo, artifact);
+        let (body, _) = self
+            .store(repo)
+            .get_with_etag_bounded(&path, artifact.bytes)
+            .await?;
+        if body.len() as u64 != artifact.bytes || blake3::hash(&body).as_bytes() != &artifact.digest
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(body)
     }
 
     // The published root authenticates the subrange digest independently

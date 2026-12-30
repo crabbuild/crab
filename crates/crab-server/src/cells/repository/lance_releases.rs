@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use super::{
     CLASS, Mutation, MutationResult, Read, Transaction,
-    dataset_jobs::{GetSearch, Scope, SearchSpec, Split, Target},
+    dataset_jobs::{Artifact, GetSearch, Scope, SearchIndex, SearchSpec, Split, Target},
     integrations::pipelines,
 };
 use crate::cells::{Result, directory::IdentityKey};
@@ -35,7 +35,7 @@ pub(crate) enum Action {
     },
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Request {
     pub scope: Scope,
     pub actor: IdentityKey,
@@ -249,16 +249,86 @@ fn approved(cx: &mut Transaction<'_>, scope: Scope, data: &Candidate) -> Result<
     }))
 }
 
-pub(crate) struct Activate;
+fn prepared(
+    cx: &mut Transaction<'_>,
+    scope: Scope,
+    item: &Manifest,
+) -> Result<Option<SearchIndex>> {
+    let data = &item.data;
+    let target = Target {
+        scope,
+        split: Split {
+            commit: data.commit.clone(),
+            config: data.config.clone(),
+            split: data.split.clone(),
+            search: None,
+        },
+    };
+    Ok(
+        GetSearch::execute(cx, (target, Some(data.spec.clone())))?.filter(|index| {
+            index.spec == item.search
+                && index.rows == item.rows
+                && blake3::Hash::from_bytes(index.root.digest)
+                    .to_hex()
+                    .as_str()
+                    == item.root_blake3
+        }),
+    )
+}
 
-impl Mutation for Activate {
+pub(crate) struct Resolve;
+
+impl Read for Resolve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 538;
-    type Input = Request;
-    type Output = Option<Release>;
+    const ID: u32 = 553;
+    type Input = (Scope, [u8; 32], Option<Uuid>, Option<(String, String)>);
+    type Output = Option<(Uuid, u64, Manifest, SearchIndex)>;
 
-    fn execute(cx: &mut Transaction<'_>, request: Request) -> Result<MutationResult<Self::Output>> {
-        use MutationResult::{Rejected, Success};
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (scope, viewer, expected, table): Self::Input,
+    ) -> Result<Self::Output> {
+        let Some(current) =
+            Current::execute(cx, scope)?.filter(|r| expected.is_none_or(|id| id == r.id))
+        else {
+            return Ok(None);
+        };
+        // Resolve the cohort and revalidate the entire bundle in the same read.
+        let Some(release) = Serving::execute(cx, (scope, Some(current.id), viewer))? else {
+            return Ok(None);
+        };
+        let item = match table {
+            None => &release.manifest,
+            Some((config, split)) => {
+                let Some(item) = release
+                    .members()
+                    .find(|m| m.data.config == config && m.data.split == split)
+                else {
+                    return Ok(None);
+                };
+                item
+            }
+        };
+        Ok(prepared(cx, scope, item)?
+            .map(|index| (release.id, release.generation, item.clone(), index)))
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) enum Plan {
+    Replay(Release),
+    Verify(Release, Vec<Artifact>),
+}
+
+pub(crate) struct Preflight;
+
+impl Read for Preflight {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 554;
+    type Input = Request;
+    type Output = Option<Plan>;
+
+    fn execute(cx: &mut Transaction<'_>, request: Request) -> Result<Self::Output> {
         let scope = request.scope;
         let current = Current::execute(cx, scope)?;
         request.actor.validate()?;
@@ -266,15 +336,15 @@ impl Mutation for Activate {
         let key = format!("{prefix}/{}", request.request_id);
         if let Some(saved) = cx.document::<Record>(&key)? {
             return Ok(if saved.request == request {
-                Success(Some(saved.release))
+                Some(Plan::Replay(saved.release))
             } else {
-                Rejected(None)
+                None
             });
         }
         if request.request_id.is_nil()
             || current.as_ref().map_or(0, |r| r.generation) != request.expected_generation
         {
-            return Ok(Rejected(None));
+            return Ok(None);
         }
         let mut rollout = None;
         let mut decision = "promote";
@@ -286,25 +356,25 @@ impl Mutation for Activate {
                         tables,
                         basis_points,
                     } => (tables.as_slice(), *basis_points),
-                    _ => return Ok(Rejected(None)),
+                    _ => return Ok(None),
                 };
                 if tables.is_empty() {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 }
                 if tables.len() > 8
                     || !(1..=10000).contains(&basis_points)
                     || current.as_ref().is_some_and(|r| r.rollout.is_some())
                 {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 }
                 let mut seen = std::collections::HashSet::new();
                 let mut members = Vec::new();
                 for data in tables {
                     if !seen.insert((&data.config, &data.split)) {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     }
                     let Some(next) = approved(cx, scope, data)? else {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     };
                     if let Some(prior) = current.as_ref().and_then(|r| {
                         r.members()
@@ -314,7 +384,7 @@ impl Mutation for Activate {
                         || next.base_spec != prior.data.spec
                         || next.base_root_blake3 != prior.root_blake3)
                     {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     }
                     members.push(next);
                 }
@@ -325,14 +395,14 @@ impl Mutation for Activate {
                         .members()
                         .any(|m| !seen.contains(&(&m.data.config, &m.data.split)))
                 {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 }
                 if basis_points < 10000 {
                     let Some(old) = &current else {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     };
                     if old.members().count() != tables.len() || !old.valid(cx)? {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     }
                     decision = "stage";
                     rollout = Some(Rollout {
@@ -346,14 +416,14 @@ impl Mutation for Activate {
             }
             Action::Rollback(id) => {
                 let Some(prior) = saved(cx, scope, *id)? else {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 };
                 if current
                     .as_ref()
                     .is_none_or(|r| r.rollout.is_none() && r.members().eq(prior.members()))
                     || !prior.valid(cx)?
                 {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 }
                 decision = "rollback";
                 (prior.manifest, prior.additional)
@@ -364,23 +434,23 @@ impl Mutation for Activate {
                 p99_ms,
             } => {
                 let Some(old) = &current else {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 };
                 let Some(stage) = &old.rollout else {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 };
                 let Some(stable) = saved(cx, scope, stage.stable)? else {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 };
                 if *recall_at_10_bps > 10000 || *basis_points > 10000 || !stable.valid(cx)? {
-                    return Ok(Rejected(None));
+                    return Ok(None);
                 }
                 if *recall_at_10_bps < 9500 || *p99_ms > 100 {
                     decision = "halt";
                     (stable.manifest, stable.additional)
                 } else {
                     if *basis_points <= stage.basis_points || !old.valid(cx)? {
-                        return Ok(Rejected(None));
+                        return Ok(None);
                     }
                     decision = "advance";
                     if *basis_points < 10000 {
@@ -394,7 +464,7 @@ impl Mutation for Activate {
             }
         };
         let Some(generation) = request.expected_generation.checked_add(1) else {
-            return Ok(Rejected(None));
+            return Ok(None);
         };
         let release = Release {
             scope,
@@ -418,6 +488,38 @@ impl Mutation for Activate {
                 .map(|r| cx.now_ms().saturating_sub(r.activated_ms)),
             manifest,
         };
+        let mut roots = Vec::new();
+        for member in release.members() {
+            let Some(index) = prepared(cx, scope, member)? else {
+                return Ok(None);
+            };
+            roots.push(index.root);
+        }
+        Ok(Some(Plan::Verify(release, roots)))
+    }
+}
+
+pub(crate) struct Activate;
+
+impl Mutation for Activate {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 538;
+    type Input = (Request, Vec<Artifact>);
+    type Output = Option<Release>;
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (request, verified): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        use MutationResult::{Rejected, Success};
+        // Another promotion or policy change can win during storage verification.
+        let release = match Preflight::execute(cx, request.clone())? {
+            Some(Plan::Replay(saved)) => return Ok(Success(Some(saved))),
+            Some(Plan::Verify(release, roots)) if verified == roots => release,
+            _ => return Ok(Rejected(None)),
+        };
+        let prefix = prefix(request.scope);
+        let key = format!("{prefix}/{}", request.request_id);
         cx.put_document(
             &key,
             &Record {

@@ -323,11 +323,52 @@ async fn private_lance_release_requires_verified_promotion_and_rollback() {
     qualify_release("qualify_lance_release.py").await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the sandboxed Lance reader and Python qualification environment"]
+async fn three_nodes_serve_lance_releases() {
+    let rustfs = std::env::var_os("CRAB_HTTP_CELL_TEST_BUCKET").is_some();
+    let store = if rustfs {
+        crate::tests::http::rustfs_store("lance-replicas")
+    } else {
+        crab_storage::Store::new(std::sync::Arc::new(object_store::memory::InMemory::new()))
+    };
+    crate::server::peer_e2e_tests::query_cluster_on(
+        &[2 << 30; 2],
+        store,
+        rustfs,
+        async |h, hosts| {
+            let origins: Vec<_> = hosts.iter().map(|host| host.origin.clone()).collect();
+            exercise_release(h, "qualify_lance_releases.py", &origins, None).await;
+        },
+    )
+    .await;
+}
+
 async fn qualify_release(script: &str) {
+    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
+    exercise_release(h, script, &[], None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires disposable RustFS, OpenSSL 3, Lance reader and Python qualification environment"]
+async fn lance_release_survives_owner_loss_in_separate_processes() {
+    crate::server::peer_e2e_tests::lance_fleet::run(async |h, origins, crash| {
+        exercise_release(h, "qualify_lance_releases.py", &origins, Some(crash)).await;
+    })
+    .await
+}
+
+async fn exercise_release(
+    h: Harness,
+    script: &str,
+    replicas: &[String],
+    mut crash: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>>,
+) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let h = Harness::with_pipelines(|_| async { Pipelines::default() }).await;
     let cookie = h.login().await;
     let repo = &h.server.repositories.values()[0];
     let scratch = tempfile::tempdir().unwrap();
@@ -350,21 +391,48 @@ async fn qualify_release(script: &str) {
         .unwrap();
     let mut input = child.stdin.take().unwrap();
     let mut commands = BufReader::new(child.stdout.take().unwrap()).lines();
-    let session = json!({"origin": h.origin, "cookie": cookie, "repository": repo.id});
+    let session = json!({"origin": h.origin, "cookie": cookie, "repository": repo.id, "replicas": replicas,"crash_owner":crash.is_some()});
     input
         .write_all(format!("{session}\n").as_bytes())
         .await
         .unwrap();
     // This harness has no background workers. Drain audit and drive jobs at
     // the same boundaries as the clients, before issuing dependent requests.
-    let status = tokio::time::timeout(Duration::from_secs(180), async {
+    let mut missing = None;
+    let status = tokio::time::timeout(Duration::from_secs(240), async {
         while let Some(command) = commands.next_line().await.unwrap() {
             match command.as_str() {
+                "crash" => {
+                    let (done, wait) = tokio::sync::oneshot::channel();
+                    crash.take().unwrap().send(done).unwrap();
+                    wait.await.unwrap();
+                }
                 "prepare" => {
                     while crate::api::datasets::prepare_due(&h.server, repo)
                         .await
                         .unwrap()
                     {}
+                }
+                // Remove a warmed root from this disposable store only. The
+                // owner must prove shared availability again before rollback.
+                "remove_root" => {
+                    let digest = commands.next_line().await.unwrap().unwrap();
+                    let digest = blake3::Hash::from_hex(digest).unwrap();
+                    let path = repo.layout.repo_path(&format!(
+                        "v2/derived/dataset-shards-v1/{}/objects/{digest}",
+                        repo.id
+                    ));
+                    let bytes = repo
+                        .store
+                        .get_immutable_bounded(&path, 2 << 20)
+                        .await
+                        .unwrap();
+                    repo.store.delete(&path).await.unwrap();
+                    missing = Some((path, bytes));
+                }
+                "restore_root" => {
+                    let (path, bytes) = missing.take().unwrap();
+                    repo.store.create_strict(&path, bytes).await.unwrap();
                 }
                 "audit" => h.drain_account_audit().await,
                 "sweep" => {

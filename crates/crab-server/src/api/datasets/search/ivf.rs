@@ -36,7 +36,7 @@ pub(super) fn train(values: &[f32], spec: &SearchSpec) -> Vec<u32> {
     labels
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Posting {
     pub center: Vec<f32>,
