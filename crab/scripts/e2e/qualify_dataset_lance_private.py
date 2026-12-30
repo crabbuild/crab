@@ -443,6 +443,30 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
         assert [hit["distance"] for hit in hits] == expected
     post("retrieve", {**search, "query": {**vector, "vector": [0.0, 0.0]}}, 400)
 
+    # Expanding the directory must leave a one-probe lookup at one root,
+    # one routing page and one vector range, with original split ordinals.
+    for count in (6, 12):
+        for row in range(len(files), count):
+            name = f"extra-{row}.parquet"
+            shard(name, row + 100)
+            files.append(name)
+        path.write_text(json.dumps(doc))
+        params["rev"] = push(headers["Origin"], writer)
+        binding, _ = prepare()
+        route = {
+            **params,
+            "spec": binding,
+            "query": {**vector, "vector": [count + 99, 1]},
+            "k": 1,
+        }
+        measure("cold")
+        hit = post("retrieve", {**route, "nprobes": 1}, 200)
+        cost = measure()["operations"]
+        assert cost["dataset_range"] == 1 and cost["dataset_get"] == 2, cost
+        assert hit["rows"] == post("retrieve", route, 200)["rows"]
+        assert hit["rows"][0]["row_idx"] == count - 1
+    del files[2:]
+
     # v1 includes the distractor at [5, 1]. Reinstating v3 restores the
     # judged nearest document even though the candidate commit has changed.
     params["split"] = "train"

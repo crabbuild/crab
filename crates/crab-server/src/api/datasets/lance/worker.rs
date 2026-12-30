@@ -239,7 +239,9 @@ async fn exchange(
         .env("LANCE_IO_THREADS", "2");
     command.env("TMPDIR", &scratch);
     let (offset, length, columns) = match scan {
-        Scan::Page(offset, length, columns) => (offset, length, columns),
+        Scan::Page(offset, length, columns) | Scan::Segment(offset, length, columns) => {
+            (offset, length, columns)
+        }
         Scan::Snapshot(_, offset, length) => (offset, length, &[][..]),
         Scan::Profile(ids) => (0, 0, ids),
         _ => (0, 0, &[][..]),
@@ -278,6 +280,10 @@ async fn exchange(
         Scan::Append(_) => {
             command.arg("--append");
             ("files", &[])
+        }
+        Scan::Segment(..) => {
+            command.arg("--segment");
+            ("ipc", &[])
         }
         Scan::Profile(_) => {
             command.arg("--profile");

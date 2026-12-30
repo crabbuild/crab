@@ -13,12 +13,13 @@ use serde_json::Value;
 use sharded::store;
 
 mod build;
+mod directory;
 mod ivf;
 mod remote;
 pub(super) use build::build;
 pub(super) use remote::{predicate, query_table};
 
-const MAX_PARTS: usize = 32;
+const MAX_PARTS: usize = 1024;
 const MAX_ROWS: usize = 16_384;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_TOTAL: u64 = 16 << 20;
@@ -274,12 +275,13 @@ async fn execute(
                 .sharded
                 .read(&repo, &item.root, MAX_ROOT)
                 .await?;
-            let partitions = tokio::task::spawn_blocking(move || {
-                serde_json::from_slice::<Vec<ivf::Partition>>(&root)
+            let spec = item.spec.clone();
+            let directory = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+                directory::Root::decode(&root, &spec, item.rows)
             })
             .await
-            .map_err(Error::from)?
-            .map_err(Error::from)?;
+            .map_err(Error::from)??;
+            let partitions = directory.open(&reader, &request).await?;
             let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT);
             let mut request = request;
             let selected = select(&mut request, &item.spec, &partitions, item.rows, |route| {
@@ -498,6 +500,14 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         ivf::order(&mut routes, &query, &spec.metric, exclude, &selection);
         // Sparse filters must never turn a one-probe request into a full scan.
         routes.truncate(limit);
+    }
+    if routes
+        .iter()
+        .map(|route| route.list.block.bytes)
+        .sum::<u64>()
+        > MAX_TOTAL
+    {
+        return Err(Problem::Budget);
     }
     // An empty Namespace result must retain the exact Arrow schema.
     if routes.is_empty() && matches!(request.query, QueryInput::Namespace { .. }) {

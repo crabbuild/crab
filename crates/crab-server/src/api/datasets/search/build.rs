@@ -11,19 +11,29 @@ use bytes::Bytes;
 use index::PreparationLease;
 
 enum Source<'a> {
-    Table(&'a lance::Declaration),
+    Table(&'a lance::Declaration, u64, usize),
     Parquet(&'a str),
     Converted(Artifact, index::Key),
 }
 
 async fn sources<'a>(
-    server: &Server,
-    repo: &Repository,
-    data: &Dataset,
+    reader: &sharded::Reader<'_>,
+    spec: &SearchSpec,
     split: &SplitView<'a>,
 ) -> Result<Vec<Source<'a>>, Problem> {
+    let (server, repo, data) = (reader.server, reader.repo, reader.data);
     if let Some(table) = split.lance {
-        return Ok(vec![Source::Table(table)]);
+        let (rows, _) = scan(reader, Some(table), Scan::Schema).await?;
+        // Bound one decoded batch separately from total table size. The
+        // reader resolves Lance deletion vectors before slicing live rows.
+        let window = MAX_ROWS.min((4 << 20) / (spec.dimension as usize * 4 + 64));
+        if rows == 0 || rows > (window * MAX_PARTS) as u64 {
+            return Err(Problem::Budget);
+        }
+        return Ok((0..rows as usize)
+            .step_by(window)
+            .map(|start| Source::Table(table, start as u64, window.min(rows as usize - start)))
+            .collect());
     }
     // The current sharded schema admits scalar fields only.
     if split.inventory.is_some() {
@@ -64,8 +74,8 @@ impl Source<'_> {
                 return Ok(hash.finalize());
             }
             Self::Parquet(path) => (*path, EntryKind::Blob),
-            Self::Table(table) => {
-                hash.update(&serde_json::to_vec(table).map_err(Error::from)?);
+            Self::Table(table, start, len) => {
+                hash.update(&serde_json::to_vec(&(table, start, len)).map_err(Error::from)?);
                 (&*table.path, EntryKind::Tree)
             }
         };
@@ -87,7 +97,7 @@ impl Source<'_> {
     ) -> Result<RecordBatch, Problem> {
         let names: Vec<_> = std::iter::once(&spec.field).chain(&spec.columns).collect();
         let (rows, body) = match self {
-            Self::Table(table) => {
+            Self::Table(table, start, len) => {
                 let (_, schema) = scan(reader, Some(table), Scan::Schema).await?;
                 let schema = lance::decode(&schema, 0)?.schema();
                 let ids = names
@@ -99,7 +109,9 @@ impl Source<'_> {
                             .map_err(|_| Error::Input("Unknown search column"))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                scan(reader, Some(table), Scan::Profile(&ids)).await?
+                let (_, body) =
+                    scan(reader, Some(table), Scan::Segment(*start, *len, &ids)).await?;
+                (*len as u64, body)
             }
             source => {
                 let bytes = match source {
@@ -128,7 +140,7 @@ impl Source<'_> {
                         }
                         bytes
                     }
-                    Self::Table(_) => return Err(Error::Invalid.into()),
+                    Self::Table(..) => return Err(Error::Invalid.into()),
                 };
                 let fields = serde_json::to_vec(&names).map_err(Error::from)?;
                 scan(reader, None, Scan::Parquet(&fields, &bytes)).await?
@@ -304,7 +316,11 @@ async fn partition(
     ivf::finish(&mut packed, &lists)?;
     let file = store::publish(cache, reader.repo, Bytes::from(packed), MAX_FILE).await?;
     store::record(cache, reader.repo, identity, &file).await?;
-    Ok(ivf::Partition { file, lists })
+    Ok(ivf::Partition {
+        start: None,
+        file,
+        lists,
+    })
 }
 
 async fn check_writer(reader: &sharded::Reader<'_>) -> Result<(), Problem> {
@@ -333,30 +349,42 @@ pub(in crate::api::datasets) async fn build(
     let projection = ProjectionReuse::for_preparation();
     let reader = sharded::Reader::new(server, &principal, repo, data, cancel, &projection, None);
     check_writer(&reader).await?;
-    let sources = sources(server, repo, data, split).await?;
+    let sources = sources(&reader, spec, split).await?;
     let mut progress = Progress::new(sources.len() as u32).map_err(app::Error::Cell)?;
     let mut pages = Vec::new();
     if let Some(previous) = lease.progress() {
-        for page in lease.checkpoints(0).await? {
-            let part = restore(&reader, page.artifact.clone(), spec).await?;
-            if page.end != progress.rows + part.rows() as u64 {
+        while progress.pages < previous.pages {
+            let saved = lease.checkpoints(progress.pages).await?;
+            if saved.is_empty() {
                 return Err(Error::Invalid.into());
             }
-            progress.append(&page).map_err(app::Error::Cell)?;
-            pages.push(part);
+            for page in saved {
+                let part = restore(&reader, page.artifact.clone(), spec).await?;
+                if page.end != progress.rows + part.rows() as u64 {
+                    return Err(Error::Invalid.into());
+                }
+                let pages_rows = part.rows() as u64;
+                progress.append(&page).map_err(app::Error::Cell)?;
+                pages.push(
+                    directory::Segment::seal(
+                        &reader,
+                        spec,
+                        part,
+                        (page.end - pages_rows) as usize,
+                        sources.len(),
+                    )
+                    .await?,
+                );
+            }
         }
         if previous != progress {
             return Err(Error::Invalid.into());
         }
     }
-    let mut bytes: u64 = pages.iter().map(|p| p.file.bytes).sum();
     for source in &sources[progress.shards as usize..] {
         let part = partition(&reader, source, spec).await?;
-        bytes += part.file.bytes;
         let end = progress.rows + part.rows() as u64;
-        if bytes > MAX_TOTAL || end > MAX_ROWS as u64 {
-            return Err(Problem::Budget);
-        }
+        let start = progress.rows as usize;
         let page = CheckpointPage {
             artifact: part.file.clone(),
             shards: 1,
@@ -364,12 +392,13 @@ pub(in crate::api::datasets) async fn build(
         };
         lease.checkpoint(progress, page.clone()).await?;
         progress.append(&page).map_err(app::Error::Cell)?;
-        pages.push(part);
+        pages.push(directory::Segment::seal(&reader, spec, part, start, sources.len()).await?);
         if lease.should_yield(progress) {
             return Ok(Update::Yield(progress));
         }
     }
-    ivf::routes(&pages, spec, progress.rows)?;
+    let pages = directory::Root::new(spec, pages);
+    pages.validate(spec, progress.rows)?;
     let root = store::publish_json(&server.dataset_indexes.sharded, repo, &pages, MAX_ROOT).await?;
     check_writer(&reader).await?;
     Ok(Update::PublishSearch { progress, root })

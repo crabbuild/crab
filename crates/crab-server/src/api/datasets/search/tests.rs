@@ -228,6 +228,7 @@ fn invalid_routing_fails_before_opening_vector_files() {
     }))
     .unwrap();
     let mut part = ivf::Partition {
+        start: None,
         file: Artifact {
             bytes: 100,
             digest: [0; 32],

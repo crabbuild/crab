@@ -72,6 +72,7 @@ pub(super) enum Scan<'a> {
     Schema,
     Page(u64, usize, &'a [usize]),
     Profile(&'a [usize]),
+    Segment(u64, usize, &'a [usize]),
     Sql(&'a str),
 }
 

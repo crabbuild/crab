@@ -47,9 +47,11 @@ pub(super) struct Posting {
     pub tuples: Option<Vec<Value>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Partition {
+    #[serde(skip)]
+    pub start: Option<usize>,
     pub file: Artifact,
     pub lists: Vec<Posting>,
 }
@@ -122,7 +124,11 @@ pub(super) fn restore(
         .filter(|_| size <= MAX_ROOT as usize)
         .ok_or(Error::Invalid)?;
     let lists = serde_json::from_slice(&data[start..]).map_err(Error::from)?;
-    let part = Partition { file, lists };
+    let part = Partition {
+        start: None,
+        file,
+        lists,
+    };
     part.validate(spec)?;
     let mut offset = 0;
     for list in &part.lists {
@@ -161,15 +167,20 @@ pub(super) fn routes<'a>(
     spec: &SearchSpec,
     rows: u64,
 ) -> Result<Vec<Route<'a>>, Error> {
-    if !(1..=MAX_PARTS).contains(&partitions.len()) || rows > MAX_ROWS as u64 {
+    if !(1..=MAX_PARTS).contains(&partitions.len()) || rows > (MAX_PARTS * MAX_ROWS) as u64 {
         return Err(Error::Invalid);
     }
     let mut start = 0;
-    let mut bytes = 0;
+    let sparse = partitions[0].start.is_some();
     let mut routes = Vec::new();
     for part in partitions {
         part.validate(spec)?;
-        bytes += part.file.bytes;
+        if sparse != part.start.is_some()
+            || part.start.is_some_and(|s| s < start || s > rows as usize)
+        {
+            return Err(Error::Invalid);
+        }
+        start = part.start.unwrap_or(start);
         let mut offset = 0;
         for list in &part.lists {
             routes.push(Route {
@@ -182,7 +193,7 @@ pub(super) fn routes<'a>(
         }
         start += part.rows();
     }
-    if start as u64 != rows || bytes > MAX_TOTAL {
+    if start as u64 > rows || (!sparse && start as u64 != rows) {
         return Err(Error::Invalid);
     }
     Ok(routes)
