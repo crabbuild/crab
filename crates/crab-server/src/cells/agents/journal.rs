@@ -61,6 +61,14 @@ impl Question {
     }
 }
 
+// Private provider state accompanies the decision but never the tool
+// arguments, Pi transcript, browser events or the copied Ask answer.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct CodexContinuation {
+    pub item_id: String,
+    pub reasoning: Option<(String, String)>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Record {
     Prompt {
@@ -74,6 +82,8 @@ pub(crate) enum Record {
     Decision {
         part: Part,
         usage: Usage,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        continuation: Option<CodexContinuation>,
     },
     Attachment {
         result: String,

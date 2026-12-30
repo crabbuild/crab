@@ -198,7 +198,11 @@ async fn unconfirmed_command_pauses_atomically_after_exact_retirement() {
                 apply(
                     &mut ctx,
                     2,
-                    Change::Append(Record::Decision { part, usage }),
+                    Change::Append(Record::Decision {
+                        part,
+                        usage,
+                        continuation: None,
+                    }),
                 )?;
                 assert!(matches!(
                     apply(&mut ctx, 3, Change::Dispatch { seconds: 481 }),
@@ -300,6 +304,7 @@ async fn preview_steps_are_idempotent_and_follow_up_immediately_revokes_access()
                     &mut ctx,
                     2,
                     Change::Append(Record::Decision {
+                        continuation: None,
                         part: Part::Text {
                             text: "ready".into(),
                         },

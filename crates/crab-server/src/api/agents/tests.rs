@@ -7,6 +7,9 @@ use std::{collections::BTreeMap, sync::Mutex, time::Duration};
 #[path = "comparison_tests.rs"]
 mod comparison;
 
+#[path = "provider_tests.rs"]
+mod provider_tests;
+
 #[path = "payload_tests.rs"]
 mod page_tests;
 

@@ -148,7 +148,7 @@ async function main() {
     id: start.model,
     name: start.model,
     api: "openai-completions",
-    provider: "deepseek",
+    provider: "crab",
     baseUrl: "https://unused.invalid",
     reasoning: false,
     input: ["text"],

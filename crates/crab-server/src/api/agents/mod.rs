@@ -37,6 +37,7 @@ mod gateway;
 mod payload;
 mod preview;
 mod profile;
+mod providers;
 pub(crate) mod review;
 pub(crate) mod views;
 mod worker;
@@ -504,6 +505,7 @@ struct Create {
     request_id: Uuid,
     mode: String,
     profile: String,
+    expected_model: Option<String>,
     branch: String,
     expected_head: String,
     issue: Option<u64>,
@@ -549,6 +551,15 @@ async fn create(
     let profile = profile::available(&server, repo)
         .find(|p| p.id == input.profile)
         .ok_or(Error::NotFound)?;
+    // Older submissions only authorized DeepSeek. A profile ID can be
+    // reused after a rollout, so bind disclosure to the displayed model.
+    let expected = input
+        .expected_model
+        .as_deref()
+        .unwrap_or(crate::AgentProvider::DeepSeekFlash.model());
+    if profile.provider.model() != expected {
+        return Ok(super::write::rejected(StatusCode::CONFLICT));
+    }
     let develop = match input.mode.as_str() {
         "ask" => false,
         "develop" if profile.execution.as_ref().is_some_and(|e| e.review_edits) => true,

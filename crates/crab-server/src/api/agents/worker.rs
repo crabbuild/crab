@@ -115,7 +115,7 @@ async fn probe(exec: &AgentExecution) -> Outcome<()> {
     }
     let (mut child, mut pipe) = Pipe::spawn(exec, Uuid::now_v7())?;
     let ask = json!({"system":"Offline check","prompt":"Ready?","tools":[]});
-    pipe.send("start", json!({"model":gateway::MODEL,"ask":ask}))
+    pipe.send("start", json!({"model":"offline","ask":ask}))
         .await?;
     let expected = json!({"messages":[
         {"role":"system","content":ask["system"]},
@@ -602,12 +602,17 @@ impl Run<'_> {
         // counting the original reservation a second time.
         reservation.confirmed();
         let call = self.writer.server.metrics.agent_call(maximum.microusd);
-        let (part, usage) = request
+        let (part, usage, continuation) = request
             .send(self.profile, self.exec)
             .await
             .ok_or(Failure::UnconfirmedCharge)?;
         self.permit().await?;
-        self.save(Record::Decision { part, usage }).await?;
+        self.save(Record::Decision {
+            part,
+            usage,
+            continuation,
+        })
+        .await?;
         call.saved(usage.microusd);
         self.observation.decision();
         Ok(())
@@ -694,7 +699,7 @@ impl Run<'_> {
         ];
         pipe.send(
             "start",
-            json!({"model":gateway::MODEL,"ask":{"system":system,"tools":schemas,"prompt":prompt}}),
+            json!({"model":self.profile.provider.model(),"ask":{"system":system,"tools":schemas,"prompt":prompt}}),
         )
         .await?;
         let tools: Vec<_> = schemas
@@ -703,6 +708,7 @@ impl Run<'_> {
             .collect();
         let mut used = Usage::default();
         let mut decisions = 0;
+        let mut continuations = Vec::new();
         loop {
             while self
                 .log
@@ -719,7 +725,8 @@ impl Run<'_> {
             if decisions >= 32 {
                 return Err(Failure::Budget);
             }
-            let request = gateway::Request::new(self.profile, used, &messages, &schemas)?;
+            let request =
+                gateway::Request::new(self.profile, used, &messages, &schemas, &continuations)?;
             let digest = request.digest.clone();
             if cursor == self.log.revision() {
                 self.decide(request).await?
@@ -730,7 +737,11 @@ impl Run<'_> {
                         digest: saved,
                         maximum,
                     },
-                    Record::Decision { part, usage },
+                    Record::Decision {
+                        part,
+                        usage,
+                        continuation,
+                    },
                 ],
             ) = self.log.records.get(cursor..cursor + 2)
             else {
@@ -773,6 +784,9 @@ impl Run<'_> {
             used.microusd += usage.microusd;
             decisions += 1;
             let part = part.clone();
+            if let Some(state) = continuation {
+                continuations.push(state.clone());
+            }
             pipe.send(
                 "model.complete",
                 json!({"content":[part],"input":usage.input,"output":usage.output}),

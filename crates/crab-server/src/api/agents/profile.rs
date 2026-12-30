@@ -2,7 +2,24 @@ use super::views::{AgentLimits, AgentProfileView};
 use crate::{AgentProfile, AgentProvider, Error, Result, repository::Repository, server::Server};
 use std::collections::{HashMap, HashSet};
 
-pub(super) const ENDPOINT: &str = "https://api.deepseek.com/chat/completions";
+impl AgentProvider {
+    pub(super) fn model(self) -> &'static str {
+        match self {
+            Self::DeepSeekFlash => "deepseek-flash",
+            Self::Gpt53Codex => "gpt-5.3-codex",
+            Self::ClaudeSonnet46 => "claude-sonnet-4-6",
+        }
+    }
+
+    pub(super) fn endpoint(self) -> &'static str {
+        match self {
+            Self::DeepSeekFlash => "https://api.deepseek.com/chat/completions",
+            Self::Gpt53Codex => "https://api.openai.com/v1/responses",
+            Self::ClaudeSonnet46 => "https://api.anthropic.com/v1/messages",
+        }
+    }
+}
+
 const TOOLS: [&str; 3] = ["search_code", "read_file", "read_issue"];
 
 impl crate::AgentExecution {
@@ -15,7 +32,8 @@ impl crate::AgentExecution {
 
 pub(crate) fn validate(profiles: &[AgentProfile]) -> Result<()> {
     let mut seen = HashSet::new();
-    let mut paid = HashSet::new();
+    let mut policies = HashMap::new();
+    let mut credentials = HashMap::new();
     let mut organizations = HashMap::new();
     for p in profiles {
         if p.repository.is_nil()
@@ -35,7 +53,20 @@ pub(crate) fn validate(profiles: &[AgentProfile]) -> Result<()> {
             || !(1..=crate::app::MAX_NUMBER).contains(&p.max_spend_microusd)
             || !(1..=64).contains(&p.max_tool_calls)
             || p.execution.as_ref().is_some_and(|e| {
-                !paid.insert(p.repository)
+                // The ledger and review-context discovery are repository-wide.
+                // Changing models cannot raise the shared ceiling or change consent.
+                let policy = (
+                    e.actor_spend_microusd,
+                    e.repository_spend_microusd,
+                    e.organization_budget,
+                    e.review_context,
+                );
+                policies
+                    .insert(p.repository, policy)
+                    .is_some_and(|old| old != policy)
+                    || credentials
+                        .insert(&p.credential_file, p.provider.endpoint())
+                        .is_some_and(|endpoint| endpoint != p.provider.endpoint())
                     || e.session_minutes
                         .is_some_and(|m| !crate::cells::agents::SESSION_MINUTES.contains(&m))
                     || ((e.browser_preview || e.command_seconds.is_some())
@@ -110,7 +141,13 @@ impl AgentProfile {
     }
 
     pub(super) fn digest(&self) -> crate::app::Result<String> {
-        let bytes = serde_json::to_vec(&("ask-sources/v1", "pi@1.4.0", ENDPOINT, TOOLS, self))?;
+        let bytes = serde_json::to_vec(&(
+            "ask-sources/v1",
+            "pi@1.4.0",
+            self.provider.endpoint(),
+            TOOLS,
+            self,
+        ))?;
         let mut hash = blake3::Hasher::new();
         hash.update(&bytes);
         if self.execution.is_some() {
@@ -121,6 +158,7 @@ impl AgentProfile {
                 hash.update(include_bytes!("../../cells/agents/preview.cjs"));
             }
             hash.update(include_bytes!("gateway.rs"));
+            hash.update(include_bytes!("providers.rs"));
             hash.update(include_bytes!("disclosure.rs"));
             hash.update(include_bytes!("tools.rs"));
             hash.update(include_bytes!("excerpt.rs"));
@@ -139,9 +177,6 @@ impl AgentProfile {
     }
 
     pub(super) fn capabilities(&self) -> AgentProfileView {
-        let destination = match self.provider {
-            AgentProvider::DeepSeekFlash => ENDPOINT,
-        };
         let command_seconds = self
             .execution
             .as_ref()
@@ -149,8 +184,8 @@ impl AgentProfile {
         let shared = self.execution.as_ref().and_then(|e| e.organization_budget);
         AgentProfileView {
             id: self.id.clone(),
-            model: super::gateway::MODEL.into(),
-            destination: destination.into(),
+            model: self.provider.model().into(),
+            destination: self.provider.endpoint().into(),
             retention: self.retention.clone(),
             tools: TOOLS
                 .into_iter()

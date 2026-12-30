@@ -284,11 +284,42 @@ max_spend_microusd = 1000
 max_tool_calls = 16
 ```
 
-Only `deepseek-flash` is recognized. Its destination is fixed to
-`https://api.deepseek.com/chat/completions`. The preview checks that the
-credential reference names a nonempty regular file up to 4096 bytes. It
+The provider selects a fixed model and HTTPS endpoint. The preview checks
+that the credential reference names a nonempty regular file up to 4096 bytes. It
 does not read or authenticate its contents. Without an execution table this profile stays in source preview mode.
 Tool charges are enforced immediately and shared across all tabs.
+
+### Choose models for a repository
+
+| `provider` and model | Destination | Qualification |
+| --- | --- | --- |
+| `deepseek-flash` | `https://api.deepseek.com/chat/completions` | Prior live synthetic Ask and Develop |
+| `gpt-5.3-codex` | `https://api.openai.com/v1/responses` | Local protocol fixture only |
+| `claude-sonnet-4-6` | `https://api.anthropic.com/v1/messages` | Local protocol fixture only |
+
+These are API models running through Pi. Each requires its own approved
+provider API credential. A desktop subscription or CLI login cannot authorize
+the server. Qualify each integration with synthetic data before allowing
+repository content. Review retention, provider terms and peak rates first.
+
+1. Repeat `[[agent_profiles]]` and its [execution table](#run-a-private-ask-conversation)
+   for each model with a unique profile ID, a separate credential file per
+   endpoint, provider-specific rates and a retention statement. Use the same
+   repository, ownership epoch, actor and repository spending limits, organization
+   budget and `review_context` across those profiles. Session caps, edit permissions
+   and tool limits can differ. Switching models never resets shared spend.
+2. Drain existing sessions before deploying a new gateway or worker. After
+   restart, [review the repository selection](#restrict-agent-profiles).
+   Reapprove changed profiles. Check the returned capabilities on every peer.
+3. In **Agents**, choose an approved model and **Ask** or **Develop**.
+   A read-only profile cannot edit. Switch back to Ask to see read-only
+   choices. Check the destination, source and budget. Prompt starters only
+   populate a local draft. Sending starts a private conversation pinned to
+   that profile. To switch providers, start a new conversation.
+
+Model changes never cause automatic retries or fallback. Unsupported response
+shapes, missing usage or an interrupted paid call can leave a reservation
+unconfirmed. Check the session and billing records before starting another.
 
 ### Restrict Agent profiles
 
@@ -342,12 +373,15 @@ to the submitting account.
    changed. Reopen the issue to select the updated text. This preview
    consumes no session, tool slot or model request.
 3. Send `POST /sessions` with a fresh request UUID, `mode` set to `ask`,
-   `profile` set to the selected ID, `branch` set to a full branch ref,
+   `profile` set to the selected ID, `expected_model` copied from the profile's
+   `model`, `branch` set to a full branch ref,
    `expected_head` set to its exact 40-digit commit and a nonblank `prompt`
    up to 16 KiB of UTF-8 text. The JSON string, including quotes and escapes,
    must also fit in 30 KiB so the prompt can replay in one event. To attach
    an issue, include both `issue` and the displayed `issue_version`. An edit
-   before admission returns 409. A 202 response returns `session_id`.
+   before admission returns 409. A model mismatch also returns 409 before
+   disclosure. Omitting `expected_model` permits only `deepseek-flash`.
+   A 202 response returns `session_id`.
 4. Recover a lost response with `GET /submissions/{request_id}`. Reusing
    an ID with changed input returns 409. Check `GET /sessions/{id}` for
    the transition from `starting` to `queued`.
@@ -389,9 +423,10 @@ Recover it with the original approval before retrying cancellation.
 
 ## Run a private Ask conversation
 
-**This sends prompts and selected repository content to DeepSeek and can incur
+**This sends prompts and selected repository content to the chosen provider and can incur
 charges.** Only enable it on a trusted host with an approved retention policy
-and rate schedule. Use one execution profile per private, non-fork repository.
+and rate schedule. Use [approved profiles](#choose-models-for-a-repository)
+on a private, non-fork repository.
 Organization repositories require an additional shared budget.
 
 Configure the same `auth.state_key_file` on all peers before enabling

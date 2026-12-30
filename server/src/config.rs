@@ -103,11 +103,15 @@ pub struct AgentExecution {
     pub(crate) fixture_port: Option<u16>,
 }
 
-/// Only the provider mapping qualified with the pinned Pi release.
+/// Fixed API and model pairs. The browser can select only an approved profile.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum AgentProvider {
     #[serde(rename = "deepseek-flash")]
     DeepSeekFlash,
+    #[serde(rename = "gpt-5.3-codex")]
+    Gpt53Codex,
+    #[serde(rename = "claude-sonnet-4-6")]
+    ClaudeSonnet46,
 }
 
 /// Viewer origin for the CDN-fronted logical-file download service.

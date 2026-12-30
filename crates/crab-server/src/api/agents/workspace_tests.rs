@@ -82,6 +82,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
     capture(&mut page, &paths, &data, &log).unwrap();
     let files = page.as_object_mut().unwrap().remove("captured_files");
     let decision = Record::Decision {
+        continuation: None,
         part: Part::ToolCall {
             id: "cmd".into(),
             name: "run_command".into(),
@@ -464,6 +465,7 @@ fn replay_checks_each_excerpt_and_allows_only_seen_passages() {
         let range = window(&source, Some(start), None).unwrap();
         let id = start.to_string();
         log.records.push(Record::Decision {
+            continuation: None,
             part: Part::ToolCall {
                 id: id.clone(),
                 name: "read_workspace".into(),
@@ -542,6 +544,7 @@ fn model_versions_bind_a_verified_read_to_its_path_and_revision_across_replay() 
     let result =
         json!({"workspace_path":"a","revision":0,"text":"old","version":version}).to_string();
     log.records.push(Record::Decision {
+        continuation: None,
         part: Part::ToolCall {
             id: "read".into(),
             name: "read_workspace".into(),
@@ -593,6 +596,7 @@ fn replacement_replays_only_a_verified_read_at_the_same_path_and_revision() {
     let mut log = journal();
     let mut edit = replace("old", "old", "new");
     log.records.push(Record::Decision {
+        continuation: None,
         part: Part::ToolCall {
             id: "read".into(),
             name: "read_workspace".into(),

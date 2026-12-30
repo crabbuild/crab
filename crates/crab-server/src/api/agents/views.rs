@@ -246,6 +246,7 @@ impl AgentEvent {
             Record::Decision {
                 part: Part::Text { text },
                 usage,
+                ..
             } => Self::Assistant {
                 seq,
                 text: text.clone(),
@@ -256,6 +257,7 @@ impl AgentEvent {
                     name, arguments, ..
                 },
                 usage,
+                ..
             } if name == "run_command" => Self::CommandCall {
                 seq,
                 revision: serde_json::from_value(arguments["revision"].clone())?,
@@ -269,6 +271,7 @@ impl AgentEvent {
             Record::Decision {
                 part: Part::ToolCall { name, .. },
                 usage,
+                ..
             } => Self::ToolCall {
                 seq,
                 tool: name.clone(),

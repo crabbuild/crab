@@ -320,6 +320,7 @@ async fn decision_and_tool_receipt_survive_restart_and_fence_other_attempts() {
         arguments: serde_json::json!({"number":1}),
     };
     let decision = Record::Decision {
+        continuation: None,
         part,
         usage: maximum,
     };
@@ -459,6 +460,7 @@ async fn clarification_survives_restart_without_renewing_expiry_or_consuming_fai
                 maximum,
             },
             Record::Decision {
+                continuation: None,
                 part,
                 usage: maximum,
             },

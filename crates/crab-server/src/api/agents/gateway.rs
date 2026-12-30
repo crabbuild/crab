@@ -1,14 +1,12 @@
-//! Fixed, single-decision Chat Completions mapping. No retries, redirects or client URLs.
-use super::{AgentProfile, Source, profile, tools::Tool};
+//! Fixed, single-decision provider requests. No retries, redirects or client URLs.
+use super::{AgentProfile, Source, providers, tools::Tool};
 use crate::{
-    AgentExecution,
-    cells::agents::{Failure, Part, Question, Usage},
+    AgentExecution, AgentProvider,
+    cells::agents::{CodexContinuation, Failure, Part, Question, Usage},
 };
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-
-pub(super) const MODEL: &str = "deepseek-flash";
 
 pub(super) fn system(source: &Source) -> String {
     let mode = if source.capture.is_some() {
@@ -134,20 +132,34 @@ impl Request {
         used: Usage,
         messages: &[Value],
         schemas: &[Value],
+        continuations: &[CodexContinuation],
     ) -> Result<Self, Failure> {
         let exec = profile.execution.as_ref().ok_or(Failure::AccessChanged)?;
-        let tools: Vec<_> = schemas
-            .iter()
-            .map(|f| json!({"type":"function","function":f}))
-            .collect();
         let input = profile.max_input_tokens.saturating_sub(used.input);
         let output = profile
             .max_output_tokens
             .saturating_sub(used.output)
             .min(2048);
-        let payload = serde_json::to_vec(&json!({"model":MODEL,"messages":messages,"tools":tools,
-            "thinking":{"type":"disabled"},"max_tokens":output,"stream":false}))
-        .map_err(|_| Failure::Worker)?;
+        let model = profile.provider.model();
+        let body = match profile.provider {
+            AgentProvider::DeepSeekFlash => {
+                let tools: Vec<_> = schemas
+                    .iter()
+                    .map(|f| json!({"type":"function","function":f}))
+                    .collect();
+                json!({"model":model,"messages":messages,"tools":tools,
+                    "thinking":{"type":"disabled"},"max_tokens":output,"stream":false})
+            }
+            AgentProvider::Gpt53Codex => {
+                providers::codex_request(model, messages, schemas, output, continuations)
+                    .ok_or(Failure::Worker)?
+            }
+            AgentProvider::ClaudeSonnet46 => {
+                providers::claude_request(model, messages, schemas, output)
+                    .ok_or(Failure::Worker)?
+            }
+        };
+        let payload = serde_json::to_vec(&body).map_err(|_| Failure::Worker)?;
         // Reserve the entire remaining input allowance. Bound serialized context
         // separately, leaving framing room without relying on Pi token estimates.
         if payload.len() + 1024 > input as usize {
@@ -155,6 +167,7 @@ impl Request {
         }
         let maximum = usage(exec, input, output);
         if output == 0
+            || (matches!(profile.provider, AgentProvider::Gpt53Codex) && output < 16)
             || maximum.microusd > profile.max_spend_microusd.saturating_sub(used.microusd)
         {
             return Err(Failure::Budget);
@@ -171,7 +184,7 @@ impl Request {
         self,
         profile: &AgentProfile,
         exec: &AgentExecution,
-    ) -> Option<(Part, Usage)> {
+    ) -> Option<(Part, Usage, Option<CodexContinuation>)> {
         let file = tokio::fs::File::open(&profile.credential_file).await.ok()?;
         let mut key = String::new();
         file.take(4097).read_to_string(&mut key).await.ok()?;
@@ -185,16 +198,28 @@ impl Request {
             .timeout(Duration::from_secs(45))
             .build()
             .ok()?;
-        let destination = profile::ENDPOINT.to_owned();
+        let destination = profile.provider.endpoint().to_owned();
         #[cfg(test)]
         let destination = exec
             .fixture_port
-            .map(|port| format!("http://127.0.0.1:{port}/chat/completions"))
+            .map(|port| {
+                format!(
+                    "http://127.0.0.1:{port}{}",
+                    reqwest::Url::parse(&destination).unwrap().path()
+                )
+            })
             .unwrap_or(destination);
         // Provider bodies and transport diagnostics are private, including errors.
-        let mut response = client
-            .post(destination)
-            .bearer_auth(key.trim())
+        let request = client.post(destination);
+        let request = match profile.provider {
+            AgentProvider::ClaudeSonnet46 => request
+                .header("x-api-key", key.trim())
+                .header("anthropic-version", "2023-06-01"),
+            AgentProvider::DeepSeekFlash | AgentProvider::Gpt53Codex => {
+                request.bearer_auth(key.trim())
+            }
+        };
+        let mut response = request
             .header("content-type", "application/json")
             .body(self.payload)
             .send()
@@ -210,7 +235,21 @@ impl Request {
             }
             bytes.extend_from_slice(&chunk);
         }
-        decode(&serde_json::from_slice(&bytes).ok()?, exec, self.maximum)
+        let body = serde_json::from_slice(&bytes).ok()?;
+        let (part, input, output, continuation) = match profile.provider {
+            AgentProvider::DeepSeekFlash => {
+                let (part, usage) = decode(&body, exec, self.maximum)?;
+                return Some((part, usage, None));
+            }
+            AgentProvider::Gpt53Codex => providers::codex_response(&body)?,
+            AgentProvider::ClaudeSonnet46 => providers::claude_response(&body)?,
+        };
+        if !(1..=self.maximum.input).contains(&input)
+            || !(1..=self.maximum.output).contains(&output)
+        {
+            return None;
+        }
+        Some((part, usage(exec, input, output), continuation))
     }
 }
 
@@ -232,16 +271,7 @@ fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Option<(Part, 
         tokens("completion_tokens", maximum.output)?,
     );
     let part = match choice["finish_reason"].as_str()? {
-        "stop" if msg["tool_calls"].is_null() => {
-            let text = msg["content"].as_str()?;
-            if !super::disclosure::text(text)
-                || text.trim().is_empty()
-                || msg["content"].to_string().len() > 24 * 1024
-            {
-                return None;
-            }
-            Part::Text { text: text.into() }
-        }
+        "stop" if msg["tool_calls"].is_null() => answer(&msg["content"])?,
         "tool_calls" if msg["content"].is_null() || msg["content"] == "" => {
             let [call] = msg["tool_calls"].as_array()?.as_slice() else {
                 return None;
@@ -249,29 +279,45 @@ fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Option<(Part, 
             let id = call["id"].as_str()?;
             let name = call["function"]["name"].as_str()?;
             let arguments = call["function"]["arguments"].as_str()?;
-            if call["type"] != "function"
-                || id.is_empty()
-                || id.len() > 128
-                || id.chars().any(char::is_control)
-                || arguments.len() > 4096
-            {
+            if call["type"] != "function" || arguments.len() > 4096 {
                 return None;
             }
-            let arguments = serde_json::from_str(arguments).ok()?;
-            if name == "ask_user" {
-                question(&arguments)?;
-            } else {
-                tool(name, &arguments)?;
-            }
-            Part::ToolCall {
-                id: id.into(),
-                name: name.into(),
-                arguments,
-            }
+            call_part(id, name, serde_json::from_str(arguments).ok()?)?
         }
         _ => return None,
     };
     Some((part, used))
+}
+
+pub(super) fn answer(value: &Value) -> Option<Part> {
+    let text = value.as_str()?;
+    if !super::disclosure::text(text)
+        || text.trim().is_empty()
+        || value.to_string().len() > 24 * 1024
+    {
+        return None;
+    }
+    Some(Part::Text { text: text.into() })
+}
+
+pub(super) fn call_part(id: &str, name: &str, arguments: Value) -> Option<Part> {
+    if id.is_empty()
+        || id.len() > 128
+        || id.chars().any(char::is_control)
+        || arguments.to_string().len() > 4096
+    {
+        return None;
+    }
+    if name == "ask_user" {
+        question(&arguments)?;
+    } else {
+        tool(name, &arguments)?;
+    }
+    Some(Part::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments,
+    })
 }
 
 #[cfg(test)]
