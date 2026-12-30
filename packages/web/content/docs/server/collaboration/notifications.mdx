@@ -1,0 +1,36 @@
+---
+title: "Notifications and saved work"
+description: "Filter the inbox, save conversations and understand why a completed thread returns."
+meta:
+  contentType: "Reference"
+  goal: "Keep important discussions visible across repositories."
+  audience: "Contributors and reviewers"
+---
+
+# Notifications and saved work
+
+Open **Notifications** from the global header while signed in. Filter by repository and reason to find review requests or follow up on assignments. Each issue, pull request or release has a single row, even when several people contribute.
+
+## Use the inbox during review
+
+Open a request from **Unread**, then **Save** it while you wait for changes. After submitting feedback, choose **Mark as done**. A newer contribution brings the thread back as unread and keeps your bookmark.
+
+| View | Contents |
+| --- | --- |
+| Unread | Activity awaiting your attention |
+| All | Active conversations including ones you have read |
+| Saved | Bookmarks retained until you unsave them |
+| Done | Activity completed during the last 90 days |
+
+<PathTrace
+  title="How activity reaches the inbox"
+  steps={[
+    ["Users","Activity","A review request, assignment or mention can notify you about a discussion."],
+    ["Lock","Access","The inbox checks your current repository access before displaying an item."],
+    ["File","Thread","One row opens the latest contribution while retaining the strongest notification reason."],
+  ]}
+/>
+
+If a conversation seems missing, clear the repository and reason filters. A personal mention can take precedence over a review request in the displayed reason. Look in **Done** and use **Move to inbox** to restore an item with its current read state.
+
+If the source link is unavailable, confirm your [current team membership](/docs/server/access/teams). For planned work that needs a shared view, use [Projects](/docs/server/collaboration/projects).

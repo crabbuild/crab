@@ -1,0 +1,34 @@
+---
+title: "Vector search in Data Studio"
+description: "Prepare an exact similarity search over stored embeddings and compare retrieved documents across dataset revisions."
+meta:
+  contentType: "Reference"
+  goal: "Check neighbors against a pinned embedding specification."
+  audience: "ML engineers and dataset maintainers"
+---
+
+# Vector search in Data Studio
+
+Use **Find similar** in the Data Studio row inspector when a dataset already contains embeddings. Crab searches the supplied vectors. You need to produce the embeddings before preparing the search.
+
+## Prepare an example search
+
+1. Open a [dataset](/docs/server/datasets) at a full commit and select a split. With Write access, open the row inspector and choose **Find similar**.
+2. Select a fixed-size float32 vector field. Match its dimension, distance metric, model identity and revision to the embedding producer.
+3. Project up to eight scalar columns for filtering and display. Include an identifier and a human-readable title to inspect neighbors.
+4. Prepare the index and inspect matches for a known example row.
+
+<PathTrace
+  title="What makes two searches comparable?"
+  steps={[
+    ["Table","Split","Pin the dataset commit, configuration and split before selecting a row."],
+    ["Braces","Vectors","Specify the embedding field, dimension, metric and model revision that produced the data."],
+    ["ChartColumn","Results","Use stable document keys to compare neighbors when the order of rows changes."],
+  ]}
+/>
+
+## Compare two revisions
+
+A row position can refer to another document after an upstream reorder. For paired retrieval checks, set `unique_key` to a projected identifier such as `id`. Each row needs a distinct non-null signed 64-bit integer or nonempty string of one consistent type across the split.
+
+Record the commit, split, search specification and returned keys for both runs. A repository read token can query prepared retrieval data but cannot start preparation. See the [exact search contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#exact-vector-search) and [quality checks](/docs/server/automation/quality).

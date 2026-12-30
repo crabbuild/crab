@@ -1,0 +1,36 @@
+---
+title: "Projects and sub-issues"
+description: "Organize a release across repositories with boards, tables, roadmaps and issue hierarchies."
+meta:
+  contentType: "Reference"
+  goal: "Select the right project scope and track completion."
+  audience: "Delivery leads and triagers"
+---
+
+# Projects and sub-issues
+
+Open **Projects** in a repository to plan local work, or start from the organization's **Projects** tab for a release spanning multiple repositories.
+
+| Scope | Read and manage |
+| --- | --- |
+| Repository | Read access to view, Write to manage, Triage to organize sub-issues |
+| Organization | Members create projects. The creator and organization owners manage planning |
+
+Linking a repository leaves its access policy intact. A shared project can show a redacted item to someone who lacks access to the source.
+
+## Example release plan
+
+1. Create a project from the feature release template. Add a draft for a migration guide and link the existing implementation issue.
+2. Convert the draft into an issue when it has an owner. Use sub-issues to break the migration into testable steps.
+3. Save a board grouped by workflow status and a roadmap for the release dates. Use a priority filter to focus on blockers.
+
+<PathTrace
+  title="What a project tracks"
+  steps={[
+    ["Table","View","A saved view selects the layout and filters used to plan work."],
+    ["File","Item","A linked item refers to the issue or pull request in its original repository."],
+    ["GitMerge","Outcome","Close or merge the source item to change its actual state."],
+  ]}
+/>
+
+Move the card to the final column and inspect its source issue. Workflow status is separate from issue closure and pull request merging. Closing or reopening a child updates parent progress. For automatic closure, use a [linked pull request](/docs/server/collaboration/pull-requests).

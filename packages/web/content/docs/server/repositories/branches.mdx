@@ -1,0 +1,54 @@
+---
+title: "Branches and tags"
+description: "Create a branch from a known commit, compare the remote tip and recognize protected ref changes."
+meta:
+  contentType: "Reference"
+  goal: "Select the correct ref for an update."
+  audience: "Contributors and maintainers"
+---
+
+# Branches and tags
+
+A branch is a movable name for a commit. Use a topic branch for work under review, a tag for a named release and a full commit ID when a reproducible result matters.
+
+## Example topic branch
+
+Start in a [clone](/docs/server/git) with a clean working tree. Substitute your default branch for `main`. Fetch first so the new branch starts at the server's known tip.
+
+```sh
+git fetch origin
+git switch -c docs/survey origin/main
+git push -u origin docs/survey
+git ls-remote origin refs/heads/docs/survey
+```
+
+Compare the returned ID with `git rev-parse HEAD`. The first push creates the branch. Edit and commit your changes, then run `git push` again. Select the branch in **Code** and [compare it with the base](/docs/server/collaboration/pull-requests).
+
+<PathTrace
+  title="From a commit to a shared branch"
+  steps={[
+    ["FileCheck","Commit","A commit ID selects the exact snapshot that you tested."],
+    ["GitBranch","Topic branch","A branch name can move as you push more commits."],
+    ["Lock","Ref policy","Crab checks matching rules before publishing the new tip."],
+  ]}
+/>
+
+## Ref changes
+
+| Operation | Guard |
+| --- | --- |
+| Create a branch in the browser | Choose a visible source commit and an unused name |
+| Delete a branch through the repository API | Supply its expected tip. Protected and default branches cannot be removed this way |
+| Publish a release | Confirm the target commit and matching tag rules |
+
+## Publish a branch and tag together
+
+When a release needs both refs to advance together, use an atomic push. For example, after creating and verifying a local tag named `v1.2.0` on the topic branch, run this from the clone. Substitute names you are ready to publish.
+
+```sh
+git push --atomic origin refs/heads/docs/survey refs/tags/v1.2.0
+```
+
+If either ref fails validation, neither update is accepted. A forced or non-fast-forward change requires explicit permission from a branch ruleset. A client force option alone cannot grant that permission.
+
+If the branch moved, fetch and compare the new tip before retrying. Check [branch protection](/docs/server/access/branch-protection) for policy failures and [releases](/docs/server/repositories/releases) for tag selection.

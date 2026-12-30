@@ -1,0 +1,54 @@
+---
+title: "Diagnose a rejected push"
+description: "Distinguish stale branches, protected refs, file locks, missing large objects and interrupted publication."
+meta:
+  contentType: "Troubleshooting"
+  goal: "Recover a failed push without overwriting another change."
+  audience: "Developers and maintainers"
+---
+
+# Diagnose a rejected push
+
+Keep the full rejection text, local commit ID and target ref. If the connection dropped, the server may have committed the change before the reply was lost. Pause automated retries while you inspect the destination.
+
+## Inspect the branch
+
+Run these commands in the affected clone. Replace `docs/rainfall` with the actual branch. None of these commands updates the remote.
+
+```sh
+git status --short --branch
+git rev-parse HEAD
+git ls-remote origin refs/heads/docs/rainfall
+```
+
+If the advertised tip already matches your local commit, open the commit in **Code** and verify its files. A matching tip confirms the current state. It cannot establish which historical request published it.
+
+<PathTrace
+  title="How far did the push get?"
+  steps={[
+    ["Boxes","Objects","The LFS hook can upload files before Git attempts the ref change."],
+    ["Lock","Validation","The server evaluates the proposed tips, reachable content, file locks and branch rules."],
+    ["GitBranch","Ref","Read the published branch after a disconnect before deciding what to do next."],
+  ]}
+/>
+
+## Match the rejection
+
+| Message or symptom | Next step |
+| --- | --- |
+| Non-fast-forward or stale tip | Fetch and compare the histories before integrating another contributor's work |
+| Protected branch requires a pull request | Push a topic branch and [open a review](/docs/server/collaboration/pull-requests) |
+| Deletion is prohibited | Check which branch the symbolic HEAD selects |
+| File is locked | Run `git lfs locks` and coordinate with the owner. Locks apply across branches |
+| Missing pointer content | Check the LFS hook, local payloads and the log from the upload |
+| Fetch succeeds but all pushes fail | Check for a read-only token, archive status or [pull mirror](/docs/server/repositories/mirrors) |
+
+For an LFS path, run `git lfs status` and `git lfs fsck` to check the local checkout. Recover missing content from a known good copy before retrying. Uploading the bytes alone leaves the branch unchanged.
+
+## Verify recovery
+
+For a definite rejection, resolve the reported cause and repeat the intended push. An atomic batch fails as a unit, so inspect all target refs when several were involved. Compare the final branch ID and open a changed path from another clone.
+
+For an unresolved HTTP 503 after a disconnect, preserve the original operation details for the operator. Follow the [publication recovery contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#handle-rejection-and-uncertain-outcomes) before changing the request or forcing a ref update.
+
+If you need to escalate, include the target branch, commit ID, server time and redacted client output.

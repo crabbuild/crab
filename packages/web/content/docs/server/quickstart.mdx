@@ -1,6 +1,10 @@
 ---
 title: "Crab Playground"
 description: "Start Crab Playground with Docker Compose, query a survey and merge your first change in the browser."
+meta:
+  contentType: "Tutorial"
+  goal: "Try the sample projects and merge a change locally."
+  audience: "New users"
 ---
 
 # Crab Playground
@@ -68,3 +72,7 @@ Upgrades keep existing repositories. To try new samples or repeat a merge, run t
 ## Try team sign-in
 
 Stop the single-user Playground first. With ports 8788 and 18080 free, follow the [local team guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md#test-with-local-users) to try `:playground-team` with four test accounts and separate storage.
+
+## Move to a team project
+
+On an authenticated server, start by [signing in](/docs/server/access/sign-in) and [creating a private repository](/docs/server/repositories/create). Repeat the [pull request workflow](/docs/server/collaboration/pull-requests) with another reviewer to see how real permissions affect the merge.

@@ -1,0 +1,39 @@
+---
+title: "Check runs and code scanning"
+description: "Report progress, file annotations and SARIF findings on the commit under review."
+meta:
+  contentType: "Reference"
+  goal: "Publish a scan result and verify its policy effect."
+  audience: "CI and code scanning integrators"
+---
+
+# Check runs and code scanning
+
+Use a check run when a commit status needs more detail. A run can include a Markdown summary, up to 50 steps and up to 50 file annotations. The reporting identity can update its run until completion.
+
+## Example API sequence
+
+The native routes below use a sample repository. Substitute the actual full commit ID and returned run ID for the placeholders.
+
+```text
+POST  /api/repos/team/field-notes/check-runs
+PATCH /api/repos/team/field-notes/commits/{sha}/check-runs/{id}
+GET   /api/repos/team/field-notes/commits/{sha}/check-runs
+```
+
+Runs progress from `queued` through `in_progress` to `completed`. Supply a conclusion on completion. Start a new run for another attempt.
+
+<PathTrace
+  title="How findings reach a review"
+  steps={[
+    ["Terminal","Scanner","Scan the exact commit selected by the pull request."],
+    ["Braces","Report","Send the result with the full head SHA and a stable scanner category."],
+    ["FileCheck","Review","The completed check shows whether the scan passed its severity threshold."],
+  ]}
+/>
+
+## Publish scanner output
+
+With repository Write access, send `request_id`, `head_sha`, `category` and a SARIF 2.1.0 object named `sarif` to `POST /api/repos/{owner}/{name}/check-runs/sarif`. A category of `lint` creates **Code scanning / lint**. Errors fail by default. Set `fail_on` to `warning` to include warnings.
+
+Inspect the result at that commit before adding the exact name to [required checks](/docs/server/automation/checks). See [SARIF limits](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#publish-sarif-findings) for accepted findings.

@@ -1,0 +1,40 @@
+---
+title: "Releases and assets"
+description: "Draft release notes from a pinned Git range and publish a tag with downloadable assets."
+meta:
+  contentType: "Reference"
+  goal: "Verify the commit behind a release."
+  audience: "Release maintainers"
+---
+
+# Releases and assets
+
+A release combines a Git tag, a target commit, Markdown notes and optional downloadable assets. Use a draft while writers prepare the announcement. A prerelease flag describes maturity and is independent of draft visibility.
+
+## Prepare a draft
+
+1. Open **Releases** with Write access. Choose the tag and target commit.
+2. Select the previous tag and generate a preview. Check the included pull requests and contributors before appending the Markdown.
+3. Save the draft and review its assets. Readers cannot open a draft. A draft reserves its name but creates no new Git tag.
+
+To group the notes, commit `.github/release.yml` on the target revision. If both YAML extensions exist, Crab prefers `.yml`.
+
+<PathTrace
+  title="How a release names a snapshot"
+  steps={[
+    ["GitBranch","Previous tag","Pick the start of the history to include in generated notes."],
+    ["FileCheck","Target","The selected commit fixes the end of the range and the release configuration."],
+    ["Package","Release","Publishing links notes and assets to the verified Git tag."],
+  ]}
+/>
+
+## Verify the published tag
+
+An existing tag must resolve to the selected commit. When publishing with a new name, Crab creates a lightweight tag. In a clone, substitute your release name and compare the resulting commit ID with the release page.
+
+```sh
+git fetch origin tag v1.2.0
+git rev-parse 'refs/tags/v1.2.0^{commit}'
+```
+
+If the IDs differ, inspect the tag and draft before distributing the assets. For versioned dependencies installed through a package manager, use [organization registries](/docs/server/packages).

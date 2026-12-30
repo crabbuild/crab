@@ -37,7 +37,7 @@ Crab Server homepage at `/`. The docs subdomain redirects its root to
 | `/server`           | Crab Server deployment and client overview                                                          |
 | `/cli`              | Crab CLI installation, remote setup, hydration and mounts           |
 | `/docs`             | Server, CLI and Rust SDK task finder                                                         |
-| `/docs/server/...`  | Crab Server overview, quickstart, clients and deployment                          |
+| `/docs/server/...`  | Crab Server projects, collaboration, automation, data and operations                          |
 | `/docs/sdk/...`     | Rust SDK documentation                                                            |
 | `/docs/cli/...`     | Fumadocs-rendered CLI documentation                                                |
 | `/blog`             | Featured article and archive from the blog MDX collection                         |
@@ -189,6 +189,10 @@ Add pages to the appropriate product directory under `content/docs/` and update 
 ---
 title: "Configure a Crab repository"
 description: "Set the remote, tracking rules, and local options for a Crab repository."
+meta:
+  contentType: "How-to"
+  goal: "Publish a file from a configured repository."
+  audience: "Developers"
 ---
 
 # Configure a Crab repository
@@ -205,6 +209,8 @@ Follow these conventions:
 - **Use shared MDX components**: `Callout`, `Steps`, `Step`, `Tabs`, `Tab`, `Accordion`, `Accordions`, `Card`, `Cards`, and `Mermaid` are available through `mdx-components.tsx`
 - Reserve `mermaid` fences for sequence diagrams. Preview them in the local MDX renderer.
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
+
+Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. For an interactive Server workflow, see the three steps in [Create a repository](content/docs/server/repositories/create.mdx) and the [PathTrace component](app/diagrams/path-trace.tsx).
 
 The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.
 

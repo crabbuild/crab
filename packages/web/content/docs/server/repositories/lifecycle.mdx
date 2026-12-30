@@ -1,0 +1,40 @@
+---
+title: "Rename, archive and restore"
+description: "Track repository identity across a rename and understand the recovery window for deleted organization repositories."
+meta:
+  contentType: "Reference"
+  goal: "Plan repository changes and verify restored access."
+  audience: "Repository administrators and organization owners"
+---
+
+# Rename, archive and restore
+
+Use a rename when the address changes. Archive a project that should remain available for reference. A repository must be unarchived before it can be renamed.
+
+## Verify a rename
+
+Under **Settings → General**, check the owner and current repository name. After a rename, the old address can resolve to the new one until another repository claims the former name. Update clones, CI and external links while the destination is unambiguous.
+
+```sh
+git remote set-url origin https://git.example.com/git/team/new-name.git
+git ls-remote --symref origin HEAD
+```
+
+Compare the result with the expected default branch and commit. A repository token remains tied to its repository UUID. A path-aware credential helper may prompt again at the new URL.
+
+## Organization recovery
+
+**Deletion removes the repository and its private forks from the active catalog.** The confirmation in **Settings → General → Danger Zone** requires the full name. Organization policy can restrict who may delete a project.
+
+<PathTrace
+  title="What survives an organization restore"
+  steps={[
+    ["FolderGit2","Identity","Restoring preserves the repository UUID, Git refs and collaboration history."],
+    ["Users","Team grants","An owner must assign the intended team grants again."],
+    ["Lock","Execution","Review the executor before approving Actions again."],
+  ]}
+/>
+
+An organization owner can restore an eligible repository within 90 days under **Settings → Deleted repositories**. The original repository and fork names must be available. An individually deleted fork cannot be restored independently.
+
+Check refs, review history, [team access](/docs/server/access/teams) and [Actions approval](/docs/server/automation/actions). Catalog deletion does not purge the object store. Keep a separate [recovery plan](/docs/server/operations/recovery).

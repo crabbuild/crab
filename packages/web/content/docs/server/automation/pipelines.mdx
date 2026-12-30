@@ -1,0 +1,33 @@
+---
+title: "Connect a CI pipeline"
+description: "Run trusted pipeline definitions against an exact pull request or merge candidate and trace dispatch failures."
+meta:
+  contentType: "Reference"
+  goal: "Verify a connected build before making it required."
+  audience: "CI operators and repository administrators"
+---
+
+# Connect a CI pipeline
+
+A CI connection asks a provider to start a configured build for a ready pull request. The pipeline can fetch an exact revision from Crab, including work from a private organization fork. The repository can stay on Crab Server.
+
+## Plan the connection
+
+1. Choose the upstream repository for fork contributions. Select a supported adapter and provider job using the [connection reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#connect-a-ci-pipeline).
+2. Pin the trusted revision containing the job definition. Keep provider credentials separate from untrusted build steps. Review the permissions needed to fetch private inputs.
+3. Inspect open pull requests before enabling the connection. Existing ready requests can trigger builds immediately and consume provider minutes.
+
+<PathTrace
+  title="What a connected build runs"
+  steps={[
+    ["Lock","Control ref","The pinned control revision defines the trusted build steps."],
+    ["GitBranch","Input SHA","The steps fetch the proposed source from Crab over Git HTTP."],
+    ["FileCheck","Result","Check the dispatch and commit together before requiring the connection."],
+  ]}
+/>
+
+## Verify a run
+
+Open a test pull request and compare its commit ID with the provider build. Inspect **Settings → Integrations → Recent runs** for the dispatch ID and follow the provider link from **Checks**.
+
+A required connection must return success for the expected commit. Skipped, neutral or disconnected results leave the merge blocked. If the team uses a [merge queue](/docs/server/collaboration/queue), test the candidate path before enforcing the connection on the branch.

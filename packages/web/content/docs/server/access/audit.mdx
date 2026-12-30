@@ -1,0 +1,33 @@
+---
+title: "Audit organization changes"
+description: "Trace a permission change through organization history and distinguish an owner action from an automatic group sync."
+meta:
+  contentType: "Reference"
+  goal: "Reconstruct who changed access and verify the current role."
+  audience: "Organization owners"
+---
+
+# Audit organization changes
+
+Current organization owners can use **Audit log** to review organization, invitation, membership, team, project, ruleset and repository access events. Start with the affected resource and an approximate time in UTC.
+
+## Example access investigation
+
+A contributor says they lost access after a team roster update. Open the audit history for the organization that owns the repository.
+
+1. Find the membership or repository access change. Record the time, actor and affected team or repository.
+2. Filter by **Identity provider group sync** if the team is managed by a directory. Match the group ID, revision and counts of roster changes.
+3. Distinguish an owner's consent to link the group from an automatic roster update. The latter can have no human actor.
+
+<PathTrace
+  title="From a reported change to current access"
+  steps={[
+    ["Users","Actor","Look for the person who initiated a change or the directory sync that applied it."],
+    ["File","Event","Record the action, affected resource and timestamp in UTC."],
+    ["Lock","Access today","Compare the historical event with current team and repository grants."],
+  ]}
+/>
+
+Account names reflect current public profiles. Historical repository names reflect the organization at the time of the event. Use stable identifiers when matching records across renames.
+
+Check **People → View repository access** to verify the [current role](/docs/server/access/teams). If the role still permits the operation, inspect the [credential scope](/docs/server/access/credentials) and any matching [branch rules](/docs/server/access/branch-protection).

@@ -1,0 +1,38 @@
+---
+title: "Forks and upstream sync"
+description: "Create a fork, copy a missing upstream branch and distinguish shared history from repository permissions."
+meta:
+  contentType: "Reference"
+  goal: "Choose a fork destination and synchronize a branch."
+  audience: "External contributors and maintainers"
+---
+
+# Forks and upstream sync
+
+Use a fork when you can read a project and want a separate repository for your contributions. For work in a repository where you already have Write access, a [topic branch](/docs/server/repositories/branches) may be enough.
+
+## Choose the destination
+
+Open **Code → Fork repository** while signed in. Select **Personal** or an eligible organization. **Copy only the default branch** is selected initially. Clear it if you need all advertised refs.
+
+| Source | Permission to check |
+| --- | --- |
+| Public | Permission to create a public repository in the destination |
+| Private | Upstream organization allows private forks and the repository has not opted out |
+
+A personal private fork can inherit organization and group access. Check the effective grants before adding sensitive files. Changing the upstream forking setting affects future forks.
+
+<PathTrace
+  title="What a fork carries forward"
+  steps={[
+    ["FolderGit2","Upstream","Choose the original project and the refs to copy."],
+    ["Boxes","Dependencies","Crab verifies LFS payloads and native file dependencies before the fork becomes ready."],
+    ["GitBranch","Fork","The fork has its own branches and retains a link to its source."],
+  ]}
+/>
+
+## Inspect upstream changes
+
+Open **Branches** on the fork. Use **Copy from upstream** for a missing branch. For an existing branch, compare both tips. A fast-forward can bring in upstream commits when your branch has no diverging changes. Review divergent work before combining histories.
+
+Clone the fork using its own [Git credentials](/docs/server/access/credentials). Verify the owner in `git remote -v` before pushing. Open a [pull request](/docs/server/collaboration/pull-requests) against the intended upstream base.

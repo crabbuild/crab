@@ -1,0 +1,11 @@
+{
+  "title": "Checks and automation",
+  "pages": [
+    "checks",
+    "pipelines",
+    "actions",
+    "webhooks",
+    "scanning",
+    "quality"
+  ]
+}

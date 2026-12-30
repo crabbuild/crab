@@ -1,3 +1,4 @@
+import { PathTrace } from "@/app/diagrams/path-trace"
 import { GuideTools } from "@/components/docs/guide-tools"
 import { GuideTrace } from "@/components/docs/guide-trace"
 import type { Metadata } from "next"
@@ -31,9 +32,9 @@ export default async function ServerDocPage({
     <>
       <StructuredData data={structuredData} />
       <DocsPage toc={page.data.toc} id="main-content">
-        <GuideTools product="server" />
+        <GuideTools product="server" kind={page.data.meta?.contentType} />
         <DocsBody>
-          <MDX components={getMDXComponents({})} />
+          <MDX components={getMDXComponents({ PathTrace })} />
         </DocsBody>
         <GuideTrace
           product="server"

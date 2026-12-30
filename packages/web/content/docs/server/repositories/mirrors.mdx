@@ -1,0 +1,36 @@
+---
+title: "Read-only pull mirrors"
+description: "Keep branches and tags synchronized with an upstream service and verify what happens after a rewrite."
+meta:
+  contentType: "Reference"
+  goal: "Choose continuous mirroring or a one-time migration."
+  audience: "Repository administrators"
+---
+
+# Read-only pull mirrors
+
+Choose a pull mirror when another Git service remains authoritative. A one-time [Git import](/docs/server/repositories/import) is a better fit if contributors will start pushing to Crab after the copy.
+
+**Upstream ref deletions and rewrites propagate to the mirror.** Keep independent backups for recovery.
+
+## Inspect synchronization
+
+Create the import with `mirror: true` using the [mirror contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#read-only-pull-mirrors). The server checks for updates every 15 minutes and on request. Compare the advertised default branch and tips after a successful sync. Substitute the actual HTTPS URLs below.
+
+```sh
+git ls-remote --symref https://source.example.com/team/project.git HEAD
+git ls-remote --symref https://git.example.com/git/team/project.git HEAD
+```
+
+<PathTrace
+  title="Which side can change a ref?"
+  steps={[
+    ["Cloud","Upstream","The source host remains the writer, including for force updates and deletions."],
+    ["Server","Sync","Crab discovers changed refs and transfers missing history and LFS objects."],
+    ["FolderGit2","Mirror","Users can read the synchronized repository while local ref updates are blocked."],
+  ]}
+/>
+
+The mirror refuses Git pushes and browser changes to branches, files and the default branch. Synchronization does not emit push webhooks or close issues mentioned by upstream commits.
+
+If the mirror stops advancing, check the last sync, the server's `import.allowed_hosts` and the upstream token. Replacing the server state key can require an administrator to supply the private upstream credential again. Check inherited organization rules before investigating Git transport.

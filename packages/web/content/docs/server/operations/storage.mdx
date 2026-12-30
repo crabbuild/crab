@@ -1,0 +1,39 @@
+---
+title: "Adopt an existing repository"
+description: "Distinguish importing Git history from adopting a complete Crab storage root and plan a single-writer cutover."
+meta:
+  contentType: "Reference"
+  goal: "Choose an adoption procedure that preserves file dependencies and repository policy."
+  audience: "Operators moving from direct storage"
+---
+
+# Adopt an existing repository
+
+Adoption brings an existing Crab repository under the server catalog. It needs complete repository data and explicit access grants. Use [Import from Git](/docs/server/repositories/import) for an external HTTPS source. To recover a previously managed repository with discussions and grants, use the [restore procedure](/docs/server/operations/recovery).
+
+## Choose the migration path
+
+| Situation | Procedure |
+| --- | --- |
+| Complete standalone repository, writers can pause | Stop direct writers, verify dependencies and adopt the existing prefix |
+| Serving reads during a same-root handoff | Stage the exact generation using the [live handoff procedure](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#switch-publication-while-serving-reads) |
+| Different provider root or physical prefix | Follow the [offline copy and verification steps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#recovering-large-files) |
+
+<PathTrace
+  title="Moving publication to the server"
+  steps={[
+    ["HardDrive","Snapshot","Locate the physical prefix and all shared content needed by reachable history."],
+    ["Boxes","Validation","Adoption verifies Git objects and the large files referenced by historical commits."],
+    ["Server","Authority","Once managed publication starts, send writes through the server so policy applies."],
+  ]}
+/>
+
+## Inspect the adoption inputs
+
+```sh
+crab-server --config /etc/crab/server.toml repository adopt --help
+```
+
+Confirm the physical prefix, owner, repository name, membership file and expected snapshot. Include an administrator for authenticated deployments. Historical LFS objects and shared Xet shards or xorbs can live outside the visible Git prefix. Restore missing dependencies before retrying.
+
+Adoption initializes an empty collaboration Cell. Never use it to replace a missing Cell for a catalog-ready repository. Revoke direct writes before enabling managed writes. From a clean client, compare branch tips and load an older large file through [Git and LFS](/docs/server/git).

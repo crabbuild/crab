@@ -105,6 +105,9 @@ async function checkWorker() {
   for (const [query, page] of [
     ["playground", "/docs/server/quickstart"],
     ["git lfs", "/docs/server/git"],
+    ["branch protection", "/docs/server/access/branch-protection"],
+    ["merge queues", "/docs/server/collaboration/queue"],
+    ["repository webhooks", "/docs/server/automation/webhooks"],
     ["SDK", "/docs/sdk/getting-started"],
     ["installation", "/docs/cli/getting-started/installation"],
   ]) {

@@ -1,0 +1,54 @@
+---
+title: "Branch protection and rulesets"
+description: "Require review, current CI results and an up-to-date branch before merging changes into the default branch."
+meta:
+  contentType: "How-to"
+  goal: "Verify a protected branch with a test pull request."
+  audience: "Repository administrators"
+---
+
+# Branch protection and rulesets
+
+Protect a branch after proving that your reviewers and CI can satisfy the proposed rule. Start in a test repository with two writers and a working check. Keep an administrator available to correct the configuration.
+
+## Require a reviewed change
+
+1. Open **Settings → Branches**. Choose the exact branch that receives contributions. The example uses `main`.
+2. Require one approval. For paths with designated maintainers, review the [code owner rules](/docs/server/collaboration/reviews) on the base branch before enabling that requirement.
+3. Select a check that already reports on the repository. Use a [CI connection](/docs/server/automation/pipelines) if the result must come from a particular provider job. A named context can also be reported by another writer.
+4. Enable **Require branches to be up to date before merging** if each head must include the current base. This option needs a required check or CI connection.
+
+An equivalent example of an exact branch rule in repository configuration follows. Use your actual published context in place of `ci/test`.
+
+```toml
+protected_branches = [
+  { branch = "main", required_approvals = 1, require_up_to_date = true, required_checks = ["ci/test"] },
+]
+```
+
+<PathTrace
+  title="Which rules govern a merge?"
+  steps={[
+    ["GitBranch","Target","Match the base branch against exact rules and active ruleset patterns."],
+    ["Users","Reviews","An approval count and required code owner reviews can apply independently."],
+    ["FileCheck","Checks","Verify the required results against the commit identified by the merge panel."],
+  ]}
+/>
+
+## Verify both outcomes
+
+Open a [test pull request](/docs/server/collaboration/pull-requests). Before requesting a review, check that the merge panel identifies the missing approval. Ask the second writer to approve and watch the checks for that head. If the base advances, choose **Update branch** and wait for checks on the new revision.
+
+## Apply a rule to more branches
+
+Open **Settings → Rulesets**. Use short names for branch or tag targets. Check the matching rules on a representative pull request before expanding the policy.
+
+| Pattern | Selection |
+| --- | --- |
+| `~DEFAULT_BRANCH` | Current default branch |
+| `release/*` | One segment under release |
+| `release/**/*` | Nested release names |
+
+A ref must match an include and avoid every exclusion. An authorized bypass for one rule leaves other matching rules in effect. **Restrict updates** freezes existing refs. To serialize tested changes on a busy branch, consider a [merge queue](/docs/server/collaboration/queue).
+
+After saving, verify that a release branch matches and a topic branch remains outside the rule.

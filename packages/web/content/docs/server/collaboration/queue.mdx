@@ -1,0 +1,38 @@
+---
+title: "Merge queues and candidates"
+description: "Test a proposed merge against its base and follow a required queue through candidate checks."
+meta:
+  contentType: "Reference"
+  goal: "Find the commit CI must test for a queued change."
+  audience: "Maintainers and CI operators"
+---
+
+# Merge queues and candidates
+
+A passing topic branch can still fail when combined with changes ahead of it. A merge queue tests the combined result before it advances a busy branch.
+
+## Use the queue
+
+Administrators can enable **Require merge queue** in **Settings → Branches**. The protected branch needs at least one required status check or CI connection. A required queue blocks direct merges, ordinary auto-merge and direct pushes to that branch.
+
+Writers choose **Add to merge queue** when the head is ready. On a required queue, **Merge when ready** waits for remaining head checks and reviews. Confirm again if the contributor pushes a different head.
+
+<PathTrace
+  title="What the queue tests"
+  steps={[
+    ["GitBranch","Head","The contributor pushes a topic branch and satisfies its review and check requirements."],
+    ["GitMerge","Candidate","Crab combines the approved head with the live base and earlier queued work."],
+    ["FileCheck","Checks","The queue evaluates the candidate result before it can update the target."],
+  ]}
+/>
+
+## Inspect a proposed merge
+
+To test a ready change separately, open **Checks → Prepare merge candidate**. Use the actual pull request number to fetch the resulting ref in an authorized clone.
+
+```sh
+git fetch origin refs/crab/merge-queue/42
+git show --no-patch --format='%H %P' FETCH_HEAD
+```
+
+Compare that commit with **Candidate checks**. A change to either tip can invalidate the comparison. Preparing a candidate does not advance the protected branch or bypass a mandatory queue. Check the [required result source](/docs/server/automation/checks) before retrying.

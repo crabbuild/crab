@@ -1,6 +1,10 @@
 ---
 title: "Data Studio and Hugging Face"
 description: "Use the Hugging Face CLI with Crab Server, import a Hub snapshot and query committed data with SQL in Data Studio."
+meta:
+  contentType: "How-to"
+  goal: "Verify a dataset at a specific commit and compare changes."
+  audience: "Dataset authors and reviewers"
 ---
 
 # Data Studio and Hugging Face
@@ -76,3 +80,7 @@ In the development build on `main`, start from a trusted commit with a complete 
 1. Open **Datasets → Profile → Quality report**. Choose **Require a quality check** and set the allowed decrease in rows.
 2. Review the generated workflow and file list before committing. Follow the [runner and approval steps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#require-a-dataset-quality-check) to require the workflow in branch protection.
 3. On a trusted test branch, remove a required field. Confirm the pull request blocks the merge, then restore the field and check that the comparison passes.
+
+## Reuse the reviewed revision
+
+Record the repository, commit, configuration and split alongside any exported results. If the dataset includes embeddings, [compare similar rows](/docs/server/integrations/vector-search) with a stable document identifier. To apply the same validation to future changes, review the [quality check workflow](/docs/server/automation/quality).

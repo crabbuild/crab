@@ -1,0 +1,55 @@
+---
+title: "Open a pull request"
+description: "Push a change, link an issue, request review and check exactly what will merge into the default branch."
+meta:
+  contentType: "Tutorial"
+  goal: "Take a documentation fix from a local edit to a reviewable pull request."
+  audience: "Repository contributors"
+---
+
+# Open a pull request
+
+Start with a [clone](/docs/server/git) of a repository that contains a README. You need Write access or a [fork](/docs/server/repositories/forks). This example uses a branch in the same repository and a default branch named `main`.
+
+## Publish a change
+
+Check that your working tree is clean. Fetch the latest base and add a sentence documenting the units in a survey. Adapt the text to your project.
+
+```sh
+git fetch origin
+git switch -c docs/rainfall origin/main
+printf '\nRainfall is measured in millimeters.\n' >> README.md
+git diff -- README.md
+git add README.md
+git commit -m "Document rainfall units"
+git push -u origin docs/rainfall
+```
+
+<PathTrace
+  title="Which changes will reviewers see?"
+  steps={[
+    ["GitBranch","Base","The target branch receives the change. Select the default branch to use closing references."],
+    ["File","Head","The latest pushed topic commit supplies the proposed files. Local edits stay on your machine."],
+    ["Users","Review","Reviewers see the comparison and can discuss individual lines before a merge."],
+  ]}
+/>
+
+## Open the comparison
+
+1. Open **Pull requests** in the destination repository. Start a new pull request.
+2. Choose `main` as the base and `docs/rainfall` as the head. For a fork, verify both owner names before proceeding.
+3. Check **Files changed**. If you see other work, compare your starting commit with the base. Correct the comparison before requesting review.
+4. Write a title that describes the change. In the description, explain why the units matter and how you verified them. If the work resolves issue 42 in this repository, include `Fixes #42` in ordinary prose. Replace the number with your actual issue or omit the reference.
+5. Open a draft if you want feedback while editing. Drafts support discussion and reviews. Mark the change ready before merging.
+
+From a pushed branch in a clone configured for [GitHub CLI](/docs/server/github-cli), you can also create the pull request from your terminal.
+
+```sh
+gh pr create --title "Document rainfall units" --body "Checked the units against the survey schema."
+```
+
+## Verify the review target
+
+Open the new pull request and compare its head commit with `git rev-parse HEAD`. Use the reviewer sidebar to request a [review](/docs/server/collaboration/reviews). Push follow-up commits to the same topic branch, then check the updated comparison and [required checks](/docs/server/automation/checks) before [merging](/docs/server/collaboration/merging).
+
+If a teammate asked for changes, reply to their thread with the new commit ID and explain what changed. A new commit can also make earlier line comments outdated.

@@ -1,0 +1,33 @@
+---
+title: "Dataset and table quality checks"
+description: "Turn a reviewed dataset profile or table rule into evidence for a merge decision."
+meta:
+  contentType: "Reference"
+  goal: "Choose a baseline and confirm that a regression blocks publication."
+  audience: "Data maintainers and CI engineers"
+---
+
+# Dataset and table quality checks
+
+Start with a trusted revision. Decide what change is unacceptable and choose a test that demonstrates it. The workflow features below depend on the server build and configured runners.
+
+## Example dataset regression
+
+Open **Datasets → Profile → Quality report** on a complete, nonempty profile with explicit JSONL or Parquet paths. Under **Require a quality check**, choose the allowed increase in missing values and maximum decrease in rows. Run the duplicate check first if uniqueness matters.
+
+Review the downloaded workflow before committing it to the default branch. With an approved [Crab Actions](/docs/server/automation/actions) runner, preview the pull request and schedule plans separately. Require the approved workflow identity and open a test change that removes a field. Verify that the merge is blocked, then restore the field and check the new result.
+
+<PathTrace
+  title="From trusted baseline to decision"
+  steps={[
+    ["ChartColumn","Baseline","Review field coverage, row counts and missing values on a known good revision."],
+    ["Table","Candidate","Run the approved rules against the proposed data. Keep rule changes under separate review."],
+    ["Lock","Policy","Confirm that a failed check actually blocks the target branch."],
+  ]}
+/>
+
+## Table rules
+
+For an [Iceberg table](/docs/server/tables), review rules from **Compare**. Keep the checker and approved rules on a protected control branch. Use read-only data access and separate status reporting credentials. Give each table its own context and verify the candidate commit before trusting the result.
+
+A scheduled monitor can alert you after a change. A [required check](/docs/server/automation/checks) controls whether that change can merge. See the [runner prerequisites](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#require-a-dataset-quality-check).

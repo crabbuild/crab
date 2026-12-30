@@ -45,12 +45,18 @@ const tasks = [
   {
     product: "Crab Server",
     links: [
+      ["Create a repository", "server/repositories/create"],
+      ["Import Git history", "server/repositories/import"],
+      ["Open a pull request", "server/collaboration/pull-requests"],
+      ["Protect a branch", "server/access/branch-protection"],
+      ["Check team access", "server/access/teams"],
+      ["Connect CI", "server/automation/pipelines"],
       ["Understand Git LFS, Xet and Cellar", "server/architecture"],
       ["Fetch a model at a revision", "server/models"],
       ["Query a dataset in Data Studio", "server/datasets"],
       ["Review an Iceberg snapshot", "server/tables"],
       ["Publish to a package registry", "server/packages"],
-      ["Check team access", "server/deployment"],
+      ["Diagnose a rejected push", "server/troubleshooting/pushes"],
     ],
   },
   {

@@ -1,6 +1,10 @@
 ---
 title: "Iceberg tables"
 description: "Inspect a table at a Git revision, compare Iceberg snapshots and run a preview query with compute access."
+meta:
+  contentType: "How-to"
+  goal: "Compare Iceberg snapshots and verify a table change."
+  audience: "Data engineers and reviewers"
 ---
 
 # Iceberg tables
@@ -40,3 +44,9 @@ These actions are in the development build on `main`. They are outside the alpha
 | Request review | Check the whole branch under **Data pull request**. | In **Files changed**, choose **Tables only** to focus the review. |
 
 If a response is lost, reopen Tables in the same tab and account. Review **Unconfirmed table write** and branch history before retrying. See [table write recovery](https://github.com/crabbuild/crab/blob/main/packages/ui/docs/browsing.md#review-table-writes).
+
+## Verify the change after review
+
+Reopen the table at the resulting commit and check the snapshot ID, field IDs and row comparison against your notes. If the selected branch advanced during review, repeat the comparison at the new target before publishing a report.
+
+For recurring validation, keep [table quality rules](/docs/server/automation/quality) under separate review. For a programmatic read, confirm that your operator has enabled the required [S3 listener](/docs/server/integrations/s3).

@@ -1,0 +1,10 @@
+{
+  "title": "Clients and data access",
+  "pages": [
+    "github-api",
+    "hugging-face",
+    "s3",
+    "downloads",
+    "vector-search"
+  ]
+}

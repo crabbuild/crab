@@ -1,0 +1,50 @@
+---
+title: "Diagnose sign-in and token errors"
+description: "Separate identity provider failures from missing membership, expired credentials and client configuration mistakes."
+meta:
+  contentType: "Troubleshooting"
+  goal: "Restore the intended access without broadening permissions."
+  audience: "Developers and team administrators"
+---
+
+# Diagnose sign-in and token errors
+
+Start with the operation that failed. Signing in, viewing a private repository, reading a branch and publishing changes require different permissions. Record the time, hostname, repository and client. Keep passwords, cookies, request headers and access tokens out of issue reports.
+
+## Check browser identity
+
+Open the server's public HTTPS address in a browser. Complete sign-in and check the account on the profile page. If an invitation is pending, accept it with the account that received it. Check whether the organization requires an additional tenant sign-in.
+
+If the provider rejects the callback, have an operator compare the registered URL with the public origin and run [provider verification](/docs/server/access/sign-in). If sign-in succeeds but a private repository is missing, ask an owner to inspect the [effective role](/docs/server/access/teams).
+
+<PathTrace
+  title="Where did access fail?"
+  steps={[
+    ["Users","Identity","Confirm the account selected by the provider and any required tenant sign-in."],
+    ["FolderGit2","Grant","Open the exact private project in a browser and verify its current owner."],
+    ["KeyRound","Credential","Test the failing client using the hostname, path and credential type it expects."],
+  ]}
+/>
+
+## Inspect the failing client
+
+In the affected clone, check the host and path locally. Avoid sharing a remote URL if it contains credentials. Use the actual hostname for the configuration query.
+
+```sh
+git config --get-urlmatch credential.useHttpPath https://git.example.com/git/team/project.git
+git ls-remote origin HEAD
+```
+
+| Observation | Next action |
+| --- | --- |
+| Git works for another project on this host | Enable [path matching](/docs/server/git#clone-a-repository) and replace only the stale helper entry |
+| Git stopped working after browser logout | Create a fresh session-bound repository token |
+| A CI fetch stopped working | Check the deploy token's expiry and revocation state |
+| Git works but GitHub CLI fails | Run `gh auth status --hostname git.example.com` and check personal token scopes |
+| Browser access comes from an OIDC group | Check for a durable individual, organization or team grant when using a personal token |
+
+## Verify the fix
+
+Repeat the original read against a known private repository with a published branch. Compare the returned commit with **Code**. A public read can succeed without exercising the credential. If reads work but writes fail, check the [push rejection](/docs/server/troubleshooting/pushes) before requesting a higher role.
+
+For an unattended job, repeat the test from its runner. Your desktop credential helper can hide a missing CI secret.

@@ -1,0 +1,12 @@
+{
+  "title": "Collaboration",
+  "pages": [
+    "issues",
+    "pull-requests",
+    "reviews",
+    "merging",
+    "queue",
+    "projects",
+    "notifications"
+  ]
+}

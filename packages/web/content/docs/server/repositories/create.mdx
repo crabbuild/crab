@@ -1,0 +1,58 @@
+---
+title: "Create a repository"
+description: "Choose an owner, publish the first branch over HTTPS and confirm the new commit in the browser."
+meta:
+  contentType: "Tutorial"
+  goal: "Publish the first commit to an empty repository."
+  audience: "Developers and team leads"
+---
+
+# Create a repository
+
+You need an account on a team server, Git and permission to create a repository. If your work already lives on another Git host, [import its history](/docs/server/repositories/import) to keep branches and tags together.
+
+## Choose an owner
+
+1. Sign in and open **New repository** from the catalog. You can also visit `/-/repositories/new` on your host.
+2. Choose your personal namespace for individual work or an organization for a shared project. If the organization is missing, ask an owner to check **Settings → Member privileges**.
+3. Name the repository `field-notes`. Choose **Private** for this exercise. A public repository lets signed-out readers browse and clone its contents, including history.
+4. Create the repository. Check the owner and the proposed default branch on the empty Code page. An organization can choose a different branch name from `main`.
+
+<PathTrace
+  title="Who controls the first push"
+  steps={[
+    ["Users","Owner","Choose the namespace that should keep the repository when the project changes hands."],
+    ["Lock","Visibility","Check who can read the contents before you publish a commit."],
+    ["GitBranch","First branch","The first push creates the branch that the empty repository advertises."],
+  ]}
+/>
+
+## Publish the first commit
+
+Open **Git access** and create a write token. Copy the HTTPS clone URL. Replace the example host, namespace and branch below with the values from your page. Run these commands from a directory where you want to keep the new project.
+
+```sh
+git config --global 'credential.https://git.example.com.useHttpPath' true
+git init -b main field-notes
+cd field-notes
+printf '# Field notes\n' > README.md
+git add README.md
+git commit -m "Start field notes"
+git remote add origin https://git.example.com/git/team/field-notes.git
+git push -u origin main
+```
+
+Enter `crab` for the username and paste the token at the password prompt. Keep the token out of the remote URL. If your team uses a credential helper configured through [GitHub CLI](/docs/server/github-cli), follow that sign-in path instead.
+
+## Verify the result
+
+```sh
+git rev-parse HEAD
+git ls-remote origin refs/heads/main
+```
+
+The two commit IDs should match. Refresh **Code** and open the README. Check the author, subject and branch before inviting another contributor.
+
+If a teammate published the first commit while you were preparing yours, fetch and inspect the remote history before proceeding. Start your next change on a [topic branch](/docs/server/repositories/branches) and [open a pull request](/docs/server/collaboration/pull-requests).
+
+For an organization project, confirm a second team member can read the README. If the project changes names or reaches the end of maintenance, review how [renaming, archiving and restoration](/docs/server/repositories/lifecycle) affect existing clones and permissions.

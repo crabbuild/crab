@@ -1,0 +1,15 @@
+{
+  "title": "Repositories",
+  "pages": [
+    "create",
+    "import",
+    "mirrors",
+    "branches",
+    "browse",
+    "search",
+    "files",
+    "forks",
+    "releases",
+    "lifecycle"
+  ]
+}

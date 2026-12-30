@@ -1,0 +1,43 @@
+---
+title: "File downloads and previews"
+description: "Choose between a preview, raw Git content and a complete large-file download at a pinned revision."
+meta:
+  contentType: "Reference"
+  goal: "Verify the downloaded artifact against its Git revision."
+  audience: "Developers and data consumers"
+---
+
+# File downloads and previews
+
+Open the repository directory at the commit you need. Check the file's logical size and storage badge before choosing **Download**. Directory links pin the revision, so a later push to the branch will not change the selected artifact.
+
+## Choose a file view
+
+| Task | Operation |
+| --- | --- |
+| Inspect the beginning of a text file | Open the browser preview |
+| Check what a Git commit stores | Inspect its blob in a clone |
+| Retrieve weights or a dataset shard | Use the directory download or the corresponding large-file client |
+
+<PathTrace
+  title="Where large downloads travel"
+  steps={[
+    ["File","Directory","Check the file path, logical size, storage badge and selected commit."],
+    ["Lock","Permission","Crab checks access to the requested file before serving the download."],
+    ["Cloud","Delivery","A configured download edge can deliver the bytes. Without it, Crab streams them directly."],
+  ]}
+/>
+
+## Verify an LFS file
+
+From a clone at the same commit, inspect the Git LFS pointer and compare its `oid sha256` and `size` with the downloaded file. On macOS, substitute your actual path and filename.
+
+```sh
+git show HEAD:model.safetensors
+shasum -a 256 ~/Downloads/model.safetensors
+wc -c < ~/Downloads/model.safetensors
+```
+
+Use this comparison only for a confirmed LFS path. Native Xet files use different reconstruction metadata. An omitted preview can reflect a [size limit](/docs/server/operations/limits) even when the entire file is available.
+
+With an optional [download edge](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/downloads.md), browser downloads of LFS and Xet payloads can redirect. Preview and S3 requests retain their own byte responses.

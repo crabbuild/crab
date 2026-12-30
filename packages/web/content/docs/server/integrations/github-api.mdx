@@ -1,0 +1,42 @@
+---
+title: "GitHub API compatibility"
+description: "Select supported REST and GraphQL operations, inspect the host with gh and recognize native Crab routes."
+meta:
+  contentType: "Reference"
+  goal: "Verify a client integration before moving a script."
+  audience: "Integration developers"
+---
+
+# GitHub API compatibility
+
+Crab Server provides GitHub Enterprise-compatible endpoints for a subset of operations. Start with [GitHub CLI sign-in](/docs/server/github-cli) and test each command you intend to automate.
+
+## Inspect a repository
+
+Replace the sample host and project. These reads use the personal access token configured for that host.
+
+```sh
+gh api --hostname git.example.com user --jq .login
+gh api --hostname git.example.com repos/team/field-notes --jq .default_branch
+```
+
+| Endpoint | Typical caller |
+| --- | --- |
+| `/api/v3` | REST clients reading users, repositories, issues, comments and pull requests |
+| `/api/graphql` | Supported GitHub CLI queries and mutations |
+| `/api/repos/{owner}/{name}` | Native Crab features with their own authentication and request contracts |
+
+<PathTrace
+  title="What a GitHub client talks to"
+  steps={[
+    ["Terminal","Client","Select the Crab hostname explicitly when running outside a repository."],
+    ["Braces","API","REST and GraphQL expose the supported subset of GitHub operations."],
+    ["Lock","Authorization","Crab applies repository access, branch rules and archive policy to supported requests."],
+  ]}
+/>
+
+## Compatibility boundaries
+
+GraphQL rejects unsupported fields. A host version response alone cannot establish that a particular operation is supported. Treat node IDs as opaque and use a repository qualifier for issue search.
+
+Use the browser for [review requests](/docs/server/collaboration/reviews), [forks](/docs/server/repositories/forks) and inline discussions. A pull request can report `UNKNOWN` for mergeability until Crab attempts the merge. Check the [command coverage](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/github-api.md#know-what-is-covered) before replacing a working script.
