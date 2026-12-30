@@ -1,9 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 
 use axum::{
     Json, Router,
@@ -37,6 +37,8 @@ const TARGET: &str = "x-crab-peer-target";
 const REFUSED: &str = "x-crab-peer-refused";
 /// How long a peer may take to confirm that it still owns a repository.
 const ASK_BUDGET: Duration = Duration::from_secs(1);
+/// Lookups of one repository's owner that run at a time before requests share them.
+const LOOKUPS: usize = 4;
 /// How long a peer may take to install the pushes that it accepted.
 const FLUSH_BUDGET: Duration = Duration::from_secs(30);
 /// Owners to remember before starting over.
@@ -77,7 +79,7 @@ pub(crate) fn is_forwarded(request: &Request) -> bool {
 pub(crate) struct Admission {
     repository: Uuid,
     proof: OwnerProof,
-    /// Whether the repository's Cell gave this proof to this request.
+    /// Whether the repository's Cell gave this proof after the request arrived.
     confirmed: bool,
 }
 
@@ -90,7 +92,7 @@ impl Admission {
         }
     }
 
-    /// Check the proof unless it was made for this request.
+    /// Check the proof unless it was made after the request arrived.
     pub(crate) async fn confirm(&self, server: &Server) -> crate::cells::Result<()> {
         if self.confirmed {
             return Ok(());
@@ -119,50 +121,51 @@ impl Admission {
 
 type Confirmation = Result<OwnerProof, Arc<crate::cells::Error>>;
 
+/// Lookups of the owner that requests for the same repository share.
+///
+/// While [`LOOKUPS`] of them run, all requests that arrive share the next one. So each
+/// request gets a proof from after its arrival. If a crowd of them looked for the owner
+/// one by one, the repository's Cell would refuse most of them.
 #[derive(Default)]
-struct QueryOwners(Mutex<HashMap<Uuid, Weak<OnceCell<Confirmation>>>>);
+struct Lookups(Mutex<HashMap<Uuid, Arc<Turns>>>);
 
-impl QueryOwners {
-    async fn confirm(
+struct Turns {
+    running: Semaphore,
+    /// What the next lookup finds. Requests join it until it starts.
+    next: Mutex<Arc<OnceCell<Confirmation>>>,
+}
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self {
+            running: Semaphore::new(LOOKUPS),
+            next: Mutex::default(),
+        }
+    }
+}
+
+impl Lookups {
+    async fn share(
         &self,
-        repo: Uuid,
+        repository: Uuid,
         lookup: impl Future<Output = crate::cells::Result<OwnerProof>>,
     ) -> Confirmation {
-        let group = {
-            let mut pending = self
-                .0
-                .lock()
-                .map_err(|_| crate::cells::Error::Unavailable)?;
-            pending.retain(|_, group| group.strong_count() != 0);
-            let entry = pending.entry(repo).or_default();
-            entry.upgrade().unwrap_or_else(|| {
-                let group = Arc::new(OnceCell::new());
-                *entry = Arc::downgrade(&group);
-                group
-            })
+        let turns = {
+            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            turns.retain(|_, turns| Arc::strong_count(turns) > 1);
+            Arc::clone(turns.entry(repository).or_default())
         };
-        group
-            .get_or_init(|| async {
-                // Close membership *before* asking Cellar. Even a request arriving
-                // during the lookup needs its own proof. Cancellation can elect a
-                // new initializer, which must leave any newer group alone.
-                tokio::time::sleep(Duration::from_millis(1)).await;
-                {
-                    let mut pending = self
-                        .0
-                        .lock()
-                        .map_err(|_| crate::cells::Error::Unavailable)?;
-                    if pending
-                        .get(&repo)
-                        .is_some_and(|slot| slot.ptr_eq(&Arc::downgrade(&group)))
-                    {
-                        pending.remove(&repo);
-                    }
-                }
-                lookup.await.map_err(Arc::new)
-            })
-            .await
-            .clone()
+        let next = || turns.next.lock().unwrap_or_else(PoisonError::into_inner);
+        let shared = Arc::clone(&next());
+        let find = || async {
+            // Lookups can wait long for a node that is gone. This one may find another
+            // owner meanwhile, so it does not wait for their end.
+            let _turn = tokio::time::timeout(ASK_BUDGET, turns.running.acquire()).await;
+            // A request that arrives from here on needs a newer proof.
+            *next() = Arc::default();
+            lookup.await.map_err(Arc::new)
+        };
+        shared.get_or_init(find).await.clone()
     }
 }
 
@@ -213,13 +216,16 @@ impl Default for Limits {
 }
 
 pub(crate) struct Routing {
-    queries: QueryOwners,
     node: OwnerNode,
     client: reqwest::Client,
     /// Owners of the repositories that were last requested here.
     known: Mutex<HashMap<Uuid, Known>>,
     /// When this node last admitted a credential to a repository.
     admitted: Mutex<HashMap<blake3::Hash, Instant>>,
+    /// Lookups of whichever node owns a repository.
+    owners: Lookups,
+    /// Lookups that only this node's own Cells may answer.
+    own: Lookups,
     pub(crate) limits: Limits,
 }
 
@@ -244,9 +250,10 @@ impl Routing {
         Self {
             node,
             client,
-            queries: QueryOwners::default(),
             known: Mutex::default(),
             admitted: Mutex::default(),
+            owners: Lookups::default(),
+            own: Lookups::default(),
             limits: Limits::default(),
         }
     }
@@ -260,29 +267,41 @@ impl Routing {
     /// Cellar holds a peer's answer until the newest commit of the repository's
     /// Cell is durable, so ask the last known owner directly. It proves its
     /// ownership again, and a wrong guess falls back to Cellar's own routing.
-    async fn owner(
-        &self,
-        client: &CellClient,
-        repository: Uuid,
-    ) -> crate::cells::Result<OwnerProof> {
-        let known = self
-            .known()
-            .get(&repository)
-            .map(|known| known.proof.node.clone());
-        let asked = Moment::now();
-        let confirmed = match known.filter(|node| *node != self.node) {
-            Some(peer) => self.ask(&peer, repository).await,
-            None => None,
+    async fn owner(&self, client: &CellClient, repository: Uuid) -> Confirmation {
+        let lookup = async {
+            let known = self
+                .known()
+                .get(&repository)
+                .map(|known| known.proof.node.clone());
+            let asked = Moment::now();
+            let confirmed = match known.filter(|node| *node != self.node) {
+                Some(peer) => self.ask(&peer, repository).await,
+                None => None,
+            };
+            let proof = match confirmed {
+                Some(proof) => proof,
+                None => {
+                    self.known().remove(&repository);
+                    client.repository_owner(repository).await?
+                }
+            };
+            self.remember(repository, proof.clone(), asked);
+            Ok(proof)
         };
-        let proof = match confirmed {
-            Some(proof) => proof,
-            None => {
-                self.known().remove(&repository);
-                client.repository_owner(repository).await?
-            }
+        self.owners.share(repository, lookup).await
+    }
+
+    /// Prove that this node still owns a repository that a peer found here.
+    ///
+    /// Only its own Cell can tell that. The last known owner may be the peer that asks.
+    async fn still_owner(&self, client: &CellClient, repository: Uuid) -> Confirmation {
+        let lookup = async {
+            let asked = Moment::now();
+            let proof = client.repository_owner(repository).await?;
+            self.remember(repository, proof.clone(), asked);
+            Ok(proof)
         };
-        self.remember(repository, proof.clone(), asked);
-        Ok(proof)
+        self.own.share(repository, lookup).await
     }
 
     /// Note a proof that its owner gave after `asked`.
@@ -618,16 +637,9 @@ pub(crate) async fn dispatch(
     let proof = if let Some(proof) = assumed {
         Ok(proof)
     } else if expected.is_some() {
-        // Only this node's own Cell can prove that it is still the owner.
-        let asked = Moment::now();
-        let proof = client.repository_owner(repo).await;
-        let proof = proof.inspect(|proof| routing.remember(repo, proof.clone(), asked));
-        proof.map_err(Arc::new)
-    } else if surface == Surface::Public && crate::iceberg::browser::is_query(&request) {
-        let lookup = routing.owner(&client, repo);
-        routing.queries.confirm(repo, lookup).await
+        routing.still_owner(&client, repo).await
     } else {
-        routing.owner(&client, repo).await.map_err(Arc::new)
+        routing.owner(&client, repo).await
     };
     let proof = match proof {
         Ok(proof) => proof,
@@ -923,44 +935,64 @@ async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use futures_util::future::join_all;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn proof(epoch: u64) -> OwnerProof {
+        OwnerProof {
+            epoch,
+            node: OwnerNode {
+                name: "owner".into(),
+                advertise: "localhost".into(),
+                generation: "one".into(),
+            },
+        }
+    }
+
+    /// The owner can change after a lookup began, and accept pushes.
+    #[tokio::test(start_paused = true)]
+    async fn requests_share_only_a_lookup_that_begins_after_them() {
+        let (lookups, repo) = (Lookups::default(), Uuid::now_v7());
+        let number = AtomicU64::new(0);
+        let lookup = async || {
+            let proof = proof(number.fetch_add(1, Ordering::Relaxed));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(proof)
+        };
+        let crowd = std::iter::repeat_n(repo, LOOKUPS + 2);
+        let requests = crowd.chain([Uuid::now_v7()]);
+        let found = join_all(requests.map(|repo| lookups.share(repo, lookup()))).await;
+        let found = found.into_iter().map(|found| found.unwrap().epoch);
+        // Four look at once, and two of the crowd wait. Another repository has its own.
+        assert_eq!(found.collect::<Vec<_>>(), [0, 1, 2, 3, 5, 5, 4]);
+    }
 
     #[tokio::test(start_paused = true)]
-    async fn query_owners_close_the_group_before_the_cell_read() {
-        let owners = QueryOwners::default();
-        let repo = Uuid::now_v7();
-        let probes = AtomicUsize::new(0);
-        let probe = async |epoch| {
-            probes.fetch_add(1, Ordering::Relaxed);
-            Ok(OwnerProof {
-                epoch,
-                node: OwnerNode {
-                    name: "owner".into(),
-                    advertise: "localhost".into(),
-                    generation: "one".into(),
-                },
-            })
+    async fn a_lookup_fails_only_for_the_requests_that_share_it() {
+        let (lookups, repo) = (Lookups::default(), Uuid::now_v7());
+        let fail = async || {
+            tokio::task::yield_now().await;
+            Err(crate::cells::Error::Unavailable)
         };
-        let (started, wait) = tokio::sync::oneshot::channel();
-        let (first, sibling, other, late) = tokio::join!(
+        let failed = (0..LOOKUPS + 2).map(|_| lookups.share(repo, fail()));
+        let failed = join_all(failed).await.into_iter().map(Result::unwrap_err);
+        let mut failed = failed.collect::<Vec<_>>();
+        failed.dedup_by(|next, last| Arc::ptr_eq(next, last));
+        assert_eq!(failed.len(), LOOKUPS + 1);
+    }
+
+    /// A node that is gone answers nothing until the request has no time left.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_waits_only_briefly_for_others_that_hang() {
+        let (lookups, repo) = (Lookups::default(), Uuid::now_v7());
+        let hanging = (0..LOOKUPS).map(|_| lookups.share(repo, std::future::pending()));
+        let started = tokio::time::Instant::now();
+        tokio::select! {
             biased;
-            owners.confirm(repo, async {
-                started.send(()).unwrap();
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                probe(1).await
-            }),
-            owners.confirm(repo, probe(1)),
-            owners.confirm(Uuid::now_v7(), probe(2)),
-            async {
-                wait.await.unwrap();
-                owners.confirm(repo, probe(3)).await
-            },
-        );
-        assert_eq!(first.unwrap().epoch, 1);
-        assert_eq!(sibling.unwrap().epoch, 1);
-        assert_eq!(other.unwrap().epoch, 2);
-        assert_eq!(late.unwrap().epoch, 3);
-        assert_eq!(probes.load(Ordering::Relaxed), 3);
+            _ = join_all(hanging) => {}
+            _ = lookups.share(repo, async { Ok(proof(1)) }) => {}
+        }
+        assert_eq!(started.elapsed(), ASK_BUDGET);
     }
 
     #[test]
@@ -1080,20 +1112,5 @@ mod tests {
         let (busy, frozen) = tokio::join!(silence(&busy_node), silence(&frozen_node));
         assert_eq!((busy, frozen), (false, true));
         answers.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn failed_owner_lookup_is_shared_only_with_waiting_siblings() {
-        let owners = QueryOwners::default();
-        let repo = Uuid::now_v7();
-        let fail = || async { Err(crate::cells::Error::Unavailable) };
-        let (first, sibling) =
-            tokio::join!(owners.confirm(repo, fail()), owners.confirm(repo, fail()));
-        let error = first.unwrap_err();
-        assert!(Arc::ptr_eq(&error, &sibling.unwrap_err()));
-        assert!(!Arc::ptr_eq(
-            &error,
-            &owners.confirm(repo, fail()).await.unwrap_err()
-        ));
     }
 }

@@ -1239,6 +1239,9 @@ or 8 MiB wait, or when a direct publication or maintenance needs them.
 | A push that moves several refs | One run, one group commit and one head per ref |
 | A leaf above 1 MiB | Stored before the append. After 24 of them in a row on one ref the next push goes direct |
 
+Branches that move in separate pushes share nothing, so the worker writes 32 of
+them at a time. It takes the next pushes once all writes of these have ended.
+
 A run is the leaves one after another with one combined directory, the format
 that repacking already writes. A log entry holds no head. The owner builds its
 own from the entry's facts, and only the worker builds those of the origin. See
@@ -1279,7 +1282,9 @@ saw accepted:
 
 Requests that come earlier take part of that time. A node that loads its own
 repository again waits for nobody, because every owner takes the next epoch.
-All other requests prove the owner themselves.
+All other requests need a proof from after their arrival. A node runs at most four
+lookups for a repository at a time. All requests that arrive meanwhile share the
+next one.
 
 An open session also keeps the last opened Git view: pack locators, proofs of
 what each ref reaches, and the layers of the last checkpoint. The next push or

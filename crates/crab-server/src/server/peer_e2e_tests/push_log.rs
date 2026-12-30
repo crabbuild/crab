@@ -1880,6 +1880,15 @@ async fn a_steady_push_asks_its_cells_only_what_it_cannot_know() {
 /// Send one Git request without the discovery that precedes it.
 async fn post(remote: &str, service: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    post_from(&http, remote, service, body).await
+}
+
+async fn post_from(
+    http: &reqwest::Client,
+    remote: &str,
+    service: &str,
+    body: impl Into<reqwest::Body>,
+) -> reqwest::Response {
     let request = http
         .post(format!("{remote}/{service}"))
         .header("content-type", format!("application/x-{service}-request"))
@@ -2103,6 +2112,36 @@ async fn a_read_needs_no_proof_of_its_own_during_a_lease() {
         assert_eq!(asked.count(), proofs, "lease of {lease:?}: {sent:?}");
         host.stop(ShutdownMode::Preserve).await;
     }
+}
+
+/// Each request needs a proof from after its arrival. The repository's Cell refuses
+/// questions beyond the number that it takes at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowd_of_fetches_finds_the_owner() {
+    let fleet = Fleet::with_limits(Limits {
+        lease: Duration::ZERO,
+        ..Limits::default()
+    });
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    fleet.empty_repository(&host).await;
+    let (cells, remote) = (&host.cells.client, url(&host));
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let list = async |_| {
+        let refs = post_from(&http, &remote, "git-upload-pack", LIST).await;
+        refs.status()
+    };
+    // Let the others arrive before the first one finds the owner.
+    cells.hold(Some(REPOSITORY_OWNER));
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cells.hold(None);
+    };
+    let crowd = futures_util::future::join_all((0..200).map(list));
+    let (answers, ()) = tokio::join!(crowd, release);
+    let refused = answers.iter().filter(|status| **status != StatusCode::OK);
+    assert_eq!(refused.count(), 0);
+    host.stop(ShutdownMode::Preserve).await;
 }
 
 /// The owner checks every clone, but sends the same reply to another node only once.
