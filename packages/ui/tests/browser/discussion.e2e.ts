@@ -784,6 +784,7 @@ test("readers retain copy actions without edit or moderation controls", async ({
   await expect(page.getByRole("menu").getByRole("menuitem")).toHaveText([
     "Copy link",
     "Copy Markdown",
+    "Create sub-issue",
   ]);
 });
 

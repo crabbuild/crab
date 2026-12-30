@@ -132,29 +132,22 @@ async fn native_browser_links_a_shared_project_from_a_repository() {
     );
     browser.run(&["open", &path]).await;
     browser.sign_in().await;
-    let collection = "nav[aria-label='Project collections'] a[href$='collection=linked']";
+    let collection = "nav[aria-label='Project collection'] a[href$='collection=linked']";
     browser.run(&["wait", collection]).await;
     browser.run(&["click", collection]).await;
     browser.run(&["wait", "--text", "No linked projects"]).await;
-    browser
-        .run(&[
-            "find", "role", "tab", "click", "--name", "Archived", "--exact",
-        ])
-        .await;
-    browser
-        .run(&["wait", "--text", "No archived projects"])
-        .await;
+    let state = "nav[aria-label='Project state']";
+    let closed = format!("{state} a[href$='archived=true']");
+    browser.run(&["click", &closed]).await;
+    browser.run(&["wait", "--text", "No closed projects"]).await;
     assert!(
         !browser
             .run(&["snapshot"])
             .await
             .contains("button \"Link a project\"")
     );
-    browser
-        .run(&[
-            "find", "role", "tab", "click", "--name", "Active", "--exact",
-        ])
-        .await;
+    let open = format!("{state} a[href$='collection=linked']");
+    browser.run(&["click", &open]).await;
     browser
         .run(&["fill", "[aria-label='Search projects']", "other work"])
         .await;
@@ -198,10 +191,11 @@ async fn native_browser_links_a_shared_project_from_a_repository() {
             "--exact",
         ])
         .await;
-    browser.run(&["wait", "a.workspace-project-link"]).await;
+    let linked = format!("a[href$='/projects/{project}']");
+    browser.run(&["wait", &linked]).await;
     browser.run(&["reload"]).await;
-    browser.run(&["wait", "a.workspace-project-link"]).await;
-    browser.run(&["click", "a.workspace-project-link"]).await;
+    browser.run(&["wait", &linked]).await;
+    browser.run(&["click", &linked]).await;
     browser
         .run(&[
             "wait",

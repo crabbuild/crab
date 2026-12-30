@@ -171,13 +171,15 @@ test("modal recovered completion waits for explicit remaining-settings retry", a
   await page.getByRole("radio", { name: "Bug", exact: true }).check();
   await page.getByRole("button", { name: "Done", exact: true }).click();
   await modal.getByRole("button", { name: /^Create/ }).click();
+  // In development the button also shows for an instant before the first
+  // attempt, because StrictMode mounts the form twice.
+  await expect.poll(() => attempts).toBe(1);
   await expect(
     modal.getByRole("button", {
       name: "Retry remaining settings",
       exact: true,
     }),
   ).toBeVisible();
-  expect(attempts).toBe(1);
   await page.reload();
   modal = await openModal(page);
   await expect(

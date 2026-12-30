@@ -562,6 +562,11 @@ export function PullReviewThreads({
               </Link>
             </Button>
           ) : null}
+          {threads.next !== null && (
+            <Button variant="outline" size="sm" onClick={threads.loadMore}>
+              Load more threads
+            </Button>
+          )}
           <Button
             variant="outline"
             size="icon-sm"
@@ -709,6 +714,16 @@ export function PullReviewThreads({
                 refresh={refreshThreads}
               />
             ))}
+            {outdatedThreads.next !== null && (
+              <Button
+                className="justify-self-start"
+                variant="outline"
+                size="sm"
+                onClick={outdatedThreads.loadMore}
+              >
+                Load more outdated conversations
+              </Button>
+            )}
           </div>
         </div>
       )}

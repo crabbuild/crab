@@ -496,7 +496,7 @@ async fn embedded_browser_edits_pull_content_and_submitted_review_without_losing
 
     click("Edit pull request").await;
     browser
-        .run(&["fill", "#edit-pull-description", "Revised pull description"])
+        .replace_text("#edit-pull-description", "Revised pull description")
         .await;
     click("Save changes").await;
     browser
@@ -517,7 +517,7 @@ async fn embedded_browser_edits_pull_content_and_submitted_review_without_losing
         .menu_item("Review #1 actions", "Edit review summary")
         .await;
     browser
-        .run(&["fill", "#edit-review-1", "Revised review summary"])
+        .replace_text("#edit-review-1", "Revised review summary")
         .await;
     click("Save changes").await;
     browser

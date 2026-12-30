@@ -493,20 +493,9 @@ async fn browser_configures_and_uses_named_review_dismissal() {
     let reviewer = Browser::new("drev");
     reviewer.run(&["open", &format!("{root}/pull/1")]).await;
     reviewer.sign_in().await;
-    let actions = "button[aria-label='Review #1 actions']";
-    reviewer.run(&["wait", actions]).await;
-    reviewer.run(&["click", actions]).await;
-    reviewer
-        .run(&[
-            "find",
-            "role",
-            "menuitem",
-            "click",
-            "--name",
-            "Dismiss review",
-            "--exact",
-        ])
-        .await;
+    let dismiss = "button[aria-label='Dismiss review #1']";
+    reviewer.run(&["wait", dismiss]).await;
+    reviewer.run(&["click", dismiss]).await;
     reviewer
         .run(&[
             "find",

@@ -863,7 +863,8 @@ async fn native_browser_finds_symbols_across_repositories_and_opens_the_definiti
             "link",
             "click",
             "--name",
-            "Search code across repositories",
+            "Search code",
+            "--exact",
         ])
         .await;
     browser.run(&["wait", "#workspace-search-text"]).await;

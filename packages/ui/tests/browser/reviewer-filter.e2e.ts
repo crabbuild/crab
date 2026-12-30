@@ -184,8 +184,8 @@ for (const view of ["issues", "pulls"] as const) {
     const trigger = page.getByRole("button", {
       name: "Filter by conversation lock",
     });
-    await expect(trigger).toHaveText("Locked");
     await openSecondaryFilter(trigger);
+    await expect(trigger).toHaveText("Locked");
     const dialog = page.getByRole("dialog", {
       name: "Filter by conversation lock",
     });

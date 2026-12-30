@@ -370,6 +370,11 @@ test("extremely large pull requests progressively batch All files and offer sing
   await page.getByRole("button", { name: "Show 40 more", exact: true }).click();
   await expect(page.locator(".diff-panel")).toHaveCount(80);
 
+  // The current file follows the scroll position one frame later.
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await expect(
+    page.getByRole("treeitem", { name: "file-001.ts" }),
+  ).toHaveAttribute("aria-selected", "true");
   await page
     .getByRole("button", { name: "Switch to single file mode", exact: true })
     .click();
@@ -618,6 +623,39 @@ test("the file header can reveal a conversation again after collapsing the diff"
   }
 });
 
+for (const { view, outdated, more } of [
+  { view: "", outdated: false, more: "Load more threads" },
+  {
+    view: "?threads=unresolved",
+    outdated: true,
+    more: "Load more outdated conversations",
+  },
+])
+  test(`Files changed reaches older conversations with "${more}"`, async ({
+    page,
+  }) => {
+    const { fixture } = await setupMultiFilePull(page, ["src/app.ts"]);
+    await page.route(
+      (url) => url.pathname === "/api/repos/team/project/pulls/1/threads",
+      (route) => {
+        const params = new URL(route.request().url()).searchParams;
+        const older = params.get("before") === "2";
+        const listed = params.get("outdated") === String(outdated);
+        const thread = { ...fixture.threads[0], outdated };
+        return route.fulfill({
+          json: {
+            items: listed ? [{ ...thread, number: older ? 1 : 2 }] : [],
+            next: listed && !older ? 2 : null,
+          },
+        });
+      },
+    );
+    await page.goto(`/team/project/pull/1/files${view}`);
+    await expect(page.locator("#review-thread-2")).toBeVisible();
+    await page.getByRole("button", { name: more }).click();
+    await expect(page.locator("#review-thread-1")).toBeVisible();
+  });
+
 test("incremental review finds my earlier review and resumes only the updated PR files", async ({
   page,
 }) => {
@@ -799,6 +837,9 @@ test("change overview groups paths on demand and opens a file beyond the first b
   await expect(
     page.locator('[data-change-path="tests/source.test.ts"]'),
   ).toBeFocused();
+  await expect(
+    page.getByRole("treeitem", { name: "source.test.ts" }),
+  ).toHaveAttribute("aria-selected", "true");
   await page.keyboard.press("j");
   await expect(
     page.locator('[data-change-path="tests/source.test.ts"]'),

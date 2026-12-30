@@ -331,6 +331,9 @@ async fn native_browser_creates_a_public_personal_repository() {
     let browser = Browser::new("personal-repositories");
     browser.run(&["open", &h.origin]).await;
     browser.sign_in().await;
+    let repositories = "a[aria-label='Repositories']";
+    browser.run(&["wait", repositories]).await;
+    browser.run(&["click", repositories]).await;
     browser
         .run(&["wait", "a[href='/-/repositories/personal']"])
         .await;
@@ -705,11 +708,17 @@ async fn native_browser_searches_and_opens_an_authorized_repository() {
     let browser = Browser::new("repository-search");
     browser.run(&["open", &h.origin]).await;
     browser.sign_in().await;
+    let repositories = "a[aria-label='Repositories']";
+    browser.run(&["wait", repositories]).await;
+    browser.run(&["click", repositories]).await;
+    let advanced = "button[aria-label='Advanced search']";
+    browser.run(&["wait", advanced]).await;
+    browser.run(&["click", advanced]).await;
     browser
         .choose_select("button[aria-label='Archive status']", "true")
         .await;
     browser
-        .run(&["wait", "--url", "**/?q=archived%3Atrue"])
+        .run(&["wait", "--url", "**/-/repositories?q=archived%3Atrue"])
         .await;
     browser
         .run(&[
@@ -726,7 +735,7 @@ async fn native_browser_searches_and_opens_an_authorized_repository() {
         ])
         .await;
     browser
-        .run(&["wait", "--url", "**/?q=TEAM%2Fproject"])
+        .run(&["wait", "--url", "**/-/repositories?q=TEAM%2Fproject"])
         .await;
     browser.run(&["wait", "--text", "project-notes"]).await;
     let result = browser.run(&["snapshot"]).await;

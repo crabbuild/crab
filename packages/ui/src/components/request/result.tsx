@@ -46,7 +46,7 @@ export function Result<T>({
   if (state.loading || state.data === undefined)
     return (
       <div className="notice" role="status">
-        <Spinner />{" "}
+        <Spinner aria-hidden="true" />{" "}
         {timingLabel
           ? `Loading ${timingLabel.toLowerCase()}…`
           : "Loading repository data…"}

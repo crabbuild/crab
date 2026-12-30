@@ -193,6 +193,16 @@ async fn native_browser_adds_work_in_project_groups() {
             .run(&["find", "label", "Title", "fill", title, "--exact"])
             .await;
     };
+    // A click on a dialog that is still zooming in can miss its target.
+    let dialog = async || {
+        browser
+            .run(&[
+                "wait",
+                "--fn",
+                "document.querySelector('[role=dialog]')?.getAnimations().length === 0",
+            ])
+            .await;
+    };
 
     let board_url = format!("{}/{key}/projects/{board}", h.origin);
     browser.run(&["open", &board_url]).await;
@@ -200,7 +210,7 @@ async fn native_browser_adds_work_in_project_groups() {
     browser.run(&["set", "viewport", "1400", "1000"]).await;
     browser.run(&["wait", ".project-board"]).await;
     click("button", "Add work to Done").await;
-    browser.run(&["wait", "[role=dialog]"]).await;
+    dialog().await;
     for mode in ["Draft note", "Create an issue"] {
         click("combobox", "Add").await;
         click("option", mode).await;
@@ -225,7 +235,7 @@ async fn native_browser_adds_work_in_project_groups() {
     browser.run(&["open", &table_url]).await;
     browser.run(&["wait", "table.project-table"]).await;
     click("button", "Add work to Core").await;
-    browser.run(&["wait", "[role=dialog]"]).await;
+    dialog().await;
     click("tab", "Draft note").await;
     title("Core rollout notes").await;
     click("button", "Cancel").await;
@@ -235,7 +245,7 @@ async fn native_browser_adds_work_in_project_groups() {
     assert_eq!(h.json(&shared_items, &alice).await["page"]["total"], 1);
 
     click("button", "Add work to Edge").await;
-    browser.run(&["wait", "[role=dialog]"]).await;
+    dialog().await;
     click("tab", "Draft note").await;
     title("Edge rollout notes").await;
     click("button", "Add to project").await;
@@ -244,6 +254,7 @@ async fn native_browser_adds_work_in_project_groups() {
     browser.run(&["wait", "table.project-table"]).await;
     click("button", "Resume item draft").await;
     browser.run(&["wait", "--fn", "document.querySelector('[role=dialog] input[id$=\"-title\"]')?.value === 'Core rollout notes'"]).await;
+    dialog().await;
     click("button", "Add to project").await;
     browser.run(&["wait", "--fn", "document.querySelector('.project-table tbody[aria-label=\"Core\"]')?.textContent.includes('Core rollout notes')"]).await;
 
@@ -255,7 +266,7 @@ async fn native_browser_adds_work_in_project_groups() {
         .run(&["wait", ".project-roadmap [aria-label='Core']"])
         .await;
     click("button", "Add work to Core").await;
-    browser.run(&["wait", "[role=dialog]"]).await;
+    dialog().await;
     click("tab", "Draft note").await;
     title("Core delivery timeline").await;
     click("button", "Add to project").await;

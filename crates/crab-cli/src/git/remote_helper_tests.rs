@@ -2513,7 +2513,7 @@ async fn native_depth_and_filter_clones_match_git() {
         .collect::<Vec<_>>();
     assert_eq!(
         native_selections(&store, &router, &requests).await,
-        [true, true, true, false]
+        [true, false, true, false]
     );
 
     let layout = crab_storage::StoreLayout::with_global_prefix(

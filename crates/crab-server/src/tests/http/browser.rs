@@ -37,6 +37,16 @@ impl Browser {
         .await;
     }
 
+    /// Replace the text of a controlled editor as a person does. `fill` empties the
+    /// field without telling React, which then puts the old text back.
+    pub(crate) async fn replace_text(&self, field: &str, text: &str) {
+        let field = serde_json::to_string(field).unwrap();
+        let select =
+            format!("(e => {{ e.focus(); e.select(); }})(document.querySelector({field}))");
+        self.run(&["eval", &select]).await;
+        self.run(&["keyboard", "type", text]).await;
+    }
+
     pub(crate) async fn choose_select(&self, trigger: &str, value: &str) {
         let value = serde_json::to_string(value).unwrap();
         let option = format!("[role=option][data-value={value}]");

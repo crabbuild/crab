@@ -359,6 +359,13 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         .choose_select("#fork-compare-head", "refs/heads/feature")
         .await;
     browser.run(&["wait", "--text", "1 changed file"]).await;
+    // A Markdown file opens as a preview outside a review.
+    browser.run(&["wait", "[aria-label='Markdown view']"]).await;
+    browser
+        .run(&[
+            "find", "role", "button", "click", "--name", "Raw diff", "--exact",
+        ])
+        .await;
     browser
         .run(&["wait", "[data-change-path='README.md'] diffs-container"])
         .await;
@@ -610,7 +617,7 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     reviewer_access("read").await;
     refresh_checks().await;
     browser
-        .run(&["wait", "--fn", "document.querySelector('.reviewers')?.textContent.includes('Write access required') && document.querySelector('[aria-label=\"Merge status\"]')?.textContent.includes('1 more approving review is required')"])
+        .run(&["wait", "--fn", "document.querySelector('.reviewers')?.textContent.includes('Write access required') && document.querySelector('section[aria-label=\"Merge status\"]')?.textContent.includes('1 more approving review is required')"])
         .await;
     reviewer_access("write").await;
     refresh_checks().await;
@@ -619,6 +626,8 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     browser
         .run(&["wait", ".pull-tabs a[href$='/checks']"])
         .await;
+    // The reload restores the scroll position once the content is in; a click before that misses.
+    browser.run(&["wait", "--load", "networkidle"]).await;
     browser
         .run(&[
             "find", "role", "link", "click", "--name", "Checks", "--exact",
@@ -661,6 +670,10 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
         browser
             .run(&["wait", "button[aria-label='Select merge method']"])
             .await;
+        // A reload restores the scroll position once the content is in, and the sticky status bar
+        // can cover the button there.
+        browser.run(&["wait", "--load", "networkidle"]).await;
+        browser.run(&["eval", "document.querySelector(\"button[aria-label='Select merge method']\").scrollIntoView({ block: 'center' })"]).await;
         browser
             .run(&[
                 "find",
@@ -696,6 +709,11 @@ async fn native_browser_squashes_a_protected_private_fork_pull_request() {
     browser
         .run(&["wait", "--text", "The branch tips changed"])
         .await;
+    // The refused merge keeps its form open; cancel it to see the current requirements.
+    browser
+        .run(&["wait", "--text", "Review the updated merge requirements"])
+        .await;
+    click_merge("Cancel").await;
     browser.run(&["wait", "--text", "Merging is blocked"]).await;
     browser
         .run(&["wait", "--fn", "document.querySelector('.reviewers')?.textContent.includes('Outdated review') && document.querySelector('.review-event')?.textContent.includes('Outdated')"])
@@ -917,8 +935,12 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .await;
     browser
         .run(&[
+            "find",
+            "role",
+            "checkbox",
             "click",
-            "#repository-property-definition input[type='checkbox']",
+            "--name",
+            "Allow repository administrators to set this property",
         ])
         .await;
     browser
@@ -993,6 +1015,20 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         h.origin
     );
     browser.run(&["open", &repository_list]).await;
+    browser
+        .run(&["wait", "[aria-label='Advanced search']"])
+        .await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "Advanced search",
+            "--exact",
+        ])
+        .await;
     browser.run(&["wait", "--text", "Filter by property"]).await;
     browser
         .run(&[
@@ -1189,7 +1225,11 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
     browser.run(&["open", &team_settings]).await;
     browser.run(&["wait", "#review-routing-algorithm"]).await;
     browser
-        .run(&["select", "#review-routing-algorithm", "fewest_open"])
+        .choose_select("#review-routing-algorithm", "fewest_open")
+        .await;
+    // The page takes no clicks until the list has closed.
+    browser
+        .run(&["wait", "--fn", "!document.querySelector('[role=listbox]')"])
         .await;
     browser
         .run(&[
@@ -1214,7 +1254,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .run(&[
             "wait",
             "--fn",
-            "document.querySelector('#review-routing-algorithm')?.selectedOptions[0]?.textContent?.trim() === 'Load balance'",
+            "document.querySelector('#review-routing-algorithm')?.textContent?.trim() === 'Load balance'",
         ])
         .await;
 
@@ -1255,6 +1295,18 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
     browser
         .run(&["open", &format!("{}/{owner}/library/pulls", h.origin)])
         .await;
+    browser.run(&["wait", "[aria-label='More filters']"]).await;
+    browser
+        .run(&[
+            "find",
+            "role",
+            "button",
+            "click",
+            "--name",
+            "More filters",
+            "--exact",
+        ])
+        .await;
     browser
         .run(&["wait", "[aria-label='Filter by reviews']"])
         .await;
@@ -1268,7 +1320,7 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .run(&[
             "find",
             "role",
-            "menuitemradio",
+            "option",
             "click",
             "--name",
             "Awaiting review from you or your team",
@@ -1419,7 +1471,10 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
     ];
     bob_browser.run(&["wait", status]).await;
     *h.provider.mode.lock().await = "valid".into();
-    bob_browser.run(&["select", status, "one_hour"]).await;
+    bob_browser.choose_select(status, "one_hour").await;
+    bob_browser
+        .run(&["wait", "--fn", "!document.querySelector('[role=listbox]')"])
+        .await;
     bob_browser.run(&save).await;
     bob_browser
         .run(&["wait", "--text", "Review availability saved."])
@@ -1450,7 +1505,10 @@ async fn native_browser_saves_repository_team_access_and_review_requests() {
         .await;
     browser.run(&["press", "Escape"]).await;
 
-    bob_browser.run(&["select", status, "available"]).await;
+    bob_browser.choose_select(status, "available").await;
+    bob_browser
+        .run(&["wait", "--fn", "!document.querySelector('[role=listbox]')"])
+        .await;
     bob_browser.run(&save).await;
     bob_browser
         .run(&["wait", "--text", "Review availability saved."])
@@ -1748,7 +1806,9 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     let root = format!("{}/-/organizations/{id}", h.origin);
     owner.run(&["open", &root]).await;
     owner.sign_in().await;
-    owner.run(&["wait", "--text", "Organization members"]).await;
+    owner
+        .run(&["wait", "[aria-label='Organization members']"])
+        .await;
     *h.provider.mode.lock().await = "member".into();
     invitee
         .run(&["open", &format!("{}/-/profile", h.origin)])
@@ -1773,6 +1833,14 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         ])
         .await;
     invitee.run(&["wait", "--text", "Profile created."]).await;
+    owner
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
+        .await;
+    owner
+        .run(&["wait", "[aria-label='Organization people']"])
+        .await;
     owner
         .run(&[
             "find",
@@ -1847,15 +1915,9 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
             &format!("{}/-/notifications?tab=organization-invitations", h.origin),
         ])
         .await;
-    invitee
-        .run(&["wait", "a[href*='crab-engineering--'][href$='/invitation']"])
-        .await;
-    invitee
-        .run(&[
-            "click",
-            "a[href*='crab-engineering--'][href$='/invitation']",
-        ])
-        .await;
+    let invitation = format!("a[href$='--{id}/invitation']");
+    invitee.run(&["wait", &invitation]).await;
+    invitee.run(&["click", &invitation]).await;
     invitee
         .run(&["wait", "--text", "Invitation to Crab engineering"])
         .await;
@@ -1885,7 +1947,12 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
         ])
         .await;
     invitee
-        .run(&["wait", "--text", "Organization members"])
+        .run(&["wait", "[aria-label='Organization members']"])
+        .await;
+    invitee
+        .run(&[
+            "find", "role", "link", "click", "--name", "People", "--exact",
+        ])
         .await;
     invitee.run(&["wait", "--text", "Bob via browser"]).await;
     let after = cells
@@ -1906,8 +1973,13 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     };
     let member = items.iter().find(|member| member.actor == bob).unwrap();
     assert_eq!((items.len(), member.role), (2, Role::Member));
+    // Removal now sits in each row's menu, so the owner's row must be listed without one.
+    invitee
+        .run(&["wait", "--text", "Member without a public profile"])
+        .await;
     let controls = invitee.run(&["snapshot", "-i"]).await;
     assert!(!controls.contains("Remove"));
+    assert!(!controls.contains("Actions for Member without a public profile"));
     invitee
         .run(&[
             "find",
@@ -1925,9 +1997,11 @@ async fn native_browser_invitation_consent_and_removed_member_privacy() {
     invitee
         .run(&["click", "a[role='menuitem'][href='/-/organizations']"])
         .await;
-    invitee
-        .run(&["wait", "a[href*='crab-engineering--']"])
-        .await;
+    let listed = format!(
+        "[aria-label='Your organizations'] a[href='/eng-{}']",
+        id.simple()
+    );
+    invitee.run(&["wait", &listed]).await;
     let removed = cells
         .command::<ChangeMember>(
             Address::Organization(id),

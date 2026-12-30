@@ -13,10 +13,12 @@ export function preserveOutsideFocus(event: Event) {
   if (!(scope instanceof HTMLElement)) return;
   // Radix defers focus restoration until after unmount. Keep focus if the
   // user has already moved to another control while the overlay closed.
+  // <main> only holds the focus that the closing overlay lost in a navigation.
   const active = scope.ownerDocument.activeElement;
   if (
     active &&
     active !== scope.ownerDocument.body &&
+    active.id !== "main" &&
     active.isConnected &&
     !scope.contains(active)
   )

@@ -267,6 +267,7 @@ async fn native_browser_isolates_subscriptions_and_delivery_history_by_destinati
     let (first, first_events, first_target) = receiver(false).await;
     let (second, second_events, second_target) = receiver(false).await;
     let keys = [&first, &second].map(crate::server::webhooks::destination);
+    let urls = [&first, &second].map(ToString::to_string);
     let h = Harness::with_webhook_receivers([first, second], None).await;
     let alice = h.login().await;
     stock_push(&h, &alice).await;
@@ -283,19 +284,19 @@ async fn native_browser_isolates_subscriptions_and_delivery_history_by_destinati
         .await;
     browser.sign_in().await;
     let picker = "#webhook-destination-picker";
-    let select = async |key: &str| {
-        browser.run(&["wait", picker]).await;
-        browser.run(&["select", picker, key]).await;
+    let select = async |key: &str, url: &str| {
+        browser.choose_select(picker, key).await;
+        // The picker shows the receiver URL of the destination that the page loaded.
         browser
             .run(&[
                 "wait",
                 "--fn",
-                &format!("document.querySelector('{picker}')?.value === '{key}'"),
+                &format!("document.querySelector('{picker}')?.textContent.trim() === '{url}'"),
             ])
             .await;
     };
-    for key in &keys {
-        select(key).await;
+    for (key, url) in keys.iter().zip(&urls) {
+        select(key, url).await;
         browser
             .run(&[
                 "find",
@@ -376,7 +377,7 @@ async fn native_browser_isolates_subscriptions_and_delivery_history_by_destinati
         .await;
     assert_eq!(cross_retry.status(), StatusCode::CONFLICT);
 
-    select(&keys[0]).await;
+    select(&keys[0], &urls[0]).await;
     browser
         .run(&[
             "find",
@@ -389,9 +390,9 @@ async fn native_browser_isolates_subscriptions_and_delivery_history_by_destinati
         ])
         .await;
     browser.run(&["wait", "--text", "Enable webhook"]).await;
-    select(&keys[1]).await;
+    select(&keys[1], &urls[1]).await;
     browser
-        .run(&["wait", "--text", "Pull Request Head Updated"])
+        .run(&["wait", "--text", "Pull request · Commits updated"])
         .await;
     advance_feature(checkout.path(), remote.as_str()).await;
     drain(&h).await;
@@ -534,7 +535,7 @@ async fn native_browser_enables_an_outbound_webhook_and_reads_the_delivered_pull
         ])
         .await;
     browser
-        .run(&["wait", "--text", "Pull Request Head Updated"])
+        .run(&["wait", "--text", "Pull request · Commits updated"])
         .await;
     browser
         .run(&["wait", &format!("code[title='{head}']")])
