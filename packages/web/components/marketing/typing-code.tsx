@@ -158,9 +158,9 @@ export function TypingCode({
 
   return (
     <div ref={containerRef} className={className}>
-      <div className="overflow-hidden rounded-card bg-[#1a1a2e]">
+      <div className="overflow-hidden rounded-card bg-[#10263a]">
         <TerminalTitleBar title={title} />
-        <pre className="m-0 min-h-[100px] overflow-x-auto px-[18px] py-[14px] font-mono text-[12.5px] leading-[1.7] text-[#9ca3af] text-left">
+        <pre tabIndex={0} className="m-0 min-h-[100px] overflow-x-auto px-[18px] py-[14px] font-mono text-[12.5px] leading-[1.7] text-[#b8cfdb] text-left">
           {normalizedLines.slice(0, completedCount).map((line, i) => (
             <LineRow key={i} line={line} />
           ))}
@@ -180,14 +180,14 @@ export function TypingCode({
 function TerminalTitleBar({ title }: { title?: string }) {
   return (
     <div
-      className="relative flex items-center gap-[7px] bg-[#14142a] px-[14px] py-[10px]"
+      className="relative flex items-center gap-[7px] bg-[#0c1924] px-[14px] py-[10px]"
       aria-hidden="true"
     >
       <span className="h-[10px] w-[10px] rounded-full bg-[#ff5f57]" />
       <span className="h-[10px] w-[10px] rounded-full bg-[#febc2e]" />
-      <span className="h-[10px] w-[10px] rounded-full bg-[#28c840]" />
+      <span className="h-[10px] w-[10px] rounded-full bg-[#76dbff]" />
       {title && (
-        <span className="pointer-events-none absolute inset-x-0 text-center font-mono text-[11px] tracking-wide text-[#6b7280]">
+        <span className="pointer-events-none absolute inset-x-0 text-center font-mono text-[11px] tracking-wide text-[#a5bccc]">
           {title}
         </span>
       )}
@@ -214,22 +214,22 @@ function LineRow({
   }
 
   const className = cn(
-    type === "command" && "text-[#e5e7eb]",
-    type === "output" && "text-[#9ca3af]",
-    type === "comment" && "italic text-[#6b7280]",
+    type === "command" && "text-[#f3f8fa]",
+    type === "output" && "text-[#b8cfdb]",
+    type === "comment" && "italic text-[#a5bccc]",
   )
 
-  // Commands get a green `$` prefix when the underlying text doesn't already
+  // Commands get a blue `$` prefix when the underlying text doesn't already
   // start with one. The prompt is rendered as a sibling so the typing effect
   // operates on the user-supplied text only.
   const showPrompt = type === "command" && !line.text.startsWith("$")
 
   return (
     <div className={className}>
-      {showPrompt && <span className="text-[#28c840]">$ </span>}
+      {showPrompt && <span className="text-[#76dbff]">$ </span>}
       {text}
       {showCursor && (
-        <span className="animate-[typing-cursor-blink_1s_step-end_infinite] text-primary">
+        <span className="animate-[typing-cursor-blink_1s_step-end_infinite] text-[#76dbff]">
           ▊
         </span>
       )}

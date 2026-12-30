@@ -50,7 +50,7 @@ Run the hosted installer and add its bin directory to `$PATH`. The binary is
 self-contained — no runtime dependencies beyond libc.
 
 ```bash
-curl -fsSL https://crab.build/install.sh | bash
+curl -fsSL https://docs.crab.build/install.sh | bash
 export PATH="$HOME/.crab/bin:$PATH"
 crab version
 command -v git-remote-crab
@@ -182,7 +182,7 @@ jobs:
 
       - name: Install Crab
         run: |
-          curl -fsSL https://crab.build/install.sh | bash
+          curl -fsSL https://docs.crab.build/install.sh | bash
           export PATH="$HOME/.crab/bin:$PATH"
           echo "$HOME/.crab/bin" >> "$GITHUB_PATH"
           crab version
@@ -221,7 +221,7 @@ train:
   before_script:
     # Install Crab
     - apt-get update && apt-get install -y curl git
-    - curl -fsSL https://crab.build/install.sh | bash
+    - curl -fsSL https://docs.crab.build/install.sh | bash
     - export PATH="$HOME/.crab/bin:$PATH"
     - crab version
     # Configure git

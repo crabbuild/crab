@@ -1,4 +1,4 @@
 {
   "title": "Crab Server",
-  "pages": ["index", "quickstart", "git", "github-cli", "datasets", "deployment"]
+  "pages": ["index", "quickstart", "architecture", "git", "github-cli", "models", "datasets", "tables", "packages", "deployment"]
 }

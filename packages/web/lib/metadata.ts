@@ -2,9 +2,11 @@ import type { Metadata } from "next"
 
 export const SITE_URL = "https://crab.build"
 export const SITE_NAME = "Crab"
-export const SITE_TITLE = "Crab Server — Git hosting on your own storage"
+export const CONTACT_URL =
+  "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog"
+export const SITE_TITLE = "Crab — Git for large files at any scale"
 export const SITE_DESCRIPTION =
-  "Host code, models and datasets on your object storage with Crab Server. Connect with Git, Git LFS or GitHub CLI. Use Crab CLI for serverless Git."
+  "Crab Server hosts Git repositories on your object storage. Version models and datasets with Git LFS and Xet, query Iceberg tables and publish packages."
 export const CRAB_LOGO_PATH = "/crab.optimized.svg"
 
 interface PageMetadataOptions {

@@ -533,20 +533,20 @@ export function CiProfileVisual() {
 
         <div className="mt-5 grid gap-3 sm:grid-cols-[1.15fr_0.85fr]">
           <div className="rounded-2xl border border-border bg-[#0b1120] p-4 text-slate-300 shadow-inner">
-            <div className="flex items-center gap-2 border-b border-slate-800 pb-3 text-[10px] text-slate-500">
+            <div className="flex items-center gap-2 border-b border-slate-800 pb-3 text-[10px] text-slate-400">
               <Terminal aria-hidden="true" size={12} /> .crab/manifests/ci.txt
             </div>
             <div className="mt-3 space-y-2 font-mono text-[10px]">
               <p>
-                <span className="mr-3 text-slate-600">01</span>
+                <span className="mr-3 text-slate-400">01</span>
                 tests/fixtures/auth.bin
               </p>
               <p>
-                <span className="mr-3 text-slate-600">02</span>
+                <span className="mr-3 text-slate-400">02</span>
                 models/tiny.safetensors
               </p>
               <p>
-                <span className="mr-3 text-slate-600">03</span>
+                <span className="mr-3 text-slate-400">03</span>
                 snapshots/linux/**
               </p>
             </div>

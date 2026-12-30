@@ -10,6 +10,7 @@ export interface BlogPostMeta {
   slug: string
   title: string
   description: string
+  cover?: string
   excerpt: string
   date: string
   author: string
@@ -27,6 +28,7 @@ type RawBlogData = {
   author: string
   category: "product" | "tutorial" | "architecture" | "use-case" | "release"
   tags: string[]
+  cover?: string
   excerpt: string
   level: "beginner" | "intermediate" | "deep-dive"
   audience: string
@@ -61,6 +63,7 @@ export function getBlogPosts(): BlogPostMeta[] {
         slug,
         title: data.title ?? "Untitled",
         description: data.description ?? data.excerpt,
+        cover: data.cover,
         excerpt: data.excerpt,
         date: data.date,
         author: data.author,
@@ -71,7 +74,11 @@ export function getBlogPosts(): BlogPostMeta[] {
         readingTimeMinutes: calculateReadingTime(wordCount),
       } satisfies BlogPostMeta
     })
-    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
+    .sort(
+      (a, b) =>
+        new Date(b.date).getTime() - new Date(a.date).getTime() ||
+        b.slug.localeCompare(a.slug)
+    )
 }
 
 export function getBlogPost(slug: string): BlogPostMeta | undefined {

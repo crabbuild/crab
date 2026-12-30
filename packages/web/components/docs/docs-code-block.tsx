@@ -29,8 +29,7 @@ export function DocsCodeBlock({
       dir="ltr"
       tabIndex={-1}
       className={cn(
-        "my-4 bg-fd-card rounded-xl shiki relative border shadow-sm not-prose overflow-hidden text-sm",
-        "bg-(--shiki-light-bg) dark:bg-(--shiki-dark-bg)",
+        "my-4 bg-card rounded-xl shiki relative border not-prose overflow-hidden text-sm",
         className
       )}
       {...props}
@@ -58,7 +57,6 @@ export function DocsCodeBlock({
       )}
       <div
         ref={areaRef}
-        role="region"
         tabIndex={0}
         className="text-[0.8125rem] py-3.5 overflow-auto max-h-[600px] fd-scroll-container focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-fd-ring"
       >

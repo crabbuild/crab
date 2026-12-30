@@ -1,0 +1,49 @@
+---
+title: "Why did the lagoon count change?"
+description: "A SQL query says ten. A row in a pull request says four. Follow six observations through Crab Playground to see how both numbers can be right."
+date: "2026-12-29"
+author: "Crab Team"
+category: "tutorial"
+tags: ["playground", "git", "datasets", "sql"]
+excerpt: "Trace a surprising number from a SQL result back to a single row in a pull request."
+level: "beginner"
+audience: "Teams reviewing data changes in Git"
+cover: "/coast/survey.webp"
+---
+
+Imagine reviewing a survey of three coastal sites. A teammate puts the daily total for Lagoon at ten sightings. Then you spot a line in the proposed CSV that reads `Lagoon,4`. Would you ask for a correction?
+
+You can check both numbers in Crab Playground. The whole survey fits in six rows, small enough to add up by hand.
+
+## Start with the question
+
+Use the [local Playground setup](/docs/server/quickstart) with Docker Compose and local test data. Open the survey from the Git walkthrough and choose **Run query**. The question is how many sightings each site recorded over the entire day.
+
+```sql
+SELECT site, SUM(sightings) AS total
+FROM data
+GROUP BY site
+ORDER BY site
+```
+
+| Site | Daily sightings |
+| --- | ---: |
+| Harbour | 20 |
+| Lagoon | 10 |
+| Reef | 18 |
+
+Look at what disappeared. The result has three rows, one for each site. Grouping by site discarded the distinction between morning and evening. You can report the busiest site, but you can no longer tell when a sighting happened.
+
+## Read the change
+
+Choose **Continue your walkthrough** and open a new issue. Record the busiest site and say which period you counted. “Harbour led with 20 sightings across both rounds” gives the next reader enough information to check your work.
+
+Choose **Compare sample** and open the pull request. After merging the sample, select **See merged CSV**. The highlighted row records four sightings at Lagoon in the morning. Six more came in that evening.
+
+Four belongs in the row. Ten belongs in the daily report. Changing the morning count to ten would push the total up to sixteen.
+
+## Give the next reviewer a way to check
+
+On a team repository, share the SQL and the commit link from [Data Studio](/docs/server/datasets#query-a-commit). A branch can move while the discussion is open. The commit tells a teammate which version of the data produced the result.
+
+Try changing `SUM(sightings)` to `COUNT(*)` on the original survey. Now the result describes how often someone took a reading at each site. The busiest site for sightings can have exactly as many readings as the quietest one.

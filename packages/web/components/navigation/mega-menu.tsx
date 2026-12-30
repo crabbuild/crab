@@ -1,65 +1,49 @@
 "use client"
 
 import Link from "next/link"
+import { usePathname } from "next/navigation"
 import {
   NavigationMenu,
   NavigationMenuItem,
   NavigationMenuList,
   NavigationMenuTrigger,
 } from "@/components/ui/navigation-menu"
-import { MegaMenuProducts } from "@/components/navigation/mega-menu-products"
+import { MegaMenuProducts, siteLinks } from "./mega-menu-products"
 
 export function MegaMenu() {
+  const path = usePathname()
   return (
-    <div className="hidden md:block">
-      <NavigationMenu closeDelay={150}>
+    <div className="hidden items-center gap-4 lg:flex xl:gap-6">
+      <NavigationMenu closeDelay={150} aria-label="Products">
         <NavigationMenuList>
           <NavigationMenuItem value="products">
-            <NavigationMenuTrigger>Products</NavigationMenuTrigger>
+            <NavigationMenuTrigger className="px-0 font-semibold text-muted-foreground hover:bg-transparent hover:text-foreground">
+              Products
+            </NavigationMenuTrigger>
             <MegaMenuProducts />
-          </NavigationMenuItem>
-          <NavigationMenuItem>
-            <Link
-              href="/docs"
-              className="inline-flex h-9 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground"
-            >
-              Docs
-            </Link>
-          </NavigationMenuItem>
-          <NavigationMenuItem>
-            <Link
-              href="/library"
-              className="inline-flex h-9 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground"
-            >
-              Library
-            </Link>
-          </NavigationMenuItem>
-          <NavigationMenuItem>
-            <Link
-              href="/use-cases"
-              className="inline-flex h-9 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground"
-            >
-              Use Cases
-            </Link>
-          </NavigationMenuItem>
-          <NavigationMenuItem>
-            <Link
-              href="/blog"
-              className="inline-flex h-9 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground"
-            >
-              Blog
-            </Link>
-          </NavigationMenuItem>
-          <NavigationMenuItem>
-            <Link
-              href="/pricing"
-              className="inline-flex h-9 items-center justify-center rounded-md px-3 py-2 text-sm font-medium transition-colors hover:bg-accent hover:text-accent-foreground focus:bg-accent focus:text-accent-foreground"
-            >
-              Pricing
-            </Link>
           </NavigationMenuItem>
         </NavigationMenuList>
       </NavigationMenu>
+      <nav
+        aria-label="Main"
+        className="flex h-17.5 items-stretch gap-4 xl:gap-6"
+      >
+        {siteLinks.map(({ href, name }) => (
+          <Link
+            key={href}
+            href={href}
+            prefetch={false}
+            aria-current={
+              path === href || path.startsWith(href + "/")
+                ? "location"
+                : undefined
+            }
+            className="flex items-center border-b-2 border-transparent text-sm font-semibold text-muted-foreground hover:text-foreground aria-[current]:border-primary aria-[current]:text-primary"
+          >
+            {name}
+          </Link>
+        ))}
+      </nav>
     </div>
   )
 }

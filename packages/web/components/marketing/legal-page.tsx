@@ -1,11 +1,12 @@
+import { CONTACT_URL } from "@/lib/metadata"
+import { CoastalHero } from "@/components/marketing/coastal-hero"
 import type { ReactNode } from "react"
 import Link from "next/link"
 import type { LucideIcon } from "lucide-react"
 import { ArrowRight } from "lucide-react"
 
 import { MarketingLayout } from "@/components/marketing-layout"
-import { DiagramBox } from "@/components/marketing/diagram-box"
-import { Badge } from "@/components/ui/badge"
+import { PathTrace, type Trace } from "@/app/diagrams/path-trace"
 import { Button } from "@/components/ui/button"
 
 interface SummaryItem {
@@ -26,7 +27,7 @@ interface LegalPageProps {
   lastUpdated?: string
   summaryItems: SummaryItem[]
   sectionLinks: SectionLink[]
-  diagram?: ReactNode
+  diagram: Trace
   children: ReactNode
 }
 
@@ -42,49 +43,44 @@ export function LegalPage({
 }: LegalPageProps) {
   return (
     <MarketingLayout>
-      <section className="border-b bg-muted/30">
-        <div className="mx-auto grid max-w-7xl gap-10 px-6 pt-28 pb-14 md:grid-cols-[minmax(0,1fr)_18rem] md:pt-32 md:pb-16">
-          <div>
-            <Badge variant="outline">{eyebrow}</Badge>
-            <h1 className="mt-6 max-w-4xl text-4xl font-bold tracking-tight text-foreground md:text-6xl">
-              {title}
-            </h1>
-            <p className="mt-6 max-w-3xl text-lg leading-8 text-muted-foreground md:text-xl">
-              {intro}
-            </p>
-            {lastUpdated && (
-              <p className="mt-5 text-sm text-muted-foreground">
-                Last updated: {lastUpdated}
-              </p>
-            )}
-          </div>
+      <CoastalHero>
+        <section>
+          <div className="site-width grid gap-10 py-10 sm:py-14 md:grid-cols-[minmax(0,1fr)_18rem] lg:pt-16">
+            <div>
+              <span className="release-label">{eyebrow}</span>
+              <h1 className="site-title max-w-4xl">{title}</h1>
+              <p className="site-intro max-w-3xl">{intro}</p>
+              {lastUpdated && (
+                <p className="mt-5 text-sm text-muted-foreground">
+                  Last updated {lastUpdated}
+                </p>
+              )}
+            </div>
 
-          <aside className="h-fit rounded-lg border bg-background/80 p-5 shadow-sm md:sticky md:top-24">
-            <p className="text-sm font-semibold text-foreground">
-              On this page
-            </p>
-            <nav className="mt-4 flex flex-col gap-1 text-sm">
-              {sectionLinks.map((link) => (
-                <a
-                  key={link.id}
-                  href={`#${link.id}`}
-                  className="rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 focus-visible:outline-none"
-                >
-                  {link.label}
-                </a>
-              ))}
-            </nav>
-          </aside>
-        </div>
-      </section>
+            <aside className="h-fit rounded-xl border bg-muted p-5 md:sticky md:top-24">
+              <p className="text-sm font-semibold text-foreground">
+                On this page
+              </p>
+              <nav className="mt-4 flex flex-col gap-1 text-sm">
+                {sectionLinks.map((link) => (
+                  <a
+                    key={link.id}
+                    href={`#${link.id}`}
+                    className="rounded-md px-2 py-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/30 focus-visible:outline-none"
+                  >
+                    {link.label}
+                  </a>
+                ))}
+              </nav>
+            </aside>
+          </div>
+        </section>
+      </CoastalHero>
 
       <section className="border-b">
-        <div className="mx-auto grid max-w-7xl gap-5 px-6 py-10 md:grid-cols-3">
+        <div className="site-width grid gap-8 py-10 md:grid-cols-3">
           {summaryItems.map((item) => (
-            <div
-              key={item.title}
-              className="rounded-lg border bg-card p-5 shadow-sm transition-colors hover:border-primary/30"
-            >
+            <div key={item.title} className="min-w-0">
               <div className="flex h-10 w-10 items-center justify-center rounded-md bg-primary/10 text-primary">
                 <item.icon className="h-5 w-5" aria-hidden="true" />
               </div>
@@ -99,14 +95,13 @@ export function LegalPage({
         </div>
       </section>
 
-      {diagram && (
-        <section className="mx-auto max-w-6xl px-6 py-16">
-          <DiagramBox>{diagram}</DiagramBox>
-        </section>
-      )}
-
       <section className="mx-auto grid max-w-7xl gap-10 px-6 pt-16 pb-24 md:grid-cols-[minmax(0,1fr)_18rem]">
-        <article className="max-w-3xl min-w-0">{children}</article>
+        <article className="max-w-3xl min-w-0">
+          <div className="mb-10">
+            <PathTrace {...diagram} />
+          </div>
+          {children}
+        </article>
         <aside className="h-fit rounded-lg border bg-card p-5 shadow-sm md:sticky md:top-24">
           <p className="text-sm font-semibold text-foreground">Helpful links</p>
           <p className="mt-2 text-sm leading-6 text-muted-foreground">
@@ -117,9 +112,9 @@ export function LegalPage({
               variant="outline"
               size="lg"
               className="w-full justify-between"
-              render={<Link href="/docs/cli" />}
+              render={<Link href="/docs" />}
             >
-              CLI docs
+              Documentation
               <ArrowRight />
             </Button>
             <Button
@@ -127,7 +122,7 @@ export function LegalPage({
               size="lg"
               render={
                 <a
-                  href="https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog"
+                  href={CONTACT_URL}
                   target="_blank"
                   rel="noopener noreferrer"
                 />

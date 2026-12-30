@@ -22,7 +22,7 @@ export function CurrentSubjectDiagram() {
             alt={DIAGRAM_ALT}
             className="h-auto w-full transition-transform duration-300 ease-out group-hover:scale-[1.01] motion-reduce:transition-none"
             unoptimized
-            priority
+            loading="lazy"
           />
           <span className="pointer-events-none absolute right-3 bottom-3 inline-flex items-center gap-1.5 rounded-full border border-cyan-300/30 bg-slate-950/85 px-2.5 py-1.5 font-mono text-[9px] font-bold tracking-[0.12em] text-cyan-100 opacity-0 shadow-lg backdrop-blur-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 motion-reduce:transition-none">
             <Maximize2 className="size-3" aria-hidden="true" />

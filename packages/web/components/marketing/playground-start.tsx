@@ -6,9 +6,10 @@ import { DocsCodeBlock } from "@/components/docs/docs-code-block"
 export function PlaygroundCommand() {
   return (
     <DocsCodeBlock title="Docker Compose v5.8.1+" icon={<Terminal />}>
-      <pre className="px-4 leading-6 whitespace-pre-wrap [overflow-wrap:anywhere]">
+      <pre className="px-4 leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap">
         <code>
-          docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --yes
+          docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d
+          --wait --yes
         </code>
       </pre>
     </DocsCodeBlock>
@@ -17,19 +18,23 @@ export function PlaygroundCommand() {
 
 export function PlaygroundStart() {
   return (
-    <section className="mt-7 max-w-2xl" aria-labelledby="playground">
-      <h2 id="playground" className="text-xl font-semibold tracking-tight">
+    <section className="mt-3 max-w-2xl" aria-labelledby="playground">
+      <h2
+        id="playground"
+        className="text-3xl font-bold tracking-tight sm:text-4xl"
+      >
         Try Crab Playground
       </h2>
-      <p className="mt-2 text-sm leading-6 text-muted-foreground">
-        Run this in an empty directory to explore four sample repositories.
-        No checkout or cloud account required. Use local test data only.
+      <p className="mt-4 leading-7 text-muted-foreground">
+        Run this in an empty directory to explore four sample repositories. No
+        checkout or cloud account required. Use local test data only.
       </p>
       <PlaygroundCommand />
       <div className="flex flex-wrap items-center gap-x-5 gap-y-3 text-sm">
         <Link
+          prefetch={false}
           href="/docs/server/quickstart"
-          className="inline-flex items-center gap-2 rounded-lg bg-sky-700 px-4 py-2.5 font-semibold text-white hover:bg-sky-800 dark:bg-sky-400 dark:text-slate-950 dark:hover:bg-sky-300"
+          className="inline-flex items-center gap-2 rounded-lg bg-foreground px-4 py-2.5 font-semibold text-background hover:bg-primary hover:text-primary-foreground"
         >
           Follow the walkthrough <ArrowRight size={16} />
         </Link>

@@ -9,6 +9,8 @@ meta:
 
 # Installation & Setup
 
+Homebrew and the default installers follow the [stable CLI release](https://github.com/crabbuild/crab/releases/latest). To try Crab Server v2 locally, start [Playground](/docs/server/quickstart) without installing the CLI.
+
 Choose one installation method for your operating system. For direct storage, check that Git can find both `crab` and `git-remote-crab` on your `PATH`. Ordinary Git operations do not require a mount daemon.
 
 ## Install Crab
@@ -28,7 +30,7 @@ required to install or use normal Crab commands; it is only needed when you run
 ### macOS or Linux one-line installer
 
 ```bash
-curl -fsSL https://crab.build/install.sh | bash
+curl -fsSL https://docs.crab.build/install.sh | bash
 ```
 
 This downloads the latest release binary for your platform, verifies the
@@ -40,7 +42,7 @@ matching `SHA256SUMS.txt` entry, installs to `~/.crab/bin`, and creates the
 ### Windows PowerShell
 
 ```powershell
-irm https://crab.build/install.ps1 | iex
+irm https://docs.crab.build/install.ps1 | iex
 ```
 
 The Windows installer verifies the release checksum, installs to `~\.crab\bin`,
@@ -57,7 +59,7 @@ command -v git-remote-crab
 You should see output similar to:
 
 ```text
-crab 1.0.15 (build metadata varies by release)
+crab 1.2.4 (build metadata varies by release)
 ```
 
 ## How Crab Integrates with Git

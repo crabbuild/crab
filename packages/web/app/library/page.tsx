@@ -1,3 +1,6 @@
+import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { PathTrace } from "@/app/diagrams/path-trace"
+import { traces } from "@/lib/traces"
 import Link from "next/link"
 import { Suspense } from "react"
 import {
@@ -18,11 +21,9 @@ import {
 import { LibraryIndexContent } from "@/components/library/library-index-content"
 import { LibraryProgress } from "@/components/library/library-progress"
 import { MarketingLayout } from "@/components/marketing-layout"
-import { Reveal } from "@/components/marketing/reveal"
 import { Badge } from "@/components/ui/badge"
 import {
   LIBRARY_PATHS,
-  getLibraryPath,
   getPathGuides,
   type LibraryPath,
   type LibraryPathKey,
@@ -84,128 +85,62 @@ export default function LibraryIndexPage() {
     (minutes, post) => minutes + post.readingTimeMinutes,
     0
   )
-  const firstPath = getLibraryPath(firstPost.path)
 
   return (
     <MarketingLayout>
-      <section className="border-b border-border bg-background text-foreground">
-        <div className="mx-auto grid max-w-6xl gap-8 px-6 pt-20 pb-12 lg:grid-cols-[minmax(0,1fr)_24rem] lg:pt-24 lg:pb-14">
-          <div>
-            <Badge variant="outline" className="gap-1">
-              <Route size={12} />
-              Crab learning library · {posts.length} knowledge checks
-            </Badge>
-            <h1 className="mt-4 max-w-3xl text-3xl font-bold tracking-tight sm:text-4xl">
-              Learn Crab by following the data.
-            </h1>
-            <p className="mt-5 max-w-2xl text-base leading-7 text-muted-foreground">
-              Start with one repository. Push it, reconstruct it, then inspect
-              the systems that keep its large files safe. Each guide ends with
-              one decision check before you continue.
-            </p>
-            <div className="mt-7 flex flex-wrap gap-3">
-              <Link
-                href={`/library/${firstPost.slug}`}
-                className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2.5 text-sm font-medium text-primary-foreground transition-colors hover:bg-primary-hover"
-              >
-                Start the first guide
-                <ArrowRight size={16} />
-              </Link>
-              <Link
-                href="#all-guides"
-                className="inline-flex items-center gap-2 rounded-md border border-border bg-background px-4 py-2.5 text-sm font-medium transition-colors hover:bg-muted"
-              >
-                <Search size={16} />
-                Browse all guides
-              </Link>
+      <CoastalHero>
+        <section className="text-foreground">
+          <div className="site-width grid items-center gap-10 pt-10 pb-6 sm:pt-14 lg:grid-cols-2 lg:pt-16 lg:pb-9">
+            <div>
+              <span className="release-label">
+                <Route size={12} />
+                Crab library · {posts.length} guides
+              </span>
+              <h1 className="site-title max-w-2xl text-balance">
+                Learn Crab by following the data.
+              </h1>
+              <p className="site-intro max-w-2xl">
+                Follow a large file from your first push to a fresh checkout.
+                Explore each step in a diagram, then test your understanding at
+                the end of each guide.
+              </p>
+              <div className="site-actions">
+                <Link
+                  href={`/library/${firstPost.slug}`}
+                  className="site-action"
+                >
+                  Start the first guide
+                  <ArrowRight size={16} />
+                </Link>
+                <Link href="#all-guides" className="text-primary">
+                  <Search size={16} />
+                  Browse all guides
+                </Link>
+              </div>
+              <p className="mt-4 text-sm text-muted-foreground">
+                {firstPost.title} · {firstPost.readingTimeMinutes} min
+              </p>
             </div>
-            <div className="mt-7 grid max-w-2xl gap-4 border-t border-border pt-5 sm:grid-cols-3">
-              <HeroMetric
-                label="Guides"
-                value={String(posts.length)}
-                detail={`${LIBRARY_PATHS.length} ordered paths`}
-              />
-              <HeroMetric
-                label="Full route"
-                value={`${totalReadTime} min`}
-                detail="Mental model to operations"
-              />
-              <HeroMetric
-                label="First step"
-                value={firstPath.shortLabel}
-                detail={`${firstPost.readingTimeMinutes} min + knowledge check`}
-              />
+            <PathTrace {...traces.pointer} />
+          </div>
+        </section>
+      </CoastalHero>
+      <section className="border-b">
+        <div className="site-width py-14">
+          <div className="mb-10 grid items-center gap-x-10 lg:grid-cols-2">
+            <div>
+              <p className="section-kicker">
+                {LIBRARY_PATHS.length} learning paths · {totalReadTime} min
+                total
+              </p>
+              <h2 className="section-heading">Choose a starting point.</h2>
+              <p className="mt-4 leading-7 text-muted-foreground">
+                Start with the basics or jump to a workflow. This browser
+                remembers the checks you complete.
+              </p>
             </div>
             <LibraryProgress total={posts.length} />
           </div>
-
-          <aside className="self-start rounded-xl border border-border bg-card p-5 shadow-sm">
-            <div className="flex items-center justify-between gap-3">
-              <Badge variant="secondary">Recommended first</Badge>
-              <span className="text-xs font-medium text-muted-foreground">
-                Step {firstPost.pathOrder}
-              </span>
-            </div>
-            <h2 className="mt-4 text-xl leading-tight font-semibold">
-              {firstPost.title}
-            </h2>
-            <p className="mt-3 text-sm leading-6 text-muted-foreground">
-              {firstPost.description}
-            </p>
-            <div className="mt-5 divide-y divide-border text-sm">
-              <HeroInfoRow label="Depth" value={firstPost.level} />
-              <HeroInfoRow
-                label="Read time"
-                value={`${firstPost.readingTimeMinutes} min`}
-              />
-              <HeroInfoRow label="Path" value={firstPath.label} />
-              <HeroInfoRow
-                label="Diagram"
-                value={firstPost.diagramType ?? "Guide"}
-              />
-              <HeroInfoRow label="Proof" value="1 knowledge check" />
-            </div>
-            <Link
-              href={`/library/${firstPost.slug}`}
-              className="mt-5 inline-flex items-center gap-1 text-sm font-medium text-primary transition-colors hover:text-primary-hover"
-            >
-              Read the guide
-              <ArrowRight size={14} />
-            </Link>
-          </aside>
-        </div>
-      </section>
-
-      <section className="border-b border-border bg-muted/20">
-        <div className="mx-auto max-w-6xl px-6 py-14">
-          <Reveal>
-            <div className="mb-8 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-              <div>
-                <Badge variant="outline" className="gap-1">
-                  <Route size={12} />
-                  Follow the sequence
-                </Badge>
-                <h2 className="mt-4 text-2xl font-semibold tracking-tight">
-                  Follow the sequence
-                </h2>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground">
-                  Move from orientation to hands-on work, then into internals
-                  and operations. Every guide is shown in reading order, so you
-                  can see the complete route before you begin.
-                </p>
-              </div>
-              <div className="rounded-md border border-border bg-background px-3 py-2 text-sm text-muted-foreground">
-                <span className="font-medium text-foreground">
-                  {posts.length}
-                </span>{" "}
-                guides across{" "}
-                <span className="font-medium text-foreground">
-                  {LIBRARY_PATHS.length}
-                </span>{" "}
-                paths
-              </div>
-            </div>
-          </Reveal>
 
           <ol>
             {LIBRARY_PATHS.map((path, index) => (
@@ -433,39 +368,6 @@ function PathPostLink({
 
 function getPathFilterHref(path: LibraryPathKey) {
   return `/library?path=${encodeURIComponent(path)}#all-guides`
-}
-
-function HeroMetric({
-  label,
-  value,
-  detail,
-}: {
-  label: string
-  value: string
-  detail: string
-}) {
-  return (
-    <div>
-      <div className="text-[0.68rem] font-medium tracking-wide text-muted-foreground uppercase">
-        {label}
-      </div>
-      <div className="mt-1 text-xl font-semibold tracking-tight text-foreground">
-        {value}
-      </div>
-      <div className="mt-1 text-xs leading-5 text-muted-foreground">
-        {detail}
-      </div>
-    </div>
-  )
-}
-
-function HeroInfoRow({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex items-center justify-between gap-4 py-2 first:pt-0 last:pb-0">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="text-right font-medium text-foreground">{value}</span>
-    </div>
-  )
 }
 
 function PathMetric({ label, value }: { label: string; value: string }) {

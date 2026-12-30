@@ -1,7 +1,7 @@
 # Crab website and documentation
 
-This Next.js app serves [Crab Server](https://crab.build), the
-[CLI](https://crab.build/cli), [product docs](https://crab.build/docs),
+This Next.js app serves [Crab Server](https://crab.build/server), the
+[CLI](https://crab.build/cli), [product docs](https://docs.crab.build/docs),
 the blog, learning guides and installers.
 
 ## Make a first documentation change
@@ -26,17 +26,21 @@ linear SVG, a `text` fence for a branching decision and Mermaid only for
 
 ## Public routes
 
-The main routes are implemented under `app/`:
+Cloudflare serves one static export for both hosts. The apex opens the
+Crab Server homepage at `/`. The docs subdomain redirects its root to
+`/docs`. Existing paths work on both hosts. Canonical links use `crab.build`.
 
 | Route               | Purpose                                                                            |
 | ------------------- | ---------------------------------------------------------------------------------- |
-| `/`                 | Crab Server landing page                                                          |
-| `/cli`              | Serverless Crab CLI installation examples and push pipeline walkthrough           |
-| `/docs`             | Documentation landing page                                                         |
+| `/`                 | Crab homepage and local Playground demo                                            |
+| `/models`, `/datasets`, `/tables`, `/packages` | Interactive examples and client guides for Crab Server |
+| `/server`           | Crab Server deployment and client overview                                                          |
+| `/cli`              | Crab CLI installation, remote setup, hydration and mounts           |
+| `/docs`             | Server, CLI and Rust SDK task finder                                                         |
 | `/docs/server/...`  | Crab Server overview, quickstart, clients and deployment                          |
 | `/docs/sdk/...`     | Rust SDK documentation                                                            |
 | `/docs/cli/...`     | Fumadocs-rendered CLI documentation                                                |
-| `/blog`             | Editorial dashboard generated from the blog MDX collection                         |
+| `/blog`             | Featured article and archive from the blog MDX collection                         |
 | `/blog/[slug]`      | Individual metadata-rich blog articles                                             |
 | `/library`          | Ordered learning paths, filters, progress, and knowledge checks                    |
 | `/library/[slug]`   | Individual interactive learning guides                                             |
@@ -45,8 +49,8 @@ The main routes are implemented under `app/`:
 | `/integrations`     | Cloud, CI/CD, machine learning, and version-control integrations                   |
 | `/use-cases`        | Product workflows and use cases                                                    |
 | `/remote-services`  | Remote-helper and cloud object-storage architecture                                |
-| `/auth`             | Crab Auth and credential-vending architecture                                      |
-| `/cache`            | Crab Cache service and cache topology                                              |
+| `/auth`             | Crab Auth, credential choices and session checks                                      |
+| `/cache`            | Crab Cache Service and repeat-read calculator                                              |
 | `/about-us`         | Company information                                                                |
 | `/privacy`          | Privacy policy                                                                     |
 | `/terms-of-service` | Terms of service                                                                   |
@@ -55,7 +59,7 @@ The main routes are implemented under `app/`:
 | `/api/install-ps1`  | Returns the PowerShell installer from `public/install.ps1`                         |
 | `/sitemap.xml`      | Generated sitemap for static pages, blog posts, library guides, and docs          |
 
-`next.config.mjs` also owns canonical redirects for older company, installer, and documentation URLs. Update those redirects when moving a public route so existing links continue to resolve.
+Keep one literal path, destination and status per line in [public/_redirects](public/_redirects). Both Wrangler and the Next.js development server read those rules.
 
 ## Technology stack
 
@@ -66,7 +70,7 @@ The main routes are implemented under `app/`:
 - **Icons**: Lucide React and Hugeicons for the shadcn configuration
 - **Testing**: Vitest with Fast-check available for property-based tests
 - **Quality**: ESLint, Prettier, TypeScript, and a production link crawler
-- **Hosting**: Vercel, configured by `vercel.json`
+- **Hosting** uses Cloudflare Workers Static Assets with a search endpoint in [worker.ts](worker.ts).
 
 The project uses the `@/*` TypeScript alias for local imports and the `collections/*` alias for generated Fumadocs collections. Prefer those aliases over long relative import paths.
 
@@ -74,8 +78,8 @@ The project uses the `@/*` TypeScript alias for local imports and the `collectio
 
 Install the following before working in this directory:
 
-- Node.js 20.9 or newer, which matches the Next.js runtime requirement
-- npm, which matches the package lockfile and the Vercel install configuration
+- Node.js 22.19 or newer for the pinned Wrangler CLI
+- npm for installing the locked dependencies
 - Git, if you are cloning the repository or testing links to Git-backed content
 
 The site does not currently require a `.env.local` file for normal local development. The link checker accepts the optional `CRAB_WEB_LINK_CHECK_PORT` variable when port `3210` is already in use.
@@ -91,14 +95,14 @@ npm run dev
 
 The development server uses Turbopack. Open [http://localhost:3000](http://localhost:3000) after the server starts.
 
-To run the production server locally, build first and then start Next.js:
+To preview the production build locally, use Wrangler.
 
 ```bash
 npm run build
 npm run start
 ```
 
-`next start` serves the previously generated `.next/` output. It does not compile the app for you.
+Open [the docs hub](http://127.0.0.1:8787/docs) and search for `Playground`. Choose the first result and copy the Docker Compose command. If port 8787 is busy, run `npm start -- --port 8790`. Rebuild after source changes.
 
 ## npm scripts
 
@@ -107,17 +111,17 @@ Run these commands from `packages/web/`:
 | Command                  | Purpose                                                               |
 | ------------------------ | --------------------------------------------------------------------- |
 | `npm run dev`            | Start the Turbopack development server                                |
-| `npm run build`          | Build the production Next.js app and generate the MDX collections     |
-| `npm run start`          | Serve the last production build                                       |
+| `npm run build`          | Export static pages and bundle inputs for search     |
+| `npm run start`          | Serve the last production build through local Wrangler                                       |
 | `npm run typecheck`      | Run TypeScript without emitting files                                 |
 | `npm run lint`           | Run ESLint with the Next.js Core Web Vitals and TypeScript presets    |
 | `npm run test`           | Run the Vitest suite once                                             |
 | `npm run check:links`    | Crawl the production server and check internal pages and fragments    |
 | `npm run format`         | Format TypeScript and TSX files with Prettier and the Tailwind plugin |
-| `npm run deploy:preview` | Create a Vercel preview deployment                                    |
-| `npm run deploy`         | Create a Vercel production deployment                                 |
+| `npm run deploy:preview` | Upload a version for review without changing live traffic                                    |
+| `npm run deploy`         | Publish the Cloudflare production version                                 |
 
-The link checker starts `next start` on `127.0.0.1:3210` by default. Build before running it, and set a different port when necessary:
+The link checker starts a local Worker on `127.0.0.1:3210` by default. Build before running it, and set a different port when necessary:
 
 ```bash
 npm run build
@@ -158,8 +162,8 @@ Run `npm run format` before handing off TypeScript or TSX changes. It does not f
 | `public/`                 | Static images, icons, and the shell and PowerShell installer scripts                                |
 | `scripts/check-links.mjs` | Production-server crawler for internal links and URL fragments                                      |
 | `source.config.ts`        | Fumadocs collections, frontmatter schemas, Mermaid support, and code highlighting                   |
-| `next.config.mjs`         | MDX integration, installer rewrites, and permanent redirects                                        |
-| `vercel.json`             | Vercel framework, install, build, and output settings                                               |
+| `next.config.mjs`         | MDX integration, static export, and local redirects                                        |
+| `wrangler.jsonc`           | Static assets, route handling and the search Worker                                               |
 | `.source/`                | Generated Fumadocs collection output; do not edit by hand                                           |
 | `.next/`                  | Generated Next.js build output; do not edit by hand                                                 |
 
@@ -170,8 +174,8 @@ The app combines five MDX collections with static data.
 1. `source.config.ts` loads the `server`, `cli` and `sdk` directories under `content/docs/` as separate Fumadocs collections.
 2. `lib/source.ts` creates each product loader and customizes the CLI sidebar.
 3. Each route under `app/docs/` resolves its own documentation slugs and renders MDX through `mdx-components.tsx`.
-4. `app/api/search/route.ts` and `app/sitemap.ts` use the combined page list.
-5. `content/blog/*.mdx` is loaded as the `blog` collection; `lib/blog-posts.ts` supplies dashboard metadata and `app/blog/[slug]/page.tsx` renders each article.
+4. `app/api/search/route.ts` indexes each product by name. `app/sitemap.ts` lists all three collections.
+5. `content/blog/*.mdx` is loaded as the `blog` collection; `lib/blog-posts.ts` supplies post metadata and `app/blog/[slug]/page.tsx` renders each article.
 6. `content/library/*.mdx` is loaded as the `library` collection and transformed by `lib/library-guides.ts` for learning paths, reading time, related guides, and required knowledge checks.
 7. `lib/integrations.ts`, `lib/pricing-data.ts`, and `lib/changelog.ts` provide typed, build-time data for their corresponding product pages.
 
@@ -206,7 +210,7 @@ The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you
 
 ## Author blog posts
 
-Editorial posts live in `content/blog/` as individual `.mdx` files. Adding a file automatically creates its dashboard card, `/blog/<filename>` page, social images, BlogPosting and breadcrumb structured data, and sitemap entry. Reading time is calculated from the article body.
+Editorial posts live in `content/blog/` as individual `.mdx` files. Adding a file automatically creates its blog preview, `/blog/<filename>` page, social images, BlogPosting and breadcrumb structured data, and sitemap entry. Reading time is calculated from the article body.
 
 Use frontmatter like this:
 
@@ -226,14 +230,15 @@ audience: "Developers evaluating Crab for a repository with large files."
 Write the article body in MDX.
 ```
 
-Required blog attributes appear on the dashboard and article page:
+The index highlights the newest article. Up to three recent posts appear on the homepage.
 
 - **Categories**: `product`, `tutorial`, `architecture`, `use-case`, `release`
 - **Levels**: `beginner`, `intermediate`, `deep-dive`
 - **Audience**: a short description of the intended reader
 - **Tags**: one or more topic labels
 - **Reading time**: calculated automatically; do not add it to frontmatter
-- **Feature layout**: set `presentation: "feature"` for articles that need the long-form hero, scale explorer, and reading rail
+- **Cover** (optional) sets an illustration path under `public/`, such as `cover: "/coast/survey.webp"`. Use a landscape WebP near 1.9:1.
+- **Feature layout**: set `presentation: "feature"` for articles that need the interactive large-file scale explorer below the cover
 
 ## Author Library guides
 
@@ -305,43 +310,49 @@ Prefer an existing component or pattern before adding a new abstraction. Keep pr
 
 ## Installer routes and public assets
 
-The installer URLs are wired in two layers:
-
-1. `next.config.mjs` rewrites `/install.sh` to `/api/install` and `/install.ps1` to `/api/install-ps1`.
-2. Each route reads the matching file from `public/` and returns it as plain text with cache headers.
+Cloudflare serves `public/install.sh` and `public/install.ps1` directly.
+Next exports the same bytes at `/api/install` and `/api/install-ps1`.
+[public/_headers](public/_headers) sets the plain text type, cache lifetime
+and `nosniff` for those four paths and the pointer specification at `/spec/v1`.
 
 The scripts download release artifacts from the Crab release repository and verify checksums before installation. Keep the scripts self-contained, review changes carefully, and never place credentials in them.
 
 Check the local responses after a build with:
 
 ```bash
-curl -fsSL http://localhost:3000/install.sh
-curl -fsSL http://localhost:3000/install.ps1
+curl -fsSL http://127.0.0.1:8787/install.sh
+curl -fsSL http://127.0.0.1:8787/install.ps1
 ```
 
 ## Deployment
 
-Vercel reads the settings in `vercel.json`:
+Cloudflare serves the exported HTML, images, installers and navigation
+payloads in `out/`. A page view needs no storage requests or search calls.
+The Worker handles `/` to select the right landing page and `/api/search`
+for queries. Other static files bypass it. Each search
+request uses the Fumadocs index initialized on first use in that isolate.
+The build moves the search data to `.next/search-index.json` before upload
+so clients receive only matching results.
 
-- Framework: `nextjs`
-- Install command: `npm install`
-- Build command: `npm run build`
-- Output directory: `.next`
-
-The package scripts wrap the Vercel CLI:
-
-```bash
-npm run deploy:preview
-npm run deploy
-```
-
-Use the preview command for review deployments and the production command only after the validation sequence passes. These commands require an authenticated Vercel CLI and a linked project. The local `.vercel/` directory is ignored and must not be committed.
+1. Run the [web checks](#recommended-validation-order) from `packages/web/`.
+   The crawler checks sitemap entries, links, anchors, redirects, search,
+   installer bytes, image types and the missing-page response.
+2. Authenticate Wrangler for the account hosting both domains. Keep
+   Cloudflare credentials outside the checkout. No credentials are needed
+   to build or preview locally.
+3. For an existing service, run `npm run deploy:preview`. Open the version
+   URL and verify `/`, `/docs`, mobile navigation, search and `/install.sh`.
+4. Use `npx wrangler versions deploy` to promote the verified version, or
+   `npm run deploy` for a fresh production build. Confirm
+   [the homepage](https://crab.build) and [Playground](https://docs.crab.build/docs/server/quickstart) load over HTTPS.
+5. If a published change breaks a route, run `npx wrangler rollback`
+   and check the affected route again.
 
 ## Troubleshooting
 
 ### The production server will not start
 
-Run `npm run build` first. `npm run start` requires a completed `.next/` production build.
+Run `npm run build` first. `npm run start` needs both `out/` and `.next/search-index.json`.
 
 ### A documentation page is missing from the sidebar
 
@@ -362,8 +373,8 @@ Add its slug to `components/docs/docs-sidebar-icons.tsx`. The loader attaches ic
 ## Related resources
 
 - [Crab repository overview](../../README.md)
-- [Crab Server documentation](https://crab.build/docs/server)
-- [Crab CLI documentation](https://crab.build/docs/cli/getting-started)
+- [Crab Server documentation](https://docs.crab.build/docs/server)
+- [Crab CLI documentation](https://docs.crab.build/docs/cli/getting-started)
 - [Crab website](https://crab.build)
 - [Crab GitHub repository](https://github.com/crabbuild/crab)
 - [Apache-2.0 license](../../LICENSE)

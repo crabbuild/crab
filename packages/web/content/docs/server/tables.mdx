@@ -1,0 +1,42 @@
+---
+title: "Iceberg tables"
+description: "Inspect a table at a Git revision, compare Iceberg snapshots and run a preview query with compute access."
+---
+
+# Iceberg tables
+
+Use **Tables** on a repository with an Apache Iceberg catalog. For individual Parquet files or named dataset splits, use [Data Studio](/docs/server/datasets#query-a-commit).
+
+## Pin the inputs
+
+1. Choose a repository revision, then open **Tables**. Pick a namespace and table.
+2. In **Overview**, inspect the schema ID and the storage location. Open **Schema JSON** for nested fields.
+3. In **History**, choose a retained snapshot. Record the Git commit and snapshot ID. The commit fixes the catalog view. The snapshot identifies the table state within that view.
+
+## Compare two snapshots
+
+Open **Compare** and choose the versions. Match columns by field ID so a rename stays visible. To compare rows, choose a unique, non-null key and select **Compare rows**.
+
+Browser comparisons download both snapshots. Check their sizes and access requirements before choosing local processing. Server comparisons require compute access.
+
+## Run SQL on the server
+
+The native SQL worker is a preview. Administrators and members with compute grants can open **SQL** and select **Run on server**. Review the [worker limits](https://github.com/crabbuild/crab/blob/main/crab/docs/architecture/iceberg-query.md#native-worker-preview) first. Even a small result can require a full scan.
+
+```sql
+SELECT * FROM data LIMIT 100
+```
+
+Expect up to 100 rows from the selected version. Check the revision and snapshot before sharing the result. The [workbench reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/browser.md#iceberg-sql-workbench) covers saved comparisons and background runs.
+
+## Review a table write
+
+These actions are in the development build on `main`. They are outside the alpha.4 walkthrough. Open **Table actions** on a writable test branch.
+
+| Goal | Action | Verify |
+| --- | --- | --- |
+| Rename a field | **Edit schema → Preview changes** | The field ID stays the same. |
+| Restore a snapshot | Compare retained versions before confirming the table name. | A new commit records the restore and keeps the current schema. |
+| Request review | Check the whole branch under **Data pull request**. | In **Files changed**, choose **Tables only** to focus the review. |
+
+If a response is lost, reopen Tables in the same tab and account. Review **Unconfirmed table write** and branch history before retrying. See [table write recovery](https://github.com/crabbuild/crab/blob/main/packages/ui/docs/browsing.md#review-table-writes).

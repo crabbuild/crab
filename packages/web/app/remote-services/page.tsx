@@ -1,238 +1,107 @@
-import {
-  Cloud,
-  Globe,
-  Upload,
-  Download,
-  GitBranch,
-  BookOpen,
-  Server,
-  ArrowRightLeft,
-  FileCheck,
-  Layers,
-  Package,
-  MailIcon,
-} from "lucide-react"
-
-import { MarketingLayout } from "@/components/marketing-layout"
+import { PathTrace } from "@/app/diagrams/path-trace"
+import { traces } from "@/lib/traces"
 import { HeroSection } from "@/components/marketing/hero-section"
-import { FeatureCard } from "@/components/marketing/feature-card"
-import { DiagramBox } from "@/components/marketing/diagram-box"
-import { StepFlow } from "@/components/marketing/step-flow"
+import { MarketingLayout } from "@/components/marketing-layout"
 import { CTASection } from "@/components/marketing/cta-section"
-import { Reveal } from "@/components/marketing/reveal"
-import { RemoteHelperFlowSvg } from "@/app/diagrams/remote-helper-flow-svg"
+import { GuideChoices } from "@/components/marketing/guide-choices"
 import { createPageMetadata } from "@/lib/metadata"
+import { GuidePicker } from "@/components/marketing/guide-picker"
+import { TransferLab } from "@/app/diagrams/transfer-lab"
 
 export const metadata = createPageMetadata({
   title: "Remote Services",
   description:
-    "Crab CLI's serverless remote helper protocol connects Git to cloud object storage. Push and pull repositories to S3, GCS, or Azure with zero infrastructure.",
+    "Connect Git to object storage with the Crab CLI remote helper. Preview a configuration and follow a push into the bucket.",
   path: "/remote-services",
 })
-
-const providerFeatures = [
-  {
-    icon: Cloud,
-    title: "Amazon S3",
-    description:
-      "Native S3 integration with multipart uploads, server-side encryption, and IAM-based access control. Works with any S3-compatible endpoint.",
-  },
-  {
-    icon: Cloud,
-    title: "Google Cloud Storage",
-    description:
-      "First-class GCS support with resumable uploads, service account authentication, and automatic region selection.",
-  },
-  {
-    icon: Cloud,
-    title: "Azure Blob Storage",
-    description:
-      "Full Azure Blob support with managed identity authentication, block blob uploads, and tiered storage compatibility.",
-  },
-]
-
-const pushSteps = [
-  {
-    icon: FileCheck,
-    title: "Enumerate Pointers",
-    description:
-      "Scan committed pointer blobs to identify files that need to be pushed to cloud storage.",
-  },
-  {
-    icon: Layers,
-    title: "Chunk & Dedup",
-    description:
-      "Content-defined chunking splits files into variable-size chunks. 3-tier dedup eliminates redundant data.",
-  },
-  {
-    icon: Package,
-    title: "Pack Xorbs",
-    description:
-      "New chunks are packed into compressed xorb objects (~64 MiB batches) for efficient transfer.",
-  },
-  {
-    icon: Upload,
-    title: "Upload & Index",
-    description:
-      "Xorbs are uploaded to your bucket. Shard and file indexes are updated atomically.",
-  },
-  {
-    icon: GitBranch,
-    title: "Update Refs",
-    description:
-      "Ref CAS (compare-and-swap) ensures safe concurrent pushes. Manifests are updated last.",
-  },
-]
-
-const pullSteps = [
-  {
-    icon: Download,
-    title: "Fetch Refs",
-    description:
-      "Download the latest manifest and ref pointers from cloud storage.",
-  },
-  {
-    icon: Server,
-    title: "Resolve Pointers",
-    description:
-      "Map pointer blobs to file-index entries, then to shard locations and xorb chunks.",
-  },
-  {
-    icon: ArrowRightLeft,
-    title: "Download Xorbs",
-    description:
-      "Fetch only the xorb chunks needed for the requested files. Range requests minimize bandwidth.",
-  },
-  {
-    icon: FileCheck,
-    title: "Reconstruct",
-    description:
-      "Reassemble byte-identical files from chunks, verified by Blake3 hash. Lazy checkout defers until hydration.",
-  },
-]
 
 export default function RemoteServicesPage() {
   return (
     <MarketingLayout>
-      {/* Hero */}
       <HeroSection
-        badge={{ text: "Crab CLI", dot: true }}
-        headline={
-          <>
-            Git remote helper for{" "}
-            <span className="text-primary">cloud object storage.</span>
-          </>
-        }
-        subheadline="Crab CLI's serverless remote helper protocol bridges Git and your cloud bucket. Push and pull repositories to S3, GCS, or Azure using standard Git commands — no servers, no endpoints, no infrastructure to manage."
+        label="Remote services · Crab CLI"
+        headline="A Git remote in your own bucket."
+        subheadline="Use a storage account your team already manages. Git calls the Crab remote helper to exchange commits and large files directly with object storage."
         primaryCTA={{
-          label: "Read the Docs",
-          href: "/docs/cli",
-          icon: BookOpen,
+          label: "Configure a remote",
+          href: "/docs/cli/getting-started/first-repository",
         }}
-        secondaryCTA={{
-          label: "Contact Us",
-          href: "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog",
-          icon: MailIcon,
-        }}
+        secondaryCTA={{ label: "Compare storage URLs", href: "#providers" }}
+        diagram={<PathTrace {...traces.direct} />}
       />
-
-      {/* Cloud Provider Feature Cards */}
-      <section className="mx-auto max-w-6xl px-6 py-16 md:py-24">
-        <Reveal>
-          <div className="text-center mb-12">
-            <h2 className="text-3xl font-bold tracking-tight text-foreground">
-              Supported Cloud Providers
-            </h2>
-            <p className="mt-3 text-lg text-muted-foreground">
-              First-class support for the three major cloud object storage
-              platforms.
-            </p>
-          </div>
-        </Reveal>
-        <Reveal>
-          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-            {providerFeatures.map((feature) => (
-              <FeatureCard
-                key={feature.title}
-                icon={feature.icon}
-                title={feature.title}
-                description={feature.description}
-              />
-            ))}
-          </div>
-        </Reveal>
-      </section>
-
-      {/* Remote Helper Flow Diagram */}
-      <section className="mx-auto max-w-6xl px-6 py-16 md:py-24">
-        <Reveal>
-          <div className="text-center mb-12">
-            <h2 className="text-3xl font-bold tracking-tight text-foreground">
-              Remote Helper Protocol
-            </h2>
-            <p className="mt-3 text-lg text-muted-foreground">
-              How Git communicates with cloud storage through Crab.
-            </p>
-          </div>
-        </Reveal>
-        <Reveal>
-          <DiagramBox maxWidth={800}>
-            <RemoteHelperFlowSvg />
-          </DiagramBox>
-        </Reveal>
-      </section>
-
-      {/* Push Pipeline */}
-      <section className="mx-auto max-w-6xl px-6 py-16 md:py-24">
-        <Reveal>
-          <div className="text-center mb-12">
-            <h2 className="text-3xl font-bold tracking-tight text-foreground">
-              Push Pipeline
-            </h2>
-            <p className="mt-3 text-lg text-muted-foreground">
-              From local commits to cloud storage in five steps.
-            </p>
-          </div>
-        </Reveal>
-        <Reveal>
-          <StepFlow steps={pushSteps} />
-        </Reveal>
-      </section>
-
-      {/* Pull Pipeline */}
-      <section className="mx-auto max-w-6xl px-6 py-16 md:py-24">
-        <Reveal>
-          <div className="text-center mb-12">
-            <h2 className="text-3xl font-bold tracking-tight text-foreground">
-              Pull Pipeline
-            </h2>
-            <p className="mt-3 text-lg text-muted-foreground">
-              Efficient fetch and reconstruction from cloud storage.
-            </p>
-          </div>
-        </Reveal>
-        <Reveal>
-          <StepFlow steps={pullSteps} />
-        </Reveal>
-      </section>
-
-      {/* CTA */}
-      <Reveal>
-        <CTASection
-          headline="Connect your repositories to the cloud"
-          description="Start using Crab's remote helper to push and pull Git repositories directly to cloud object storage. No servers required."
-          primaryCTA={{
-            label: "Read the Documentation",
-            href: "/docs/cli",
-            icon: BookOpen,
-          }}
-          secondaryCTA={{
-            label: "Contact Us",
-            href: "https://docs.google.com/forms/d/e/1FAIpQLScK1w9hzDAZwOaMl7YxJY4tq-izcP0O7tfSncqac1VBzcv3Cw/viewform?usp=dialog",
-            icon: MailIcon,
-          }}
+      <section
+        id="providers"
+        className="site-width grid gap-8 py-14 lg:grid-cols-2 lg:gap-16 lg:py-20"
+      >
+        <div>
+          <p className="section-kicker">Remote setup</p>
+          <h2 className="section-heading">Choose an unused prefix.</h2>
+          <p className="site-intro">
+            Replace the example bucket or container with your own and run the
+            preview in an empty directory. Check the provider and path. After
+            configuration, Git sees a <code>crab://</code> remote.
+          </p>
+        </div>
+        <GuidePicker
+          heading="Preview a provider"
+          options={[
+            {
+              label: "S3",
+              title: "Amazon S3",
+              detail: "crab configure s3://ml-data/models --dry-run",
+              href: "/docs/cli/authentication/aws-credentials",
+              action: "Set up AWS credentials",
+            },
+            {
+              label: "GCS",
+              title: "Google Cloud Storage",
+              detail: "crab configure gs://ml-data/models --dry-run",
+              href: "/docs/cli/authentication/gcp-credentials",
+              action: "Set up Google credentials",
+            },
+            {
+              label: "Azure",
+              title: "Azure Blob Storage",
+              detail: "crab configure azure://ml-data/models --dry-run",
+              href: "/docs/cli/authentication/azure-credentials",
+              action: "Set up Azure credentials",
+            },
+          ]}
         />
-      </Reveal>
+      </section>
+      <TransferLab />
+      <GuideChoices
+        heading="Follow a round trip"
+        choices={[
+          {
+            title: "Track the file",
+            detail:
+              "Keep a pointer in Git. The filter stages the bytes that the remote helper will need at publication time.",
+            href: "/library/git-remote-helpers-filter-processes",
+          },
+          {
+            title: "Publish a branch",
+            detail:
+              "Upload new content and its indexes before advancing the remote branch. Check the published commit.",
+            href: "/docs/cli/daily-workflow/pushing-changes",
+          },
+          {
+            title: "Read the result",
+            detail:
+              "Fetch the revision and reconstruct a selected file. The client verifies the content before use.",
+            href: "/docs/cli/daily-workflow/hydrating-files",
+          },
+        ]}
+      />
+      <CTASection
+        headline="Who should hold storage access?"
+        description="Use direct remotes with provider credentials. For centralized access and pull requests, connect your team to Crab Server."
+        primaryCTA={{
+          label: "Compare the two paths",
+          href: "/blog/choosing-a-git-remote",
+        }}
+        secondaryCTA={{ label: "Explore Crab Server", href: "/server" }}
+      />
     </MarketingLayout>
   )
 }

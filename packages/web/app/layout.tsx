@@ -128,9 +128,9 @@ export default function RootLayout({
       <body>
         <StructuredData data={structuredData} />
         <SkipNavLink />
-        <RootProvider>
-          <ThemeProvider>{children}</ThemeProvider>
-        </RootProvider>
+        <ThemeProvider>
+          <RootProvider theme={{ enabled: false }}>{children}</RootProvider>
+        </ThemeProvider>
       </body>
     </html>
   )

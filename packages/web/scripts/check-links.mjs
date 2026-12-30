@@ -1,23 +1,21 @@
-import { spawn } from "node:child_process"
-import process from "node:process"
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { unstable_dev } from "wrangler"
 
-const host = "127.0.0.1"
-const port = process.env.CRAB_WEB_LINK_CHECK_PORT ?? "3210"
-const origin = `http://${host}:${port}`
-const next = process.platform === "win32" ? "next.cmd" : "next"
-const server = spawn(next, ["start", "--hostname", host, "--port", port], {
-  cwd: process.cwd(),
-  env: process.env,
-  stdio: ["ignore", "pipe", "pipe"],
+const server = await unstable_dev("worker.ts", {
+  ip: "127.0.0.1",
+  port: Number(process.env.CRAB_WEB_LINK_CHECK_PORT ?? 3210),
+  local: true,
+  logLevel: "warn",
+  experimental: {
+    disableExperimentalWarning: true,
+    watch: false,
+    showInteractiveDevSession: false,
+  },
 })
-let serverOutput = ""
-for (const stream of [server.stdout, server.stderr]) {
-  stream.setEncoding("utf8")
-  stream.on("data", (chunk) => {
-    serverOutput += chunk
-  })
-}
+const origin = `http://${server.address}:${server.port}`
 
+const published = new Set()
 const pages = new Map()
 const queued = new Set(["/"])
 const queue = ["/"]
@@ -25,9 +23,17 @@ const fragments = []
 const failures = []
 
 try {
-  await waitForServer()
-  for (let cursor = 0; cursor < queue.length; cursor += 12) {
+  await checkWorker()
+  const sitemap = await (await fetch(origin + "/sitemap.xml")).text()
+  assert.match(sitemap, /<urlset/)
+  for (const [, url] of sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)) {
+    const path = new URL(url).pathname
+    published.add(path)
+    enqueue(path)
+  }
+  for (let cursor = 0; cursor < queue.length; ) {
     const batch = queue.slice(cursor, cursor + 12)
+    cursor += batch.length
     await Promise.all(batch.map(checkPage))
   }
   for (const { source, target, fragment } of fragments) {
@@ -44,31 +50,80 @@ try {
     `ok: checked ${pages.size} HTML pages and ${fragments.length} fragments`
   )
 } finally {
-  server.kill("SIGTERM")
-  await Promise.race([
-    new Promise((resolve) => server.once("exit", resolve)),
-    new Promise((resolve) => setTimeout(resolve, 5_000)),
-  ])
+  await server.stop()
 }
 
-async function waitForServer() {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    if (server.exitCode !== null) {
-      throw new Error(`Next.js server exited before startup:\n${serverOutput}`)
-    }
-    try {
-      const response = await fetch(origin, {
-        signal: AbortSignal.timeout(1_000),
-      })
-      if (response.ok) return
-    } catch {
-      // The production server may not have bound its socket yet.
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500))
-  }
-  throw new Error(
-    `Next.js server did not start within 30 seconds:\n${serverOutput}`
+function enqueue(path) {
+  if (queued.has(path)) return
+  queued.add(path)
+  queue.push(path)
+}
+
+async function checkWorker() {
+  // Wrangler uses the first custom domain as its local origin. The apex must
+  // serve the homepage even though the docs subdomain redirects its root.
+  const home = await fetch(origin, { redirect: "manual" })
+  assert.equal(home.status, 200, "homepage")
+  const canonical = (await home.text()).match(
+    /<link rel="canonical" href="([^"]+)"/
   )
+  assert.equal(canonical?.[1], "https://crab.build")
+  const redirects = await readFile("public/_redirects", "utf8")
+  for (const line of redirects.trim().split("\n")) {
+    const [source, destination, status] = line.split(/\s+/)
+    const response = await fetch(origin + source + "?ref=test", {
+      redirect: "manual",
+    })
+    assert.equal(response.status, Number(status), source)
+    assert.equal(
+      new URL(response.headers.get("location"), origin).href,
+      origin + destination + "?ref=test",
+      source
+    )
+    enqueue(destination)
+  }
+
+  for (const [path, file] of [
+    ["/install.sh", "install.sh"],
+    ["/install.ps1", "install.ps1"],
+    ["/api/install", "install.sh"],
+    ["/api/install-ps1", "install.ps1"],
+    ["/spec/v1", null],
+  ]) {
+    const response = await fetch(origin + path)
+    assert.equal(response.status, 200, path)
+    assert.match(response.headers.get("content-type"), /^text\/plain/, path)
+    assert.equal(
+      response.headers.get("x-content-type-options"),
+      "nosniff",
+      path
+    )
+    const body = await response.text()
+    if (file) assert.equal(body, await readFile("public/" + file, "utf8"), path)
+    else assert.match(body, /version https:\/\/crab\.build\/spec\/v1/)
+  }
+  for (const [query, page] of [
+    ["playground", "/docs/server/quickstart"],
+    ["git lfs", "/docs/server/git"],
+    ["SDK", "/docs/sdk/getting-started"],
+    ["installation", "/docs/cli/getting-started/installation"],
+  ]) {
+    const results = await (
+      await fetch(origin + "/api/search?query=" + encodeURIComponent(query))
+    ).json()
+    assert.equal(results[0]?.url, page, query)
+  }
+  assert.deepEqual(await (await fetch(origin + "/api/search")).json(), [])
+  for (const path of ["/opengraph-image", "/twitter-image"]) {
+    const image = await fetch(origin + path)
+    assert.equal(image.headers.get("content-type"), "image/png", path)
+    assert.equal(
+      Buffer.from(await image.arrayBuffer()).toString("ascii", 1, 4),
+      "PNG",
+      path
+    )
+  }
+  assert.equal((await fetch(origin + "/docs/unknown-guide")).status, 404)
 }
 
 async function checkPage(path) {
@@ -90,6 +145,16 @@ async function checkPage(path) {
   if (!contentType.startsWith("text/html")) return
 
   const html = await response.text()
+  if (published.has(path)) {
+    // Scope to the article so navigation icons and menu buttons cannot pass.
+    const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? ""
+    if (!/<svg [^>]*role="img"|<img [^>]*src="[^"]+\.svg"/.test(main)) {
+      failures.push(`${path} is missing a diagram`)
+    }
+    if (!/<button [^>]*aria-(pressed|haspopup|selected)=/.test(main)) {
+      failures.push(`${path} is missing an interactive example`)
+    }
+  }
   pages.set(path, attributes(html, "id"))
   for (const href of attributes(html, "href")) {
     const decoded = decodeAttribute(href)
@@ -103,10 +168,7 @@ async function checkPage(path) {
     }
     if (target.origin !== origin) continue
     const targetPath = `${target.pathname}${target.search}`
-    if (!queued.has(targetPath)) {
-      queued.add(targetPath)
-      queue.push(targetPath)
-    }
+    enqueue(targetPath)
     if (target.hash.length > 1) {
       fragments.push({
         source: path,

@@ -42,6 +42,35 @@ export function formatChangelogDate(isoDate: string): string {
  */
 export const changelogData: ChangelogRelease[] = [
   {
+    version: "2.0.0-alpha.4",
+    date: "2026-12-26",
+    githubUrl: "https://github.com/crabbuild/crab/releases/tag/v2.0.0-alpha.4",
+    sourceNote:
+      "Prerelease. Use local test data in Playground. Existing projects can load fresh examples from Playground settings.",
+    changes: {
+      added: [
+        "Explore four connected Blue Planet repositories through Git, Data and AI walkthroughs.",
+        "Resume answers in the same browser and inspect the merged survey at its exact commit.",
+      ],
+      changed: [
+        "Review pull requests file by file and check what blocks a merge.",
+      ],
+    },
+  },
+  {
+    version: "1.2.4",
+    date: "2026-09-14",
+    githubUrl: "https://github.com/crabbuild/crab/releases/tag/v1.2.4",
+    sourceNote:
+      "Stable release. The default CLI installers follow the stable channel.",
+    changes: {
+      added: [
+        "The S3 gateway supports conditional updates and configurable Git blob thresholds.",
+      ],
+      changed: ["S3 list requests accept an empty delimiter."],
+    },
+  },
+  {
     version: "1.0.6",
     date: "2026-07-06",
     githubUrl: "https://github.com/crabbuild/crab-release/releases/tag/v1.0.6",

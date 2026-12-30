@@ -1,0 +1,81 @@
+.docs-site {
+  /* Fumadocs positions the sidebar and both outlines below this header. */
+  --fd-banner-height: calc(6rem + 1px);
+  --fd-layout-width: 80rem;
+}
+
+@media (min-width: 48rem) {
+  .docs-site {
+    --fd-banner-height: calc(4.375rem + 1px);
+  }
+}
+
+.docs-site :focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 3px;
+}
+
+.docs-site button {
+  cursor: pointer;
+}
+
+.docs-site .prose {
+  font-size: 1rem;
+  line-height: 1.7;
+}
+
+.docs-site .prose :is(h1, h2, h3, h4) {
+  scroll-margin-top: calc(var(--fd-banner-height) + 4rem);
+  letter-spacing: -0.03em;
+}
+
+.docs-site .prose h1 {
+  font-size: clamp(2rem, 4vw, 2.5rem);
+  line-height: 1.12;
+  letter-spacing: -0.045em;
+  margin-bottom: 1rem;
+}
+
+.docs-site .prose h1 + p {
+  color: var(--muted-foreground);
+  font-size: 1.075rem;
+}
+
+.docs-site .prose h2 {
+  font-size: 1.45rem;
+  line-height: 1.3;
+}
+
+.docs-site .prose a:not([data-card]):not(:is(h1, h2, h3, h4) a) {
+  text-underline-offset: 0.2em;
+}
+
+.docs-site .prose {
+  --tw-prose-headings: var(--foreground);
+  --tw-prose-links: var(--primary);
+  --tw-prose-counters: var(--primary);
+}
+
+.docs-site .prose :is(th, td) {
+  padding: .7rem .8rem;
+  line-height: 1.6;
+}
+
+.docs-site .prose th {
+  background: var(--primary-muted);
+  color: var(--foreground);
+}
+
+.docs-site .prose tr:nth-child(even) td,
+.docs-site .prose .shiki > div:has(figcaption) {
+  background: var(--muted);
+}
+
+.docs-site .prose figure.shiki {
+  border-color: var(--border);
+  box-shadow: 0 3px 10px -6px var(--border);
+}
+
+.docs-site .prose :is(h2, h3) {
+  text-wrap: balance;
+}

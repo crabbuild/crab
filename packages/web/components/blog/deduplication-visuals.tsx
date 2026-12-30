@@ -141,7 +141,7 @@ export function DedupBoundaryLab() {
           <ChunkRow label="VERSION 1" chunks={ORIGINAL_CHUNKS} original />
           <div className="my-4 flex items-center gap-3">
             <div className="h-px flex-1 bg-[#929b97]" />
-            <span className="border border-[#18201f] bg-[#f2c14e] px-2 py-1 font-mono text-[9px] font-black uppercase">
+            <span className="border border-[#18201f] bg-[#f2c14e] text-[#18201f] px-2 py-1 font-mono text-[9px] font-black uppercase">
               {scenario.label} bytes
             </span>
             <div className="h-px flex-1 bg-[#929b97]" />

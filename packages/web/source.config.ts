@@ -91,6 +91,7 @@ export const blog = defineDocs({
       excerpt: z.string(),
       level: z.enum(["beginner", "intermediate", "deep-dive"]),
       audience: z.string(),
+      cover: z.string().optional(),
       presentation: z.literal("feature").optional(),
     }),
   },
@@ -116,7 +117,7 @@ export default defineConfig({
     rehypeCodeOptions: {
       themes: {
         light: "github-light",
-        dark: "github-dark",
+        dark: "github-dark-default",
       },
       fallbackLanguage: "text",
     },

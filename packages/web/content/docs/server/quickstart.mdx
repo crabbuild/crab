@@ -5,17 +5,17 @@ description: "Start Crab Playground with Docker Compose, query a survey and merg
 
 # Crab Playground
 
-Start Crab Server, its web UI, four sample repositories and local RustFS storage. You can complete the walkthrough without a checkout, the Crab CLI or a cloud account.
-
-**Keep Playground local.** It trusts local requests. Use test data only. For shared access, follow the [team deployment guide](/docs/server/deployment).
+Query a survey and merge a change in your browser. Docker Compose starts Crab Server, four sample repositories and local RustFS storage.
 
 ## Start the demo
 
-In an empty directory, run this command with Docker set to Linux containers on AMD64 or ARM64. Omit `--yes` to review the package prompts first.
+**Use local test data only.** Playground trusts local requests. For shared access, follow the [team deployment guide](/docs/server/deployment).
+
+Set Docker to Linux containers on AMD64 or ARM64. Run this in an empty directory. Omit `--yes` to review the package prompts first.
 
 <PlaygroundCommand />
 
-When the command finishes, open the [dashboard](http://127.0.0.1:8788/). If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting and use that port in the URL.
+Open the [dashboard](http://127.0.0.1:8788/). You should see the Playground walkthrough. If port 8788 is busy, set `CRAB_SERVER_PORT` to a free port before starting and use that port in the URL.
 
 ## Choose a path
 

@@ -8,3 +8,5 @@ export const contentType = "image/png"
 export default function OpenGraphImage() {
   return createSocialImage()
 }
+
+export const dynamic = "force-static"

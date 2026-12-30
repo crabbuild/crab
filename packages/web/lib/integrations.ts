@@ -36,7 +36,7 @@ export const integrations: Integration[] = [
       "Store repositories in Amazon S3 with intelligent tiering, cross-region replication, and IAM-based access control.",
     category: "cloud",
     icon: "Cloud",
-    href: "/docs/cli/storage/aws-s3",
+    href: "/docs/cli/authentication/aws-credentials",
   },
   {
     id: "gcs",
@@ -45,7 +45,7 @@ export const integrations: Integration[] = [
       "Use GCS buckets as your Crab remote with multi-region redundancy and fine-grained IAM permissions.",
     category: "cloud",
     icon: "Cloud",
-    href: "/docs/cli/storage/gcs",
+    href: "/docs/cli/authentication/gcp-credentials",
   },
   {
     id: "azure-blob",
@@ -54,7 +54,7 @@ export const integrations: Integration[] = [
       "Connect to Azure Blob containers with support for hot, cool, and archive tiers via Crab remotes.",
     category: "cloud",
     icon: "Cloud",
-    href: "/docs/cli/storage/azure",
+    href: "/docs/cli/authentication/azure-credentials",
   },
   {
     id: "github-actions",
@@ -105,10 +105,10 @@ export const integrations: Integration[] = [
     id: "huggingface",
     name: "Hugging Face",
     description:
-      "Push and pull large model files to Hugging Face Hub repos with Crab's dedup and lazy checkout.",
+      "Use the Hugging Face CLI to transfer models and datasets when the server has the optional Hub listener enabled.",
     category: "ml",
     icon: "Bot",
-    href: "https://huggingface.co/docs",
+    href: "/docs/server/datasets",
   },
   {
     id: "vscode",

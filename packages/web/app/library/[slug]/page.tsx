@@ -1,3 +1,6 @@
+import { PageLink } from "@/components/page-link"
+import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { PathTrace } from "@/app/diagrams/path-trace"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 import Link from "next/link"
@@ -134,74 +137,77 @@ export default async function LibraryGuidePage({
     <MarketingLayout>
       <StructuredData data={structuredData} />
       <article className="relative border-b border-border min-[1400px]:[&_.wide-article-visual]:relative min-[1400px]:[&_.wide-article-visual]:left-1/2 min-[1400px]:[&_.wide-article-visual]:max-w-5xl min-[1400px]:[&_.wide-article-visual]:-translate-x-1/2">
-        <section className="mx-auto max-w-3xl px-4 pt-4 pb-10 sm:px-6 lg:px-8 lg:pt-8">
-          <nav className="mb-8">
-            <Link
-              href="/library"
-              className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
-            >
-              <ArrowLeft size={14} />
-              All guides
-            </Link>
-          </nav>
-
-          <header>
-            <div className="flex flex-wrap items-center gap-2">
-              <Link href={getPathFilterHref(currentPost.path)}>
-                <Badge variant="secondary" className="gap-1">
-                  <PathIcon size={12} />
-                  {learningPath.label} {currentPost.pathOrder}
-                </Badge>
-              </Link>
+        <CoastalHero>
+          <section className="mx-auto max-w-3xl px-5 py-10 sm:px-6 lg:px-8 lg:pt-14">
+            <nav className="mb-8">
               <Link
-                href={`/library?category=${encodeURIComponent(currentPost.category)}`}
+                href="/library"
+                className="inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
               >
-                <Badge variant="outline" className="gap-1">
-                  <CategoryIcon size={12} />
-                  {currentPost.category}
-                </Badge>
+                <ArrowLeft size={14} />
+                All guides
               </Link>
-              <Badge variant="outline">{currentPost.level}</Badge>
-              <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                <Clock size={12} />
-                {currentPost.readingTimeMinutes} min read
-              </span>
-            </div>
+            </nav>
 
-            <h1 className="mt-5 max-w-4xl text-4xl font-bold tracking-tight sm:text-5xl">
-              {currentPost.title}
-            </h1>
-
-            <p className="mt-5 max-w-3xl text-lg leading-8 text-muted-foreground">
-              {currentPost.description}
-            </p>
-
-            <div className="mt-6 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
-              <time dateTime={currentPost.date}>
-                {formatBlogDate(currentPost.date)}
-              </time>
-              <span aria-hidden="true">·</span>
-              <span>{currentPost.author.name}</span>
-            </div>
-
-            {currentPost.tags.length > 0 && (
-              <div className="mt-5 flex flex-wrap items-center gap-1.5">
-                <Tag size={14} className="text-muted-foreground" />
-                {currentPost.tags.map((tag) => (
-                  <Link
-                    key={tag}
-                    href={`/library?tag=${encodeURIComponent(tag)}`}
-                    className="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
-                  >
-                    {tag}
-                  </Link>
-                ))}
+            <header>
+              <div className="flex flex-wrap items-center gap-2">
+                <Link href={getPathFilterHref(currentPost.path)}>
+                  <Badge variant="secondary" className="gap-1">
+                    <PathIcon size={12} />
+                    {learningPath.label} {currentPost.pathOrder}
+                  </Badge>
+                </Link>
+                <Link
+                  href={`/library?category=${encodeURIComponent(currentPost.category)}`}
+                >
+                  <Badge variant="outline" className="gap-1">
+                    <CategoryIcon size={12} />
+                    {currentPost.category}
+                  </Badge>
+                </Link>
+                <Badge variant="outline">{currentPost.level}</Badge>
+                <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                  <Clock size={12} />
+                  {currentPost.readingTimeMinutes} min read
+                </span>
               </div>
-            )}
-          </header>
-        </section>
 
-        <div className="px-4 min-[1400px]:contents sm:px-6">
+              <h1 className="site-title max-w-4xl text-balance">
+                {currentPost.title}
+              </h1>
+
+              <p className="mt-5 max-w-3xl text-lg leading-8 text-muted-foreground">
+                {currentPost.description}
+              </p>
+
+              <div className="mt-6 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+                <time dateTime={currentPost.date}>
+                  {formatBlogDate(currentPost.date)}
+                </time>
+                <span aria-hidden="true">·</span>
+                <span>{currentPost.author.name}</span>
+                <PageLink />
+              </div>
+
+              {currentPost.tags.length > 0 && (
+                <div className="mt-5 flex flex-wrap items-center gap-1.5">
+                  <Tag size={14} className="text-muted-foreground" />
+                  {currentPost.tags.map((tag) => (
+                    <Link
+                      key={tag}
+                      href={`/library?tag=${encodeURIComponent(tag)}`}
+                      className="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
+                    >
+                      {tag}
+                    </Link>
+                  ))}
+                </div>
+              )}
+            </header>
+          </section>
+        </CoastalHero>
+
+        <div className="mt-10 px-4 min-[1400px]:contents sm:px-6">
           <aside
             aria-label="Guide overview and navigation"
             className="mx-auto w-full max-w-xl pb-10 min-[1400px]:absolute min-[1400px]:top-40 min-[1400px]:right-0 min-[1400px]:bottom-16 min-[1400px]:w-56 min-[1400px]:max-w-none min-[1400px]:pb-0 min-[1480px]:right-2 min-[1480px]:w-72"
@@ -214,38 +220,43 @@ export default async function LibraryGuidePage({
                 {currentPost.outcome}
               </p>
 
-              <div className="mt-5 grid gap-3 text-xs">
-                <InfoRow
-                  label="Diagram"
-                  value={currentPost.diagramType ?? "Guide"}
-                />
-                <InfoRow label="Path" value={learningPath.label} />
-                <InfoRow label="Audience" value={learningPath.audience} />
-                <InfoRow label="Proof" value="1 knowledge check" />
-              </div>
-
-              {currentPost.prerequisites.length > 0 && (
-                <div className="mt-5">
-                  <div className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-                    Read first
-                  </div>
-                  <ul className="mt-2 space-y-2">
-                    {currentPost.prerequisites.map((item) => (
-                      <li
-                        key={item}
-                        className="flex gap-2 text-sm text-muted-foreground"
-                      >
-                        <CheckCircle2
-                          size={14}
-                          className="mt-0.5 shrink-0 text-primary"
-                          aria-hidden="true"
-                        />
-                        {item}
-                      </li>
-                    ))}
-                  </ul>
+              <details className="mt-4 border-t pt-3">
+                <summary className="cursor-pointer text-sm font-semibold text-primary">
+                  Guide details
+                </summary>
+                <div className="mt-5 grid gap-3 text-xs">
+                  <InfoRow
+                    label="Diagram"
+                    value={currentPost.diagramType ?? "Guide"}
+                  />
+                  <InfoRow label="Path" value={learningPath.label} />
+                  <InfoRow label="Audience" value={learningPath.audience} />
+                  <InfoRow label="Practice" value="1 knowledge check" />
                 </div>
-              )}
+
+                {currentPost.prerequisites.length > 0 && (
+                  <div className="mt-5">
+                    <div className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
+                      Read first
+                    </div>
+                    <ul className="mt-2 space-y-2">
+                      {currentPost.prerequisites.map((item) => (
+                        <li
+                          key={item}
+                          className="flex gap-2 text-sm text-muted-foreground"
+                        >
+                          <CheckCircle2
+                            size={14}
+                            className="mt-0.5 shrink-0 text-primary"
+                            aria-hidden="true"
+                          />
+                          {item}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </details>
             </section>
 
             <div className="sticky top-24 mt-6 hidden space-y-6 min-[1400px]:block">
@@ -255,13 +266,29 @@ export default async function LibraryGuidePage({
           </aside>
         </div>
 
-        <section className="mx-auto max-w-3xl min-w-0 px-4 pb-16 sm:px-6 lg:px-8">
+        <section className="mx-auto max-w-3xl min-w-0 px-4 pb-16 min-[1400px]:pt-12 sm:px-6 lg:px-8">
           <div className="min-w-0">
             <div className="prose-neutral dark:prose-invert mx-auto prose max-w-[44rem] prose-headings:scroll-mt-24 prose-img:rounded-lg">
               <MDX components={getMDXComponents({})} />
             </div>
             <div className="mx-auto max-w-[44rem]">
+              <div className="my-10">
+                <PathTrace
+                  title="Review this guide"
+                  steps={[
+                    [
+                      "FolderGit2",
+                      "Starting point",
+                      currentPost.prerequisites.join(" · ") ||
+                        learningPath.audience,
+                    ],
+                    ["Layers", "Concepts", currentPost.concepts.join(" · ")],
+                    ["FileCheck", "Check yourself", currentPost.outcome],
+                  ]}
+                />
+              </div>
               <KnowledgeCheck
+                key={currentPost.slug}
                 slug={currentPost.slug}
                 check={currentPost.knowledgeCheck}
               />

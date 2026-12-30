@@ -1,19 +1,25 @@
 import type { MetadataRoute } from "next"
 import { blogSource } from "@/lib/blog-source"
 import { librarySource } from "@/lib/library-source"
+import { productKeys } from "@/lib/products"
 import { SITE_URL } from "@/lib/metadata"
 import { docPages } from "@/lib/source"
 
 export default function sitemap(): MetadataRoute.Sitemap {
   const staticRoutes: MetadataRoute.Sitemap = [
     { url: `${SITE_URL}/`, changeFrequency: "weekly", priority: 1 },
+    { url: `${SITE_URL}/server`, changeFrequency: "weekly", priority: 0.9 },
+    ...productKeys.map((product) => ({
+      url: `${SITE_URL}/${product}`,
+      priority: 0.85,
+    })),
     { url: `${SITE_URL}/about-us` },
     { url: `${SITE_URL}/auth` },
     { url: `${SITE_URL}/blog`, changeFrequency: "weekly", priority: 0.8 },
     { url: `${SITE_URL}/cache` },
     { url: `${SITE_URL}/changelog`, changeFrequency: "weekly" },
     { url: `${SITE_URL}/cli`, priority: 0.9 },
-    { url: `${SITE_URL}/docs`, priority: 0.9 },
+    { url: `${SITE_URL}/docs`, changeFrequency: "weekly", priority: 1 },
     { url: `${SITE_URL}/integrations` },
     { url: `${SITE_URL}/library`, changeFrequency: "weekly", priority: 0.9 },
     { url: `${SITE_URL}/pricing` },
@@ -48,10 +54,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
       priority: 0.8,
     }))
 
-  return [
-    ...staticRoutes,
-    ...blogEntries,
-    ...libraryEntries,
-    ...docEntries,
-  ]
+  return [...staticRoutes, ...blogEntries, ...libraryEntries, ...docEntries]
 }
+
+export const dynamic = "force-static"

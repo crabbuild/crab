@@ -1,3 +1,5 @@
+import { GuideTools } from "@/components/docs/guide-tools"
+import { GuideTrace } from "@/components/docs/guide-trace"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 import { DocsBody, DocsPage } from "fumadocs-ui/page"
@@ -29,9 +31,16 @@ export default async function ServerDocPage({
     <>
       <StructuredData data={structuredData} />
       <DocsPage toc={page.data.toc} id="main-content">
+        <GuideTools product="server" />
         <DocsBody>
           <MDX components={getMDXComponents({})} />
         </DocsBody>
+        <GuideTrace
+          product="server"
+          slugs={page.slugs}
+          title={page.data.title}
+          description={page.data.description}
+        />
       </DocsPage>
     </>
   )

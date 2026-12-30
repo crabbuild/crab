@@ -15,3 +15,6 @@ export default async function TwitterImage({
   const { slug } = await params
   return createLibrarySocialImage(slug)
 }
+
+export const dynamic = "force-static"
+export { generateStaticParams } from "./page"

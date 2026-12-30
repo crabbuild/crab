@@ -10,7 +10,7 @@ export default function manifest(): MetadataRoute.Manifest {
     start_url: "/",
     display: "standalone",
     background_color: "#ffffff",
-    theme_color: "#000000",
+    theme_color: "#10263a",
     icons: [
       {
         src: CRAB_LOGO_PATH,
@@ -25,3 +25,5 @@ export default function manifest(): MetadataRoute.Manifest {
     ],
   }
 }
+
+export const dynamic = "force-static"

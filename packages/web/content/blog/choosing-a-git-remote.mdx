@@ -1,0 +1,49 @@
+---
+title: "Who needs access to the bucket?"
+description: "Follow a model checkpoint from a laptop to object storage with Crab Server and with a direct Crab CLI remote."
+date: "2026-12-29"
+author: "Crab Team"
+category: "architecture"
+tags: ["server", "cli", "git-lfs", "storage"]
+excerpt: "Choose between a team Git server and a direct remote by following the credentials used for one push."
+level: "intermediate"
+audience: "Developers and platform teams choosing a Git remote"
+cover: "/coast/beacon.webp"
+---
+
+A researcher wants to put a new model checkpoint up for review. A build job needs to read it tomorrow. Both can start from a Git commit, but who should have permission to write to the bucket?
+
+## Let the server manage access
+
+For a shared service, the operator connects Crab Server to object storage. The researcher signs in, opens the repository and creates a write token under **Git access**. They can work through the repository’s HTTPS URL with Git and Git LFS.
+
+<DocsPathDiagram
+  id="team-push"
+  title="Publishing a checkpoint on a team server"
+  caption="The server checks repository access and uses its own connection to storage."
+  steps={[
+    { label: "Git + LFS", detail: "repository token", tone: "git" },
+    { label: "Crab Server", detail: "team policy", tone: "control" },
+    { label: "Bucket", detail: "checkpoint bytes", tone: "store" },
+  ]}
+/>
+
+When the researcher [pushes a checkpoint](/docs/server/git#push-a-large-file), Git LFS sends the missing bytes through the server. A small pointer goes into the Git commit. The researcher can now open a pull request and ask a teammate to review the change.
+
+The build job only needs to read the result. A repository administrator can give it a separate, expiring deploy token. Neither the researcher nor the job needs a cloud account for this workflow.
+
+## Connect the machine directly
+
+Now consider a private experiment on a workstation that already has access to a bucket. The standalone Crab CLI can configure a Git remote that uses those provider credentials directly.
+
+With [Git and Crab CLI installed](/docs/cli/getting-started/installation), open an empty directory and substitute your bucket and an unused prefix. Preview the destination before writing any configuration.
+
+```sh
+crab configure s3://my-bucket/experiment --dry-run
+```
+
+Check the provider and path. Then follow the [first repository guide](/docs/cli/getting-started/first-repository) to apply the configuration and run `crab doctor`. If you move this job to a worker, that worker will need provider access too.
+
+## Decide before the first push
+
+Write down everyone who will publish or read a checkpoint, including unattended jobs. If you want to grant access by repository and review changes in a browser, start with [Crab Server](/server). If each machine already has the storage access it needs and you want a direct Git remote, start with [Crab CLI](/cli).

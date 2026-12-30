@@ -53,10 +53,10 @@ export function ChangelogEntry({
       </div>
 
       {/* Content */}
-      <div className={cn("flex-1 pb-10", isLast && "pb-0")}>
+      <div className={cn("min-w-0 flex-1 pb-10", isLast && "pb-0")}>
         {/* Header: version + date + release link */}
         <div className="flex flex-wrap items-baseline gap-3">
-          <h3 className="text-lg font-semibold tracking-tight">v{version}</h3>
+          <h2 className="text-2xl font-bold tracking-tight">v{version}</h2>
           <time dateTime={date} className="text-sm text-muted-foreground">
             {formatChangelogDate(date)}
           </time>
@@ -90,7 +90,7 @@ export function ChangelogEntry({
                 {changes[category]!.map((item, idx) => (
                   <li
                     key={idx}
-                    className="text-sm text-muted-foreground before:mr-2 before:text-border before:content-['•']"
+                    className="text-base leading-7 text-muted-foreground before:mr-2 before:text-border before:content-['•']"
                   >
                     {item}
                   </li>

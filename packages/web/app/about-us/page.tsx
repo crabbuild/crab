@@ -1,104 +1,121 @@
+import Image from "next/image"
 import Link from "next/link"
-import { ArrowRight, Cloud, GitBranch, ShieldCheck } from "lucide-react"
-
-import { LegalPage, LegalSection } from "@/components/marketing/legal-page"
-import { Button } from "@/components/ui/button"
-import { createPageMetadata } from "@/lib/metadata"
+import { ArrowRight } from "lucide-react"
+import { MarketingLayout } from "@/components/marketing-layout"
+import { HeroSection } from "@/components/marketing/hero-section"
+import { TechnicalSection } from "@/components/marketing/technical-section"
+import { GuideChoices } from "@/components/marketing/guide-choices"
+import { CTASection } from "@/components/marketing/cta-section"
+import { CONTACT_URL, createPageMetadata } from "@/lib/metadata"
+import { traces } from "@/lib/traces"
 
 export const metadata = createPageMetadata({
-  title: "About Us",
+  title: "About Crab",
   description:
-    "Learn about Beyondnote Technology Inc, the team behind Crab Server and the serverless Crab CLI.",
+    "Learn about Beyondnote Technology Inc, the team behind Crab Server and the independent Crab CLI.",
   path: "/about-us",
 })
 
-const sectionLinks = [
-  { id: "who-we-are", label: "Who we are" },
-  { id: "why-crab-exists", label: "Why Crab exists" },
-  { id: "how-we-build", label: "How we build" },
-  { id: "trust-boundary", label: "Trust boundary" },
-]
-
-const summaryItems = [
-  {
-    icon: GitBranch,
-    title: "Git first",
-    description:
-      "Use Git and Git LFS to push code and models. Review changes in the browser or with GitHub CLI.",
-  },
-  {
-    icon: Cloud,
-    title: "Cloud native",
-    description:
-      "Repository data is stored in customer-controlled object storage such as S3, Google Cloud Storage, Azure Blob Storage, or compatible endpoints.",
-  },
-  {
-    icon: ShieldCheck,
-    title: "Team access",
-    description:
-      "Crab Server manages repository access so developers can work without bucket credentials.",
-  },
-]
-
 export default function AboutUsPage() {
   return (
-    <LegalPage
-      eyebrow="About Crab"
-      title="Git hosting for code, models and datasets."
-      intro="We build Crab for teams that want to collaborate on Git repositories while keeping their data in their own object storage."
-      summaryItems={summaryItems}
-      sectionLinks={sectionLinks}
-    >
-      <LegalSection id="who-we-are" title="Who we are">
-        <p>
-          Beyondnote Technology Inc builds Crab. Teams use{" "}
-          <Link href="/">Crab Server</Link> to host Git repositories, review
-          changes and explore datasets in their own object storage.
-        </p>
-        <p>
-          We also build <Link href="/cli">Crab CLI</Link>, a serverless Git
-          remote helper for people who work directly with their cloud bucket.
-        </p>
-      </LegalSection>
-
-      <LegalSection id="why-crab-exists" title="Why Crab exists">
-        <p>
-          A model checkpoint is easier to reproduce when you can find the code
-          and training data that produced it. With Crab Server, teams can review
-          those changes together and query a dataset at the exact commit used
-          for an experiment.
-        </p>
-      </LegalSection>
-
-      <LegalSection id="how-we-build" title="How we build">
-        <p>
-          One Rust binary serves Git traffic, the web interface and APIs. Teams
-          can use familiar clients without installing Crab CLI. We release the
-          server and CLI independently.
-        </p>
-      </LegalSection>
-
-      <LegalSection id="trust-boundary" title="Trust boundary">
-        <p>
-          With Crab Server, operators configure storage and sign-in. Developers
-          receive repository access through their accounts and teams. With Crab
-          CLI, each machine connects to storage directly using cloud credentials
-          and the bucket’s access policies.
-        </p>
-      </LegalSection>
-
-      <div className="flex flex-wrap gap-3">
-        <Button size="lg" render={<Link href="/docs/server/quickstart" />}>
-          Try Crab Playground <ArrowRight />
-        </Button>
-        <Button
-          variant="outline"
-          size="lg"
-          render={<Link href="/docs/cli/getting-started" />}
-        >
-          Read the CLI docs
-        </Button>
+    <MarketingLayout>
+      <div id="who-we-are">
+        <HeroSection
+          label="About Crab"
+          headline="We’re building Git for large files at any scale."
+          subheadline="We’re Beyondnote Technology Inc, the team behind Crab. We build Crab Server for teams that want to review code, models and datasets together while keeping their files in their own storage."
+          primaryCTA={{
+            label: "Explore Crab Server",
+            href: "/server",
+            icon: ArrowRight,
+          }}
+          secondaryCTA={{ label: "Talk to us", href: CONTACT_URL }}
+          diagram={
+            <Image
+              src="/coast/cargo.webp"
+              width={1120}
+              height={590}
+              alt=""
+              loading="eager"
+              className="w-full rounded-2xl"
+            />
+          }
+        />
       </div>
-    </LegalPage>
+      <section
+        id="why-crab-exists"
+        className="site-width grid gap-6 pt-14 lg:grid-cols-2 lg:gap-16 lg:pt-20"
+      >
+        <div>
+          <p className="section-kicker">Why Crab exists</p>
+          <h2 className="section-heading">
+            Which checkpoint produced that result?
+          </h2>
+        </div>
+        <div className="space-y-4 leading-7 text-muted-foreground">
+          <p>
+            A pull request explains a change to the training script. The
+            checkpoint lives in a bucket, the evaluation data arrived last week,
+            and the link in the review now points to a newer file.
+          </p>
+          <p>
+            We want the answer to fit in a Git commit. A reviewer can open that
+            revision, inspect the weights and query the data the author used.
+          </p>
+          <Link
+            className="inline-flex items-center gap-2 font-semibold text-primary hover:underline"
+            href="/blog/reading-a-survey-in-git"
+          >
+            Read a sample review <ArrowRight size={16} />
+          </Link>
+        </div>
+      </section>
+      <div id="how-we-build">
+        <TechnicalSection
+          heading="How we build Crab"
+          description="Git gives files a history. Git LFS and Xet handle large content. Cellar keeps conversations and decisions with the repository. One Rust binary serves the browser, Git clients and APIs."
+          trace={traces.architecture}
+          href="/docs/server/architecture"
+          action="Explore the architecture"
+        />
+      </div>
+      <div id="trust-boundary">
+        <GuideChoices
+          heading="Who controls the data?"
+          choices={[
+            {
+              title: "Server operators",
+              detail:
+                "Configure object storage and sign-in. Set the rules for how people join teams and access repositories.",
+              href: "/docs/server/deployment",
+            },
+            {
+              title: "Developers",
+              detail:
+                "Sign in to the server and use Git and Git LFS with repository access. Storage credentials stay on the server.",
+              href: "/docs/server/git",
+            },
+            {
+              title: "Direct storage users",
+              detail:
+                "The independent Crab CLI connects a machine directly to a bucket with its own cloud credentials.",
+              href: "/cli",
+            },
+          ]}
+        />
+      </div>
+      <CTASection
+        headline="See what we’re building."
+        description="Follow the work on GitHub or try a review in Playground using local test data."
+        primaryCTA={{
+          label: "Try Playground",
+          href: "/docs/server/quickstart",
+        }}
+        secondaryCTA={{
+          label: "Crab on GitHub",
+          href: "https://github.com/crabbuild/crab",
+        }}
+      />
+    </MarketingLayout>
   )
 }
