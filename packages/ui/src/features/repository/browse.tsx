@@ -413,7 +413,7 @@ export function History({
       base,
       path_hex: path || undefined,
       cursor: cursors[cursors.length - 1],
-      limit: path ? "1" : "30",
+      limit: "30",
     }),
   );
   return (

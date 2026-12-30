@@ -3186,6 +3186,35 @@ test("overview groups files with their commit and opens the tree when navigating
   await expect(page.locator(".commit-list")).toContainText("Update this path");
 });
 
+test("the history of a file lists thirty commits per page", async ({
+  page,
+}) => {
+  await routeRepository(page);
+  await page.route("**/api/repos/team/project/commits?*", (route) => {
+    const query = new URL(route.request().url()).searchParams;
+    const start = Number(query.get("cursor") ?? 0);
+    const end = Math.min(start + Number(query.get("limit")), 35);
+    return route.fulfill({
+      json: {
+        items: Array.from({ length: end - start }, (_, index) => ({
+          oid: (start + index + 1).toString(16).padStart(40, "0"),
+          tree: "b".repeat(40),
+          parents: [],
+          author: "Alice",
+          author_seconds: 1_700_000_000,
+          message: `Change ${start + index + 1}`,
+        })),
+        next: end < 35 ? String(end) : null,
+      },
+    });
+  });
+  await page.goto("/team/project/commits/main/README.md?kind=Blob");
+  const commits = page.locator(".commit-list > li");
+  await expect(commits).toHaveCount(30);
+  await page.getByRole("button", { name: "Older" }).click();
+  await expect(commits).toHaveCount(5);
+});
+
 test("Markdown files switch between source and a repository-aware preview", async ({
   page,
 }) => {
