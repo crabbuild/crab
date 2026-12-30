@@ -810,7 +810,7 @@ Other requests differ in what tells the server which objects to send:
 | Clone with a depth or another filter | A walk from the wanted commits. Beyond 1,024 commits Git itself selects the objects from local copies of the packs |
 | Fetch of a shallow client, or with another filter | The complete visibility index of all refs. A shallow client lacks part of the history that its commits reach |
 
-A push can take a commit away after the client listed it. The owner then answers from its view before that push, in which every listed ref still has its value. A push that only adds commits needs no such view, because the listed ones stay reachable.
+A push can take a commit away after the client listed it. The owner keeps its views before the last 16 such pushes for up to 30 seconds, and answers from the latest one whose refs reach every wanted commit. A push that only adds commits needs no such view, because the listed ones stay reachable.
 
 ## Prove pointer content before upload
 

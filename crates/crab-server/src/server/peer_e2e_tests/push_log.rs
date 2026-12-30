@@ -1798,6 +1798,25 @@ async fn a_client_gets_what_it_listed_just_before_a_push_replaced_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_client_gets_what_it_listed_before_a_branch_grew_and_went_away() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (_, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    success(&path, &["switch", "--create", "topic"]).await;
+    let listed = commit(&path, "listed").await;
+    success(&path, &["push", &remote, "topic"]).await;
+    commit(&path, "later").await;
+    success(&path, &["push", &remote, "topic"]).await;
+    success(&path, &["push", &remote, ":topic"]).await;
+    let client = fleet.local.path().join("client");
+    success(&path, &["init", client.to_str().unwrap()]).await;
+    success(&client, &["fetch", &remote, &listed]).await;
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_client_gets_what_it_listed_while_a_direct_push_waited() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
