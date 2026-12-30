@@ -1210,6 +1210,7 @@ async fn a_logged_commit_leaves_its_refs_to_the_log_owner() {
         capture().await.root_snapshot().record().root(),
         &[entry],
         &mut Default::default(),
+        &Default::default(),
     )
     .await
     .unwrap();

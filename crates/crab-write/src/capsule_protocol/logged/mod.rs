@@ -17,12 +17,16 @@ use super::{
 mod order;
 use order::{Entry, Step, groups, parts, rounds};
 
-/// Independent parts that one installation writes at a time.
+mod writes;
+pub use writes::OriginWrites;
+
+/// Independent parts that one installation works on at a time.
 ///
 /// The pushes of many developers mostly move a branch each, and share nothing. Every such
 /// branch waits for a run and then for its head. Accepted pushes that wait longer than new
 /// ones arrive fill the log's room, and then every push waits for the origin.
-const PART_CONCURRENCY: usize = 32;
+/// [`OriginWrites`] decides how many of the parts write.
+const PART_CONCURRENCY: usize = writes::MOST;
 /// Refs of one part that it writes at a time.
 const REF_CONCURRENCY: usize = 8;
 /// Runs of one part that it uploads at a time.
@@ -150,11 +154,14 @@ pub struct LogEntry<'a> {
 /// uncertain outcome is safe. It can leave runs that no head names. `RefChanged` means
 /// that a ref shows a transaction that is neither among the entries nor right before
 /// them: another publisher moved it.
+///
+/// All installations of a process share `writes`.
 pub async fn install_logged(
     router: &StoreLayout<Store>,
     root: &RepositoryRoot,
     entries: &[LogEntry<'_>],
     installed: &mut InstalledHeads,
+    writes: &OriginWrites,
 ) -> Result<()> {
     let epoch = root.ref_epoch();
     if entries
@@ -174,7 +181,7 @@ pub async fn install_logged(
         let known = refs.filter_map(|moved| installed.0.remove_entry(&moved.name));
         let known = known.collect();
         // One push of several refs carries the state machine of its group commit.
-        Box::pin(install_part(router, root, known, entries))
+        Box::pin(install_part(router, root, known, entries, writes))
     });
     // Finish every part that started. Dropping a conditional write loses its outcome.
     let results = stream::iter(work.collect::<Vec<_>>())
@@ -202,6 +209,7 @@ async fn install_part(
     root: &RepositoryRoot,
     mut known: BTreeMap<String, RefHeadSnapshot>,
     entries: Vec<Entry<'_>>,
+    writes: &OriginWrites,
 ) -> Result<BTreeMap<String, RefHeadSnapshot>> {
     let mut chains = BTreeMap::<_, Chain<'_>>::new();
     for entry in &entries {
@@ -272,7 +280,8 @@ async fn install_part(
     // Every run has to be stored before a head names it, directly or in a page.
     let uploads = objects.into_iter().map(|(hash, body)| async move {
         let path = router.capsule_path(&hash);
-        router.store().put_direct_capsule(&path, body).await
+        let store = router.store();
+        writes.take(store.put_direct_capsule(&path, body)).await
     });
     stream::iter(uploads)
         .buffer_unordered(UPLOAD_CONCURRENCY)
@@ -290,7 +299,7 @@ async fn install_part(
                     candidate,
                 });
             }
-            work.push(Box::pin(show(router, heads)));
+            work.push(Box::pin(show(router, heads, writes)));
         }
         // Finish every write that started. Dropping one loses its outcome.
         let results = stream::iter(work)
@@ -361,6 +370,7 @@ async fn encode_run(
 async fn show(
     router: &StoreLayout<Store>,
     mut heads: Vec<PreparedRefHead>,
+    writes: &OriginWrites,
 ) -> Result<Vec<(String, RefHeadSnapshot)>> {
     let mut active = BTreeSet::new();
     let written = if heads.len() < 2 {
@@ -371,7 +381,8 @@ async fn show(
         else {
             return Ok(Vec::new());
         };
-        let etag = write_ref_head(router, &original, &candidate).await?;
+        let write = write_ref_head(router, &original, &candidate);
+        let etag = writes.take(write).await?;
         vec![(original, candidate, etag)]
     } else {
         let state = heads[0].candidate.visible(&active);
@@ -382,7 +393,8 @@ async fn show(
         let record =
             CapsuleTransactionRecord::preparing(activation.clone(), transaction.to_owned())?;
         active.insert(activation);
-        let (_, written) = commit_record(router, record, heads, &[], None, None).await?;
+        let writes = Some(writes);
+        let (_, written) = commit_record(router, record, heads, &[], None, None, writes).await?;
         written
     };
     let shown = written.into_iter().map(|(_, head, etag)| {

@@ -1,5 +1,5 @@
 //! Bounded ref-head preparation with complete failure cleanup ownership.
-use super::{PreparedRefHead, RefHeadSnapshot, write_ref_head};
+use super::{OriginWrites, PreparedRefHead, RefHeadSnapshot, write_in_turn, write_ref_head};
 use crate::{Result, WriteError};
 use crab_metadata::capsule_protocol::CapsuleRefHead;
 use crab_storage::{ETag, Store, StoreLayout};
@@ -12,13 +12,14 @@ pub(super) async fn write_heads(
     router: &StoreLayout<Store>,
     activation_id: &str,
     prepared: Vec<PreparedRefHead>,
+    writes: Option<&OriginWrites>,
 ) -> (Vec<WrittenHead>, Option<WriteError>) {
     let mut written = Vec::with_capacity(prepared.len());
     let mut pending = prepared.into_iter().enumerate();
     let mut in_flight = FuturesUnordered::new();
     let mut failure = None;
     for (index, item) in pending.by_ref().take(CONCURRENCY) {
-        in_flight.push(write_one(router, activation_id, index, item));
+        in_flight.push(write_one(router, activation_id, index, item, writes));
     }
     while let Some((index, result)) = in_flight.next().await {
         match result {
@@ -34,7 +35,7 @@ pub(super) async fn write_heads(
         if failure.is_none()
             && let Some((index, item)) = pending.next()
         {
-            in_flight.push(write_one(router, activation_id, index, item));
+            in_flight.push(write_one(router, activation_id, index, item, writes));
         }
     }
     (written, failure.map(|(_, error)| error))
@@ -45,6 +46,7 @@ async fn write_one(
     activation_id: &str,
     index: usize,
     item: PreparedRefHead,
+    writes: Option<&OriginWrites>,
 ) -> (usize, Result<WrittenHead>) {
     let result = async {
         let new_state = item
@@ -56,7 +58,8 @@ async fn write_one(
             activation_id.to_owned(),
             new_state,
         )?;
-        let etag = write_ref_head(router, &item.original, &candidate).await?;
+        let write = write_ref_head(router, &item.original, &candidate);
+        let etag = write_in_turn(writes, write).await?;
         Ok((item.original, candidate, etag))
     }
     .await;

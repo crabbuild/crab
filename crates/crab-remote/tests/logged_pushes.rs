@@ -46,7 +46,9 @@ use crab_storage::{
     VerifiedReadCache,
     test_support::{CountingObjectStore, ObjectReadKind},
 };
-use crab_write::capsule_protocol::{InstalledHeads, LogEntry, LoggedPublication, install_logged};
+use crab_write::capsule_protocol::{
+    InstalledHeads, LogEntry, LoggedPublication, OriginWrites, install_logged,
+};
 use futures_util::FutureExt;
 use gix_hash::ObjectId;
 use object_store::{
@@ -275,7 +277,8 @@ impl Session {
         });
         let entries = entries.collect::<Vec<_>>();
         let root = self.capture.root_snapshot().record().root();
-        install_logged(&self.layout, root, &entries, &mut self.installed)
+        let limit = OriginWrites::default();
+        install_logged(&self.layout, root, &entries, &mut self.installed, &limit)
             .await
             .unwrap();
         self.waiting.drain(..count);
@@ -1192,7 +1195,8 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
                 let entries = entries.collect::<Vec<_>>();
                 let root = session.capture.root_snapshot().record().root();
                 let mut installed = InstalledHeads::default();
-                let work = install_logged(&session.layout, root, &entries, &mut installed);
+                let limit = OriginWrites::default();
+                let work = install_logged(&session.layout, root, &entries, &mut installed, &limit);
                 let _ = AssertUnwindSafe(work).catch_unwind().await;
                 crash.0.store(usize::MAX, Ordering::Relaxed);
                 let crashed = format!("{step}, {writes} writes");

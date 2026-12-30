@@ -92,7 +92,8 @@ pub async fn publish_authorized_group(
         [only] => CapsuleTransactionRecord::preparing(activation, only.id()?)?,
         _ => CapsuleTransactionRecord::preparing_group(activation, &transactions)?,
     };
-    let (committed, _) = commit_record(router, preparing, refs, &transactions, None, None).await?;
+    let (committed, _) =
+        commit_record(router, preparing, refs, &transactions, None, None, None).await?;
     let observed = verify_ref_epoch(router, &base).await?;
     recent.record_published(router, root, committed);
     Ok(observed)
@@ -145,7 +146,7 @@ pub async fn repair_authorized_group(
             return Err(invalid("committed marker differs from the group decision"));
         }
     } else {
-        commit_record(router, record, refs, &[], None, None).await?;
+        commit_record(router, record, refs, &[], None, None, None).await?;
     }
     if activation != original {
         // The immutable intents still name the first attempt. Record the

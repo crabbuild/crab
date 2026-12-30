@@ -43,6 +43,10 @@ struct Requests {
     fault: Mutex<Option<(usize, Fault)>>,
     /// Writes that have to be under way at the same time before any of them ends.
     together: Mutex<Option<Arc<Barrier>>>,
+    /// How long every write takes.
+    delay: Mutex<Duration>,
+    /// Writes that are under way now, and how many were at most.
+    under_way: Mutex<[usize; 2]>,
 }
 
 impl Requests {
@@ -94,6 +98,14 @@ impl ObjectStore for Requests {
         if let Some(writes) = together {
             writes.wait().await;
         }
+        {
+            let [now, most] = &mut *self.under_way.lock().unwrap();
+            *now += 1;
+            *most = (*most).max(*now);
+        }
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+        self.under_way.lock().unwrap()[0] -= 1;
         self.finished.lock().unwrap().push(StorageOperation::Put);
         self.storage.put_opts(location, payload, options).await
     }
@@ -300,7 +312,8 @@ impl Owner {
             leaf: leaf.as_ref(),
         });
         let entries = entries.collect::<Vec<_>>();
-        install_logged(&self.origin, root, &entries, &mut self.installed).await
+        let writes = OriginWrites::default();
+        install_logged(&self.origin, root, &entries, &mut self.installed, &writes).await
     }
 
     /// Install the log while one write goes wrong. Returns whether it ended before that.
@@ -504,6 +517,23 @@ async fn many_branches_reach_the_origin_at_the_same_time() {
     *owner.requests.together.lock().unwrap() = Some(Arc::new(Barrier::new(BRANCHES)));
     let installed = tokio::time::timeout(Duration::from_secs(20), owner.install()).await;
     installed.expect("branches wait for each other").unwrap();
+}
+
+/// Developers fetch all tags of a release and push them to a fork at the same time.
+#[tokio::test(start_paused = true)]
+async fn every_ref_of_a_push_takes_a_turn_of_its_own() {
+    let mut owner = Owner::new().await;
+    for push in 1..=4 {
+        let names = (0..32).map(|tag| format!("refs/tags/{push}-{tag}"));
+        let names = names.collect::<Vec<_>>();
+        let refs = names.iter().map(|name| (name.as_str(), push));
+        owner.accept(&refs.collect::<Vec<_>>()).await;
+    }
+    // Slow answers leave no more turns than there are at first.
+    *owner.requests.delay.lock().unwrap() = Duration::from_secs(1);
+    owner.install().await.unwrap();
+    let [_, most] = *owner.requests.under_way.lock().unwrap();
+    assert!(most <= 32, "{most} writes at a time");
 }
 
 #[tokio::test]

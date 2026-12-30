@@ -7,7 +7,9 @@ use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
 use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
 use crab_remote_git::RepositoryIdentity;
-use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
+use crab_write::capsule_protocol::{
+    InstalledHeads, LogEntry, OriginWrites, install_logged, open_root,
+};
 use futures_util::future::OptionFuture;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -59,6 +61,7 @@ pub(super) struct Installer {
     placement: u64,
     epoch: u64,
     heads: InstalledHeads,
+    writes: Arc<OriginWrites>,
 }
 
 impl Installer {
@@ -68,6 +71,7 @@ impl Installer {
         repository: Uuid,
         placement: u64,
         epoch: u64,
+        writes: Arc<OriginWrites>,
     ) -> Self {
         Self {
             log,
@@ -76,6 +80,7 @@ impl Installer {
             placement,
             epoch,
             heads: InstalledHeads::default(),
+            writes,
         }
     }
 
@@ -155,7 +160,8 @@ impl Installer {
             leaf: accepted.leaf.as_ref().map(|leaf| &leaf.run),
         });
         let entries = entries.collect::<Vec<_>>();
-        install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;
+        let origin = &self.log.origin;
+        install_logged(origin, root, &entries, &mut self.heads, &self.writes).await?;
         Ok(())
     }
 }

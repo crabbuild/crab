@@ -31,7 +31,9 @@ mod format_upgrade;
 mod group;
 mod logged;
 pub use group::{group_activation_id, publish_authorized_group, repair_authorized_group};
-pub use logged::{InstalledHeads, LogEntry, LoggedPublication, install_logged, prepare_logged};
+pub use logged::{
+    InstalledHeads, LogEntry, LoggedPublication, OriginWrites, install_logged, prepare_logged,
+};
 mod ref_commit;
 pub use format_upgrade::{publish_format_upgrade_checkpoint, upgrade_unborn};
 
@@ -2130,7 +2132,7 @@ async fn commit_multi_ref(
         activation_id.to_owned(),
         transaction_id.to_owned(),
     )?;
-    commit_record(router, record, prepared, &[], check, observer)
+    commit_record(router, record, prepared, &[], check, observer, None)
         .await
         .map(drop)
 }
@@ -2158,6 +2160,14 @@ async fn create_preparation(
     }
 }
 
+/// Write at once, or in turn with all that share `writes`.
+async fn write_in_turn<T>(writes: Option<&OriginWrites>, write: impl Future<Output = T>) -> T {
+    match writes {
+        Some(writes) => writes.take(write).await,
+        None => write.await,
+    }
+}
+
 async fn commit_record(
     router: &StoreLayout<Store>,
     preparing: crab_metadata::capsule_protocol::CapsuleTransactionRecord,
@@ -2165,6 +2175,7 @@ async fn commit_record(
     plans: &[CapsuleTransaction],
     check: Option<&VisibilityCheck<'_>>,
     observer: Option<(&RootRecord, &ActivationObserver<'_>)>,
+    writes: Option<&OriginWrites>,
 ) -> Result<(
     crab_metadata::capsule_protocol::CapsuleTransactionRecord,
     Vec<ref_commit::WrittenHead>,
@@ -2179,7 +2190,7 @@ async fn commit_record(
     // Neither write exposes a successor. Drain both before staging any
     // head, so even a partial intent failure cannot publish a subset.
     let (record, intents) = tokio::join!(
-        create_preparation(router, &path, &preparing),
+        write_in_turn(writes, create_preparation(router, &path, &preparing)),
         group::intents(router, plans, activation_id),
     );
     let record_etag = record?;
@@ -2187,7 +2198,7 @@ async fn commit_record(
         abort_transaction(router, &path, &preparing, record_etag).await;
         return Err(error);
     }
-    let (written, error) = ref_commit::write_heads(router, activation_id, prepared).await;
+    let (written, error) = ref_commit::write_heads(router, activation_id, prepared, writes).await;
     let error = match (error, check) {
         (None, Some(check)) => check().await.err(),
         (error, _) => error,
@@ -2213,11 +2224,10 @@ async fn commit_record(
 
     let committed = preparing.commit()?;
     let committed_body = committed.encode()?;
-    if let Err(source) = router
+    let commit = router
         .store()
-        .update(&path, committed_body.clone(), record_etag)
-        .await
-    {
+        .update(&path, committed_body.clone(), record_etag);
+    if let Err(source) = write_in_turn(writes, commit).await {
         let actual = router
             .store()
             .get_with_etag_bounded(
@@ -2256,11 +2266,10 @@ async fn commit_record(
     }
 
     let marker_path = router.capsule_committed_transaction_path(activation_id);
-    let marker_created = match router
+    let marker = router
         .store()
-        .put_if_absent_verified(&marker_path, committed_body.clone())
-        .await
-    {
+        .put_if_absent_verified(&marker_path, committed_body.clone());
+    let marker_created = match write_in_turn(writes, marker).await {
         Ok(created) => created,
         Err(source) => {
             return Err(WriteError::CapsuleCommitUncertain {

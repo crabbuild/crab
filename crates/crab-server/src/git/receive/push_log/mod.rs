@@ -859,6 +859,7 @@ impl PushLog {
                 repo.id,
                 repo.identity.placement_generation(),
                 epoch,
+                Arc::clone(&server.origin_writes),
             );
             // Recovery continues if this request disconnects. It keeps the gate,
             // so a later request waits for it instead of repeating it.
@@ -1134,7 +1135,14 @@ impl PushLog {
         self.live
             .send_modify(|live| live.session = Some(Arc::clone(&session)));
         let unloaded = client.unloaded(repo.id, epoch);
-        let installer = Installer::new(Arc::clone(self), client, repo.id, session.placement, epoch);
+        let installer = Installer::new(
+            Arc::clone(self),
+            client,
+            repo.id,
+            session.placement,
+            epoch,
+            Arc::clone(&server.origin_writes),
+        );
         let views = (Arc::clone(&server.last_views), repo.identity.clone());
         let shutdown = server.cancellation.clone();
         let worker = Worker::new(installer, session, views, unloaded, shutdown);

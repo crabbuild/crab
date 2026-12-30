@@ -1239,8 +1239,14 @@ or 8 MiB wait, or when a direct publication or maintenance needs them.
 | A push that moves several refs | One run, one group commit and one head per ref |
 | A leaf above 1 MiB | Stored before the append. After 24 of them in a row on one ref the next push goes direct |
 
-Branches that move in separate pushes share nothing, so the worker writes 32 of
+Branches that move in separate pushes share nothing, so the worker writes many of
 them at a time. It takes the next pushes once all writes of these have ended.
+
+All repositories of a node share these writes: 32 at a time at first, up to 128
+while storage answers within half a second, and fewer when it takes longer. A
+single disk completes a fixed number of writes a second, so more of them at a
+time only make each one wait. The renewal of the node's lease would wait among
+them, and a node without its lease stops.
 
 A run is the leaves one after another with one combined directory, the format
 that repacking already writes. A log entry holds no head. The owner builds its
