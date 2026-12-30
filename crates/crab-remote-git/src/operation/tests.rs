@@ -128,6 +128,7 @@ async fn pack_transfer_operation_does_not_open_the_catalog() {
                 oid,
                 kind: gix_object::Kind::Blob,
                 data: pointer.into(),
+                chain: None,
             },
             crate::EntryMode::Regular,
         )
@@ -146,6 +147,7 @@ async fn pack_transfer_operation_does_not_open_the_catalog() {
                 oid,
                 kind: gix_object::Kind::Blob,
                 data: bytes::Bytes::from_static(bytes),
+                chain: None,
             },
             crate::EntryMode::Regular,
         )

@@ -412,7 +412,7 @@ fn edit(n: u8) -> PathStateInput {
         mutations: vec![PathStateMutation {
             path: format!("tree/{}/file-{n}", n % 3).into_bytes(),
             present: true,
-            reset: n % 5 == 0,
+            reset: n.is_multiple_of(5),
         }],
     }
 }

@@ -27,7 +27,7 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 | --- | --- | --- |
 | Hydration or range integrity | `crates/crab-read/src/hydrator/mod.rs` | `crates/crab-vfs/src/hydration.rs` |
 | Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crates/crab-cli/src/git/remote_helper.rs` |
-| What a continued fetch sends | `crates/crab-read/src/fetch_negotiation.rs` | `crates/crab-read/src/upload_pack.rs`, `crates/crab-server/src/git/mod.rs` |
+| What a clone or fetch sends | `crates/crab-read/src/fetch_negotiation.rs` | `crates/crab-read/src/upload_pack.rs`, `crates/crab-server/src/git/mod.rs` |
 | Deep dependency proof | `crates/crab-read/src/capsule_protocol/dependency.rs` | CLI metadata diagnosis, historical checkpoint verification, recovery and HTTP integrity |
 | Replica readiness | `crates/crab-read/src/selection.rs` | `crates/crab-cli/src/replication/mod.rs` |
 | Term resolution | `crates/crab-read/src/term_resolver.rs` | `crates/crab-metadata/src/file_index_lookup.rs` |
@@ -47,8 +47,8 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
 - `git_visibility` answers from checkpoint pages on a Git view. `git_visibility_index` builds the complete index. Use it only for work that needs every closure.
   Source: `crates/crab-read/src/capsule_protocol/mod.rs`.
-- `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs, and no request with a shallow boundary or a filter. A want needs an exact answer, whatever it costs. A have that the likely refs leave open counts as unknown, because clients name commits of deleted refs all the time. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
-  `PackPlan::completed` rests on that rule: the client has whatever its wants reach and the plan leaves out. Set it for no other plan.
+- `FetchNegotiation` may send an object that its client has, but never leaves out one that it lacks. Pass only visible refs. A want needs an exact answer, whatever it costs. A have that the likely refs leave open counts as unknown, because clients name commits of deleted refs all the time. A client that left out content can lack an object of a closure that it otherwise has, so a filtered response brings every want. A client with a shallow boundary gets no plan here. `random_pushes` in `crates/crab-remote/tests/logged_pushes.rs` compares its answers with real Git.
+  `PackPlan::completed` rests on that rule: the client has whatever its wants reach and the plan leaves out. Never set it for a filtered plan.
   Source: `crates/crab-read/src/fetch_negotiation.rs`.
 - Requests naming hidden refs remain rejected even when arbitrary wants are enabled. This does not imply that the same SHA is denied under every other name; inspect policy and advertisement together.
   Source: `crates/crab-read/src/fetch_admission.rs`.

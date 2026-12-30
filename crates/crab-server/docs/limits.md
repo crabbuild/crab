@@ -52,9 +52,10 @@ and find them there instead of asking object storage. All repositories share thi
 space, and what nobody used for long makes room for new copies. The copies take at most
 four times the memory of the process, and a new process starts without any.
 
-Clones share three quarters of the rest. A clone of a repository with
-several packs needs twice their size while Git joins them. Give the volume at
-least four times the packed size of the largest repository.
+Clones share three quarters of the rest, and each takes the size of its response.
+A clone that leaves out part of a long history by depth or by file size takes twice the
+size of all packs, because Git then selects the objects from copies of them. Give the
+volume at least four times the packed size of the largest repository.
 
 Normal termination drains HTTP and Git work, then stops the native node with
 `Preserve`. The private scale-down endpoint requests `Handoff`, which requires a

@@ -447,7 +447,7 @@ The HTTP worker owns the request after admission. A disconnected handler cannot 
 | Read | Spool up to 8 GiB to a private file. Parse shallow lines, ref commands and capabilities. Take one of the process's push slots. |
 | Protect | Join the repository's push log, or take sorted ref leases and both GC fences. Open one snapshot. Check branch protection and ref policy. |
 | Validate | Quarantine the pack, resolve thin bases and check graph, refs, pointers and visibility. |
-| Prepare | Build a self-contained pack and index sidecars. Prove dependencies and upload immutable artifacts. |
+| Prepare | Complete the received pack and build its index sidecars. Prove dependencies and upload immutable artifacts. |
 | Commit | Recheck authorization, archive state and snapshot. [Append to the push log](#log-branch-and-tag-pushes-in-the-cell), or obtain the Repository Cell decision and materialize the refs. |
 | Report | Invalidate local probes and request maintenance, then return Git `report-status`. |
 
@@ -511,6 +511,12 @@ end the sharing.
   client says it has. Each request still negotiates on its own.
 - Clients with shallow or partial history, or that name refs to leave out,
   always get a pack of their own.
+
+A client whose own request builds a pack of more than 8 MiB gets it
+[while the rest is written](../crab-remote-git/REFERENCE.md#send-a-large-pack-while-it-is-written).
+If the build fails halfway, the reply ends with the reason. Clients that share the pack
+wait until it is finished. If the first client leaves, the next one starts over and then
+reads along itself.
 
 A reply starts after two seconds even if its pack is not there yet. Stock Git
 then gets empty packets until it is. Clients without `sideband-all`, such as
@@ -675,21 +681,19 @@ The injected `GraphSource` can stop traversal only when the generation-bound cat
 
 The publisher must recheck the same base while holding writer authority. A graph result from an earlier snapshot is not publication proof.
 
-## Prepare a self-contained pack
+## Prepare the received pack
 
-`IncomingPack::prepare` stores one of two forms:
+`IncomingPack::prepare` stores the client's pack byte for byte, because its deltas
+keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. A
+small edit in a large directory takes about 1 KB instead of 180 KB.
 
-| Decoded objects | Stored pack | Reason |
-| --- | --- | --- |
-| Up to 1 MiB together | Every object that the client sent, in full and sorted by OID | One read returns any object, and a checkpoint can join many of these packs without decoding them. |
-| More | The client's pack, byte for byte | Its deltas keep it small. A 23,600-commit history takes 66 MB this way and 787 MB in full. |
+The client leaves out delta bases that the repository already has. The stored pack
+names them as outside bases. It holds full copies only of those that would make reads
+too long or depend on the push itself.
 
-A kept pack must still be independent. If the client left out delta bases that the
-repository already has, preparation appends them in full and writes a new header
-and trailer. It rewrites a pack that other packs or readers could not build on,
-such as one with very long delta chains. The
-[rules](../crab-git/docs/receive.md#keep-the-clients-pack-for-a-large-push) name
-each case.
+Preparation writes a new pack if other packs or readers could not build on the
+received one, such as a pack with very long delta chains. The
+[rules](../crab-git/docs/receive.md#keep-the-pack-that-the-client-sent) name each case.
 
 Preparation then creates:
 
@@ -748,9 +752,16 @@ Which known closure is close to what the walk found?
 
 The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.
 
-Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first, then new ones from the oldest commit to the newest.
+Refs of one push become visible together, so each can build on another one's new tip. The planner takes refs that move first. New ones follow in the order of their history, so that each lies near the one before it.
 
-The first push of a repository leaves one recorded tip for each ref. A branch that starts at an older commit would have to list everything beneath it. The planner therefore also lists what lies between some older commits of the default branch. They are 32 commits apart near the tip and further apart behind it. This node keeps them in memory ([`repository/history.rs`](src/repository/history.rs)) until a checkpoint records them. Without them such a push takes longer, and its evidence is still exact.
+The push that brings a long history leaves one recorded tip for each ref. A branch or tag at an older commit would have to list everything beneath it. So the planner also notes what each commit on the first-parent line of one branch added: the default branch, or else the longest one. Any other commit of that line then differs from a known one by the steps between them, and nobody has to read the history again.
+
+| Who plans the push | What it knows about older commits |
+| --- | --- |
+| The node that took the long push | Every commit, in memory ([`repository/history.rs`](src/repository/history.rs)) |
+| A later owner, or the same node after a restart | Older tips that a checkpoint recorded, 32 commits apart near the tip and further apart behind it |
+
+Without either such a push takes longer, and its evidence is still exact.
 
 Only a [logged push](#build-on-another-branch) uses the closure of a ref that it does not move. A direct publication lists the full one instead, because the other ref can move or disappear before anyone reads the evidence.
 
@@ -775,7 +786,7 @@ Which commits of the client does a visible ref reach?
   └─ The client has everything that these reach
 What does the wanted commit reach beyond that?
   ├─ Every step between them is recorded → list those steps
-  ├─ Up to 1,024 commits are not         → walk them and compare their trees
+  ├─ Up to 16,384 commits are not        → walk them and compare their trees
   └─ More are missing                    → compare the complete closures
 ```
 
@@ -785,9 +796,19 @@ A recorded step can bring many commits, for example all that one push brought. I
 | --- | --- |
 | Only visible refs decide what the client shares | The answer must not confirm a hidden commit |
 | An undecided object is sent | One too many costs bytes. One too few breaks the clone |
+| A wanted object is sent, whatever the filter says | A client that left content out asks for it later by its ID |
 | The server is ready once every wanted commit reaches a shared one | An earlier answer would send history that the client has |
 
-A shallow client lacks part of the history that its commits reach, and a filter leaves objects out. Their requests use the complete visibility index, like a fresh clone.
+While it compares trees, the walk learns which files and directories are versions of each other. A fetch of 100 objects or more sends them as deltas of each other, because its client would otherwise copy the versions that it has into the new pack. See [how a large fetch gets new deltas](../crab-remote-git/REFERENCE.md#new-deltas-in-a-large-fetch).
+
+Other requests differ in what tells the server which objects to send:
+
+| Request | Source |
+| --- | --- |
+| Clone | The closures of the wanted refs. Those of other refs stay unread |
+| Filter by object type, such as `blob:none` or `tree:0` | The same closures, and the type of each object, which its pack records |
+| Clone with a depth or another filter | A walk from the wanted commits. Beyond 1,024 commits Git itself selects the objects from local copies of the packs |
+| Fetch of a shallow client, or with another filter | The complete visibility index of all refs. A shallow client lacks part of the history that its commits reach |
 
 A push can take a commit away after the client listed it. The owner then answers from its view before that push, in which every listed ref still has its value. A push that only adds commits needs no such view, because the listed ones stay reachable.
 

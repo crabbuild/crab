@@ -15,7 +15,7 @@ pub(crate) const TABLE_SLOTS: usize = 256;
 #[cfg(feature = "storage")]
 mod reader;
 #[cfg(feature = "storage")]
-pub(crate) use reader::Reader;
+pub(crate) use reader::{OID_ROW, Reader, reads_whole_tree};
 
 type Chunk = Arc<[u8; VISIBILITY_CHUNK_BYTES]>;
 type Seen = BTreeMap<u64, (Kind, PageRef)>;

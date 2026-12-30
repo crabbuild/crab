@@ -1595,12 +1595,12 @@ async fn a_response_holds_local_disk_as_long_as_its_files() {
         .len();
     let cancel = CancellationToken::new();
     // Git builds a native response beside the packs that it reads.
-    for (kind, least) in [("reused", source), ("assembled", 1), ("native", 2 * source)] {
+    for (kind, least) in [("reused", source), ("copied", 1), ("native", 2 * source)] {
         let disk = Disk::new(u64::MAX);
         let (repository, runtime) = reopen_fixture_with(&fixture, disk.runtime()).await;
         let pack = match kind {
             "reused" => repository.generate_pack(&objects, &cancel).await,
-            "assembled" => repository.generate_pack(&objects[1..], &cancel).await,
+            "copied" => repository.generate_pack(&objects[1..], &cancel).await,
             _ => {
                 repository
                     .generate_native_fetch_pack(&native, &cancel)
@@ -1928,7 +1928,14 @@ async fn thin_subset_pack_uses_only_client_proven_delta_bases() {
 
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], None, &CancellationToken::new())
+        .generate_pack_with_bases(
+            &[fixture.target],
+            &[base],
+            None,
+            &[],
+            None,
+            &CancellationToken::new(),
+        )
         .await
         .expect("generate thin subset pack");
 
@@ -1960,6 +1967,8 @@ async fn a_delta_keeps_only_a_base_that_a_completed_closure_holds() {
                 &[fixture.target],
                 &[fixture.root_commit],
                 Some(&completed),
+                &[],
+                None,
                 &CancellationToken::new(),
             )
             .await
@@ -1983,7 +1992,7 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
     let cancel = CancellationToken::new();
     let generated = fixture
         .repository
-        .generate_pack_with_bases(&[fixture.target], &[base], None, &cancel)
+        .generate_pack_with_bases(&[fixture.target], &[base], None, &[], None, &cancel)
         .await
         .expect("generate actual thin pack");
     let operation = fixture
@@ -2007,13 +2016,14 @@ async fn incoming_thin_pack_resolves_bases_through_bounded_remote_reads() {
             &ScratchSpace::new(root.path(), limits),
             limits,
             || cancel.is_cancelled(),
-            |oid| {
+            |oid, _| {
                 requested.push(*oid);
                 let object = handle.block_on(operation.read_object(*oid))?;
-                Ok(Some(BaseObject {
+                let base = BaseObject {
                     kind: object.kind,
                     data: object.data.to_vec(),
-                }))
+                };
+                Ok(Some(base.into()))
             },
         );
         handle

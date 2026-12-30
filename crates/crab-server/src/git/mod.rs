@@ -24,7 +24,7 @@ use crab_read::{
     FetchNegotiation, FetchSelection, UploadPackRequest, capsule_protocol::CapsuleRepositoryView,
     native_fetch, plan_upload_pack, upload_pack_repository_options, upload_pack_wire as wire,
 };
-use crab_remote_git::{GeneratedPack, RemoteGitRepository, RepositoryRefs};
+use crab_remote_git::{GeneratedPack, GrowingPack, RemoteGitRepository, RepositoryRefs};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use tokio::{
@@ -38,6 +38,7 @@ use tokio_util::{
 
 use crate::{
     auth::Principal,
+    local_disk::LocalStaging,
     server::{
         Server,
         http::owner::{self, Admission},
@@ -579,6 +580,9 @@ async fn fetch(
     }
     let shared = clone.or(update);
     let is_shared = shared.is_some();
+    // Only the client whose own request builds the pack can read along. Others wait for
+    // the finished one, because the next of them starts over if that client leaves.
+    let (started, growing) = oneshot::channel();
     let build = {
         let (server, cancel) = (Arc::clone(&server), cancel.clone());
         async move {
@@ -596,7 +600,7 @@ async fn fetch(
                         plan(&view, &repository, refs, &request, &cancel).await?
                     }
                 };
-                generate(&repository, &selection, &request, &cancel).await
+                generate(&repository, &selection, &request, started, &cancel).await
             };
             match &shared {
                 Some(shared) => shared.pack(&cancel, build).await,
@@ -613,25 +617,39 @@ async fn fetch(
         let mut whole = Some(whole);
         let result = async {
             tokio::pin!(build);
-            let pack = match tokio::time::timeout(SILENCE, &mut build).await {
-                Ok(pack) => pack?,
-                Err(_) => {
-                    whole = None;
-                    // A planned reply has opened its packfile section. Other replies can
-                    // carry an empty packet only when they are multiplexed throughout.
-                    let quiet = if planned {
-                        Some(keepalive::DATA)
-                    } else {
-                        band.map(|_| keepalive::PROGRESS)
-                    };
-                    let opening = std::mem::take(&mut response);
-                    keepalive::during(&mut writer, &opening, quiet, &cancel, build).await??
+            let ready = {
+                let ready = async {
+                    tokio::select! {
+                        biased;
+                        pack = &mut build => pack.map(Ready::Finished),
+                        Ok((pack, boundary)) = growing => Ok(Ready::Growing(pack, boundary)),
+                    }
+                };
+                tokio::pin!(ready);
+                match tokio::time::timeout(SILENCE, &mut ready).await {
+                    Ok(ready) => ready?,
+                    Err(_) => {
+                        whole = None;
+                        // A planned reply has opened its packfile section. Other replies can
+                        // carry an empty packet only when they are multiplexed throughout.
+                        let quiet = if planned {
+                            Some(keepalive::DATA)
+                        } else {
+                            band.map(|_| keepalive::PROGRESS)
+                        };
+                        let opening = std::mem::take(&mut response);
+                        keepalive::during(&mut writer, &opening, quiet, &cancel, ready).await??
+                    }
                 }
             };
             if !packfile_started {
-                if !pack.shallow_boundary().is_empty() {
+                let boundary = match &ready {
+                    Ready::Finished(pack) => pack.shallow_boundary(),
+                    Ready::Growing(_, boundary) => boundary,
+                };
+                if !boundary.is_empty() {
                     wire::write_packet(&mut response, b"shallow-info\n", band, &cancel).await?;
-                    for oid in pack.shallow_boundary() {
+                    for oid in boundary {
                         let line = format!("shallow {oid}\n");
                         wire::write_packet(&mut response, line.as_bytes(), band, &cancel).await?;
                     }
@@ -641,7 +659,8 @@ async fn fetch(
                 packfile_started = true;
             }
             if let Some(whole) = whole.take()
-                && let Some(reply) = server.replies.whole(&pack, &response, is_shared).await?
+                && let Ready::Finished(pack) = &ready
+                && let Some(reply) = server.replies.whole(pack, &response, is_shared).await?
             {
                 // It fails only if the client is gone.
                 let _ = whole.send(reply);
@@ -649,12 +668,20 @@ async fn fetch(
             }
             wire::write_all_cancellable(&mut writer, &response, &cancel).await?;
             response.clear();
-            let taken = writer.taken();
-            tokio::select! {
-                sent = pack.write_sideband(&mut writer, &cancel) => sent?,
-                // A small pack holds little that others could use.
-                () = give_way(taken, &server.local_staging), if pack.size() >= LEAST => {
-                    return Err(GitError::GaveWay);
+            let staging = &server.local_staging;
+            match ready {
+                Ready::Finished(pack) => {
+                    let taken = writer.taken();
+                    tokio::select! {
+                        sent = pack.write_sideband(&mut writer, &cancel) => sent?,
+                        // A small pack holds little that others could use.
+                        () = give_way(taken, staging), if pack.size() >= LEAST => {
+                            return Err(GitError::GaveWay);
+                        }
+                    }
+                }
+                Ready::Growing(pack, _) => {
+                    send_growing(&mut writer, pack, build, staging, &cancel).await?;
                 }
             }
             wire::write_flush(&mut writer, &cancel).await?;
@@ -689,6 +716,46 @@ async fn fetch(
         stream.next().await.map(|chunk| (chunk, (stream, guard)))
     });
     Ok((headers, Body::from_stream(stream)).into_response())
+}
+
+/// A pack that a reply can start with.
+enum Ready {
+    Finished(GeneratedPack),
+    /// The rest of it is still written. Its shallow boundary comes with it.
+    Growing(GrowingPack, Vec<gix_hash::ObjectId>),
+}
+
+/// Send a pack while `build` writes the rest of it.
+///
+/// If the build fails, this sends the packets that it completed first, so that a message
+/// can follow them. The build ends early if the client is gone.
+async fn send_growing(
+    writer: &mut StallLimit<impl AsyncWrite + Unpin>,
+    pack: GrowingPack,
+    build: impl Future<Output = Result<GeneratedPack, GitError>>,
+    staging: &LocalStaging,
+    cancel: &CancellationToken,
+) -> Result<(), GitError> {
+    let taken = writer.taken();
+    let built = CancellationToken::new();
+    let build = async {
+        let pack = build.await;
+        built.cancel();
+        Ok(pack)
+    };
+    let send = async {
+        let is_slow = async {
+            // Before, a client can wait for the build as well as the build for it.
+            built.cancelled().await;
+            give_way(taken, staging).await;
+        };
+        tokio::select! {
+            sent = pack.write_sideband(writer, keepalive::INTERVAL, cancel) => Ok(sent?),
+            () = is_slow => Err(GitError::GaveWay),
+        }
+    };
+    let (pack, ()) = tokio::try_join!(build, send)?;
+    pack.map(drop)
 }
 
 /// What a client reads when its pack fails after the reply has started.
@@ -782,8 +849,9 @@ async fn select(
     cancel: &CancellationToken,
 ) -> Result<Reply, GitError> {
     let is_pending = request.wants.is_empty() || (request.wait_for_done && !request.done);
+    let semantic = UploadPackRequest::from(request);
     let (mut joined, mut selection) = (None, None);
-    if let Some(mut negotiation) = negotiate(view, refs, request, cancel).await? {
+    if let Some(mut negotiation) = negotiate(view, refs, &semantic, cancel).await? {
         if is_pending || (!request.done && !negotiation.is_ready().await?) {
             let common = negotiation.common_haves().await?;
             return Ok(Reply::Acknowledgments(common));
@@ -801,7 +869,7 @@ async fn select(
             }
             joined = Some(update);
         }
-        selection = negotiation.plan(repository, request.include_tags).await?;
+        selection = negotiation.plan(repository, &semantic).await?;
     }
     if request.wants.is_empty() {
         let visibility = view.git_visibility_index().await?;
@@ -810,7 +878,7 @@ async fn select(
     }
     let selection = match selection {
         Some(selection) => selection,
-        None => plan_completely(view, repository, refs, request, cancel).await?,
+        None => plan_completely(view, repository, refs, &semantic, cancel).await?,
     };
     let haves = selection.common_haves().to_vec();
     if is_pending || (!request.done && haves.is_empty()) {
@@ -825,17 +893,16 @@ async fn select(
 
 /// Compare a request with the closures that the view reads by page.
 ///
-/// A client that continues complete history needs only the difference, and these
-/// closures answer that without reading all of their objects. Returns `None` if the
-/// request or the view needs the complete closures.
+/// They answer a clone and a client that continues complete history without the
+/// closures of all other refs. Returns `None` if the request or the view needs those.
 async fn negotiate<'a>(
     view: &CapsuleRepositoryView,
     refs: &'a RepositoryRefs,
-    request: &wire::FetchRequest,
+    request: &UploadPackRequest,
     cancel: &'a CancellationToken,
 ) -> Result<Option<FetchNegotiation<'a>>, GitError> {
-    let is_continued = request.is_ordinary() && !request.haves.is_empty();
-    if !is_continued && !request.wants.is_empty() {
+    let is_clone = request.haves.is_empty() && request.shallow.is_empty();
+    if !is_clone && !request.is_ordinary() && !request.wants.is_empty() {
         return Ok(None);
     }
     let VisibilityReconciliation::Paged(closures) = view.git_visibility().await? else {
@@ -859,13 +926,14 @@ async fn plan(
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
 ) -> Result<FetchSelection, GitError> {
-    if let Some(negotiation) = negotiate(view, refs, request, cancel).await? {
-        let selection = negotiation.plan(repository, request.include_tags).await?;
+    let request = UploadPackRequest::from(request);
+    if let Some(negotiation) = negotiate(view, refs, &request, cancel).await? {
+        let selection = negotiation.plan(repository, &request).await?;
         if let Some(selection) = selection {
             return Ok(selection);
         }
     }
-    plan_completely(view, repository, refs, request, cancel).await
+    plan_completely(view, repository, refs, &request, cancel).await
 }
 
 /// Select a pack from the complete closures of the visible refs.
@@ -873,35 +941,27 @@ async fn plan_completely(
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
-    request: &wire::FetchRequest,
+    request: &UploadPackRequest,
     cancel: &CancellationToken,
 ) -> Result<FetchSelection, GitError> {
     let visibility = view.git_visibility_index().await?;
     let names = names(refs);
-    let semantic = UploadPackRequest {
-        wants: request.wants.clone(),
-        haves: request.haves.clone(),
-        shallow: request.shallow.clone(),
-        deepen: request.deepen,
-        deepen_since: request.deepen_since,
-        deepen_not: request.deepen_not.clone(),
-        deepen_relative: request.deepen_relative,
-        include_tags: request.include_tags,
-        filter: request.filter.clone(),
-    };
-    let native = native_fetch(repository, &visibility, &names, &semantic, cancel).await?;
+    let native = native_fetch(repository, &visibility, &names, request, cancel).await?;
     if let Some(selection) = native {
         return Ok(FetchSelection::Native(selection));
     }
-    let plan = plan_upload_pack(repository, &visibility, &names, &semantic, cancel).await?;
+    let plan = plan_upload_pack(repository, &visibility, &names, request, cancel).await?;
     Ok(FetchSelection::Planned(Box::new(plan)))
 }
 
 /// Build the pack that a plan selected.
+///
+/// `started` gets a large pack and its shallow boundary once a client can read along.
 async fn generate(
     repository: &RemoteGitRepository,
     selection: &FetchSelection,
     request: &wire::FetchRequest,
+    started: oneshot::Sender<(GrowingPack, Vec<gix_hash::ObjectId>)>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedPack, GitError> {
     let pack = match selection {
@@ -911,9 +971,21 @@ async fn generate(
             } else {
                 (&[][..], None)
             };
-            let objects = &plan.object_ids;
-            let pack = repository.generate_pack_with_bases(objects, bases, completed, cancel);
-            pack.await?.with_shallow_boundary(plan.shallow.clone())
+            let (objects, versions) = (&plan.object_ids, &plan.versions);
+            let boundary = &plan.shallow;
+            let follow = move |pack| {
+                // It fails only if the client is gone.
+                let _ = started.send((pack, boundary.clone()));
+            };
+            let pack = repository.generate_pack_with_bases(
+                objects,
+                bases,
+                completed,
+                versions,
+                Some(Box::new(follow)),
+                cancel,
+            );
+            pack.await?.with_shallow_boundary(boundary.clone())
         }
         FetchSelection::Native(selection) => {
             let pack = repository.generate_native_fetch_pack(selection, cancel);

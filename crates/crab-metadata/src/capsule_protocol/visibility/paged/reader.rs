@@ -219,15 +219,12 @@ impl CapsuleVisibilityReader {
                 self.descriptor.body_bytes,
                 descriptor,
             )?;
-            return reader
-                .objects(
-                    match direction {
-                        VisibilityChange::Added => sets.added.as_ref(),
-                        VisibilityChange::Removed => sets.removed.as_ref(),
-                    },
-                    work,
-                )
-                .await;
+            let set = match direction {
+                VisibilityChange::Added => &sets.added,
+                VisibilityChange::Removed => &sets.removed,
+            };
+            let sets = set.iter().map(|set| (set, Default::default()));
+            return reader.objects(sets, work).await;
         }
         let root = match direction {
             VisibilityChange::Added => &row.added,

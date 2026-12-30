@@ -80,12 +80,20 @@ Canonical preparation uses fast zlib compression for trees, whose object IDs
 compress poorly, while other kinds retain default compression. Full entries and
 OFS/REF deltas retain the same Git format, identity checks, and output byte limits.
 
-### Keep the client's pack for a large push
+### Keep the pack that the client sent
 
-Up to 1 MiB of decoded objects is stored as full entries, so any of them is one
-read away. The bases that the repository supplied are not among them. A larger push
-keeps the client's pack byte for byte, because its deltas hold a long history in a
-tenth of the room. Bases that a thin pack left out are appended in full.
+A push keeps the client's entries byte for byte. Its deltas hold a long history in a
+tenth of the room, and a small edit in a hundredth.
+
+A thin pack has deltas whose bases only the repository holds. The stored pack refers
+to such a base and declares it as an outside base. It brings a full copy of the base
+instead in three cases:
+
+- A read would apply more than seven deltas in all. Each of them can cost a read of
+  another pack.
+- The base builds on an object that the push itself brings. An object that comes back
+  must never depend on itself.
+- The reader does not tell what the base builds on.
 
 Other packs and readers have to work with a kept pack. If one breaks a rule,
 quarantine stores all of its objects and preparation writes a new pack from them:
@@ -106,8 +114,9 @@ delta is not smaller, and records pack offsets and entry CRCs during the one
 bounded write.
 
 Objects constructed with `GeneratedObject::append` retain their verified prefix
-relationship for direct delta encoding. Other deltas discover common prefixes
-and suffixes in blocks and size their buffers from changed bytes. Reconstruction
+relationship for direct delta encoding. `delta::encode` writes the other deltas, as it
+does for responses to a fetch. It compares both ends of the two versions first, and
+looks for moved blocks only between the outermost changes. Reconstruction
 retains exact Git delta semantics; object identities, base identities and pack
 checksums remain verified.
 
@@ -132,13 +141,26 @@ and reconstruct every object with Git.
 
 Native thin-pack installation uses one private repair workspace and an explicit
 destination object directory for base lookup.
-`install_thin_pack_with_content_identity`
-also checks the repaired index against the caller's exact source-plus-base OID
-set, names the result by its new Blake3 hash, and verifies existing artifacts on
-repeat installation.
+
+`install_thin_pack_with_content_identity` takes bases only from the installed packs
+that its caller names. Git adds a copy of each base that it finds, so objects of
+earlier installations would change the result. The function also checks the repaired
+index against the caller's exact source-plus-base OID set, names the result by its new
+Blake3 hash, and verifies existing artifacts on repeat installation.
 
 Source hashes must not name repaired bytes. Neither this
 repair nor temporary base availability changes the remote selected pack set.
+
+Git looks for the base of a delta only in the pack of that delta. Small pushes and
+their merges need other packs, so two functions join such packs without decoding
+their objects:
+
+| Function | Joins | Result |
+| --- | --- | --- |
+| `join_thin_packs` | Files, for native Git | One thin pack, which one `git index-pack --fix-thin` completes |
+| `join_packs` | Packs in memory, for a checkpoint | One pack with its sidecars, whose outside bases stay outside |
+
+Both keep one entry of each object, and prefer entries that lead to a full object.
 
 Bounded consolidation structurally concatenates disjoint pack inventories. If
 selected packs overlap, callers provide the REF_DELTA bases discovered by the
@@ -149,26 +171,27 @@ without requiring the stable pack prefix to participate in the rewrite.
 
 Overlapping consolidation feeds Git the verified index OID union directly,
 avoiding `--stdin-packs`' revision/tree walk for optional packing name hints.
-Maintenance and response consolidation retain exact output-set checks; loss of
+Consolidation retains exact output-set checks; loss of
 those hints can change compression/layout and must be included in qualification.
 
-Complete response inventories with duplicate OIDs can also retain compressed
+Committed inventories with duplicate OIDs can also retain compressed
 entries: structural assembly emits the first occurrence and checks every source
 entry CRC, including discarded entries. Intact source bodies retain their OFS
 links byte-for-byte; bodies that lose entries rewrite them as OID-based REF
 links without recompression.
 
-This requires each overlapping source to be self-contained; mixing independently thin source
-representations could introduce a delta cycle. Disjoint sources retain the
-whole-body copy path, including proven cross-pack REF dependencies.
+Disjoint sources retain the whole-body copy path, including proven cross-pack REF
+dependencies.
 
-The first source of an object supplies its entry unless that makes a chain of more
-than eight deltas. The union then takes the shortest chain that its sources offer.
-Otherwise every push of a large file would add a step to the chain that a reader
-of its newest version follows.
+The first source of an object supplies its entry, with two exceptions:
 
-The caller still proves that the source OID union equals the authorized response set, and
-native Git validates the received response before making its objects visible.
+- The entry makes a chain of more than eight deltas. Otherwise every push of a large
+  file would add a step to the chain that a reader of its newest version follows.
+- The entry is part of a delta cycle, or builds on one. Two pushes can each store an
+  object as a delta of the other's.
+
+The union then takes the shortest chain that its sources offer. If they offer none for
+an object, consolidation needs the bases of the deltas and native Git.
 
 ### Receive validation and publication ownership
 

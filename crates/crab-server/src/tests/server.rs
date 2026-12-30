@@ -59,8 +59,13 @@ pub(crate) fn init_test_tracing() {
 }
 
 pub(crate) async fn fixture() -> Arc<Server> {
+    fixture_with_cells(Store::new(Arc::new(object_store::memory::InMemory::new()))).await
+}
+
+/// A server with native Cells whose repository is in `store`.
+pub(crate) async fn fixture_with_cells(store: Store) -> Arc<Server> {
     init_test_tracing();
-    let mut server = fixture_without_cells().await;
+    let mut server = fixture_with_store(store).await;
     let cells = crate::cells::runtime::TestRuntime::start("127.0.0.1:8788".parse().unwrap()).await;
     for repository in server.repositories.values() {
         cells

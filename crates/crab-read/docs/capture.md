@@ -187,7 +187,7 @@ blocking the async runtime. Contention never selects a different source.
 
 `install_git_packs_with_candidates_from_store` combines a captured view's
 origin-backed packs with verified candidate capsules. Candidates participate in
-the same pack intake limit and external-delta ordering, so protected receive can
+the same pack intake limit and the same search for delta bases, so protected receive can
 use a paged view without materializing its catalog. The caller binds each
 candidate to the captured root; installation does not grant visibility.
 

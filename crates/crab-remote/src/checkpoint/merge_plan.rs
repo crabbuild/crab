@@ -1,7 +1,8 @@
 //! Choose which neighbouring sources to replace with one merged pack.
 //!
-//! A delta's base is in its own source or an earlier one. Replacing neighbours
-//! in place keeps that order, which clones need to install packs one by one.
+//! A delta's base is in its own source or an earlier one, and replacing neighbours in
+//! place keeps that order. So a merge that drops a repeated encoding of an object never
+//! drops the last one that can be decoded.
 use super::*;
 
 // A pack is four files. Block rounding makes many tiny packs cost far more

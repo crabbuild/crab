@@ -1679,17 +1679,7 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
     let started = std::time::Instant::now();
     let lazy = is_likely_lazy_fetch(repository, request);
     let request_class = if lazy { "lazy" } else { "fetch" };
-    let semantic_request = UploadPackRequest {
-        wants: request.wants.clone(),
-        haves: request.haves.clone(),
-        shallow: request.shallow.clone(),
-        deepen: request.deepen,
-        deepen_since: request.deepen_since,
-        deepen_not: request.deepen_not.clone(),
-        deepen_relative: request.deepen_relative,
-        include_tags: request.include_tags,
-        filter: request.filter.clone(),
-    };
+    let semantic_request = UploadPackRequest::from(request);
     if request_pack_preplanning_cache_eligible(
         request,
         repository.shares_generated_responses(),
@@ -1818,23 +1808,20 @@ async fn write_fetch_response<W: AsyncWrite + Unpin>(
             &plan.object_ids,
             !thin_bases.is_empty(),
         );
-        if dense_selected_response(&request) {
-            repository
-                .generate_pack_cached_with_dense_selection(
-                    &plan.object_ids,
-                    cache_key,
-                    cancellation,
-                )
-                .await
-        } else {
-            repository
-                .generate_pack_cached(&plan.object_ids, cache_key, cancellation)
-                .await
-        }
-    } else {
-        let completed = plan.completed.as_ref();
         repository
-            .generate_pack_with_bases(&plan.object_ids, thin_bases, completed, cancellation)
+            .generate_pack_cached(&plan.object_ids, cache_key, cancellation)
+            .await
+    } else {
+        let (completed, versions) = (plan.completed.as_ref(), &plan.versions);
+        repository
+            .generate_pack_with_bases(
+                &plan.object_ids,
+                thin_bases,
+                completed,
+                versions,
+                None,
+                cancellation,
+            )
             .await
     };
     let pack = match generated {
@@ -1940,15 +1927,6 @@ fn preplanned_pack_request_digest(request: &FetchRequest) -> [u8; 32] {
         }
     }
     *hash.finalize().as_bytes()
-}
-
-fn dense_selected_response(request: &FetchRequest) -> bool {
-    request.shallow.is_empty()
-        && request.deepen.is_none()
-        && request.deepen_since.is_none()
-        && request.deepen_not.is_empty()
-        && !request.deepen_relative
-        && request.filter.is_catalog_exact()
 }
 
 fn is_likely_lazy_fetch(repository: &RemoteGitRepository, request: &FetchRequest) -> bool {

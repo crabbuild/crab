@@ -1,6 +1,6 @@
 //! Decodes the entries of a received pack, each delta soon after its base.
 
-use std::{num::NonZeroU32, thread};
+use std::{collections::BTreeSet, num::NonZeroU32, thread};
 
 use super::{
     changes::Changes,
@@ -162,6 +162,10 @@ pub(super) struct Quarantine<C> {
     held: Vec<Held>,
     held_bytes: usize,
     moved: usize,
+    /// The longest chain since the last supplied base came.
+    deepest: u32,
+    /// How the repository stores each supplied base, if the pack may refer to it.
+    stored: Vec<Option<Vec<ObjectId>>>,
     findings: Findings,
     limits: ReceiveLimits,
     pub(super) inflated_bytes: u64,
@@ -175,12 +179,14 @@ impl<C: Fn() -> bool> Quarantine<C> {
             inflated: BufWriter::with_capacity(64 * 1024, directory.create("inflated")),
             decoded: directory.create("objects"),
             decoded_bytes: 0,
-            max_decoded: MAX_REWRITTEN,
+            max_decoded: MAX_DECODED,
             objects: BTreeMap::new(),
             waiting: HashMap::new(),
             held: Vec::new(),
             held_bytes: 0,
             moved: 0,
+            deepest: 0,
+            stored: Vec::new(),
             findings: Findings::new(),
             limits,
             inflated_bytes: 0,
@@ -245,8 +251,28 @@ impl<C: Fn() -> bool> Quarantine<C> {
         self.record(checks.finish())
     }
 
+    /// Lists the commits outside the pack that received history continues.
+    pub(super) fn continued_commits(&self) -> Vec<ObjectId> {
+        let history = self
+            .objects
+            .values()
+            .filter_map(|object| match &object.parsed {
+                Parsed::Retained(node) if node.kind != Kind::Tree => Some(node.links()),
+                _ => None,
+            });
+        let commits = history
+            .flatten()
+            .filter_map(|(oid, kind)| (kind == Kind::Commit).then_some(oid))
+            .filter(|oid| !self.objects.contains_key(oid));
+        commits.collect::<BTreeSet<_>>().into_iter().collect()
+    }
+
     /// Decodes what builds on an object that the repository has.
-    pub(super) fn decode_from(&mut self, oid: ObjectId, base: BaseObject) -> Result<()> {
+    pub(super) fn decode_from(&mut self, oid: ObjectId, base: StoredBase) -> Result<()> {
+        let StoredBase {
+            object: base,
+            chain,
+        } = base;
         if base.data.len() > self.limits.max_object_bytes {
             return Err(IncomingPackError::Limit("external base size"));
         }
@@ -260,35 +286,37 @@ impl<C: Fn() -> bool> Quarantine<C> {
         self.add(Entry::new(0, 0, 0, place.size, Some(base.kind)), None)?;
         // The pack doesn't have these bytes.
         self.spool(place.entry, &base.data)?;
+        self.deepest = 0;
         self.decode(place, base.data.into(), &mut Checks::default())?;
+        let received = self.deepest as usize;
+        self.stored
+            .push(chain.filter(|chain| chain.len() + received <= MAX_STORED_DEPTH));
         if let Some(object) = self.objects.get_mut(&oid) {
             object.base = true;
         }
         Ok(())
     }
 
-    /// Whether the received pack is a better form to store than full objects.
+    /// Whether the received pack can be stored as it came.
     ///
     /// The first `count` entries are the client's, and the last of them ends at `end`.
-    /// Other packs would have to work around some entries, so they are not kept.
+    /// Other packs would have to work around some entries, so their objects are written
+    /// again in full. That can take ten times the room or more.
     pub(super) fn can_keep(&self, count: usize, end: u64) -> bool {
         let max_chain = MAX_KEPT_CHAIN.saturating_mul(self.limits.max_object_bytes as u64);
         let received = &self.entries[..count];
         let ends = received.iter().skip(1).map(|entry| entry.pack_offset);
-        self.decoded_bytes > MAX_REWRITTEN
-            && received.iter().zip(ends.chain([end])).all(|(entry, end)| {
-                // Empty blocks can blow up the smallest object beyond what reads allow.
-                let is_padded = end - entry.pack_offset > longest_entry(entry.size as u64);
-                // The repository can supply an object as a base, although the pack has
-                // it too. Both can then be deltas of each other, which nobody can read
-                // from the pack alone. The recorded depths don't show it.
-                !is_padded
-                    && entry.object.is_some_and(|object| {
-                        object.is_first
-                            && object.depth <= MAX_KEPT_DEPTH
-                            && object.chain <= max_chain
-                    })
-            })
+        received.iter().zip(ends.chain([end])).all(|(entry, end)| {
+            // Empty blocks can blow up the smallest object beyond what reads allow.
+            let is_padded = end - entry.pack_offset > longest_entry(entry.size as u64);
+            // The repository can supply an object as a base, although the pack has it
+            // too. Both can then be deltas of each other, which nobody can read from the
+            // pack alone. The recorded depths don't show it.
+            !is_padded
+                && entry.object.is_some_and(|object| {
+                    object.is_first && object.depth <= MAX_KEPT_DEPTH && object.chain <= max_chain
+                })
+        })
     }
 
     /// Leaves the objects in the client's pack, of which `received` are the entries.
@@ -300,6 +328,15 @@ impl<C: Fn() -> bool> Quarantine<C> {
         let inflated = self.inflated.into_inner();
         let inflated = inflated.map_err(io::IntoInnerError::into_error)?;
         let reader = Reader::new(inflated, self.decoded, decoded.collect(), allowance);
+        // A client can send an object again, for example with a revert. As a delta of one
+        // that itself builds on the object, it would hide the older copy, and a read would
+        // go round in a circle.
+        let is_received = |oid: &ObjectId| self.objects.get(oid).is_some_and(|object| !object.base);
+        let stored = self.stored.iter().map(|chain| {
+            let chain = chain.as_ref()?;
+            (!chain.iter().any(is_received)).then_some(chain.len() as u32)
+        });
+        let stored = stored.collect::<Vec<_>>();
         let entries = self.entries.into_iter().map(|entry| {
             let object = entry.resolved()?;
             Ok(KeptEntry {
@@ -315,7 +352,8 @@ impl<C: Fn() -> bool> Quarantine<C> {
             })
         });
         let entries = entries.collect::<Result<_>>()?;
-        Ok((KeptPack::new(pack, entries, received, reader), self.objects))
+        let pack = KeptPack::new(pack, entries, received, stored, reader);
+        Ok((pack, self.objects))
     }
 
     /// Writes every object in full.
@@ -368,8 +406,9 @@ impl<C: Fn() -> bool> Quarantine<C> {
             self.charge(program.result_size as u64)?;
             let object = delta::apply(&data, program, &self.cancelled)?;
             let place = base.place.next(index, object.len());
-            // Only a pack that stays as it is keeps the changes.
-            let is_large = self.decoded_bytes > MAX_REWRITTEN;
+            self.deepest = self.deepest.max(place.depth);
+            // The trees of a small pack stay at hand, so nobody needs the changes.
+            let is_large = self.decoded_bytes > MAX_DECODED;
             let earlier = (place.kind == Kind::Tree && is_large).then(|| data.clone());
             if let Some(delta) = sibling {
                 self.hold(Held {

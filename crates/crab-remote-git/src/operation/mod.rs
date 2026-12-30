@@ -9,8 +9,8 @@ use crab_metadata::git_object_locator::{
     GitObjectKind, GitObjectLocator, GitObjectLocatorSession, GitObjectLookup, GitObjectMetadata,
     GitObjectOrdinal,
 };
-use futures_util::{FutureExt, future::Either};
-use tokio::sync::oneshot;
+use futures_util::{FutureExt, StreamExt as _, TryStreamExt as _, future::Either, stream};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::task_tracker::TaskTrackerToken;
 use tracing::Instrument as _;
@@ -20,6 +20,7 @@ use crate::objects::{
     RawTreeEntry, find_tree_entry, materialize_tree, parse_commit, parse_tag, parse_tree_raw,
 };
 use crate::reader::{GitObject, RemoteGitObjectMetadata, RemoteGitPackedEntry};
+use crate::resident::RoomPermit;
 use crate::state::RepositoryState;
 use crate::{
     AnnotatedTag, BudgetDimension, Commit, CorruptionStage, Error, GitPath, MetricKind,
@@ -752,7 +753,7 @@ impl OperationContext {
         &self,
         pack_id: crab_xet::hash::MerkleHash,
         object_ids: &[gix_hash::ObjectId],
-    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
+    ) -> Result<Option<[u8; 20]>> {
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
         reader
             .pack_of_exact_objects(pack_id, object_ids, &self.budget, &self.cancellation)
@@ -1429,6 +1430,8 @@ impl OperationContext {
 
     /// Resolve the types of visible objects, in request order, from their pinned
     /// locators or authenticated pack sidecars.
+    ///
+    /// Reads no object. `None` stands for an object whose pack has no such sidecar.
     pub async fn pinned_object_kinds(
         &self,
         oids: &[gix_hash::ObjectId],
@@ -1438,12 +1441,21 @@ impl OperationContext {
         }
         let locators = self.lookup_packed_entry_locators(oids).await?;
         let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        let mut kinds = Vec::with_capacity(oids.len());
-        for (locator, oid) in locators.iter().zip(oids) {
-            let kind = reader.object_kind(locator, *oid, &self.budget, &self.cancellation);
-            kinds.push(kind.await?);
-        }
-        Ok(kinds)
+        let concurrency = batch_concurrency(
+            self.state.runtime.options(),
+            self.state.options.object_limits(),
+            self.limits,
+        );
+        reader
+            .object_kinds(
+                locators,
+                oids,
+                concurrency,
+                &self.budget,
+                &self.cancellation,
+            )
+            .instrument(self.span.clone())
+            .await
     }
 
     /// Return metadata authenticated by this snapshot's exact object locators.
@@ -1462,30 +1474,46 @@ impl OperationContext {
             .collect())
     }
 
-    pub(crate) async fn read_packed_part(
+    /// Read the parts of a response ahead of their writer, and queue them in their order.
+    ///
+    /// Await this together with whatever empties the queue, which keeps the room of a
+    /// part as long as its entries. A part takes its place in the queue before its read
+    /// starts. Otherwise a full queue would stop reads halfway, and their writer could
+    /// wait for the requests and the memory that they hold.
+    pub(crate) async fn read_packed_parts(
         &self,
-        oids: &[gix_hash::ObjectId],
-        locators: &[GitObjectLocator],
-    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
-        check_cancelled(&self.cancellation)?;
-        self.budget
-            .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
-            .await?;
-        let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
-        reader
-            .read_packed_part(
-                oids,
-                locators,
-                batch_concurrency(
-                    self.state.runtime.options(),
-                    self.state.options.object_limits(),
-                    self.limits,
-                ),
-                &self.budget,
-                &self.cancellation,
-            )
-            .instrument(self.span.clone())
-            .await
+        parts: &[&[(gix_hash::ObjectId, GitObjectLocator)]],
+        queue: mpsc::Sender<(Vec<RemoteGitPackedEntry>, RoomPermit)>,
+    ) -> Result<()> {
+        let concurrency = batch_concurrency(
+            self.state.runtime.options(),
+            self.state.options.object_limits(),
+            self.limits,
+        );
+        let queue = &queue;
+        let admitted = &watch::Sender::new(0);
+        let read = stream::iter(0..parts.len()).map(|index| async move {
+            // One part after the other, so that none waits for memory of a later one.
+            drop(admitted.subscribe().wait_for(|count| *count == index).await);
+            let place = queue.reserve().await.map_err(|_| Error::Cancelled)?;
+            check_cancelled(&self.cancellation)?;
+            let (oids, locators): (Vec<_>, Vec<_>) = parts[index].iter().copied().unzip();
+            self.budget
+                .charge(BudgetDimension::LogicalObjects, oids.len() as u64)
+                .await?;
+            let reader = self.state.reader.as_ref().ok_or(Error::EmptyRepository)?;
+            let part = reader.admit_packed_part(&oids, locators, &self.cancellation);
+            let part = part.await?;
+            admitted.send_replace(index + 1);
+            let read =
+                reader.read_admitted_part(part, concurrency, &self.budget, &self.cancellation);
+            Ok::<_, Error>((place, read.instrument(self.span.clone()).await?))
+        });
+        let mut read = std::pin::pin!(read.buffered(queue.max_capacity()));
+        while let Some((place, part)) = read.try_next().await? {
+            place.send(part);
+        }
+        Ok(())
     }
 
     pub async fn read_object_metadata(

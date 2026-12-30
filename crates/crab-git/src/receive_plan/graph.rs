@@ -22,10 +22,8 @@ pub struct ReceivedGraph<'a, R> {
 pub struct Peeled {
     /// Its tags, from the outside in.
     pub tags: Vec<ObjectId>,
-    /// The commit beneath them, and when it says that it was written, in seconds.
-    ///
-    /// Anyone can claim any time, so no more than the cost of a plan may depend on it.
-    pub commit: Option<(ObjectId, i64)>,
+    /// The commit beneath them.
+    pub commit: Option<ObjectId>,
 }
 
 /// Which links of a received tree need a check of their own.
@@ -113,6 +111,41 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         Ok(frontier)
     }
 
+    /// Count the commits on the first-parent history of each of `tips`, or none where
+    /// it leads back to a commit that was not received.
+    pub fn lines(
+        &self,
+        tips: impl IntoIterator<Item = ObjectId>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Vec<usize>> {
+        let mut counts = HashMap::new();
+        let mut lines = Vec::new();
+        for tip in tips {
+            let mut next = Some(tip);
+            let mut passed = Vec::new();
+            let mut count = loop {
+                let Some(oid) = next else { break Some(0) };
+                if let Some(count) = counts.get(&oid) {
+                    break *count;
+                }
+                if cancelled() {
+                    return Err(ReceivePlanError::Cancelled);
+                }
+                let Some(commit) = self.incoming.load(&oid)? else {
+                    break None;
+                };
+                next = parents(&commit.0).next();
+                passed.push(oid);
+            };
+            for oid in passed.into_iter().rev() {
+                count = count.map(|count| count + 1);
+                counts.insert(oid, count);
+            }
+            lines.push(count.unwrap_or(0));
+        }
+        Ok(lines)
+    }
+
     /// Find the commit beneath a validated `tip`.
     pub fn peel<S: GraphSource>(
         &mut self,
@@ -124,19 +157,28 @@ impl<'a, R: Received> ReceivedGraph<'a, R> {
         let mut validator = Validator::new(self, source, limits, cancelled);
         let mut tags = Vec::new();
         let mut oid = tip;
-        loop {
-            // Only commits and tags are read, because a blob can be large.
-            let commit = match validator.kind(oid)? {
-                Kind::Tag => {
-                    tags.push(oid);
-                    oid = validator.target(oid)?;
-                    continue;
-                }
-                Kind::Commit => Some((oid, validator.load(oid)?.written)),
-                Kind::Tree | Kind::Blob => None,
-            };
-            return Ok(Peeled { tags, commit });
+        // Only tags are read, because a blob can be large.
+        while validator.kind(oid)? == Kind::Tag {
+            tags.push(oid);
+            oid = validator.target(oid)?;
         }
+        let is_commit = validator.kind(oid)? == Kind::Commit;
+        let commit = is_commit.then_some(oid);
+        Ok(Peeled { tags, commit })
+    }
+
+    /// When a validated commit says that it was written, in seconds.
+    ///
+    /// Anyone can claim any time, so no more than the cost of a plan may depend on it.
+    pub fn written<S: GraphSource>(
+        &mut self,
+        commit: ObjectId,
+        source: &mut S,
+        limits: GraphLimits,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<i64> {
+        let mut validator = Validator::new(self, source, limits, cancelled);
+        Ok(validator.load(commit)?.written)
     }
 
     /// Commits and tags that the committed ones in `oids` link to, read together.

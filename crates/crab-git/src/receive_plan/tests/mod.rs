@@ -140,7 +140,7 @@ fn incoming_deltas(
             max_delta_depth: 32,
         },
         || false,
-        |_| Ok(None),
+        |_, _| Ok(None),
     )
     .unwrap()
 }

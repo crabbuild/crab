@@ -22,14 +22,14 @@ use crate::reader::{GitObject, PackIndex, PackedEntry, PackedEntryKey};
 use crate::{
     AnnotatedTag, Blame, CacheAccess, CacheOutcome, Commit, Error, GeneratedPack,
     GeneratedPackCacheKey, GitPath, MetricKind, NoopMetrics, RemoteGitMetrics, RepositoryIdentity,
-    RepositoryOptions, Result, SharedBlame,
+    RepositoryOptions, Result, SharedBlame, VersionPair,
 };
 
 pub(crate) const PACK_WINDOW_BYTES: u64 = 4 * 1024;
 // Handing work on fewer bytes to another thread takes longer than the work. Larger
 // work must yield the async executor.
 pub(crate) const INLINE_BYTES: u64 = 64 * 1024;
-// Raw pack windows and entries take this fraction of the object-cache byte budget.
+// Pack windows, entries and deltas take this fraction of the object-cache byte budget.
 const PACK_WINDOW_SHARE: usize = 8;
 // Memory that a cached entry needs beside its bytes. Many entries have fewer.
 const PACK_ENTRY_OVERHEAD: usize = 256;
@@ -49,7 +49,8 @@ pub struct RuntimeOptions {
     pub max_object_cache_entries: usize,
     /// Maximum Git-object payload bytes retained in memory.
     ///
-    /// An eighth holds raw 4-KiB pack windows and entries; verified objects use the rest.
+    /// An eighth holds 4-KiB pack windows, pack entries and deltas; verified objects use
+    /// the rest.
     pub max_object_cache_bytes: usize,
     /// Maximum verified pack indexes retained in memory.
     pub max_pack_index_cache_entries: usize,
@@ -173,11 +174,28 @@ pub(crate) struct PackIndexCacheKey {
     pack_id: MerkleHash,
 }
 
-/// Raw bytes of a pack, named by their offset.
+/// Bytes that a pack holds, or that a response pack can hold.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum PackBytes {
-    Window(u64),
-    Entry(u64),
+    /// A window of a pack, by its offset.
+    Window(PackIndexCacheKey, u64),
+    /// An entry of a pack, by its offset.
+    Entry(PackIndexCacheKey, u64),
+    /// The older object as a delta of the newer one, see [`sealed`].
+    Delta(RepositoryIdentity, VersionPair),
+}
+
+/// Put a checksum before a delta, because no pack index has one for it.
+fn sealed(entry: &[u8]) -> Vec<u8> {
+    let checksum = gix_features::hash::crc32(entry).to_be_bytes();
+    [&checksum, entry].concat()
+}
+
+/// Return the delta behind its checksum, unless its bytes changed.
+fn unsealed(sealed: &bytes::Bytes) -> Option<bytes::Bytes> {
+    let (checksum, entry) = sealed.split_first_chunk()?;
+    let is_sound = gix_features::hash::crc32(entry) == u32::from_be_bytes(*checksum);
+    is_sound.then(|| sealed.slice(checksum.len()..))
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -306,7 +324,7 @@ pub(crate) struct CachedBlame {
 /// async tasks and CPU workers alike without awaiting another owner.
 struct DisposableCaches {
     object_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, Arc<GitObject>>>,
-    pack_bytes: std::sync::Mutex<BoundedLru<(PackIndexCacheKey, PackBytes), bytes::Bytes>>,
+    pack_bytes: std::sync::Mutex<BoundedLru<PackBytes, bytes::Bytes>>,
     pack_index_cache: std::sync::Mutex<BoundedLru<PackIndexCacheKey, Arc<PackIndex>>>,
     parsed_cache: std::sync::Mutex<BoundedLru<ObjectCacheKey, ParsedObject>>,
     blame_cache: std::sync::Mutex<BoundedLru<BlameCacheKey, BlameCacheValue>>,
@@ -765,7 +783,7 @@ impl RemoteGitRuntime {
             let mut cache = lock(&self.caches.pack_bytes);
             (first..end)
                 .step_by(PACK_WINDOW_BYTES as usize)
-                .map(|offset| cache.get(&(key.clone(), PackBytes::Window(offset))))
+                .map(|offset| cache.get(&PackBytes::Window(key.clone(), offset)))
                 .collect::<Option<Vec<_>>>()?
         };
         let relative = usize::try_from(start - first).ok()?..usize::try_from(end - first).ok()?;
@@ -823,7 +841,7 @@ impl RemoteGitRuntime {
         let mut cache = lock(&self.caches.pack_bytes);
         for (offset, window) in windows {
             let length = window.len();
-            cache.insert((key.clone(), PackBytes::Window(offset)), window, length);
+            cache.insert(PackBytes::Window(key.clone(), offset), window, length);
         }
     }
 
@@ -852,7 +870,7 @@ impl RemoteGitRuntime {
         let entries = locators.iter().filter_map(|locator| {
             let (pack_id, offset) = (locator.pack_id, locator.location.pack_offset);
             let key = PackIndexCacheKey::new(identity, pack_id);
-            let bytes = cache.get(&(key, PackBytes::Entry(offset)))?;
+            let bytes = cache.get(&PackBytes::Entry(key, offset))?;
             // Read an entry again if a locator gives it another length.
             let is_whole = bytes.len() as u64 == locator.location.entry_len;
             is_whole.then_some(((pack_id, offset), bytes))
@@ -872,7 +890,7 @@ impl RemoteGitRuntime {
                 break;
             };
             let key = PackIndexCacheKey::new(identity, pack_id);
-            copies.push(((key, PackBytes::Entry(offset)), bytes));
+            copies.push((PackBytes::Entry(key, offset), bytes));
         }
         let mut cache = lock(&self.caches.pack_bytes);
         for (key, bytes) in copies {
@@ -881,9 +899,56 @@ impl RemoteGitRuntime {
         }
     }
 
+    /// Return the deltas that earlier responses put between the same objects.
+    pub(crate) fn cached_deltas(
+        &self,
+        identity: &RepositoryIdentity,
+        pairs: impl Iterator<Item = VersionPair>,
+    ) -> HashMap<VersionPair, bytes::Bytes> {
+        let identity = identity.placement();
+        let mut cache = lock(&self.caches.pack_bytes);
+        let found = pairs.filter_map(|pair| {
+            let key = PackBytes::Delta(identity.clone(), pair);
+            let delta = unsealed(&cache.get(&key)?);
+            if delta.is_none() {
+                cache.remove(&key);
+            }
+            Some((pair, delta?))
+        });
+        found.collect()
+    }
+
+    /// Retain the deltas of one batch, unless they would displace too much else, and return
+    /// copies of them. One that finds no memory is missing.
+    pub(crate) fn cache_deltas(
+        &self,
+        identity: &RepositoryIdentity,
+        deltas: &[(VersionPair, Vec<u8>)],
+    ) -> HashMap<VersionPair, bytes::Bytes> {
+        let copies = deltas.iter().map_while(|(pair, entry)| {
+            let copy = self.copy_pack_bytes(&sealed(entry)).ok()?;
+            Some((*pair, copy))
+        });
+        let copies = copies.collect::<Vec<_>>();
+        let length = |copy: &bytes::Bytes| copy.len() + PACK_ENTRY_OVERHEAD;
+        let bytes = copies.iter().map(|(_, copy)| length(copy)).sum::<usize>();
+        if bytes as u64 <= self.pack_window_retention() {
+            let identity = identity.placement();
+            let mut cache = lock(&self.caches.pack_bytes);
+            for (pair, copy) in &copies {
+                let key = PackBytes::Delta(identity.clone(), *pair);
+                cache.insert(key, copy.clone(), length(copy));
+            }
+        }
+        let deltas = copies
+            .iter()
+            .filter_map(|(pair, copy)| Some((*pair, unsealed(copy)?)));
+        deltas.collect()
+    }
+
     pub(crate) async fn discard_pack_bytes(&self) {
-        // All windows and entries are disposable. Clear them together so no cached
-        // bytes from a corrupt pack survive a later independent retry.
+        // All of them are disposable. Clear them together so no cached bytes from a
+        // corrupt pack survive a later independent retry.
         lock(&self.caches.pack_bytes).clear();
     }
 
@@ -1410,6 +1475,7 @@ impl RemoteGitRuntime {
         let bytes = object
             .data
             .len()
+            .saturating_add(object.chain.as_deref().map_or(0, std::mem::size_of_val))
             .saturating_add(std::mem::size_of::<GitObject>());
         let evicted = lock(&self.caches.object_cache).insert(key, object, bytes);
         if evicted > 0 {

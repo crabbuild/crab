@@ -131,6 +131,7 @@ async fn worker_admission_evicts_cached_objects_under_pressure() {
                 oid,
                 kind: gix_object::Kind::Blob,
                 data,
+                chain: None,
             }),
         )
         .await;
@@ -232,6 +233,7 @@ async fn object_cache_isolates_provider_repository_and_placement_generation() {
         oid,
         kind: gix_object::Kind::Blob,
         data: Bytes::new(),
+        chain: None,
     });
     let source = RepositoryIdentity::new("provider-a", "repository-a", 1).expect("source identity");
     let other_provider =
@@ -297,6 +299,7 @@ async fn views_of_one_placement_share_pack_indexes_but_not_objects() {
                 oid,
                 kind: gix_object::Kind::Blob,
                 data: Bytes::new(),
+                chain: None,
             }),
         )
         .await;
@@ -325,6 +328,7 @@ async fn disabled_object_cache_never_retains_verified_bytes() {
                 oid,
                 kind: gix_object::Kind::Blob,
                 data: Bytes::new(),
+                chain: None,
             }),
         )
         .await;
@@ -622,6 +626,7 @@ async fn packed_singleflight_separates_incompatible_decode_limits() {
             Ok(PackedEntry {
                 header: Header::Blob,
                 inflated: Bytes::new(),
+                chain: None,
             })
         },
     );
@@ -641,6 +646,7 @@ async fn packed_singleflight_separates_incompatible_decode_limits() {
             Ok(PackedEntry {
                 header: Header::Blob,
                 inflated: Bytes::new(),
+                chain: None,
             })
         },
     );
@@ -686,6 +692,7 @@ async fn distinct_object_flights_wait_at_the_configured_admission_bound() {
                     Ok(PackedEntry {
                         header: Header::Blob,
                         inflated: Bytes::new(),
+                        chain: None,
                     })
                 },
             )
@@ -712,6 +719,7 @@ async fn distinct_object_flights_wait_at_the_configured_admission_bound() {
                     Ok(PackedEntry {
                         header: Header::Tree,
                         inflated: Bytes::new(),
+                        chain: None,
                     })
                 },
             )

@@ -93,13 +93,15 @@ Direct Crab remote → separate storage prefix
   a transfer slot of its process before opening the full reader. It returns
   the slot once the pack is complete on local disk.
 - **Clone and incremental fetch.** The server checks wants against visible
-  refs, negotiates haves and shallow boundaries and applies filters. The
-  [planner](../../../crates/crab-read/src/upload_pack.rs) selects the object
-  set or delegates eligible long walks to native Git. The [pack generator](../../../crates/crab-remote-git/src/pack.rs)
-  can reuse an exact source pack or build a selected pack with permitted
-  thin bases. Native negotiation stages verified source inventory locally.
-  HTTP sends sideband data, flush and EOF. Time to first pack byte can include
-  source download and repacking even though delivery streams.
+  refs, negotiates haves and shallow boundaries and applies filters.
+  [Closures of the wanted refs](../../../crates/crab-read/src/fetch_negotiation.rs)
+  tell what a clone or an ordinary fetch needs. A [walk](../../../crates/crab-read/src/upload_pack.rs)
+  selects the objects for depths and other filters, or delegates to native
+  Git if it is long. The [pack generator](../../../crates/crab-remote-git/src/pack.rs)
+  can reuse an exact source pack or copy the stored entries of the selected
+  objects, with permitted thin bases. Native negotiation stages verified
+  source inventory locally. HTTP sends sideband data, flush and EOF. Time to
+  first pack byte includes that work even though delivery streams.
 - **Push.** [Receive](../../../crates/crab-server/src/git/receive/mod.rs)
   stages bounded input on disk. Pushes of branches and tags commit
   in the [Cell log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
