@@ -91,6 +91,91 @@ async function rejectSubmission(page: Page, root: string) {
   );
 }
 
+test("a draft stays local until sent to a compatible, approved model", async ({
+  page,
+}) => {
+  const { root } = await setup(page);
+  const [pilot] = profiles(true);
+  const claude = {
+    ...profiles(false)[0],
+    id: "explain",
+    model: "claude-sonnet-4-6",
+    destination: "https://api.anthropic.com/v1/messages",
+  };
+  const codex = {
+    ...pilot,
+    id: "code",
+    model: "gpt-5.3-codex",
+    destination: "https://api.openai.com/v1/responses",
+  };
+  const writes: unknown[] = [];
+  await page.route(
+    (url) => url.pathname === root + "/capabilities",
+    (route) =>
+      route.fulfill({
+        json: {
+          profiles: [
+            claude,
+            { ...pilot, id: "preview", model_execution: false },
+            pilot,
+            codex,
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === root + "/sessions",
+    (route) => {
+      if (route.request().method() === "GET")
+        return route.fulfill({ json: [] });
+      writes.push(route.request().postDataJSON());
+      return route.fulfill({
+        status: 409,
+        headers: { "x-crab-write-outcome": "rejected" },
+      });
+    },
+  );
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/team/project/agents");
+  const develop = page.getByRole("button", { name: "Develop", exact: true });
+  const model = page.getByRole("combobox", { name: "Model and profile" });
+  await expect(develop).toBeDisabled();
+  await expect(model).toContainText("claude-sonnet-4-6");
+  await page.getByRole("button", { name: "Plan a change" }).click();
+  const prompt = page.getByLabel("Question", { exact: true });
+  await expect(prompt).toBeFocused();
+  await expect(prompt).toHaveValue(/implementation plan/);
+  const draft = await prompt.inputValue();
+  await model.click();
+  await expect(page.getByRole("option", { name: /preview/ })).toHaveCount(0);
+  await page.getByRole("option", { name: /gpt-5.3-codex/ }).click();
+  await develop.click();
+  await expect(
+    page.getByLabel("Development request", { exact: true }),
+  ).toHaveValue(draft);
+  await expect(page.getByText(/api.openai.com/)).toBeVisible();
+  await model.click();
+  await expect(page.getByRole("option", { name: /claude/ })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expectNoAccessibilityViolations(page);
+  expect(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+  ).toBe(true);
+  expect(writes).toEqual([]);
+  await page.getByRole("button", { name: "Send request" }).click();
+  await expect(page.getByText(/branch or conversation changed/)).toBeVisible();
+  expect(writes).toEqual([
+    expect.objectContaining({
+      mode: "develop",
+      profile: "code",
+      expected_model: "gpt-5.3-codex",
+      prompt: draft,
+    }),
+  ]);
+});
+
 test("repository admins can narrow profiles and must review a concurrent change", async ({
   page,
 }) => {
@@ -1341,9 +1426,8 @@ for (const scenario of ["ask", "publish", "retryDraft", "interrupted"])
       await expect(selection.locator("img")).toHaveCount(0);
       await expect(page.getByText("Issue #3 · version 7")).toBeVisible();
       if (develop) {
-        await page.getByLabel("Mode", { exact: true }).click();
         await page
-          .getByRole("option", { name: "Implement with Agent" })
+          .getByRole("button", { name: "Develop", exact: true })
           .click();
       }
       await page
@@ -2675,6 +2759,10 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   ).toBe(true);
   await history.evaluate((el) => (el.scrollTop = 0));
   await expect(page.getByText(/Tool activity/)).toBeInViewport();
+  const tail = page.getByRole("button", { name: "Latest message" });
+  await tail.click();
+  await expect(page.getByText("Ready for a follow-up")).toBeInViewport();
+  await history.evaluate((el) => (el.scrollTop = 0));
   await page.getByText(/Tool activity/).click();
   await expect(history.getByText("npm test", { exact: true })).toBeHidden();
   expect((await draft.boundingBox())!.y).toBe(y);
@@ -2705,6 +2793,10 @@ test("review and conversation scroll independently and keep a mobile draft", asy
   const list = page.getByRole("dialog", { name: "Private conversations" });
   await expect(list).toBeVisible();
   const current = list.getByRole("link", { name: /Project filters/ });
+  const filter = list.getByRole("searchbox", { name: "Filter conversations" });
+  await filter.fill("unrelated-title");
+  await expect(current).toHaveCount(0);
+  await filter.fill("project");
   await expect(current).toHaveAttribute("aria-current", "page");
   await expect(current).toContainText("completed");
   await expectNoAccessibilityViolations(page);
@@ -3397,6 +3489,7 @@ test("Develop copies only a confirmed Ask answer on its original branch", async 
         expect(req.postDataJSON()).toEqual({
           request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
           profile: "pilot",
+          expected_model: "deepseek-flash",
           mode: "develop",
           branch: detail.source.branch,
           expected_head: lifecycle.head,
@@ -3408,7 +3501,19 @@ test("Develop copies only a confirmed Ask answer on its original branch", async 
         return route.abort("failed");
       }
       if (path === "/capabilities")
-        return route.fulfill({ json: { profiles: profiles(true) } });
+        return route.fulfill({
+          json: {
+            profiles: [
+              {
+                ...profiles(true)[0],
+                id: "other",
+                model: "gpt-5.3-codex",
+                destination: "https://api.openai.com/v1/responses",
+              },
+              ...profiles(true),
+            ],
+          },
+        });
       if (path === "/sessions")
         return route.fulfill({ json: visible ? [detail] : [] });
       if (visible && path === "/sessions/" + session)
@@ -3433,7 +3538,12 @@ test("Develop copies only a confirmed Ask answer on its original branch", async 
   await expect(quote.locator("img")).toHaveCount(0);
   await expect(quote).not.toContainText("Unrelated reply");
   await expect(page.getByLabel("Branch", { exact: true })).toBeDisabled();
-  await expect(page.getByRole("combobox", { name: "Mode" })).toHaveCount(0);
+  await expect(
+    page.getByRole("group", { name: "Mode", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("combobox", { name: "Model and profile" }),
+  ).toHaveCount(0);
   await expectNoAccessibilityViolations(page);
   const send = page.getByRole("button", { name: "Send request" });
   const prompt = page.getByLabel("Development request", { exact: true });

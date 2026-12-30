@@ -3,6 +3,7 @@ import {
   useImperativeHandle,
   useLayoutEffect,
   useRef,
+  useState,
   type ReactNode,
   type Ref,
 } from "react";
@@ -11,7 +12,14 @@ import remarkParse from "remark-parse";
 import type { RootContent } from "mdast";
 import type { AgentCitation, AgentEvent } from "@/lib/contracts";
 import { Link } from "@/components/navigation/link";
-import { FileText, Search, CheckCircle2, LoaderCircle } from "lucide-react";
+import {
+  ArrowDown,
+  FileText,
+  Search,
+  CheckCircle2,
+  LoaderCircle,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
 import { CommandResult, commandFailed } from "./commands";
 
 const parser = unified().use(remarkParse);
@@ -434,6 +442,7 @@ export function Transcript({
 }) {
   const viewport = useRef<HTMLDivElement>(null);
   const following = useRef(true);
+  const [away, setAway] = useState(false);
   const position = useRef(0);
   useImperativeHandle(
     ref,
@@ -445,6 +454,7 @@ export function Transcript({
       // Expanding a collapsed activity group also fires the resize observer.
       // Keep the requested result in view instead of jumping back to the end.
       following.current = false;
+      setAway(true);
       const group = result.closest("details");
       if (group) group.open = true;
       result.focus({ preventScroll: true });
@@ -504,7 +514,7 @@ export function Transcript({
       <details
         open
         key={event.seq}
-        className="min-w-0 rounded-lg border text-xs"
+        className="min-w-0 rounded-lg border bg-muted/25 text-xs"
       >
         <summary className="cursor-pointer px-3 py-2 font-medium">
           Tool activity
@@ -516,7 +526,7 @@ export function Transcript({
             </span>
           )}
         </summary>
-        <div className="grid min-w-0 gap-3 border-t p-3">
+        <div className="grid min-w-0 gap-3 border-t bg-background p-3">
           {group.map(render)}
         </div>
       </details>,
@@ -532,34 +542,55 @@ export function Transcript({
           ? labels[last.tool]
           : "Crab Agent is working…";
   return (
-    <div
-      ref={viewport}
-      role="region"
-      aria-label="Conversation history"
-      tabIndex={0}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        // Programmatic scroll events can arrive after the next resize.
-        // Only moving up away from the tail should turn off following.
-        if (el.scrollHeight - el.scrollTop - el.clientHeight < 32)
-          following.current = true;
-        else if (el.scrollTop < position.current) following.current = false;
-        position.current = el.scrollTop;
-      }}
-      className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t px-1 py-3 text-sm"
-    >
-      <div className="grid min-w-0 gap-3">
-        {items}
-        <p
-          role="status"
-          className="flex items-center gap-2 text-xs text-muted-foreground"
-        >
-          {active && (
-            <LoaderCircle size={14} className="motion-safe:animate-spin" />
-          )}
-          {active ? (phase ?? progress) : status}
-        </p>
+    <div className="relative flex min-h-0 flex-1 flex-col">
+      <div
+        ref={viewport}
+        role="region"
+        aria-label="Conversation history"
+        tabIndex={0}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          // Programmatic scroll events can arrive after the next resize.
+          // Only moving up away from the tail should turn off following.
+          if (el.scrollHeight - el.scrollTop - el.clientHeight < 32)
+            following.current = true;
+          else if (el.scrollTop < position.current) following.current = false;
+          setAway(!following.current);
+          position.current = el.scrollTop;
+        }}
+        className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t px-1 py-3 text-sm"
+      >
+        <div className="grid min-w-0 gap-3">
+          {items}
+          <p
+            role="status"
+            className="flex items-center gap-2 text-xs text-muted-foreground"
+          >
+            {active && (
+              <LoaderCircle size={14} className="motion-safe:animate-spin" />
+            )}
+            {active ? (phase ?? progress) : status}
+          </p>
+        </div>
       </div>
+      {away && (
+        <Button
+          variant="outline"
+          size="sm"
+          className="absolute bottom-2 left-1/2 -translate-x-1/2 rounded-full shadow-sm"
+          onClick={() => {
+            const el = viewport.current;
+            if (!el) return;
+            following.current = true;
+            el.scrollTop = el.scrollHeight;
+            position.current = el.scrollTop;
+            setAway(false);
+            el.focus({ preventScroll: true });
+          }}
+        >
+          <ArrowDown /> Latest message
+        </Button>
+      )}
     </div>
   );
 }

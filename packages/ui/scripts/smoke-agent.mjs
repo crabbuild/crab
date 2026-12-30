@@ -233,6 +233,7 @@ try {
       request_id: expect.any(String),
       mode: "develop",
       profile: "team",
+      expected_model: "deepseek-flash",
       branch: "refs/heads/release/next",
       expected_head: review.current_head,
       prompt: "Review the new tip",
@@ -466,8 +467,7 @@ try {
     await expect(page.getByRole("alert")).toBeVisible();
     await expect(answer).toHaveCount(0);
   } else if (process.argv[3] === "listing") {
-    await page.getByLabel("Mode", { exact: true }).click();
-    await page.getByRole("option", { name: "Develop" }).click();
+    await page.getByRole("button", { name: "Develop", exact: true }).click();
     await page
       .getByLabel("Development request", { exact: true })
       .fill("Inspect the workspace");
@@ -564,8 +564,7 @@ try {
   ) {
     let ask;
     if (investigate) {
-      await page.getByLabel("Mode", { exact: true }).click();
-      await page.getByRole("option", { name: "Develop" }).click();
+      await page.getByRole("button", { name: "Develop", exact: true }).click();
     } else if (!fromIssue) {
       await page
         .getByLabel("Question", { exact: true })

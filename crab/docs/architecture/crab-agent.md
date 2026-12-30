@@ -11,6 +11,10 @@ passed against the original baseline of Crab `00c46475` and Cellar
 `0.4.0`. One synthetic Ask conversation used a live provider. The
 [Rust and React issue trial](#full-development-scenario) used a scripted
 provider and exercised browser review, publication and required checks.
+On `3b31dc83d` a separate live DeepSeek Develop run completed all five tools
+on a synthetic issue for $0.009918 metered. Independent checks passed on
+the reviewed and fetched files. That run excluded signed commands and
+predates the multi-provider gateway.
 The [qualification matrix](../../../crates/crab-server/CELLAR.md#crab-agent-qualification-matrix)
 tracks the environment and limits of each result.
 
@@ -314,7 +318,7 @@ For the first endpoint, use Pi's `Agent` with a custom `streamFn` and the
 `pi-ai` message and stream types. Send model context and tool schemas over
 the pipe. The Rust gateway owns the provider request and decodes the response
 into the agreed message subset. Reconstruct the Pi stream from those frames.
-This requires one tested provider mapping in Rust. Adding a provider to Pi
+This requires a tested mapping for each provider in Rust. Adding a provider to Pi
 alone does not qualify it for Crab. Reject unsupported message types and
 over-limit contexts before dispatch. Keep automatic context compaction off
 until its inputs, output and cost can be checkpointed like a model call.
@@ -333,6 +337,41 @@ call IDs. Save provider-required continuation data privately and separately
 from user-visible messages. Never request or render hidden reasoning. Refuse
 resume if the release, policy or provider cannot reproduce the context.
 Start a new session explicitly after a configuration change.
+
+### Model selection and the development workspace
+
+The [Agent panel](../../../packages/ui/src/features/agents/index.tsx) combines
+private conversation search, branch selection, source preview, model selection
+and review. Search filters the already authorized list in memory. Prompt
+starters insert editable text without submitting. Ask can plan a change,
+then hand a selected answer to Develop on the same profile after confirmation.
+On phones the review replaces the transcript while keeping the draft mounted.
+The spend meter shows recorded usage. A pending hold remains a separate warning.
+
+The [profile catalog](../../../crates/crab-server/src/api/agents/profile.rs)
+maps one operator profile to one model and destination. Keep the shared ledger
+and review disclosure policy identical across a repository's execution profiles.
+The browser sends both the ID and the expected model at admission. Sessions
+bind to the configuration digest. No automatic cross-provider handoff, server
+conversation lookup at a provider, CLI credentials or retries are involved.
+
+The [gateway](../../../crates/crab-server/src/api/agents/gateway.rs) checks
+Pi's reconstructed transcript before converting to a provider request.
+The pilot accepts one tool or one answer per decision. It reserves the full
+remaining input allowance and up to 2,048 output tokens before dispatch.
+Each call keeps its own charge. Replay checks the digest of the actual wire
+request, including the model, tool definitions and continuation data.
+
+| Adapter | Replay and usage |
+| --- | --- |
+| DeepSeek Chat Completions | Thinking disabled. Replay assistant calls and tool messages. |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/reasoning) | Disable storage and parallel calls. Preserve function item IDs and opaque encrypted continuation data in the private decision journal. Keep these bytes out of Pi, the browser and copied answers. Count reasoning in output usage. |
+| [Claude Messages](https://platform.claude.com/docs/en/api/messages/create) | Separate system instructions and pair each tool use with a user tool result. Charge cache reads at the input ceiling. Reject unrequested cache creation. |
+
+The [protocol tests](../../../crates/crab-server/src/api/agents/provider_tests.rs)
+use local providers. For each new live model repeat synthetic Ask, clarification,
+Develop, interruption and cost reconciliation before rollout. See the
+[configuration and qualification matrix](../../../crates/crab-server/docs/repository-apis.md#choose-models-for-a-repository).
 
 ### Recovery by effect
 
@@ -731,6 +770,24 @@ recovery. Never automatically resend a prompt or approval on mount. Clear
 session views on account, repository or access changes. Support keyboard
 navigation, restrained live announcements, both themes, narrow screens,
 long output, missing storage and disconnected states.
+
+### Next steps for the cloud development environment
+
+These are proposed extensions to the pilot. Each begins with an explicit
+user action. None requires an idle model request or repository scan.
+
+| Priority | Developer workflow | Acceptance check |
+| --- | --- | --- |
+| 1 | Turn an Ask plan into a checklist alongside the diff. Link each item to a path, edit receipt or test result. | Restoring the session preserves the checklist. An edit marks checks from the earlier revision stale. A model claim alone never passes a check. |
+| 2 | Select a failed check, inspect the exact redacted log excerpt and request a repair. Compare the new test results with the original failure. | A changed job attempt or PR head blocks submission. A repair cannot satisfy independent required Actions. |
+| 3 | Compare solutions from two approved models on a frozen selection. Show separate destinations and maximum combined cost before sending. | Two fresh admissions share the existing budget. Neither model sees the other transcript. The author reviews and publishes only one proposal. |
+| 4 | Share a scoped review with another authorized developer. Keep prompts, raw tool output and private history with the author. | Revocation closes access. A reviewer can comment on the pinned diff but cannot reuse the author's approval. |
+
+Qualify each model separately on the same issue corpus. Record how often a
+reviewable patch passes independent checks, the cost per passing patch,
+time to first tool result, time to review and recovery after interruption.
+Use these results to recommend a profile. Keep the final choice with the
+author and repository administrator.
 
 ## 9. Implementation sequence
 

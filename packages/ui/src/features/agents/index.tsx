@@ -2,6 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
   Bot,
+  Bug,
+  CodeXml,
+  FileSearch,
+  ListChecks,
+  MessageCircleQuestion,
+  PencilLine,
+  Search,
+  TestTubeDiagonal,
   GitBranch,
   GitCommitHorizontal,
   LockKeyhole,
@@ -228,13 +236,36 @@ function AgentPanel({
     );
     return () => window.clearTimeout(timer);
   }, [deadline]);
-  const profile = caps.data?.profiles.find(
-    (p) => p.model_execution && (!detail || detail.profile === p.id),
-  );
   const wide = useMediaQuery("(min-width: 1024px)");
   const [showChanges, setShowChanges] = useState(false);
   const focusResult = useRef<((seq: number) => void) | null>(null);
   const fromAnswer = !id && selection.has("from_answer");
+  const [mode, setMode] = useState(
+    fromAnswer || selection.get("mode") === "develop" ? "develop" : "ask",
+  );
+  const [chosen, selectProfile] = useState<{ id: string; model: string }>();
+  const [query, search] = useState("");
+  const models = caps.data?.profiles.filter((p) => p.model_execution) ?? [];
+  const develop = id ? detail?.source.develop : mode === "develop";
+  const eligible = models.filter(
+    (p) => !develop || p.tools.includes("edit_files"),
+  );
+  const parentId = fromAnswer ? selection.get("from_answer") : null;
+  const pinned = id
+    ? detail?.profile
+    : fromAnswer
+      ? sessions?.find((s) => s.session_id === parentId)?.profile
+      : chosen?.id;
+  // A changing catalog must never redirect a draft to another provider.
+  const profile = pinned
+    ? eligible.find(
+        (p) => p.id === pinned && (!chosen || p.model === chosen.model),
+      )
+    : eligible[0];
+  useEffect(() => {
+    if (!id && !fromAnswer && !chosen && profile)
+      selectProfile({ id: profile.id, model: profile.model });
+  }, [id, fromAnswer, chosen, profile]);
   const answerSeq = Number(selection.get("answer_seq"));
   const [copyAnswer, setCopyAnswer] = useState(false);
   // Resolve the route only against this account's visible sessions. Never
@@ -242,7 +273,7 @@ function AgentPanel({
   const parent = fromAnswer
     ? sessions?.find(
         (s) =>
-          s.session_id === selection.get("from_answer") &&
+          s.session_id === parentId &&
           s.profile === profile?.id &&
           !s.source.develop &&
           s.status === "completed" &&
@@ -267,10 +298,6 @@ function AgentPanel({
     answer?.type === "assistant" && answer.seq === answerSeq
       ? answer.text
       : undefined;
-  const [mode, setMode] = useState(
-    fromAnswer || selection.get("mode") === "develop" ? "develop" : "ask",
-  );
-  const develop = id ? detail?.source.develop : mode === "develop";
   const caughtUp = detail && events.length === detail.last_seq;
   // A new event can arrive before the queued snapshot is refreshed.
   const active =
@@ -532,6 +559,7 @@ function AgentPanel({
                 request_id: requestId,
                 mode,
                 profile: profile?.id,
+                expected_model: profile?.model,
                 branch: ref?.name,
                 expected_head: ref?.oid,
                 prompt,
@@ -679,7 +707,7 @@ function AgentPanel({
       }}
     />
   );
-  if (!profile || (develop && !profile.tools.includes("edit_files")))
+  if (!profile)
     return (
       <div className="notice">
         <p role="alert">
@@ -687,6 +715,11 @@ function AgentPanel({
             ? "Crab Agent is disabled by the repository’s profile settings."
             : "Crab Agent is unavailable for this repository. Check the approved profile and server readiness."}
         </p>
+        {!id && !fromAnswer && chosen && eligible.length > 0 && !pending && (
+          <Button variant="outline" onClick={() => selectProfile(undefined)}>
+            Review available models
+          </Button>
+        )}
         {settings}
       </div>
     );
@@ -716,10 +749,38 @@ function AgentPanel({
     interruption === "reservation_unconfirmed"
       ? events.at(-2)
       : undefined;
+  const filter = query.trim().toLowerCase();
+  const matches = sessions?.filter((s) =>
+    [
+      s.title,
+      s.source.branch,
+      s.source.commit,
+      s.profile,
+      s.status,
+      s.source.develop ? "develop" : "ask",
+    ].some((field) => field.toLowerCase().includes(filter)),
+  );
   const conversationList = (
     <div className="grid min-w-0 gap-1">
+      {!!sessions?.length && (
+        <div className="relative mb-1">
+          <Search
+            aria-hidden
+            className="absolute top-2 left-2 size-4 text-muted-foreground"
+          />
+          <Input
+            type="search"
+            autoComplete="off"
+            aria-label="Filter conversations"
+            placeholder="Find conversations"
+            className="pl-8"
+            value={query}
+            onChange={(e) => search(e.target.value)}
+          />
+        </div>
+      )}
       {list.loading && !sessions && <p role="status">Loading conversations…</p>}
-      {sessions?.map((s) => (
+      {matches?.map((s) => (
         <Link
           key={s.session_id}
           href={sessionLink(s.session_id)}
@@ -727,12 +788,31 @@ function AgentPanel({
           aria-current={id === s.session_id ? "page" : undefined}
           className="min-w-0 rounded-md px-3 py-2 text-sm hover:bg-muted aria-current:bg-muted"
         >
-          <span className="block truncate">{s.title}</span>
-          <span className="text-xs text-muted-foreground">
-            {s.status} · {s.source.commit.slice(0, 8)}
+          <span className="block truncate font-medium">{s.title}</span>
+          <span className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
+            <span
+              aria-hidden
+              className={cn(
+                "size-1.5 rounded-full bg-muted-foreground",
+                s.status === "completed" && "bg-success",
+                s.status === "running" && "bg-info motion-safe:animate-pulse",
+                (s.status === "waiting" || s.status === "interrupted") &&
+                  "bg-warning",
+              )}
+            />
+            {s.status} · {s.source.develop ? "Develop" : "Ask"} ·{" "}
+            {s.source.commit.slice(0, 8)}
+          </span>
+          <span className="block truncate text-xs text-muted-foreground">
+            {s.profile} · {s.source.branch.replace(/^refs\/heads\//, "")}
           </span>
         </Link>
       ))}
+      {!!sessions?.length && !matches?.length && (
+        <p role="status" className="py-2 text-sm text-muted-foreground">
+          No matching conversations.
+        </p>
+      )}
       {sessions?.length === 0 && (
         <p className="py-2 text-sm text-muted-foreground">
           No private conversations yet.
@@ -780,7 +860,9 @@ function AgentPanel({
         aria-label="Private conversations"
         className={cn(
           "min-w-0",
-          id ? "min-h-0 overflow-y-auto" : "max-md:order-last",
+          id
+            ? "min-h-0 overflow-y-auto"
+            : "max-md:order-last max-md:border-t max-md:pt-4 md:border-r md:pr-4",
           id && (split ? "hidden xl:block" : "hidden md:block"),
         )}
       >
@@ -831,7 +913,12 @@ function AgentPanel({
           </details>
         )}
       </aside>
-      <div className="flex min-h-0 min-w-0 flex-col gap-3">
+      <div
+        className={cn(
+          "flex min-h-0 min-w-0 flex-col gap-3",
+          !id && "mx-auto w-full max-w-3xl md:py-6",
+        )}
+      >
         {id && (
           <div
             className={cn(
@@ -881,10 +968,20 @@ function AgentPanel({
           </div>
         )}
         <header className="flex min-w-0 flex-wrap items-center gap-3">
-          <Bot aria-hidden="true" size={24} />
+          <span
+            className={cn(
+              !id &&
+                "rounded-xl border border-info/20 bg-info/10 p-2 text-info",
+            )}
+          >
+            <Bot aria-hidden="true" size={24} />
+          </span>
           <h1
             title={detail?.title}
-            className="min-w-0 flex-1 truncate text-lg font-semibold"
+            className={cn(
+              "min-w-0 flex-1 truncate font-semibold",
+              id ? "text-lg" : "text-2xl tracking-tight",
+            )}
           >
             {detail?.title ??
               (id
@@ -909,6 +1006,64 @@ function AgentPanel({
               </Button>
             ))}
         </header>
+        {!id && !fromAnswer && (
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <div
+              role="group"
+              aria-label="Mode"
+              className="flex gap-1 rounded-lg bg-muted p-1"
+            >
+              <Button
+                aria-pressed={!develop}
+                variant={!develop ? "default" : "ghost"}
+                disabled={!!pending || busy}
+                onClick={() => setMode("ask")}
+              >
+                <MessageCircleQuestion /> Ask
+              </Button>
+              {models.some((model) => model.tools.includes("edit_files")) && (
+                <Button
+                  aria-pressed={!!develop}
+                  variant={develop ? "default" : "ghost"}
+                  disabled={
+                    !!pending || busy || !profile.tools.includes("edit_files")
+                  }
+                  onClick={() => setMode("develop")}
+                >
+                  <CodeXml /> Develop
+                </Button>
+              )}
+            </div>
+            <FieldSelect
+              label="Model and profile"
+              className="w-full bg-background disabled:opacity-100 sm:ml-auto sm:w-fit"
+              disabled={!!pending || busy || eligible.length < 2}
+              value={profile.id}
+              onValueChange={(id) => {
+                const next = eligible.find((p) => p.id === id);
+                if (next) selectProfile({ id, model: next.model });
+              }}
+              options={eligible.map((p) => ({
+                value: p.id,
+                label: p.model + " · " + p.id,
+                group: p.tools.includes("run_command")
+                  ? "Develop with commands"
+                  : p.tools.includes("edit_files")
+                    ? "Ask and Develop"
+                    : "Ask only",
+              }))}
+            />
+            <p className="m-0 w-full text-sm text-muted-foreground">
+              {develop
+                ? "Review private changes before publishing a branch and draft pull request."
+                : profile.tools.includes("edit_files")
+                  ? "Explore the code and plan changes in read-only mode."
+                  : models.some((p) => p.tools.includes("edit_files"))
+                    ? "This profile is read-only. Choose a profile with editing enabled to develop."
+                    : "Explore the code and plan changes in read-only mode."}
+            </p>
+          </div>
+        )}
         {confirm && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg border p-3 text-sm">
             <span>Delete this conversation and its private history?</span>
@@ -925,21 +1080,6 @@ function AgentPanel({
           </div>
         )}
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm">
-          {!id && !fromAnswer && profile.tools.includes("edit_files") && (
-            <FieldSelect
-              label="Mode"
-              disabled={!!pending || busy}
-              value={mode}
-              onValueChange={setMode}
-              options={[
-                { value: "ask", label: "Ask" },
-                {
-                  value: "develop",
-                  label: issueNumber ? "Implement with Agent" : "Develop",
-                },
-              ]}
-            />
-          )}
           <GitBranch size={16} />
           {id ? (
             <span title={detail?.source.branch} className="min-w-0 truncate">
@@ -949,7 +1089,7 @@ function AgentPanel({
             <FieldSelect
               label="Branch"
               className="max-w-full"
-              disabled={!!pending || !!attachment}
+              disabled={busy || !!pending || !!attachment}
               value={ref?.name ?? ""}
               onValueChange={choose}
               options={branches.map((b) => ({
@@ -974,7 +1114,10 @@ function AgentPanel({
             <Link
               href={repoHref(repo, { view: "commit", rev: head })}
               aria-label={`Commit ${head}`}
-              className="inline-flex min-w-0 items-center gap-1 font-mono text-xs hover:underline"
+              className={cn(
+                "inline-flex min-w-0 items-center gap-1 font-mono text-xs hover:underline",
+                !id && "max-sm:order-last",
+              )}
             >
               <GitCommitHorizontal size={15} />
               <span className="break-all" title={head}>
@@ -1213,7 +1356,8 @@ function AgentPanel({
             )}
           <div
             className={cn(
-              "grid min-w-0 gap-2 text-xs text-muted-foreground",
+              "grid min-w-0 gap-1.5 text-xs leading-5 text-muted-foreground [&_p]:m-0",
+              !id && "rounded-lg border bg-muted/30 px-3 py-2",
               id && "max-h-[26dvh] overflow-y-auto border-t pt-2",
               id && !detail && "hidden",
             )}
@@ -1221,7 +1365,10 @@ function AgentPanel({
             {!id && (
               <p className="[overflow-wrap:anywhere]">
                 Prompts, conversation and selected source excerpts go to{" "}
-                {profile.destination}. {profile.retention}
+                <strong className="font-medium text-foreground">
+                  {profile.destination}
+                </strong>
+                . {profile.retention}
               </p>
             )}
             {!id && develop && (
@@ -1239,7 +1386,7 @@ function AgentPanel({
                   Private {develop ? "Develop" : "Ask"} · {profile.model}
                 </span>
                 {" · "}
-                {usd(usage?.microusd ?? 0)} recorded of{" "}
+                {id && <>{usd(usage?.microusd ?? 0)} recorded of </>}
                 {usd(limits.spend_microusd)} USD per conversation
                 {reservation?.type === "reserved" && (
                   <span className="font-medium text-foreground">
@@ -1335,6 +1482,15 @@ function AgentPanel({
                   )}
               </div>
             </details>
+            {usage && (
+              <meter
+                className="block h-1.5 w-full"
+                aria-label="Recorded spend in USD"
+                min={0}
+                max={limits.spend_microusd / 1e6}
+                value={usage.microusd / 1e6}
+              />
+            )}
           </div>
           {notice && (
             <p role="alert" className="text-sm text-destructive">
@@ -1428,7 +1584,10 @@ function AgentPanel({
               detail.remaining_turns > 0 &&
               (!develop || (changes.data && !changes.data.request_id)))) && (
             <form
-              className="sticky bottom-2 grid min-w-0 shrink-0 gap-2 rounded-xl border bg-background p-2 shadow-sm"
+              className={cn(
+                "grid min-w-0 shrink-0 gap-2 rounded-xl border bg-background p-2 shadow-sm focus-within:border-ring",
+                id ? "sticky bottom-2" : "border-input/60 sm:p-3",
+              )}
               onSubmit={(event) => {
                 event.preventDefault();
                 if (
@@ -1448,6 +1607,63 @@ function AgentPanel({
                     ? "Development request"
                     : "Question"}
               </label>
+              {!id && !prompt && !busy && !pending && (
+                <div
+                  className="flex flex-wrap gap-1"
+                  role="group"
+                  aria-label="Prompt starters"
+                >
+                  {(develop
+                    ? ([
+                        [
+                          Bug,
+                          "Fix a bug",
+                          "Identify the cause and propose a minimal fix with a regression test. The problem is ",
+                        ],
+                        [
+                          TestTubeDiagonal,
+                          "Add tests",
+                          "Find untested behavior and add focused regression tests for ",
+                        ],
+                        [
+                          PencilLine,
+                          "Implement",
+                          "Propose a small, reviewable change that implements ",
+                        ],
+                      ] as const)
+                    : ([
+                        [
+                          FileSearch,
+                          "Explain code",
+                          "Trace the implementation from entry point to observable behavior. Cite files and lines for ",
+                        ],
+                        [
+                          ListChecks,
+                          "Plan a change",
+                          "Outline the smallest implementation plan, affected files, risks and verification steps for ",
+                        ],
+                        [
+                          Search,
+                          "Investigate",
+                          "Cite the relevant code and suggest how to reproduce and diagnose ",
+                        ],
+                      ] as const)
+                  ).map(([Icon, label, text]) => (
+                    <Button
+                      key={label}
+                      variant="secondary"
+                      className="rounded-full px-2"
+                      size="sm"
+                      onClick={() => {
+                        edit(text);
+                        document.getElementById("agent-prompt")?.focus();
+                      }}
+                    >
+                      <Icon aria-hidden /> {label}
+                    </Button>
+                  ))}
+                </div>
+              )}
               <Textarea
                 id="agent-prompt"
                 aria-invalid={!!promptIssue}
@@ -1489,7 +1705,11 @@ function AgentPanel({
               )}
               <div className="flex flex-wrap items-center justify-between gap-1">
                 <span className="px-1 text-xs text-muted-foreground">
-                  Ctrl / ⌘ + Enter
+                  <span className="hidden sm:inline">Ctrl / ⌘ + Enter · </span>
+                  {new TextEncoder()
+                    .encode(prompt)
+                    .length.toLocaleString()} /{" "}
+                  {limits.prompt_bytes.toLocaleString()} bytes
                 </span>
                 <Button
                   className="ml-auto"
