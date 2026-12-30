@@ -623,7 +623,8 @@ async fn recovery_continues_from_a_head_on_any_page_of_the_log() {
         })
         .collect();
     let mut installed = InstalledHeads::default();
-    install_logged(&origin, root.record().root(), &entries, &mut installed)
+    let (root, limit) = (root.record().root(), Default::default());
+    install_logged(&origin, root, &entries, &mut installed, &limit)
         .await
         .unwrap();
 

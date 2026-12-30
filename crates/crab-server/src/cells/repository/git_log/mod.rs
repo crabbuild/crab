@@ -41,7 +41,11 @@ const STATE: &str = "git/log/state";
 /// Largest leaf kept in the Cell. The owner stores a larger one before appending.
 pub(crate) const MAX_LEAF: usize = 1024 * 1024;
 /// Accepted entries that the origin may lack. This bounds recovery work.
-pub(crate) const MAX_PENDING: u64 = 2048;
+///
+/// Half of them can gather while the owner installs the others. A single disk takes
+/// about five seconds to install pushes to 256 branches, and a busy repository gets
+/// more than 600 pushes a second.
+pub(crate) const MAX_PENDING: u64 = 8192;
 /// Refs of new pushes after which an append files older ones. Pushes that are filed
 /// together share the pages that they change, but hold up every push behind them.
 const APPEND_WORK: u64 = 32;

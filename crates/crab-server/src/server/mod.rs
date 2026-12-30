@@ -22,6 +22,7 @@ use axum::serve::ListenerExt as _;
 use capacity::CellCapacityReport;
 use cellar::sdk::NodeOutcome;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
+use crab_write::capsule_protocol::OriginWrites;
 use futures_util::StreamExt as _;
 use std::{
     sync::{
@@ -129,6 +130,8 @@ pub(crate) struct Server {
     /// Bounds those that prepare a pack, and the publications of other requests.
     pub(crate) receive_admission: TransferAdmission,
     pub(crate) leaf_memory: LeafMemory,
+    /// Shares the origin among the push logs of all repositories.
+    pub(crate) origin_writes: Arc<OriginWrites>,
     pub(crate) last_views: Arc<LastViews>,
     pub(crate) histories: Arc<Histories>,
     pub(crate) dataset_projections: ProjectionAdmission,
@@ -228,6 +231,7 @@ impl Server {
             spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
             receive_admission: TransferAdmission::new(transfers),
             leaf_memory: LeafMemory::new(capacity::for_test().leaf_memory_bytes()),
+            origin_writes: Default::default(),
             last_views: Arc::new(LastViews::new(capacity::for_test().view_memory_bytes())),
             histories: Default::default(),
             local_staging,
@@ -955,6 +959,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         spool_admission: TransferAdmission::new(transfers * SPOOLED_PER_SLOT),
         receive_admission: TransferAdmission::new(transfers),
         leaf_memory: LeafMemory::new(capacity.leaf_memory_bytes()),
+        origin_writes: Default::default(),
         last_views: Arc::new(LastViews::new(capacity.view_memory_bytes())),
         histories: Default::default(),
         dataset_projections,

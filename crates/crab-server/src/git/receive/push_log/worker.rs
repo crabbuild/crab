@@ -1,19 +1,21 @@
 //! Moves accepted pushes from the Cell log to the origin.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
 use crab_read::capsule_protocol::CapsuleRepositoryCapture;
 use crab_remote::publication::LogPin;
 use crab_remote_git::RepositoryIdentity;
-use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
+use crab_write::capsule_protocol::{
+    InstalledHeads, LogEntry, OriginWrites, install_logged, open_root,
+};
 use futures_util::future::OptionFuture;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, KeptRun, PushLog, ROOM, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, PushLog, ROOM_BYTES, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -33,7 +35,7 @@ use crate::{
 const LINGER: Duration = Duration::from_secs(1);
 /// Enough pushes to install without waiting for more. The rest of the room takes those
 /// that arrive meanwhile.
-const BATCH: usize = ROOM / 4;
+const BATCH: usize = 256;
 const BATCH_BYTES: usize = ROOM_BYTES / 4;
 /// Time without a push after which the log ends, and without a Git read after which
 /// reads no longer keep the session open.
@@ -59,6 +61,7 @@ pub(super) struct Installer {
     placement: u64,
     epoch: u64,
     heads: InstalledHeads,
+    writes: Arc<OriginWrites>,
 }
 
 impl Installer {
@@ -68,6 +71,7 @@ impl Installer {
         repository: Uuid,
         placement: u64,
         epoch: u64,
+        writes: Arc<OriginWrites>,
     ) -> Self {
         Self {
             log,
@@ -76,6 +80,7 @@ impl Installer {
             placement,
             epoch,
             heads: InstalledHeads::default(),
+            writes,
         }
     }
 
@@ -155,7 +160,8 @@ impl Installer {
             leaf: accepted.leaf.as_ref().map(|leaf| &leaf.run),
         });
         let entries = entries.collect::<Vec<_>>();
-        install_logged(&self.log.origin, root, &entries, &mut self.heads).await?;
+        let origin = &self.log.origin;
+        install_logged(origin, root, &entries, &mut self.heads, &self.writes).await?;
         Ok(())
     }
 }
@@ -486,7 +492,12 @@ impl Worker {
 
     /// Install the entries accepted so far. Only this worker removes them.
     async fn install_accepted(&mut self) -> Result<()> {
-        let batch = self.session.progress.borrow().entries.clone();
+        let mut batch = BTreeMap::new();
+        // Pushes that wait for room take the places of these.
+        self.session.progress.send_if_modified(|progress| {
+            batch = progress.start_install();
+            !batch.is_empty()
+        });
         if batch.is_empty() {
             return Ok(());
         }
