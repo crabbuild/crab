@@ -29,6 +29,7 @@ pub(super) async fn merge(
     partitions: usize,
     directory: &Path,
     intermediate_bytes: usize,
+    mut progress: impl FnMut() -> Result<()>,
 ) -> Result<SendableRecordBatchStream> {
     if !(2..=scan_plan::MAX_SLOTS).contains(&partitions)
         || !matches!(query.plans.as_slice(), [scan] if scan.ordered)
@@ -64,8 +65,14 @@ pub(super) async fn merge(
                 remaining: &remaining,
             };
             let mut writer = StreamWriter::try_new(output, &stream.schema())?;
-            while let Some(batch) = stream.try_next().await? {
+            if let Some(batch) = stream.try_next().await? {
                 writer.write(&batch)?;
+                // Take one credit per active group while its output is
+                // private. A dead coordinator must not drive further passes.
+                progress()?;
+                while let Some(batch) = stream.try_next().await? {
+                    writer.write(&batch)?;
+                }
             }
             let mut file = writer.into_inner()?.file;
             file.rewind()?;

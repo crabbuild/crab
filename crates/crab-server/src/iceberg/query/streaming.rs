@@ -366,10 +366,11 @@ impl Frames {
 
 // Materialize only verified runs in the final child's private directory.
 // A takeover reconstructs them from the sealed slots, never from local paths.
-pub(in crate::iceberg) async fn merge_sorted(
+pub(in crate::iceberg) async fn merge_runs(
     catalog: &Catalog,
     attempt: Attempt,
     mut parts: Vec<Part>,
+    grouped: bool,
     statement: &[u8],
     schemas: &[Vec<u8>],
 ) -> Result<Payload, CatalogError> {
@@ -378,7 +379,12 @@ pub(in crate::iceberg) async fn merge_sorted(
     let bytes = parts.iter().map(|part| part.bytes).sum::<usize>();
     // Keep the original verified files through child exit. An intermediate
     // pass has a separate, enforced byte budget and never writes to storage.
-    let rewrite = intermediate_runs(partitions);
+    let rewrite = if grouped {
+        0
+    } else {
+        intermediate_runs(partitions)
+    };
+    let multipass = rewrite > 0;
     let intermediate_bytes = if rewrite > 0 {
         parts.sort_by_key(|part| part.bytes);
         let selected: usize = parts[..rewrite].iter().map(|part| part.bytes).sum();
@@ -388,7 +394,12 @@ pub(in crate::iceberg) async fn merge_sorted(
     } else {
         0
     };
-    let reservation = (bytes + intermediate_bytes) as u64;
+    let reservation = (bytes + intermediate_bytes) as u64
+        + if grouped {
+            super::super::scan_plan::SPILL_BYTES
+        } else {
+            0
+        };
     let scratch = catalog
         .server
         .local_staging
@@ -425,21 +436,88 @@ pub(in crate::iceberg) async fn merge_sorted(
         file.write_all(&END).await.map_err(|_| busy())?;
         file.flush().await.map_err(|_| busy())?;
     }
-    authorize(catalog).await?;
-    let mut worker = Worker::spawn(Some(scratch)).await?;
-    let plans = worker.prepare(statement, schemas).await?;
-    if !matches!(plans.as_slice(), [p] if p.ordered) {
-        return Err(busy());
-    }
-    worker
-        .send(&super::super::tree::canonical(&Operation::MergeSorted {
+    let operation = if grouped {
+        Operation::MergeGroups {
+            partitions,
+            stream: true,
+        }
+    } else {
+        Operation::MergeSorted {
             partitions,
             intermediate_bytes,
-        })?)
-        .await?;
-    worker
-        .upload_pages(catalog, &mut [], attempt, Some(frames.rows))
-        .await
+        }
+    };
+    let operation = super::super::tree::canonical(&operation)?;
+    let mut directory = scratch;
+    let mut retried = false;
+    loop {
+        authorize(catalog).await?;
+        let mut worker = Worker::spawn(Some(directory)).await?;
+        let plans = worker.prepare(statement, schemas).await?;
+        let valid = if grouped {
+            ScanPlan::join_group(&plans).is_some()
+        } else {
+            matches!(plans.as_slice(), [p] if p.ordered)
+        };
+        if !valid {
+            return Err(busy());
+        }
+        worker.send(&operation).await?;
+        if multipass && !worker.intermediates(catalog).await? {
+            // The child was reaped before it could publish any pages. Its
+            // anonymous files are gone, but the verified inputs and their
+            // reservation survive for one retry under the same deadline.
+            if retried || catalog.server.cancellation.is_cancelled() {
+                return Err(busy());
+            }
+            tracing::warn!(request=%attempt.request, "restarting interrupted SQL merge");
+            directory = worker.scratch.take().ok_or_else(busy)?;
+            retried = true;
+            continue;
+        }
+        let expected = (!grouped).then_some(frames.rows);
+        return worker
+            .upload_pages(catalog, &mut [], attempt, expected)
+            .await;
+    }
+}
+
+impl Worker {
+    // Only an unexpected process exit before MERGE_READY is replayable.
+    // Typed errors, bad frames and all failures after that boundary escape.
+    async fn intermediates(&mut self, catalog: &Catalog) -> Result<bool, CatalogError> {
+        use crate::iceberg::scan_plan::{MERGE_PROGRESS, MERGE_READY};
+        loop {
+            match self.stdout.read_u8().await {
+                Ok(MERGE_READY) => return Ok(true),
+                Ok(MERGE_PROGRESS) => {
+                    if catalog.server.cancellation.is_cancelled() {
+                        return Err(busy());
+                    }
+                    #[cfg(test)]
+                    if catalog
+                        .server
+                        .iceberg
+                        .interrupt_merge
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        self.child.kill().await.map_err(|_| busy())?;
+                        break;
+                    }
+                    if self.send(&[]).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
+                _ => return Err(busy()),
+            }
+        }
+        match self.exit().await {
+            Err(CatalogError::Unavailable(_)) => Ok(false),
+            Err(other) => Err(other),
+            Ok(()) => Err(busy()),
+        }
+    }
 }
 
 pub(super) async fn page(

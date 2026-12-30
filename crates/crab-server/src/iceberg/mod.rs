@@ -105,6 +105,10 @@ pub(crate) struct State {
     jobs: query::jobs::Registry,
     #[cfg(test)]
     stop_after_sql_acceptance: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    group_splits: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    interrupt_merge: std::sync::atomic::AtomicBool,
     pressure: Arc<pressure::Pressure>,
     retained: snapshot::Claims,
     requests: Arc<Semaphore>,
@@ -133,6 +137,10 @@ impl State {
             jobs: Default::default(),
             #[cfg(test)]
             stop_after_sql_acceptance: Default::default(),
+            #[cfg(test)]
+            group_splits: Default::default(),
+            #[cfg(test)]
+            interrupt_merge: Default::default(),
             pressure: Default::default(),
             retained: Default::default(),
             requests: Arc::new(Semaphore::new(REQUEST_CAPACITY)),

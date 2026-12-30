@@ -139,13 +139,9 @@ impl Workload {
 // Each heavy bucket borrows at most one different reducer. Sorting once by
 // cost and slot gives both members the same partner on replay. No bucket
 // can be read a third time, even when several keys are hot.
-pub(super) fn split_join(
-    rows: &[[u64; 2]],
-    bytes: usize,
-    bucket: usize,
-) -> Option<super::JoinSplit> {
+pub(super) fn split_joins(rows: &[[u64; 2]], bytes: usize) -> Vec<(super::JoinSplit, usize)> {
     if bytes > super::MAP_BYTES {
-        return None;
+        return Vec::new();
     }
     let mut costs: Vec<_> = rows
         .iter()
@@ -153,24 +149,25 @@ pub(super) fn split_join(
         .map(|(slot, [left, right])| (u128::from(*left) * u128::from(*right), slot))
         .collect();
     costs.sort_unstable();
+    let mut splits = Vec::new();
     for (&(cold, helper), &(peak, hot)) in costs.iter().zip(costs.iter().rev()).take(rows.len() / 2)
     {
-        if bucket != hot && bucket != helper {
-            continue;
-        }
         // Candidate pairs include hash collisions. Leave small buckets alone
         // and require at least a quarter less peak work after the split.
         let [left, right] = rows[hot];
         let larger_half = u128::from(left.max(right).div_ceil(2)) * u128::from(left.min(right));
         if peak < 65_536 || (larger_half + cold) * 4 > peak * 3 {
-            return None;
+            continue;
         }
-        return Some(super::JoinSplit {
-            hot,
-            side: usize::from(right > left),
-        });
+        splits.push((
+            super::JoinSplit {
+                hot,
+                side: usize::from(right > left),
+            },
+            helper,
+        ));
     }
-    None
+    splits
 }
 
 #[cfg(test)]
@@ -180,24 +177,23 @@ mod tests {
     #[test]
     fn dominant_join_shares_only_with_the_lightest_reducer_within_budget() {
         let rows = [[25, 20], [200, 1000], [20, 5]];
-        let split = |i| split_join(&rows, super::super::MAP_BYTES, i).map(|s| (s.hot, s.side));
-        assert_eq!(
-            [split(0), split(1), split(2)],
-            [None, Some((1, 1)), Some((1, 1))]
-        );
-        assert!(split_join(&rows, super::super::MAP_BYTES + 1, 1).is_none());
-        assert!(split_join(&[[500, 500]; 2], 100, 0).is_none());
-        assert!(split_join(&[[5, 50], [0, 0]], 100, 0).is_none());
+        let splits = split_joins(&rows, super::super::MAP_BYTES);
+        assert_eq!(splits.len(), 1);
+        let (split, helper) = splits[0];
+        assert_eq!((split.hot, split.side, helper), (1, 1, 2));
+        assert!(split_joins(&rows, super::super::MAP_BYTES + 1).is_empty());
+        assert!(split_joins(&[[500, 500]; 2], 100).is_empty());
+        assert!(split_joins(&[[5, 50], [0, 0]], 100).is_empty());
     }
 
     #[test]
     fn equally_hot_buckets_get_disjoint_helpers_and_keep_the_larger_side_split() {
         let rows = [[601, 200], [200, 601], [1, 2], [2, 1]];
-        let layout = std::array::from_fn::<_, 4, _>(|i| {
-            let split = split_join(&rows, 1024, i).unwrap();
-            (split.hot, split.side)
-        });
-        assert_eq!(layout, [(0, 0), (1, 1), (1, 1), (0, 0)]);
+        let layout = split_joins(&rows, 1024)
+            .into_iter()
+            .map(|(split, helper)| (split.hot, split.side, helper))
+            .collect::<Vec<_>>();
+        assert_eq!(layout, [(1, 1, 2), (0, 0, 3)]);
     }
 
     #[test]

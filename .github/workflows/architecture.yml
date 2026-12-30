@@ -400,6 +400,7 @@ jobs:
             iceberg::tests::preview::query::distributed_external_sort_merges_five_runs_and_expands_narrow_slots \
             iceberg::tests::preview::query::distributed_hot_join_exceeds_one_reducer_and_preserves_cold_pairs \
             iceberg::tests::preview::query::distributed_join_shares_two_hot_buckets_while_a_peer_is_busy \
+            iceberg::tests::preview::query::distributed_hot_join_recombines_two_groups_and_keeps_both_helpers_keys \
             iceberg::tests::preview::query::distributed_ordered_limits_merge_once_and_offset_stays_local \
             iceberg::tests::preview::query::distributed_background_groups_stream_multiple_reducer_chunks_without_a_rescan \
             iceberg::tests::preview::query::distributed_background_join_and_partial_groups_preserve_duplicates_and_empty_buckets \

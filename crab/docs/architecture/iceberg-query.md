@@ -967,7 +967,7 @@ that exceeds its budget can cause a fresh local execution at the same pin.
   key as its grouping column. For global counts and integer sums over
   eligible joins, each reducer computes an aggregate on its assigned pairs
   and the final worker adds the partial results with overflow checks.
-  An ungrouped join may [share a hot bucket](#sharing-a-hot-join-bucket).
+  Eligible joins may [share hot buckets](#sharing-a-hot-join-bucket).
   For other distributed results the final worker checks schemas, total rows
   and IPC bytes before concatenation. Result order is unspecified.
 - A projection over one table with an optional filter can use
@@ -987,9 +987,9 @@ that exceeds its budget can cause a fresh local execution at the same pin.
 
 In an inner join, a key appearing L times on the left and R times on
 the right produces L × R pairs before further filtering. Hashing by key
-alone sends all those pairs to one reducer. For ungrouped projections
-and additive scalar joins, each mapper records the two row counts per
-bucket in its private Cell receipt. No key samples leave the worker.
+alone sends all those pairs to one reducer. For plain projections and
+eligible scalar and grouped aggregates, each mapper records the two row
+counts per bucket in its private Cell receipt. No key samples leave the worker.
 
 The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
 uses the product of the totals as an upper bound on candidate pairs.
@@ -1010,7 +1010,16 @@ row positions on the larger side and the other keeps odd positions.
 Both retain the smaller side in full. Equal keys in the helper's own
 bucket cannot match keys in the hot bucket. Every matching pair therefore
 appears once, including duplicates. Recovery repeats the decision from
-the same sealed counts. Grouped joins keep each key on one reducer.
+the same sealed counts.
+
+A grouped join can split when the projection includes its one join key
+exactly once and all aggregates are non-distinct counts or integer sums.
+Reducers apply the original filters and join before aggregating. A final
+worker regroups by the projected key and adds the partial counts and
+widened sums. It reads buffered partials within the 1 MiB reply budget
+or streams verified background runs from private files, reserving the
+input size plus 512 MiB of spill capacity. Averages, distinct aggregates
+and groups with hidden keys stay together on one reducer per key.
 
 Each helper adds one Cell read and at most one range GET per external
 mapper. No bucket is shared twice. Extra reads cover at most one copy of
@@ -1051,9 +1060,18 @@ when consumers need a repeatable sequence.
 | External run storage | For K chunks, K PUTs, up to K verification GETs, K merge GETs and K DELETEs on release. No additional LIST or HEAD |
 | Private result | Normal page, byte, expiry and tenant limits still apply |
 
-A takeover can read completed runs again without reopening their data
-files. It reconstructs local streams and restarts the merge passes under
-a new attempt. An over-budget run or intermediate pass fails the distributed attempt. Narrow
+During a multi-pass merge the worker requests credit on its first
+intermediate write in each nonempty group. If the child exits unexpectedly
+before it signals readiness for final output, the coordinator rechecks
+access and starts one replacement under the same deadline. It retains
+the original verified files and disk reservation. The failed child's
+anonymous intermediates disappear on exit. This retry needs no shuffle
+GETs or new result objects. A protocol violation, known worker error or
+failure after the output boundary cannot take this retry.
+
+A replacement coordinator can reconstruct the inputs from sealed runs
+without rereading table files. An over-budget run or intermediate pass
+fails the distributed attempt. Narrow
 the projection or filter the input. A new attempt cannot publish a
 partial export from a previous owner.
 
@@ -1182,8 +1200,8 @@ durability overhead and transient serialization buffers. Normal release
 removes the chunks. Recovery needs no files from the failed host.
 
 The preview changes ledger keys, plan fingerprints, placement and
-worker bucket encoding. Before switching versions, stop admission,
-drain active jobs and
+worker encoding. The current worker handshake is version 7. Before
+switching versions, stop admission, drain active jobs and
 allow all retry IDs to expire (15 minutes from issuance plus up to 30
 seconds of clock skew). Let maintenance reclaim expired work, then deploy
 the same `crab-server` version on every replica. Mixing versions could admit the same ID twice.

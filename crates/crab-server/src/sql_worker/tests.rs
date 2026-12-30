@@ -572,6 +572,102 @@ async fn split_join_replays_odd_map_boundaries_and_keeps_the_helpers_cold_bucket
 }
 
 #[tokio::test]
+async fn split_groups_combine_only_additive_outputs_after_filters_and_deletes() {
+    let names = ["t".to_owned(), "u".to_owned()];
+    let make = async |sql: &str| {
+        let mut data = Vec::new();
+        push(&mut data, &serde_json::to_vec(&(sql, &names)).unwrap());
+        for _ in 0..2 {
+            let mut table = input(
+                sql,
+                &[Some(0), Some(0), Some(1), None, Some(3), Some(3), Some(9)],
+                &[4],
+            );
+            frame(&mut table).unwrap();
+            data.extend_from_slice(&table);
+        }
+        prepared(data.into()).await.unwrap()
+    };
+    for expr in ["avg(t.renamed)", "count(distinct u.renamed)"] {
+        let sql = format!(
+            "select t.renamed, {expr} from t join u on t.renamed=u.renamed group by t.renamed"
+        );
+        let query = make(&sql).await;
+        assert!(query.plans.iter().all(|p| p.grouped_key.is_none()));
+    }
+    let sql = "select count(*) as n, t.renamed as k, sum(u.renamed) as total from t join u on t.renamed=u.renamed where u.renamed < 9 group by t.renamed";
+    let op = Operation::Map {
+        partitions: 2,
+        directory: std::env::temp_dir(),
+    };
+    let mut map = Bytes::from(
+        exchange::run(make(sql).await, sql, &names, op, || unreachable!())
+            .await
+            .unwrap(),
+    );
+    let hot = frame(&mut map).unwrap();
+    let cold = frame(&mut map).unwrap();
+    let mut partials = Vec::new();
+    for bucket in 0..2 {
+        let mut blocks = Vec::new();
+        if bucket == 1 {
+            blocks.extend([cold.clone(), cold.clone()]);
+        }
+        blocks.extend([hot.clone(), hot.clone()]);
+        let mut next = blocks.into_iter();
+        let op = Operation::Reduce {
+            partitions: 2,
+            stream: false,
+            bucket,
+            split: Some(scan_plan::JoinSplit { hot: 0, side: 1 }),
+        };
+        partials.push(Bytes::from(
+            exchange::run(make(sql).await, sql, &names, op, || {
+                Ok(next.next().unwrap())
+            })
+            .await
+            .unwrap(),
+        ));
+    }
+    let mut inputs = partials.into_iter();
+    let op = Operation::MergeGroups {
+        partitions: 2,
+        stream: false,
+    };
+    let result = exchange::run(make(sql).await, sql, &names, op, || {
+        Ok(inputs.next().unwrap())
+    })
+    .await
+    .unwrap();
+    let mut actual = Vec::new();
+    for batch in StreamReader::try_new(result.as_slice(), None).unwrap() {
+        let batch = batch.unwrap();
+        let values = |i| {
+            batch
+                .column(i)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+        };
+        let sums = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        actual.extend(values(1).iter().zip(values(0)).zip(sums));
+    }
+    actual.sort();
+    assert_eq!(
+        actual,
+        [
+            ((Some(0), Some(16)), Some(0)),
+            ((Some(1), Some(4)), Some(4)),
+            ((Some(3), Some(4)), Some(12))
+        ]
+    );
+}
+
+#[tokio::test]
 async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
     use std::sync::atomic::{AtomicU8, Ordering};
     let parts = 3;
@@ -609,7 +705,7 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
         (
             "select t.renamed, count(*) from t join u on t.renamed=u.renamed group by t.renamed",
             2,
-            None,
+            Some(0),
             vec![(Some(-2), 4), (Some(1), 9), (Some(4), 1), (Some(5), 1)],
         ),
     ] {
@@ -674,7 +770,12 @@ async fn exchange_colocates_null_groups_and_matches_keys_from_other_mappers() {
             .unwrap();
             out.push(Bytes::from(bytes));
         }
-        assert!(maps.iter().all(Bytes::is_empty));
+        let trailer = if n == 2 && partial_key.is_some() {
+            parts * 8
+        } else {
+            0
+        };
+        assert!(maps.iter().all(|map| map.len() == trailer));
         let mut queue = out.into_iter();
         let result = exchange::run(
             make(0).await,
@@ -867,7 +968,7 @@ async fn external_merge_matches_local_order_with_nulls_duplicates_and_empty_runs
             std::fs::write(dir.path().join(scan_plan::run_name(slot)), bytes).unwrap();
         }
         let query = prepared(input(sql, &[], &[])).await.unwrap();
-        let stream = ordered::merge(&query, parts.len(), dir.path(), 0)
+        let stream = ordered::merge(&query, parts.len(), dir.path(), 0, || Ok(()))
             .await
             .unwrap();
         let merged = encode(stream, lineage::metadata(&query.plan))
@@ -965,7 +1066,9 @@ async fn five_runs_fit_scratch_for_only_two_small_inputs() {
     }
     let query = prepared(input(sql, &[], &[])).await.unwrap();
     // Rewriting four runs would require over 8 KiB for the values alone.
-    let mut stream = ordered::merge(&query, 5, dir.path(), 4096).await.unwrap();
+    let mut stream = ordered::merge(&query, 5, dir.path(), 4096, || Ok(()))
+        .await
+        .unwrap();
     let mut actual = Vec::new();
     while let Some(batch) = stream.try_next().await.unwrap() {
         actual.extend(
@@ -994,8 +1097,26 @@ async fn multiple_passes_bound_scratch_and_preserve_null_order_across_all_slots(
         std::fs::write(dir.path().join(scan_plan::run_name(slot)), bytes).unwrap();
     }
     let query = prepared(input(sql, &[], &[])).await.unwrap();
-    assert!(ordered::merge(&query, n, dir.path(), 1).await.is_err());
-    let mut stream = ordered::merge(&query, n, dir.path(), 1 << 20)
+    assert!(
+        ordered::merge(&query, n, dir.path(), 1, || Ok(()))
+            .await
+            .is_err()
+    );
+    for fail in 1..=4 {
+        let mut groups = 0;
+        let interrupted = ordered::merge(&query, n, dir.path(), 1 << 20, || {
+            groups += 1;
+            if groups == fail {
+                return Err("interrupted".into());
+            }
+            Ok(())
+        })
+        .await;
+        assert!(interrupted.is_err());
+        assert_eq!(groups, fail);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), n);
+    }
+    let mut stream = ordered::merge(&query, n, dir.path(), 1 << 20, || Ok(()))
         .await
         .unwrap();
     let mut actual = Vec::new();
@@ -1020,14 +1141,22 @@ async fn external_merge_requires_complete_runs_and_projected_sort_keys() {
     let dir = tempfile::tempdir().unwrap();
     let sql = "select renamed from t order by renamed";
     let query = prepared(input(sql, &[], &[])).await.unwrap();
-    assert!(ordered::merge(&query, 2, dir.path(), 0).await.is_err());
+    assert!(
+        ordered::merge(&query, 2, dir.path(), 0, || Ok(()))
+            .await
+            .is_err()
+    );
     let wrong = fixture(input("select reused from t", &[Some(1)], &[]), false)
         .await
         .unwrap();
     for slot in 0..2 {
         std::fs::write(dir.path().join(scan_plan::run_name(slot)), &wrong).unwrap();
     }
-    assert!(ordered::merge(&query, 2, dir.path(), 0).await.is_err());
+    assert!(
+        ordered::merge(&query, 2, dir.path(), 0, || Ok(()))
+            .await
+            .is_err()
+    );
     for sql in [
         "select renamed from t order by reused",
         "select renamed from t order by renamed limit 5",

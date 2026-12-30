@@ -7,7 +7,7 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
     query::{self, Logical, Prepared, Worker, busy, streaming::Partition},
-    scan_plan::{JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, WorkerFailure},
+    scan_plan::{JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, ScanPlan, WorkerFailure},
     snapshot::Pinned,
 };
 use crate::{
@@ -170,19 +170,13 @@ fn complete(parts: Vec<Option<Part>>) -> Result<Vec<Part>, CatalogError> {
 
 // Derive the split from sealed maps on every host, including on replay.
 // Only the helper needs one additional bucket read. No new durable stage.
-pub(super) async fn join_split(
-    catalog: &Catalog,
-    attempt: Attempt,
-    job: &Job,
-    bucket: usize,
-    maps: &[Part],
-) -> Result<(Option<JoinSplit>, Vec<Part>), CatalogError> {
+fn join_splits(job: &Job, maps: &[Part]) -> Result<Vec<(JoinSplit, usize)>, CatalogError> {
     let mut rows = vec![[0u64; 2]; job.partitions];
     let mut bytes = 0;
     for part in maps {
         let metrics: Vec<Metrics> = serde_json::from_str(&part.metrics).map_err(|_| busy())?;
         if metrics.len() != 2 || metrics[0].bucket_rows.is_empty() {
-            return Ok((None, Vec::new()));
+            return Ok(Vec::new());
         }
         bytes += metrics[0].exchange_bytes;
         for (side, metric) in metrics.into_iter().enumerate() {
@@ -194,7 +188,20 @@ pub(super) async fn join_split(
             }
         }
     }
-    let Some(split) = placement::split_join(&rows, bytes, bucket) else {
+    Ok(placement::split_joins(&rows, bytes))
+}
+
+pub(super) async fn join_split(
+    catalog: &Catalog,
+    attempt: Attempt,
+    job: &Job,
+    bucket: usize,
+    maps: &[Part],
+) -> Result<(Option<JoinSplit>, Vec<Part>), CatalogError> {
+    let Some((split, _)) = join_splits(job, maps)?
+        .into_iter()
+        .find(|(split, helper)| bucket == split.hot || bucket == *helper)
+    else {
         return Ok((None, Vec::new()));
     };
     if bucket == split.hot {
@@ -242,7 +249,7 @@ async fn checkpoint(
                 blocks.push(block);
                 bytes = &bytes[length..];
             }
-            // Only ungrouped joins append the side counts. Bind them to the
+            // Only splittable joins append the side counts. Bind them to the
             // same first-writer-wins receipt as the actual shuffle blocks.
             if metrics.len() == 2 && bytes.len() == job.partitions * 8 {
                 for metric in &mut metrics {
@@ -828,10 +835,25 @@ impl Assignment<'_, '_> {
         let mut metrics: Vec<_> = prepared.inputs.iter().map(|_| Metrics::default()).collect();
         let statement = prepared.plan.statement.clone();
         let schemas = prepared.plan.schemas.clone();
+        let grouped_join = ScanPlan::join_group(&prepared.plan.plans).is_some();
+        let mut combine_groups = false;
         let mut initial = Some(prepared);
         let mut results = Vec::new();
         let mut terminal = None;
         for stage in 0..=usize::from(self.job.exchange.is_some()) {
+            if stage == 1 && grouped_join {
+                // Reproduce the reducer decision even if every reducer was
+                // checkpointed before takeover. Split groups cannot concatenate.
+                let splits = join_splits(self.job, &results)?;
+                combine_groups = !splits.is_empty();
+                tracing::debug!(buckets = splits.len(), "grouped join splits");
+                #[cfg(test)]
+                self.catalog
+                    .server
+                    .iceberg
+                    .group_splits
+                    .store(splits.len(), std::sync::atomic::Ordering::Relaxed);
+            }
             let prior = if recovering {
                 self.parts(Select::Stage(stage)).await?
             } else {
@@ -964,11 +986,12 @@ impl Assignment<'_, '_> {
         if !has_capacity(&self.catalog.server) {
             return Err(busy().into());
         }
-        if self.job.ordered() {
-            let output = query::streaming::merge_sorted(
+        if self.job.ordered() || (self.job.paged && combine_groups) {
+            let output = query::streaming::merge_runs(
                 self.catalog,
                 self.lease,
                 results,
+                combine_groups,
                 &statement,
                 &schemas,
             )
@@ -981,12 +1004,16 @@ impl Assignment<'_, '_> {
         }
         let mut worker = Worker::iceberg(&self.catalog.server).await?;
         worker.prepare(&statement, &schemas).await?;
+        let operation = if combine_groups {
+            Operation::MergeGroups {
+                partitions,
+                stream: false,
+            }
+        } else {
+            Operation::Merge { partitions }
+        };
         let bytes = worker
-            .combine(
-                Operation::Merge { partitions },
-                terminal.as_deref(),
-                &results,
-            )
+            .combine(operation, terminal.as_deref(), &results)
             .await?;
         Ok((metrics, query::Payload::Buffered(bytes)))
     }

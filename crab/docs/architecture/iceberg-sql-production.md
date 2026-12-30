@@ -76,13 +76,15 @@ merge bounded candidates from independent scans. Eligible background
 checkpointed Arrow runs from local disk in passes of up to four inputs.
 The 1 GiB checkpoint budget is divided among active sort slots.
 Placement splits a dominant file into row groups and considers remaining
-row capacity. Eligible ungrouped joins can
+row capacity. Eligible joins can
 [share multiple hot buckets](iceberg-query.md#sharing-a-hot-join-bucket)
-using disjoint pairs of reducers. An idle peer can accept a slot declined
+using disjoint pairs of reducers. A final worker recombines grouped counts
+and integer sums. An idle peer can accept a slot declined
 before execution. With more than four ordered runs, only the smallest runs
-needed to reach the final fan-in pass through intermediate files.
+needed to reach the final fan-in pass through intermediate files. A lost
+child can restart once from verified local runs before the final pass.
 The [elastic execution plan](iceberg-sql-elastic-execution.md) covers
-grouped join skew, more logical tasks than slots and sustained mixed-fleet
+key-level collision detection, more logical tasks than slots and sustained mixed-fleet
 qualification. These remain open.
 All release gates below remain open.
 
@@ -633,7 +635,7 @@ including failed attempts. Separate Cell durability traffic from data I/O.
 | Long job | For 720 seconds of uninterrupted execution, allow about 24 job renewal commands at 30-second intervals and 14 conditional claim PUTs at 50-second intervals per distinct retained view. Add Cell acknowledgements, queue time, handoff reads and provider clock operations separately. |
 | Cold explain | One metadata GET, one list GET and one GET per selected manifest per input, excluding Git capture. One selected manifest costs three GETs. No data payload. |
 | Broad scan | At 256 MiB per file, two header/footer reads and sixteen 16 MiB ranges per file give 7,200 data GETs for 100 GiB and 73,728 for 1 TiB. Measure delete and metadata reads separately. |
-| External shuffle | For M external maps and N reducers, budget M PUTs, up to M verification GETs, M × N range GETs and M DELETEs per stage before retries. Track bytes per hot bucket. |
+| External shuffle | For M external maps and N reducers, budget M PUTs, up to M verification GETs, M × N range GETs, M additional range GETs per split bucket and M DELETEs per stage before retries. Track bytes per hot bucket. |
 | Full 1 GiB result | At 64 chunks plus one manifest, budget 65 PUTs, 65 GETs for a complete cold download and 65 logical DELETEs. Account for verification or partial chunks separately. |
 | Result page | One manifest GET on a cold lookup plus the chunks intersecting the page. Zero provider LIST or HEAD for a known immutable result. Measure extra bytes fetched for small pages. |
 | Retention | At 1,000 full-size results per day and 24-hour retention, allow 1,000 GiB live plus incomplete attempts, cleanup lag and replication. Refuse new reservations before exceeding tenant capacity. |

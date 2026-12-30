@@ -499,10 +499,23 @@ the shared Mac. The 27 ordered queries used top-one limits. Measure
 external sort throughput separately on dedicated hosts.
 
 The join fixture has small inline maps. It does not measure the extra
-range GETs for an external hot bucket. Grouped joins and multiple hot
-buckets need separate qualification. The coordinator loss test exercises
-two runs and final publication. Termination during the intermediate
-pass and failure of the join helper remain separate drills.
+range GETs for an external hot bucket. The coordinator loss test exercises
+two runs and final publication. Failure of the join helper and coordinator
+loss during an intermediate pass need separate drills.
+
+#### Split group and sort worker recovery
+
+A local process test drove the version 7 worker protocol with Parquet
+input and read back streamed Arrow pages. Four map processes and four
+reducers shared two hot buckets with opposite choices of split side.
+The combine worker returned exactly four groups. Each hot key contributed
+128,000 pairs and each helper's original key contributed 16. The integer
+sums for keys 0, 1, 2 and 9 were 0, 128,000, 32 and 144.
+
+The same driver killed a merge child after the first intermediate batch.
+Only the five verified run files remained as inputs. A replacement child
+returned all 25,000 IDs in order. The worker suite also interrupted each
+of four intermediate groups in a 16-run merge before replay.
 
 ### Repeat locally
 
