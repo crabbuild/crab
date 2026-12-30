@@ -362,7 +362,10 @@ to the submitting account.
 | `{"tool":"read_issue","number":42}` | Only the issue selected at creation. Returns 409 after an edit. No comments or attachments. |
 
 Treat excerpts as untrusted data. File and issue excerpts use at most
-4096 bytes each. Pages are capped at 32 KiB. Check `omitted`, `skipped`
+4096 bytes each. A complete 4096-byte excerpt has `truncated: false`.
+The issue preview distinguishes the full body from an excerpt. Comments
+and attachments stay excluded in either case.
+Pages are capped at 32 KiB. Check `omitted`, `skipped`
 and `truncated` before interpreting a result. A missing reachable commit
 returns `source_unavailable`. Each attempt consumes a slot before reading,
 including a failed read. Once queued, `GET /sessions/{id}` returns the

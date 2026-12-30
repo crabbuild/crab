@@ -1,4 +1,4 @@
-use super::{Error, FileRange, Result, Source, Writer, disclosure, views::AgentIssue};
+use super::{Error, FileRange, Result, Source, Writer, disclosure, excerpt, views::AgentIssue};
 use crate::{api::code_search::Literal, repository::code_index};
 use crab_remote_git::{EntryKind, GitPath, OperationKind, Revision};
 use serde::Deserialize;
@@ -64,27 +64,6 @@ fn citation(base: &str, path: &str, start: usize, end: usize, text: &str) -> Val
         "url":format!("{base}/{encoded}#L{start}-L{end}")})
 }
 
-pub(super) fn excerpt(text: &str, start: usize, end: usize) -> (String, usize, bool) {
-    let mut out = String::new();
-    let mut last = start - 1;
-    for (index, line) in text.lines().enumerate().skip(start - 1) {
-        if index >= end {
-            return (out, last, true);
-        }
-        if last >= start {
-            out.push('\n');
-        }
-        let available = 4096 - out.len();
-        let take = line.floor_char_boundary(available.min(line.len()));
-        out.push_str(&line[..take]);
-        last = index + 1;
-        if take < line.len() || out.len() >= 4096 {
-            return (out, last, true);
-        }
-    }
-    (out, last, start > 1)
-}
-
 impl Writer<'_> {
     // Preview and tool disclosure must use identical bytes. Screen the
     // entire issue before slicing so a partial credential cannot escape.
@@ -100,7 +79,7 @@ impl Writer<'_> {
         if !disclosure::text(&issue.title) || !disclosure::text(&issue.body) {
             return Ok(None);
         }
-        let (body, _, truncated) = excerpt(&issue.body, 1, 100);
+        let (body, _, truncated) = excerpt::lines(&issue.body, 1, 100);
         Ok(Some(AgentIssue {
             number,
             version,
@@ -286,7 +265,7 @@ pub(super) async fn read(
             if !disclosure::file(name) || !disclosure::text(&text) {
                 return Ok(json!({"omitted":"sensitive_file"}));
             }
-            let (text, last, truncated) = excerpt(&text, *start, *end);
+            let (text, last, truncated) = excerpt::lines(&text, *start, *end);
             if last < *start {
                 return Ok(json!({"omitted":"range_outside_file"}));
             }

@@ -248,7 +248,7 @@ impl Writer<'_> {
                 if !disclosure::file(path) || !disclosure::text(&comment.body) {
                     return Err(Error::NotFound);
                 }
-                let (body, _, truncated) = tools::excerpt(&comment.body, 1, 100);
+                let (body, _, truncated) = excerpt::lines(&comment.body, 1, 100);
                 json!({"label":format!("PR #{pull} · thread #{thread}"),"url":format!("{root}/pull/{pull}/files?thread={thread}"),
                     "base":base,"file":path,"start":comment.start_line,"end":comment.end_line,"side":comment.side,"body":body,
                     "truncated":truncated || comment.suggested_text.is_some()})
@@ -349,7 +349,7 @@ fn failed_step(log: &Value, deadline: i64, range: Option<LogRange>) -> Result<Va
             "annotations":[],"truncated":partial || truncated}),
         );
     }
-    let (text, _, truncated) = tools::excerpt(&text, 1, 100);
+    let (text, _, truncated) = excerpt::lines(&text, 1, 100);
     let annotations: Vec<_> = log["annotations"]
         .as_object()
         .into_iter()

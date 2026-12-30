@@ -44,7 +44,9 @@ export function useSelectedIssue(
           <bdi>{issue.body}</bdi>
         </p>
         <p className="text-xs text-muted-foreground">
-          {issue.truncated && "Only this excerpt is available. "}
+          {issue.truncated
+            ? "Only this excerpt is available. "
+            : "Full issue body shown. "}
           Comments and attachments are excluded.
         </p>
       </section>

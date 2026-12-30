@@ -123,6 +123,7 @@ impl AgentProfile {
             hash.update(include_bytes!("gateway.rs"));
             hash.update(include_bytes!("disclosure.rs"));
             hash.update(include_bytes!("tools.rs"));
+            hash.update(include_bytes!("excerpt.rs"));
             hash.update(include_bytes!("attachment.rs"));
             hash.update(include_bytes!("workspace.rs"));
             hash.update(include_bytes!("payload.rs"));

@@ -31,6 +31,7 @@ mod capture;
 mod conversation;
 mod disclosure;
 mod events;
+mod excerpt;
 pub(crate) use events::EventSignals;
 mod gateway;
 mod payload;

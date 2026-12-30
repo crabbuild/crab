@@ -792,7 +792,7 @@ test("a stale or withheld issue blocks disclosure without hiding submission reco
     number: 1,
     version: 4,
     title: "Fix validation",
-    body: "Private test case",
+    body: "🦀".repeat(1024),
     truncated: false,
   };
   let state: "withheld" | "mismatch" | "ready" | "changed" = "withheld";
@@ -852,6 +852,7 @@ test("a stale or withheld issue blocks disclosure without hiding submission reco
   state = "ready";
   await page.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(page.getByText(source.body)).toBeVisible();
+  await expect(page.getByText(/Full issue body shown/)).toBeVisible();
   await expectNoAccessibilityViolations(page);
   await prompt.fill("Fix the issue");
   await send.click();
