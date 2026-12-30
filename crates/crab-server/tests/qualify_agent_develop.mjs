@@ -72,6 +72,7 @@ try {
   const session = "/agents/sessions/" + session_id;
   const approval = page.getByLabel(/I reviewed/);
   await approval
+    .or(page.getByText("Turn complete", { exact: true }))
     .or(page.getByRole("alert"))
     .first()
     .waitFor({ timeout: signed ? 660000 : 180000 });
@@ -84,14 +85,6 @@ try {
     "tools",
     usage,
   );
-  expect(snapshot.status).toBe("completed");
-  expect(snapshot.source).toMatchObject({
-    develop: true,
-    commit: base,
-    issue: 1,
-    issue_version: 1,
-  });
-  expect(snapshot.tool_calls).toBe(signed ? 7 : 5);
   const events = [];
   while (events.length < revision) {
     const batch = await read(session + "/events?after=" + events.length);
@@ -103,6 +96,20 @@ try {
     }
     expect(batch.next).toBe(events.length);
   }
+  // A final answer can follow a refused edit without creating a review.
+  // Report only the server's reason codes, never private tool payloads.
+  const failures = events
+    .filter((event) => event.omitted || event.type === "interrupted")
+    .map(({ seq, reason, omitted }) => ({ seq, reason: reason ?? omitted }));
+  expect(failures).toEqual([]);
+  expect(snapshot.status).toBe("completed");
+  expect(snapshot.source).toMatchObject({
+    develop: true,
+    commit: base,
+    issue: 1,
+    issue_version: 1,
+  });
+  expect(snapshot.tool_calls).toBe(signed ? 7 : 5);
   const decisions = events.filter((event) => event.usage);
   expect(decisions.map((e) => e.tool ?? e.type)).toEqual([
     "read_issue",
@@ -132,7 +139,6 @@ try {
       revision: 0,
     })),
   );
-  expect(events.some((e) => e.omitted)).toBe(false);
   const results = events.filter((e) => e.type === "command_result");
   expect(results).toHaveLength(signed ? 2 : 0);
   if (signed) {

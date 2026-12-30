@@ -239,6 +239,16 @@ impl File {
     }
 }
 
+// Pi echoes a short journal reference. The durable read and browser event
+// retain the full digest, including for files disclosed in excerpts.
+pub(super) fn model_read(result: &str, seq: usize) -> serde_json::Result<String> {
+    let mut page: Value = serde_json::from_str(result)?;
+    if page["text"].is_string() {
+        page["version"] = json!(format!("read-{seq}"));
+    }
+    Ok(page.to_string())
+}
+
 #[derive(Default, Clone, Serialize)]
 pub(super) struct Workspace {
     pub revision: u32,
@@ -251,6 +261,8 @@ pub(super) struct Workspace {
     // never changes the manifest digest or adds another stored file copy.
     #[serde(skip)]
     reads: BTreeMap<String, String>,
+    #[serde(skip)]
+    versions: BTreeMap<String, (String, String)>,
     #[serde(skip)]
     windows: BTreeMap<String, Vec<std::ops::Range<usize>>>,
 }
@@ -471,9 +483,14 @@ pub(super) struct ReviewGroup {
 impl Workspace {
     pub fn load(log: &Journal) -> Result<Self> {
         let mut saved = Self::default();
-        let records: Vec<_> = log.records.iter().filter(|r| r.in_context()).collect();
-        for pair in records.windows(2) {
-            if matches!(&pair[1], Record::Prompt { .. }) {
+        let records: Vec<_> = log
+            .records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.in_context())
+            .collect();
+        for &[(_, first), (index, second)] in records.array_windows() {
+            if matches!(second, Record::Prompt { .. }) {
                 saved.proposal = None;
             }
             let [
@@ -493,7 +510,7 @@ impl Workspace {
                     workspace_snapshot,
                     ..
                 },
-            ] = pair
+            ] = [first, second]
             else {
                 continue;
             };
@@ -533,11 +550,13 @@ impl Workspace {
                         saved.windows.entry(path.into()).or_default().push(range);
                         text = full;
                     }
-                    if receipt["revision"] != saved.revision
-                        || receipt["version"] != blake3::hash(text.as_bytes()).to_string()
-                    {
+                    let version = blake3::hash(text.as_bytes()).to_string();
+                    if receipt["revision"] != saved.revision || receipt["version"] != version {
                         return Err(Error::Conflict);
                     }
+                    saved
+                        .versions
+                        .insert(format!("read-{}", index + 1), (path.into(), version));
                     saved.reads.insert(path.into(), text);
                 }
                 continue;
@@ -569,7 +588,7 @@ impl Workspace {
             if receipt["accepted"] != true {
                 continue;
             }
-            match gateway::tool(name, arguments).and_then(|tool| saved.resolve(tool)) {
+            match gateway::tool(name, arguments).and_then(|tool| saved.resolve(tool).ok()) {
                 Some(Tool::EditFiles { revision, edits }) if revision == saved.revision => {
                     let bases: BTreeMap<String, Base> =
                         serde_json::from_value(receipt["bases"].clone())?;
@@ -591,9 +610,31 @@ impl Workspace {
         Ok(blake3::hash(&serde_json::to_vec(self)?).to_string())
     }
 
+    // Resolve before both live execution and replay. A reference from another
+    // path or revision must never select the current bytes by default.
+    pub fn resolve(&self, tool: Tool) -> std::result::Result<Tool, &'static str> {
+        let mut tool = self.resolve_import(tool).ok_or("capture_unavailable")?;
+        if let Tool::EditFiles { revision, edits } = &mut tool {
+            if *revision != self.revision {
+                return Err("stale_revision");
+            }
+            for edit in edits {
+                if edit.expected == "absent" {
+                    continue;
+                }
+                let (path, version) = self.versions.get(&edit.expected).ok_or("stale_file")?;
+                if path != &edit.path {
+                    return Err("stale_file");
+                }
+                edit.expected.clone_from(version);
+            }
+        }
+        Ok(tool)
+    }
+
     // Live imports and replay must bind the same paths and modes to the
     // last command at this revision. The model supplies no replacement bytes.
-    pub fn resolve(&self, tool: Tool) -> Option<Tool> {
+    fn resolve_import(&self, tool: Tool) -> Option<Tool> {
         let Tool::ImportFiles {
             revision,
             capture,
@@ -720,6 +761,7 @@ impl Workspace {
         }
         self.revision += 1;
         self.reads.clear();
+        self.versions.clear();
         self.windows.clear();
         self.proposal = None;
         self.capture = None;
@@ -894,13 +936,7 @@ impl Workspace {
                     json!({"workspace_path":path,"revision":revision,"version":file.version(),"text":file.text}),
                 );
             }
-            Tool::EditFiles {
-                revision: expected,
-                edits,
-            } => {
-                if revision != *expected {
-                    return Ok(refused("stale_revision"));
-                }
+            Tool::EditFiles { edits, .. } => {
                 if edits.is_empty() || edits.len() > 8 {
                     return Ok(refused("invalid_or_overlapping_edits"));
                 }

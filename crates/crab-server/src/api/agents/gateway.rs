@@ -12,7 +12,7 @@ pub(super) const MODEL: &str = "deepseek-flash";
 
 pub(super) fn system(source: &Source) -> String {
     let mode = if source.capture.is_some() {
-        "Develop a reviewed change. Search and read_file refer to the original commit. Use read_workspace before edits. Use the returned revision and version, or absent for new files. Propose the final changes. Only claim test results from run_command receipts. Never claim publication."
+        "Develop a reviewed change. Search and read_file refer to the original commit. Use read_workspace before edits. Copy each file's version into expected, or use absent for new files. An omitted edit made no changes. Only propose accepted changes. Only claim test results from run_command receipts. Never claim publication."
     } else {
         "You can only read and answer."
     };
@@ -71,7 +71,7 @@ pub(super) fn schemas(source: &Source, command_seconds: Option<u16>) -> Vec<Valu
                 json!({"directory":string,"cursor":{"type":"integer","minimum":1}}),json!(["directory"])),
             schema("read_workspace","Read editable text and its full-file version. Missing files have version absent. Larger files (up to 64 KiB) return an exact excerpt. Set start to a 1-based line or pass next as byte offset for another excerpt. Use find for partial edits.",json!({"path":string,"start":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}),json!(["path"])),
             schema("edit_files",
-                "Atomic edits. Use expected from read_workspace. To change passages, read the file at this revision. Set find to an exact unique substring, text to its replacement and delete=false. Repeat a path only for disjoint passages in that same original text with the same expected version. For truncated reads each find must fit in one excerpt. Only for complete reads, omit find to replace a whole file or, with delete=true and empty text, delete it.",
+                "Atomic edits. For an existing file, copy its read_workspace version into expected at this revision. For a new file set expected to absent, delete=false and omit find. For passages set find to an exact unique substring, text to its replacement and delete=false. Repeat a path only for disjoint passages in that same original text with the same expected version. For truncated reads each find must fit in one excerpt. Only for complete reads, omit find to replace a whole file or, with delete=true and empty text, delete it.",
                 json!({"revision":version,"edits":{"type":"array","minItems":1,"maxItems":8,
                     "items":{"type":"object","additionalProperties":false,
                         "properties":{"path":string,"expected":string,"text":string,"delete":{"type":"boolean"},

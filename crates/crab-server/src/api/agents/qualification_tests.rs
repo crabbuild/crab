@@ -63,6 +63,7 @@ async fn scripted(
                 let page = receipt(i);
                 let path = page["workspace_path"].as_str().unwrap();
                 assert_eq!(page["text"], fixture["before"][path]);
+                assert!(page["version"].as_str().unwrap().starts_with("read-"));
                 let change = &fixture["replacements"][path];
                 edits.push(json!({"path":path,"expected":page["version"],"find":change[0],"text":change[1],"delete":false}));
             }

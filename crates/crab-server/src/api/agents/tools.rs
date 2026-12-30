@@ -112,10 +112,10 @@ pub(super) async fn read(
         None
     };
     let tool = if let Some((saved, _)) = &workspace {
-        let Some(resolved) = saved.resolve(tool) else {
-            return Ok(json!({"revision":saved.revision,"omitted":"capture_unavailable"}));
-        };
-        resolved
+        match saved.resolve(tool) {
+            Ok(resolved) => resolved,
+            Err(reason) => return Ok(json!({"revision":saved.revision,"omitted":reason})),
+        }
     } else {
         tool
     };

@@ -835,6 +835,12 @@ impl Run<'_> {
                     let result = match self.log.records.get(cursor) {
                         Some(Record::Observation {
                             id: saved, result, ..
+                        }) if *saved == id && name == "read_workspace" => {
+                            workspace::model_read(result, cursor + 1)
+                                .map_err(|_| Failure::Worker)?
+                        }
+                        Some(Record::Observation {
+                            id: saved, result, ..
                         }) if *saved == id && name != "ask_user" => result.clone(),
                         Some(Record::Resumed {
                             answer: Some((i, text)),

@@ -111,8 +111,11 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         )
         .unwrap()
     };
-    assert!(saved.resolve(import(&json!("wrong"))).is_none());
-    let Some(Tool::EditFiles { edits, .. }) = saved.resolve(import(&page["capture"])) else {
+    assert!(matches!(
+        saved.resolve(import(&json!("wrong"))),
+        Err("capture_unavailable")
+    ));
+    let Ok(Tool::EditFiles { edits, .. }) = saved.resolve(import(&page["capture"])) else {
         panic!("missing import");
     };
     let mut bases = BTreeMap::from([(
@@ -128,7 +131,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
     let saved = saved.apply(&edits, &bases).unwrap();
     assert_eq!(saved.files.len(), 1);
     assert_eq!(saved.files["a"].text.as_deref(), Some("first"));
-    assert!(saved.resolve(import(&page["capture"])).is_none());
+    assert!(saved.resolve(import(&page["capture"])).is_err());
 
     log.records.push(decision);
     log.records.push(Record::Observation {
@@ -142,7 +145,7 @@ fn replay_binds_private_bytes_to_the_latest_command_and_reviewed_revision() {
         Workspace::load(&log)
             .unwrap()
             .resolve(import(&page["capture"]))
-            .is_none()
+            .is_err()
     );
     if let Record::Observation {
         files: Some(data), ..
@@ -530,6 +533,59 @@ fn workspace_history_distinguishes_empty_and_missing_without_private_bytes() {
         );
         assert!(serde_json::to_vec(&event).unwrap().len() < 32 * 1024 - 256);
     }
+}
+
+#[test]
+fn model_versions_bind_a_verified_read_to_its_path_and_revision_across_replay() {
+    let mut log = journal();
+    let version = blake3::hash(b"old").to_string();
+    let result =
+        json!({"workspace_path":"a","revision":0,"text":"old","version":version}).to_string();
+    log.records.push(Record::Decision {
+        part: Part::ToolCall {
+            id: "read".into(),
+            name: "read_workspace".into(),
+            arguments: json!({"path":"a"}),
+        },
+        usage: Default::default(),
+    });
+    // The public event position includes pauses, even though the model skips them.
+    log.records
+        .push(Record::Interrupted(crate::cells::agents::Failure::Worker));
+    log.records.push(Record::Observation {
+        id: "read".into(),
+        result: result.clone(),
+        files: None,
+        listing_after: None,
+        workspace_snapshot: None,
+    });
+    let shown: Value = serde_json::from_str(&model_read(&result, 3).unwrap()).unwrap();
+    assert_eq!(shown["version"], "read-3");
+    let saved = Workspace::load(&log).unwrap();
+    let edit = |path: &str, expected: &str, revision: u32| {
+        gateway::tool(
+            "edit_files",
+            &json!({"revision":revision,"edits":[
+                {"path":path,"expected":expected,"find":"old","text":"new","delete":false}
+            ]}),
+        )
+        .unwrap()
+    };
+    for (path, expected) in [("a", "read-2"), ("b", "read-3"), ("a", "wrong")] {
+        assert!(matches!(
+            saved.resolve(edit(path, expected, 0)),
+            Err("stale_file")
+        ));
+    }
+    let Ok(Tool::EditFiles { edits, .. }) = saved.resolve(edit("a", "read-3", 0)) else {
+        panic!("missing verified version");
+    };
+    assert_eq!(edits[0].expected, version);
+    let changed = saved.apply(&edits, &base()).unwrap();
+    assert!(matches!(
+        changed.resolve(edit("a", "read-3", 1)),
+        Err("stale_file")
+    ));
 }
 
 #[test]

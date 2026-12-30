@@ -408,6 +408,13 @@ replacement. Persist immutable payloads before a manifest references them.
 An edit command compares the workspace revision and expected file version.
 Commit its new manifest pointer and tool receipt atomically.
 
+For existing files, Pi copies the short `version` from `read_workspace`
+into `expected` for an edit or import. For example, `read-7` identifies the
+seventh journal event. Crab checks that the read belongs to the same path
+and workspace revision, then compares the full content digest. The journal
+and browser retain that digest. An accepted change invalidates all prior
+read references. Use `absent` for a new file.
+
 Materialize the verified manifest over the checkout in the guest. If applying
 a saved edit fails, discard the guest and reconstruct from the acknowledged
 manifest. Never claim that a changed sandbox file is durable on its own.
