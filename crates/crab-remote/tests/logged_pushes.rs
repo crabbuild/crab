@@ -1419,7 +1419,8 @@ async fn a_fetch_reads_only_what_its_client_lacks() {
     let (objects, requests, bytes) = plan_fetch(&session, &reads, topic[1], &haves).await;
     println!("branch in a checkpoint: {requests} requests, {bytes} bytes");
     assert_eq!(objects, 10);
-    assert!(requests <= 16 && bytes < 256 * 1024);
+    // One request for a small tree costs less than several for some of its pages.
+    assert!(requests <= 8 && bytes < 320 * 1024);
     session.runtime.shutdown().await;
 }
 
@@ -1718,6 +1719,36 @@ async fn a_fetch_of_large_directories_shares_its_memory() {
     session.runtime.shutdown().await;
 }
 
+/// A look at recorded changes can only make the response smaller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_of_recorded_changes_waits_for_no_memory() {
+    const COMMITS: usize = 40;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, commits) = history(directory.path(), 200, 1, COMMITS);
+    let tip = commits[COMMITS - 1];
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for new in [base, tip].map(Some) {
+        let name = MAIN.to_owned();
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+    }
+    // The caches give way to other reads, and what the session itself keeps does not.
+    let runtime = &session.runtime;
+    let memory = runtime.snapshot().await.resident_capacity_bytes;
+    assert!(runtime.reserve_bytes(memory).await.is_err());
+    let free = memory - runtime.snapshot().await.resident_bytes;
+    let _others = runtime.reserve_bytes(free).await.unwrap();
+    let (objects, ..) = plan_fetch(&session, &reads, tip, &[base]).await;
+    // Each commit has its own three trees and file.
+    assert_eq!(objects, 5 * COMMITS);
+    session.runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_brings_the_files_that_reverted_states_share() {
     const COMMITS: usize = 8;
@@ -1783,6 +1814,26 @@ async fn a_client_that_lacks_more_than_a_thousand_commits_needs_no_native_git() 
         println!("{objects} objects: {requests} requests, {bytes} bytes");
         assert_eq!(objects, missing(directory, [&tip], &[*client], None).len());
     }
+    session.runtime.shutdown().await;
+}
+
+/// The dates of commits tell a fetch where the history of its client can begin.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_finds_what_its_client_has_despite_a_wrong_date() {
+    const COMMITS: usize = 600;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (_, commits) = history(directory, 200, 1, COMMITS);
+    let last = commits[COMMITS - 1];
+    // Both branches begin with a commit that seems older than all of these.
+    let change = "M 100644 inline fix\ndata 3\nfix\n";
+    let client = branch_off(directory, "client", last, change).new.unwrap();
+    let change = "M 100644 inline topic\ndata 5\ntopic\n";
+    let tip = branch_off(directory, "topic", last, change).new.unwrap();
+    let (session, reads) = fall_behind(directory, client, tip).await;
+    let (objects, ..) = plan_fetch(&session, &reads, tip, &[client, last]).await;
+    // The commit, its root and its file.
+    assert_eq!(objects, 3);
     session.runtime.shutdown().await;
 }
 
@@ -2172,7 +2223,9 @@ async fn a_clone_of_one_branch_reads_no_closure_of_the_others() {
     let complete = std::mem::take(&mut *reads.0.lock().unwrap());
     let complete = complete.iter().map(|(_, bytes)| bytes).sum::<u64>();
     println!("{objects} objects: {requests} requests, {bytes} of {complete} bytes");
-    assert!(requests <= 8 && 2 * bytes < complete);
+    // The branches share pieces of closures, which one request reads. Each closure has a
+    // table of its own that names them.
+    assert!(requests <= 8 && 3 * bytes < 2 * complete);
     session.runtime.shutdown().await;
 }
 
