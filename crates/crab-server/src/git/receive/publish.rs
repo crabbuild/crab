@@ -322,9 +322,10 @@ pub(super) async fn run(
     let staging = Arc::new(staging);
     let mut parsed = read_native_request(&body, defer_readiness).await?;
     let (request, _) = &parsed;
-    if request.updates.is_empty() {
+    if request.updates.is_empty() && request.absent.is_empty() {
         return Ok(vec![]);
     }
+    let warning = (!request.absent.is_empty()).then_some("deleting a non-existent ref");
     let sideband = request.sideband;
     if sideband {
         // The client may already have disconnected.
@@ -381,7 +382,7 @@ pub(super) async fn run(
             }
             Ok(report) if sideband => {
                 let mut reply = Vec::with_capacity(report.len() + 16);
-                receive_wire::sideband(&mut reply, &report)?;
+                receive_wire::sideband(&mut reply, warning, &report)?;
                 return Ok(reply);
             }
             result => return result,
@@ -441,8 +442,7 @@ pub(crate) async fn publish_existing_objects(
     let staging = server.local_staging.reserve(1, cancel)?;
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
-        report_status: false,
-        sideband: false,
+        ..Default::default()
     };
     run_request(
         server,
@@ -576,8 +576,7 @@ pub(super) async fn publish_pack(
         .unwrap_or_default();
     let request = receive_wire::ReceiveRequest {
         updates: vec![update],
-        report_status: false,
-        sideband: false,
+        ..Default::default()
     };
     run_request(
         server,
@@ -659,6 +658,18 @@ async fn run_request(
         return Ok(vec![]);
     }
     let (access, _) = writer(server, principal, &entry).await?;
+    if !request.absent.is_empty() {
+        if let Some(name) = created_since(&entry, &request.absent).await? {
+            let reason = "ref exists; fetch and retry";
+            let error = crab_git::receive_plan::ReceivePlanError::Ref { name, reason };
+            return report_rejection(server, principal, &request, error.into()).await;
+        }
+        if request.updates.is_empty() {
+            // No commit proves that the refs above came from the owner.
+            fence::confirm_owner(server, principal).await?;
+            return report_success(&request);
+        }
+    }
     let pushed = input.wire && matches!(input.publication, Publication::NativePush);
     // Inherited organization policy and import grants have separate
     // authorities and cannot be captured by a single Repository Cell read.
@@ -1067,6 +1078,16 @@ async fn run_request(
     }
 }
 
+/// A ref that exists although the client found none with its name to delete.
+async fn created_since(entry: &Repository, absent: &BTreeSet<String>) -> Result<Option<String>> {
+    let refs = entry.ref_oids(absent).await?;
+    // The client cannot know about a ref that the listing hides.
+    let mut shown = absent
+        .iter()
+        .filter(|name| !crate::git::actions_event_ref(name));
+    Ok(shown.find(|name| refs.contains_key(*name)).cloned())
+}
+
 /// Tell Git why its push was refused. Errors that prove no refusal pass through.
 async fn report_rejection(
     server: &Server,
@@ -1111,7 +1132,7 @@ async fn report_rejection(
     tracing::warn!(?error, "Git push refused");
     super::fence::confirm_owner(server, principal).await?;
     let mut bytes = Vec::new();
-    receive_wire::report(&mut bytes, &request.updates, unpack, Some(&reason))?;
+    receive_wire::report(&mut bytes, request, unpack, Some(&reason))?;
     Ok(bytes)
 }
 
@@ -1947,7 +1968,7 @@ async fn publish_attempt(
             let mut bytes = Vec::new();
             receive_wire::report(
                 &mut bytes,
-                &request.updates,
+                request,
                 None,
                 Some("path is locked by another user"),
             )?;
@@ -2067,9 +2088,13 @@ async fn report_committed(
     if !logged {
         webhooks::wake(server, entry);
     }
+    report_success(request)
+}
+
+fn report_success(request: &receive_wire::ReceiveRequest) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     if request.report_status {
-        receive_wire::report(&mut bytes, &request.updates, None, None)?;
+        receive_wire::report(&mut bytes, request, None, None)?;
     }
     Ok(bytes)
 }

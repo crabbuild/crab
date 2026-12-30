@@ -673,6 +673,7 @@ repository state.
 | Initial branch push | Supported |
 | Fast-forward branch update | Supported |
 | Branch creation and deletion | Supported, except protected or default-branch deletion |
+| Deletion of a missing ref | Succeeds with a warning, as in stock Git |
 | Lightweight and annotated tags | Supported |
 | Atomic multi-ref batch | Supported |
 | Forced or non-fast-forward update | Rejected atomically unless a branch ruleset allows it |

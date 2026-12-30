@@ -804,6 +804,29 @@ async fn one_push_can_create_move_and_delete_refs_before_the_origin_has_them() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_deletion_of_a_missing_ref_succeeds_only_while_it_is_missing() {
+    let fleet = Fleet::new();
+    let host = fleet.start("owner", &Arc::default()).await;
+    let (_, path) = fleet.repository(&host).await;
+    let remote = url(&host);
+    let again = git(&path, &["push", &remote, ":refs/heads/gone"]).await;
+    let shown = String::from_utf8_lossy(&again.stderr);
+    assert!(again.status.success(), "{shown}");
+    assert!(shown.contains("warning: deleting a non-existent ref"));
+    let second = commit(&path, "second").await;
+    success(&path, &["push", &remote, ":refs/heads/gone", "main"]).await;
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, second);
+    // Another client can create the ref after this one listed them.
+    let zero = "0".repeat(40);
+    let command = format!("{zero} {zero} refs/heads/main\0report-status");
+    let body = format!("{:04x}{command}0000", command.len() + 4).into_bytes();
+    let report = post(&remote, "git-receive-pack", body).await.text().await;
+    assert!(report.unwrap().contains("ng refs/heads/main ref exists"));
+    assert_eq!(remote_tip(&path, &host, "refs/heads/main").await, second);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_new_refs_cannot_conflict_by_name() {
     const ROUNDS: usize = 6;
     let fleet = Fleet::new();
