@@ -3552,12 +3552,10 @@ async fn partitioned_export_reads_over_100k_matches_and_64_mib_in_source_order()
 #[ignore = "build the debug crab-server binary first"]
 async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
     use reqwest::{Method, StatusCode};
-    let h = Harness::new_with_store(
-        false,
-        false,
-        crab_storage::Store::new(Arc::new(object_store::memory::InMemory::new())),
-    )
-    .await;
+    let counter = Arc::new(crab_storage::test_support::CountingObjectStore::new(
+        Arc::new(object_store::memory::InMemory::new()),
+    ));
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(counter.clone())).await;
     h.initialize_directory().await;
     let cookie = h.login().await;
     let repo = h
@@ -3638,6 +3636,11 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
                 let view = h.json(&format!("{path}/{id}"), &cookie).await;
                 if view["state"] != "running" {
                     assert_eq!(view["rows"], expected, "{view}");
+                    assert!(view.get("object").is_none());
+                    if sql.contains("AS category") {
+                        assert_eq!(view["result_rows"], 2);
+                        assert!(view["expires"].is_i64());
+                    }
                     assert_eq!(view["completed_lanes"], 3);
                     assert_eq!(view["total_lanes"], 3);
                     // Each lane fits one 64-group slice only with balanced ownership.
@@ -3664,6 +3667,7 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
         .find(|row| row["query"].as_str().unwrap().contains("AS category"))
         .unwrap();
     let id = grouped["id"].as_str().unwrap();
+    counter.reset();
     for format in ["csv", "parquet", "jsonl"] {
         let url = format!("{}{path}/{id}/export?format={format}", h.origin);
         let response = h
@@ -3710,6 +3714,29 @@ async fn distributed_query_divides_two_single_shard_pages_between_lanes() {
             ),
         }
     }
+    let reads = counter
+        .requests()
+        .into_iter()
+        .filter(|r| r.location.contains("sql-results/v1/"))
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 3);
+    let object = object_store::path::Path::from(reads[0].location.clone());
+    let ciphertext = repo
+        .store
+        .get_immutable_bounded(&object, 1 << 20)
+        .await
+        .unwrap();
+    assert!(!ciphertext.windows(8).any(|s| s == b"category"));
+    repo.store.delete(&object).await.unwrap();
+    let response = h
+        .http
+        .get(format!("{}{path}/{id}/export?format=jsonl", h.origin))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert!(!response.status().is_success());
+    assert!(response.headers().get("content-disposition").is_none());
     h.close().await;
     worker.await.unwrap().unwrap();
 }

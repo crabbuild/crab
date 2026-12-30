@@ -3,6 +3,7 @@
 use super::{
     CLASS, Mutation, MutationResult, Read, Transaction,
     dataset_jobs::{Artifact, Scope, Target, Work},
+    iceberg_outputs,
 };
 use crate::{
     auth::Identity,
@@ -27,7 +28,25 @@ pub(crate) enum Batch {
 }
 
 const LIMIT_MESSAGE: &str = "Background result exceeds 256 rows or 64 KiB. Narrow the query.";
+const RETENTION_MS: i64 = 24 * 60 * 60_000;
 const HISTORY: usize = 8;
+
+// Kept in the private Cell only. The per-object key outlives the worker
+// and is never exposed in HTTP status, including on unauthenticated hosts.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Blob {
+    pub lease: Uuid,
+    pub key: [u8; 32],
+    pub bytes: usize,
+    pub rows: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Inspection {
+    pub view: View,
+    pub object: Option<Blob>,
+}
+
 const LEASE_MS: i64 = 180_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -55,6 +74,8 @@ pub(crate) struct Task {
     pub stripe_small_splits: bool,
     pub lane: usize,
     pub start: Position,
+    #[serde(default)]
+    pub publish: Option<Vec<Row>>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -75,6 +96,12 @@ struct Job {
     stripe_small_splits: bool,
     lanes: [Lane; LANES],
     values: Batch,
+    #[serde(default)]
+    publish: Option<Lane>,
+    #[serde(default)]
+    result: Option<Blob>,
+    #[serde(default)]
+    expires: Option<i64>,
     checkpoints: u64,
     error: Option<String>,
 }
@@ -92,6 +119,8 @@ pub(crate) struct View {
     pub state: String,
     pub rows: Option<Vec<std::collections::BTreeMap<String, Option<String>>>>,
     pub error: Option<String>,
+    pub expires: Option<i64>,
+    pub result_rows: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -105,6 +134,11 @@ pub(crate) enum Action {
         next: Option<Position>,
         values: Batch,
     },
+    Reserve {
+        lease: Uuid,
+        bytes: usize,
+    },
+    Publish(Blob),
     TooLarge {
         lease: Uuid,
     },
@@ -124,6 +158,7 @@ pub(crate) struct Command {
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Outcome {
     Accepted,
+    Reserved,
     Busy,
     Conflict,
     Stale,
@@ -245,13 +280,23 @@ fn fold(ops: &[(String, Reduction)], totals: &mut Row, values: Row) -> Result<()
 
 impl Job {
     fn active(&self) -> bool {
-        self.error.is_none() && self.lanes.iter().any(|l| !l.done)
+        self.error.is_none() && (self.lanes.iter().any(|l| !l.done) || self.publish.is_some())
     }
 
     fn available(&self, now: i64) -> Option<usize> {
         self.lanes
             .iter()
+            .chain(&self.publish)
             .position(|lane| !lane.done && lane.lease.is_none_or(|(_, expires)| expires <= now))
+    }
+
+    fn publisher(&self, lease: Uuid, now: i64) -> bool {
+        self.error.is_none()
+            && self
+                .publish
+                .as_ref()
+                .and_then(|lane| lane.lease)
+                .is_some_and(|(id, until)| id == lease && until > now)
     }
 
     fn owned(&self, actor: &Identity) -> bool {
@@ -293,6 +338,8 @@ impl Job {
             state: state.into(),
             rows,
             error: self.error,
+            expires: self.expires,
+            result_rows: self.result.as_ref().map(|o| o.rows),
         }
     }
 
@@ -305,7 +352,12 @@ impl Job {
                 let Some(index) = self.available(now) else {
                     return Ok(Outcome::Stale);
                 };
-                let lane = &mut self.lanes[index];
+                let lane = self
+                    .lanes
+                    .iter_mut()
+                    .chain(&mut self.publish)
+                    .nth(index)
+                    .ok_or(Error::Invalid("Missing SQL lane"))?;
                 if lane.attempts >= 3 {
                     self.error = Some("partition retry limit exceeded".into());
                     return Ok(Outcome::Accepted);
@@ -321,11 +373,18 @@ impl Job {
                     stripe_small_splits: self.stripe_small_splits,
                     lane: index,
                     start: lane.start,
+                    publish: match &self.values {
+                        Batch::Multiple { rows } if index == LANES => Some(rows.clone()),
+                        _ => None,
+                    },
                 })));
             }
             Action::Cancel(actor) if self.owned(&actor) => {
                 self.error = Some("cancelled".into());
                 return Ok(Outcome::Accepted);
+            }
+            Action::Complete { lease, .. } if self.publisher(lease, now) => {
+                return Ok(Outcome::Stale);
             }
             Action::TooLarge { lease }
             | Action::Fail { lease }
@@ -335,6 +394,7 @@ impl Job {
         let Some(lane) = self
             .lanes
             .iter_mut()
+            .chain(&mut self.publish)
             .find(|l| matches!(l.lease,Some((id,expires)) if id==lease && expires>now))
         else {
             return Ok(Outcome::Stale);
@@ -373,6 +433,11 @@ impl Job {
         }
         lane.attempts = 0;
         self.checkpoints += 1;
+        if self.lanes.iter().all(|l| l.done)
+            && matches!(&self.values,Batch::Multiple{rows} if !rows.is_empty())
+        {
+            self.publish = Some(Lane::default());
+        }
         Ok(Outcome::Accepted)
     }
 }
@@ -418,6 +483,7 @@ impl Read for History {
             if let Some(job) = cx.document::<Job>(&path)?
                 && job.owned(&actor)
                 && job.plan.target == target
+                && job.expires.is_none_or(|end| end > cx.now_ms())
                 && job.error.is_none()
                 && !job.active()
             {
@@ -437,7 +503,7 @@ impl Read for Inspect {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 511;
     type Input = (Scope, Uuid, Identity);
-    type Output = Option<View>;
+    type Output = Option<Inspection>;
 
     fn execute(cx: &mut Transaction<'_>, (scope, id, actor): Self::Input) -> Result<Self::Output> {
         scope.validate(cx)?;
@@ -446,7 +512,12 @@ impl Read for Inspect {
             Some(job) if job.id == id => Some(job),
             _ => cx.document::<Job>(&format!("{key}/{id}"))?,
         };
-        Ok(job.filter(|j| j.owned(&actor)).map(Job::view))
+        Ok(job
+            .filter(|j| j.owned(&actor) && j.expires.is_none_or(|end| end > cx.now_ms()))
+            .map(|job| Inspection {
+                object: job.result.clone(),
+                view: job.view(),
+            }))
     }
 }
 
@@ -491,7 +562,12 @@ impl Mutation for Change {
                 let history = format!("{key}/history");
                 let mut ids = cx.document::<Vec<Uuid>>(&history)?.unwrap_or_default();
                 if ids.len() >= HISTORY {
-                    cx.delete_document(&format!("{key}/{}", ids.remove(0)))?;
+                    let expired = ids.remove(0);
+                    let path = format!("{key}/{expired}");
+                    if let Some(object) = cx.document::<Job>(&path)?.and_then(|j| j.result) {
+                        iceberg_outputs::retire(cx, expired, object.lease)?;
+                    }
+                    cx.delete_document(&path)?;
                 }
                 ids.push(old.id);
                 cx.put_document(&format!("{key}/{}", old.id), &old)?;
@@ -512,6 +588,9 @@ impl Mutation for Change {
                     plan,
                     stripe_small_splits: true,
                     lanes: Default::default(),
+                    publish: None,
+                    result: None,
+                    expires: None,
                     checkpoints: 0,
                     error: None,
                 },
@@ -521,7 +600,34 @@ impl Mutation for Change {
             let Some(mut job) = current.filter(|j| j.id == id) else {
                 return Ok(MutationResult::Rejected(Outcome::Stale));
             };
-            let outcome = job.apply(action, cx.now_ms())?;
+            let now = cx.now_ms();
+            let outcome = match action {
+                Action::Reserve { lease, bytes } if job.publisher(lease, now) => {
+                    if iceberg_outputs::reserve(cx, id, lease, 0, bytes)? {
+                        Outcome::Reserved
+                    } else {
+                        job.error = Some("SQL result storage quota exceeded".into());
+                        Outcome::Accepted
+                    }
+                }
+                Action::Publish(object) if job.publisher(object.lease, now) => {
+                    let expires = now.saturating_add(RETENTION_MS);
+                    iceberg_outputs::seal_parts(
+                        cx,
+                        id,
+                        object.lease,
+                        object.bytes,
+                        1,
+                        Some(expires),
+                    )?;
+                    job.publish = None;
+                    job.result = Some(object);
+                    job.values = Batch::Multiple { rows: Vec::new() };
+                    job.expires = Some(expires);
+                    Outcome::Accepted
+                }
+                other => job.apply(other, now)?,
+            };
             if matches!(outcome, Outcome::Stale) {
                 return Ok(MutationResult::Rejected(outcome));
             }

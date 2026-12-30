@@ -2515,9 +2515,15 @@ checkpoint count, commit and source row count. Only `complete` returns
 rows. **DELETE** on the same URL cancels the job and fences late results.
 One job can run per repository.
 
-The Cell retains that job and the last
-eight replaced jobs, including SQL, actor, pinned root and aggregate
-state. Repeating a retained request ID with the same input is idempotent.
+The Cell retains that job and the last eight replaced jobs, including
+SQL, actor and pinned root. Scalar counts and empty results remain inline.
+After all lanes finish, a leased worker publishes nonempty grouped and
+ordered results to private encrypted storage. These results expire after
+24 hours or earlier on history eviction. The status response includes
+`result_rows` and `expires` (Unix milliseconds). A missing or damaged object
+fails the read. Publication reserves space against the repository's shared
+1 GiB SQL budget before upload. A failed deletion remains charged until
+cleanup confirms removal. Repeating a retained request ID with the same input is idempotent.
 The submitting administrator needs current access to read a result.
 Data Studio remembers the job ID for the split in tab session storage.
 Open **Recent results** to recover retained results for that exact split
@@ -2554,8 +2560,8 @@ reopens, cache eviction and retries.
 
 Resuming mid-file may reopen the
 index, footer and LFS receipt and repeat a HEAD. Checkpoints and status
-use the Repository Cell. No separate idle poll, result object or shuffle
-files are required for these reductions.
+use the Repository Cell. An object-backed result adds one create-only PUT
+and one GET per read, plus cleanup through the existing SQL alarm.
 
 #### Request budgets and local verification
 

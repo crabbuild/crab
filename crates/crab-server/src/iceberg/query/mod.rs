@@ -7,7 +7,7 @@ mod explain;
 pub(super) mod history;
 pub(super) mod jobs;
 pub(super) mod monitor;
-mod output;
+pub(crate) mod output;
 mod queued;
 mod quota;
 mod result_pages;
@@ -732,7 +732,11 @@ pub(crate) async fn dispatch(
                 }
             }
             message = wakes.recv(), if pending.len() < 4 => {
-                let Some(wake) = message else { break };
+                let Some(mut wake) = message else { break };
+                if server.s3.is_none() {
+                    wake.work.requests.clear();
+                    wake.work.queued.clear();
+                }
                 let Some(repo) = server.repositories.by_id(wake.repository) else { continue };
                 // Coalesce duplicate jobs without blocking a later expired
                 // lease in the same repository behind a long recovery.

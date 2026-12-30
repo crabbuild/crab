@@ -92,7 +92,7 @@ async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
         node.client
             .query::<Inspect>(repository, None, (scope, id, plan.actor.clone()))
     };
-    let view = status().await.unwrap().output.unwrap();
+    let view = status().await.unwrap().output.unwrap().view;
     assert_eq!(view.checkpoints, 1);
     assert_eq!((view.completed_lanes, view.total_lanes), (0, LANES));
     assert!(view.rows.is_none());
@@ -127,7 +127,7 @@ async fn restart_resumes_the_next_group_once_and_keeps_partial_rows_private() {
             Outcome::Accepted
         ));
     }
-    let view = status().await.unwrap().output.unwrap();
+    let view = status().await.unwrap().output.unwrap().view;
     assert_eq!(view.rows.unwrap()[0]["n"].as_deref(), Some("143"));
     let saved = node
         .client
@@ -170,6 +170,9 @@ fn individually_valid_slices_cannot_publish_a_truncated_group_result() {
         },
         stripe_small_splits: true,
         lanes: Default::default(),
+        publish: None,
+        result: None,
+        expires: None,
         checkpoints: 1,
         error: None,
     };
@@ -199,6 +202,9 @@ fn takeover_and_cancellation_fence_late_completions() {
         values: Batch::Scalar(vec![None]),
         stripe_small_splits: true,
         lanes: Default::default(),
+        publish: None,
+        result: None,
+        expires: None,
         checkpoints: 0,
         error: None,
     };
@@ -240,4 +246,70 @@ fn ordered_merge_preserves_exact_keys_null_placement_and_duplicates() {
     let mut rows = vec![row(high - 1), row(-2)];
     merge(&ops, &mut rows, vec![row(high), row(high), vec![None]]).unwrap();
     assert_eq!(rows, [vec![None], row(high), row(high), row(high - 1)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_after_reservation_fences_the_final_publisher() {
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8789".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let mut plan = plan(repository);
+    plan.reductions.push(("label".into(), Reduction::Group));
+    let id = Uuid::now_v7();
+    let scope = plan.target.scope;
+    let send = |action| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            Command { scope, id, action },
+        )
+    };
+    send(Action::Submit(Box::new(plan.clone()))).await.unwrap();
+    for _ in 0..LANES {
+        let lease = Uuid::now_v7();
+        send(Action::Claim { lease }).await.unwrap();
+        send(Action::Complete {
+            lease,
+            next: None,
+            values: Batch::Multiple {
+                rows: vec![vec![Some("1".into()), None]],
+            },
+        })
+        .await
+        .unwrap();
+    }
+    let lease = Uuid::now_v7();
+    let Outcome::Claimed(task) = send(Action::Claim { lease }).await.unwrap().output else {
+        panic!("missing publisher")
+    };
+    assert_eq!(task.publish.unwrap()[0][0].as_deref(), Some("3"));
+    assert!(matches!(
+        send(Action::Reserve { lease, bytes: 80 })
+            .await
+            .unwrap()
+            .output,
+        Outcome::Reserved
+    ));
+    send(Action::Cancel(plan.actor.clone())).await.unwrap();
+    let object = Blob {
+        lease,
+        key: [1; 32],
+        bytes: 80,
+        rows: 1,
+    };
+    assert!(matches!(
+        send(Action::Publish(object)).await.unwrap().output,
+        Outcome::Stale
+    ));
+    let result = node
+        .client
+        .query::<Inspect>(repository, None, (scope, id, plan.actor))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert_eq!(result.view.state, "cancelled");
+    assert!(result.object.is_none());
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }

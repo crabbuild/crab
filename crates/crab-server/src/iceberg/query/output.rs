@@ -87,7 +87,30 @@ pub(super) async fn put(
         return Err(busy());
     };
     let lease = attempt.lease;
-    let cipher = cipher(server);
+    let key = path(repo, run, lease, part);
+    let digest = put_frames(
+        repo,
+        &key,
+        cipher(server),
+        owner,
+        (run, lease),
+        first,
+        frames,
+    )
+    .await?;
+    Ok((run, digest))
+}
+
+async fn put_frames(
+    repo: &Repository,
+    key: &object_store::path::Path,
+    cipher: XChaCha20Poly1305,
+    owner: &str,
+    (run, lease): (Uuid, Uuid),
+    first: usize,
+    frames: Vec<Vec<u8>>,
+) -> Result<String, CatalogError> {
+    let bytes = frames.iter().map(|p| p.len() + OVERHEAD).sum();
     let owner = owner.to_owned();
     let (data, digest) = tokio::task::spawn_blocking(move || {
         let mut data = Vec::with_capacity(bytes);
@@ -111,10 +134,9 @@ pub(super) async fn put(
     })
     .await
     .map_err(|_| busy())??;
-    let key = path(repo, run, lease, part);
     let created = tokio::time::timeout(
         Duration::from_secs(30),
-        repo.store.put_if_absent_verified(&key, data.into()),
+        repo.store.put_if_absent_verified(key, data.into()),
     )
     .await
     .map_err(|_| busy())?
@@ -122,7 +144,52 @@ pub(super) async fn put(
     if !created {
         return Err(busy());
     }
-    Ok((run, digest))
+    Ok(digest)
+}
+
+pub(crate) async fn put_dataset(
+    repo: &Repository,
+    run: Uuid,
+    lease: Uuid,
+    key: &[u8; 32],
+    data: Vec<u8>,
+) -> Result<(), CatalogError> {
+    let path = path(repo, run, lease, 0);
+    let owner = format!("dataset/{}", repo.id);
+    put_frames(
+        repo,
+        &path,
+        XChaCha20Poly1305::new(key.into()),
+        &owner,
+        (run, lease),
+        0,
+        vec![data],
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn read_dataset(
+    repo: &Repository,
+    run: Uuid,
+    lease: Uuid,
+    key: &[u8; 32],
+    bytes: usize,
+) -> Result<Vec<u8>, CatalogError> {
+    let path = path(repo, run, lease, 0);
+    let data = repo
+        .store
+        .get_immutable_bounded(&path, bytes as u64)
+        .await
+        .map_err(super::super::storage_failure)?;
+    if data.len() != bytes {
+        return Err(busy());
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let aad = context(&format!("dataset/{}", repo.id), run, lease, 0);
+    tokio::task::spawn_blocking(move || open(&cipher, &aad, &data))
+        .await
+        .map_err(|_| busy())?
 }
 
 pub(super) async fn fetch(

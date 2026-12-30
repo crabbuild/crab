@@ -492,6 +492,8 @@ export function ServerSql({
     state?: "running" | "failed" | "cancelled" | "complete";
     error?: string;
     checkpoints?: number;
+    result_rows?: number | null;
+    expires?: number | null;
     completed_lanes?: number;
     total_lanes?: number;
     rows: Record<string, string | boolean | number | null>[] | null;
@@ -719,7 +721,8 @@ export function ServerSql({
         <div className="my-2 grid min-w-0 gap-1 rounded-md border p-2">
           <p className="text-xs text-muted-foreground">
             Your completed queries for this split and commit. The repository
-            keeps the latest nine jobs. Opening a result keeps your draft.
+            keeps the latest nine jobs. Stored files expire after 24 hours.
+            Opening a result keeps your draft.
           </p>
           <Result state={history}>
             {(items) =>
@@ -789,6 +792,14 @@ export function ServerSql({
               <p role="status">Query cancelled.</p>
             ) : table && data ? (
               <div className="mt-2 min-w-0 overflow-clip rounded-md border">
+                {job && data.expires && (
+                  <p className="px-2 pt-2 text-xs text-muted-foreground">
+                    Private result ·{" "}
+                    {formatCount(data.result_rows ?? table.rows.length, "row")}{" "}
+                    · Expires {new Date(data.expires).toLocaleString()} or when
+                    replaced in history
+                  </p>
+                )}
                 {job && data.state === "complete" && (
                   <SavedResult
                     key={job.id}

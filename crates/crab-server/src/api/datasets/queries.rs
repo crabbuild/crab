@@ -1,12 +1,15 @@
 //! Durable, actor-bound SQL over a pinned sharded split.
 use super::*;
+use crate::cells::repository::iceberg_outputs::{OVERHEAD, PART_BYTES};
+use crate::iceberg::query::output;
 use crate::{
     auth::Identity,
     cells::repository::{
         dataset_exports::Format,
         dataset_jobs::{Receipt, Status},
         dataset_sql::{
-            Action, Batch, Change, Command, History, Inspect, Outcome, Plan, Position, Task,
+            Action, Batch, Blob, Change, Command, History, Inspect, Inspection, Outcome, Plan,
+            Position, Row, Task,
         },
     },
 };
@@ -176,22 +179,26 @@ async fn download(
     let Ok(permit) = read_admission::acquire_bulk(&server) else {
         return Err(Problem::Busy);
     };
-    let view = inspect(&server, &repo, &principal, id).await?;
+    let Inspection { view, object } = inspect(&server, &repo, &principal, id).await?;
     let rows = view.rows.ok_or(app::Error::NotFound)?;
+    let cancel = server.cancellation.child_token();
+    let _guard = cancel.clone().drop_guard();
     let selector = index::Selector {
         rev: view.commit,
         config: view.config,
         split: view.split,
     };
-    let cancel = server.cancellation.child_token();
-    let _guard = cancel.clone().drop_guard();
-    // Recheck reachability without opening shards or re-executing SQL.
     tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
         .await
         .map_err(|_| Problem::Timeout)??;
+    let stored = if let Some(blob) = object.as_ref() {
+        Some(fetch(&repo, id, blob).await?)
+    } else {
+        None
+    };
     let (mime, extension, body) =
         tokio::task::spawn_blocking(move || -> Result<_, index::Error> {
-            let mut body = Vec::new();
+            let mut body = stored.unwrap_or_default();
             for row in rows {
                 serde_json::to_writer(&mut body, &row)?;
                 body.push(b'\n');
@@ -214,7 +221,11 @@ async fn download(
         })
         .await
         .map_err(index::Error::from)??;
-    actor(&server, &repo, &principal).await?;
+    if let Some(blob) = object {
+        recheck(&server, &repo, &principal, id, blob.lease).await?;
+    } else {
+        actor(&server, &repo, &principal).await?;
+    }
     let disposition = format!("attachment; filename=query-{id}.{extension}");
     Ok(read_admission::retain(
         no_store((
@@ -234,9 +245,62 @@ async fn status(
     Path((owner, name, id)): Path<(String, String, Uuid)>,
 ) -> Result<Response, Problem> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
-    Ok(no_store(Json(
-        inspect(&server, &repo, &principal, id).await?,
-    )))
+    let Inspection { mut view, object } = inspect(&server, &repo, &principal, id).await?;
+    if let Some(blob) = object {
+        let Ok(_permit) = read_admission::acquire_metadata(&server) else {
+            return Err(Problem::Busy);
+        };
+        let selector = index::Selector {
+            rev: view.commit.clone(),
+            config: view.config.clone(),
+            split: view.split.clone(),
+        };
+        let cancel = server.cancellation.child_token();
+        let _guard = cancel.clone().drop_guard();
+        tokio::time::timeout(DEADLINE, index::resolve(&server, &repo, &selector, &cancel))
+            .await
+            .map_err(|_| Problem::Timeout)??;
+        let data = fetch(&repo, id, &blob).await?;
+        let rows = serde_json::Deserializer::from_slice(&data)
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(index::Error::from)?;
+        if rows.len() != blob.rows {
+            return Err(index::Error::Invalid.into());
+        }
+        recheck(&server, &repo, &principal, id, blob.lease).await?;
+        view.rows = Some(rows);
+    }
+    Ok(no_store(Json(view)))
+}
+
+async fn fetch(repo: &Repository, id: Uuid, blob: &Blob) -> Result<Vec<u8>, Problem> {
+    tokio::time::timeout(
+        DEADLINE,
+        output::read_dataset(repo, id, blob.lease, &blob.key, blob.bytes),
+    )
+    .await
+    .map_err(|_| Problem::Timeout)?
+    .map_err(|_| Problem::Busy)
+}
+
+// History eviction, expiry and revocation can race storage I/O. Bind the
+// response to the exact attempt even if a request ID has since been reused.
+async fn recheck(
+    server: &Server,
+    repo: &Repository,
+    principal: &Principal,
+    id: Uuid,
+    lease: Uuid,
+) -> Result<(), Problem> {
+    if inspect(server, repo, principal, id)
+        .await?
+        .object
+        .is_none_or(|o| o.lease != lease)
+    {
+        return Err(app::Error::NotFound.into());
+    }
+    Ok(())
 }
 
 async fn inspect(
@@ -244,7 +308,7 @@ async fn inspect(
     repo: &Repository,
     principal: &Principal,
     id: Uuid,
-) -> Result<crate::cells::repository::dataset_sql::View, Problem> {
+) -> Result<Inspection, Problem> {
     let who = actor(server, repo, principal).await?;
     let cell = app::repository_cell(server, repo)?;
     let view = cell
@@ -275,19 +339,27 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
     // The dispatcher already owns a dataset compute slot. Never borrow a
     // foreground page or interactive Iceberg query permit for a partition.
     let lease = Uuid::now_v7();
-    let Outcome::Claimed(task) = change(server, repo, id, Action::Claim { lease }).await? else {
+    let Outcome::Claimed(mut task) = change(server, repo, id, Action::Claim { lease }).await?
+    else {
         return Ok(false);
     };
     let cancel = server.cancellation.child_token();
     let _guard = cancel.clone().drop_guard();
-    let execute = execute(server, repo, &task, &cancel);
+    let execute = async {
+        if let Some(rows) = task.publish.take() {
+            return publish(server, repo, id, lease, &task.plan, rows, &cancel).await;
+        }
+        Ok(match execute(server, repo, &task, &cancel).await? {
+            (_, None) => Action::TooLarge { lease },
+            (next, Some(values)) => Action::Complete {
+                lease,
+                next,
+                values,
+            },
+        })
+    };
     let action = match tokio::time::timeout(Duration::from_secs(150), execute).await {
-        Ok(Ok((_, None))) => Action::TooLarge { lease },
-        Ok(Ok((next, Some(values)))) => Action::Complete {
-            lease,
-            next,
-            values,
-        },
+        Ok(Ok(action)) => action,
         Ok(Err(Problem::Busy)) | Err(_) => return Ok(false),
         Ok(Err(error)) => {
             tracing::debug!(%id,%error,"Dataset SQL partition failed");
@@ -300,19 +372,95 @@ pub(super) async fn run(server: &Server, repo: &Repository, id: Uuid) -> Result<
     ))
 }
 
+fn worker_actor(server: &Server, repo: &Repository, plan: &Plan) -> Principal {
+    // Re-resolve account suspension and current repository grants on each
+    // replica. A local job cannot cross into an authenticated deployment.
+    if plan.local && server.auth.is_none() {
+        Principal::local().scoped_to_repository(Some(repo.id))
+    } else {
+        Principal::table_maintenance(repo.id, plan.actor.clone())
+    }
+}
+
+async fn publish(
+    server: &Server,
+    repo: &Repository,
+    id: Uuid,
+    lease: Uuid,
+    plan: &Plan,
+    rows: Vec<Row>,
+    cancel: &CancellationToken,
+) -> Result<Action, Problem> {
+    let principal = worker_actor(server, repo, plan);
+    actor(server, repo, &principal).await?;
+    let split = &plan.target.split;
+    let selector = index::Selector {
+        rev: split.commit.clone(),
+        config: split.config.clone(),
+        split: split.split.clone(),
+    };
+    if index::resolve(server, repo, &selector, cancel)
+        .await?
+        .target()
+        != plan.target
+    {
+        return Err(index::Error::Invalid.into());
+    }
+    let mut data = Vec::new();
+    for row in &rows {
+        let record = plan
+            .reductions
+            .iter()
+            .map(|(name, _)| name)
+            .zip(row)
+            .collect::<std::collections::BTreeMap<_, _>>();
+        serde_json::to_writer(&mut data, &record).map_err(index::Error::from)?;
+        data.push(b'\n');
+    }
+    let blob = store(server, repo, id, lease, data, rows.len()).await?;
+    actor(server, repo, &principal).await?;
+    Ok(Action::Publish(blob))
+}
+
+async fn store(
+    server: &Server,
+    repo: &Repository,
+    id: Uuid,
+    lease: Uuid,
+    data: Vec<u8>,
+    rows: usize,
+) -> Result<Blob, Problem> {
+    let bytes = data.len() + OVERHEAD;
+    if bytes > PART_BYTES {
+        return Err(Problem::Budget);
+    }
+    if !matches!(
+        change(server, repo, id, Action::Reserve { lease, bytes }).await?,
+        Outcome::Reserved
+    ) {
+        return Err(Problem::Busy);
+    }
+    // Local-mode cursor keys change at restart. Keep a fresh object key
+    // with its private receipt so another replica can always read it.
+    let key = rand::random();
+    output::put_dataset(repo, id, lease, &key, data)
+        .await
+        .map_err(|_| index::Error::Invalid)?;
+    Ok(Blob {
+        lease,
+        key,
+        bytes,
+        rows,
+    })
+}
+
 async fn execute(
     server: &Server,
     repo: &Repository,
     task: &Task,
     cancel: &CancellationToken,
 ) -> Result<(Option<Position>, Option<Batch>), Problem> {
-    // Re-resolve account suspension and current repository grants on each
-    // replica. A local job cannot cross into an authenticated deployment.
-    let principal = if task.plan.local && server.auth.is_none() {
-        Principal::local().scoped_to_repository(Some(repo.id))
-    } else {
-        Principal::table_maintenance(repo.id, task.plan.actor.clone())
-    };
+    let principal = worker_actor(server, repo, &task.plan);
     actor(server, repo, &principal).await?;
     let split = &task.plan.target.split;
     let selector = index::Selector {

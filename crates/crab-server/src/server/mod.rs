@@ -1116,10 +1116,12 @@ async fn run(config: Config, role: Role) -> Result<()> {
                       background.spawn(async move { capture.run_asset_capture(&capture_service).await; Ok(()) });
                       background.spawn(async move { payloads.run_payload_capture(&payload_service).await; Ok(()) });
                   }
+                  // Dataset SQL shares the private object cleanup alarm even on
+                  // installations that do not expose the S3 Tables listener.
+                  if let Some(work) = sql_work.take() {
+                      background.spawn(crate::iceberg::query::dispatch(server.clone(), work));
+                  }
                   if server.s3.is_some() {
-                      if let Some(work) = sql_work.take() {
-                          background.spawn(crate::iceberg::query::dispatch(server.clone(), work));
-                      }
                       background.spawn(crate::s3::multipart::sweep(server.clone()));
                       if server.billing.is_none() {
                           background.spawn(crate::iceberg::maintenance::run(server.clone()));

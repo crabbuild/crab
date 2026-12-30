@@ -13274,6 +13274,8 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
           commit: oid,
           state: "complete",
           checkpoints: 3,
+          result_rows: 2,
+          expires: Date.now() + 86400000,
           completed_lanes: 3,
           total_lanes: 3,
           source_rows: 2,
@@ -13289,6 +13291,9 @@ test("Data Studio projects sharded columns and keeps paging and filters revision
     studio.getByRole("columnheader", { name: "background_count" }),
   ).toBeVisible();
   await expect(studio.getByText("group-beta")).toBeVisible();
+  await expect(
+    studio.getByText(/Private result · 2 rows · Expires/),
+  ).toBeVisible();
   await expect(studio.getByText("Background · Full split")).toBeVisible();
   await expect(
     studio.getByText("3 of 3 partitions complete · 3 checkpoints"),
