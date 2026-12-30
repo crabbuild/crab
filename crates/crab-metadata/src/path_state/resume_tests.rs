@@ -85,7 +85,7 @@ fn graph(base: Option<&SplitCommitGraph>, changes: &[Change], end: usize) -> Spl
     )
     .unwrap()
     .unwrap()
-    .into_graph(u64::MAX)
+    .into_graph()
     .unwrap()
 }
 

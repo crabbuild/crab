@@ -2123,6 +2123,7 @@ impl From<crab_metadata::error::MetadataError> for CrabError {
             | crab_metadata::error::MetadataError::CapsuleContract { .. }
             | crab_metadata::error::MetadataError::CapsulePlanSize { .. }
             | crab_metadata::error::MetadataError::PathStateSize { .. }
+            | crab_metadata::error::MetadataError::CommitGraphSize { .. }
             | crab_metadata::error::MetadataError::CheckpointSize { .. }
             | crab_metadata::error::MetadataError::CheckpointFooterSize { .. }
             | crab_metadata::error::MetadataError::VisibilityProofLimit { .. }

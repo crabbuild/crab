@@ -47,7 +47,11 @@ const RECORD_FIXED_BYTES: usize = 60;
 const MAX_PARENTS: usize = 1_024;
 
 /// Default aggregate descriptor and layer budget for one repository graph.
-pub const DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES: u64 = 128 * 1024 * 1024;
+///
+/// A commit takes up to 1.1 KiB, mostly for the set of its ancestors, so this holds at
+/// least 230,000 commits. A first build keeps all sets in memory, where they take about
+/// six times as much.
+pub const DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES: u64 = 256 * 1024 * 1024;
 
 /// One commit discovered from a verified local Git object database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,21 +140,22 @@ impl CommitGraphDescriptor {
             total.checked_add(layer.bytes)
         });
         if total.is_none_or(|total| total > max_bytes) {
-            return corrupt("commit graph exceeds its byte limit");
+            return Err(MetadataError::CommitGraphSize { maximum: max_bytes });
         }
         Ok(())
     }
 }
 
 impl CommitGraphWrite {
-    /// Consume uploaded bytes and validate the graph they encode in memory.
-    ///
-    /// Fails when the descriptor and its layers together exceed `max_bytes`,
-    /// the bound readers apply on load, so a pass never builds on a graph that
-    /// readers would reject.
-    pub fn into_graph(self, max_bytes: u64) -> Result<SplitCommitGraph> {
+    /// Refuse a graph whose descriptor and layers together exceed `max_bytes`, the bound
+    /// that readers apply on load.
+    pub fn admit(&self, max_bytes: u64) -> Result<()> {
         self.descriptor
-            .admit(self.descriptor_bytes.len() as u64, max_bytes)?;
+            .admit(self.descriptor_bytes.len() as u64, max_bytes)
+    }
+
+    /// Consume uploaded bytes and validate the graph they encode in memory.
+    pub fn into_graph(self) -> Result<SplitCommitGraph> {
         SplitCommitGraph::new(self.descriptor, self.graph_layers)
     }
 }
@@ -431,6 +436,9 @@ pub fn append_split_commit_graph(
 }
 
 /// Append authenticated graph pages for the unreleased capsule browse protocol.
+///
+/// Stops early for a history that [`DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES`] cannot hold,
+/// before its sets fill the memory. [`CommitGraphWrite::admit`] checks the exact size.
 pub fn append_paged_commit_graph(
     base: Option<SplitCommitGraph>,
     generation: u64,
@@ -719,7 +727,12 @@ fn update_split_commit_graph(
                 Some(sets) => sets,
                 None => {
                     let stored = std::mem::take(&mut stored);
-                    let sets = ancestry::Index::build(&existing_layer_refs, stored, &layers)?;
+                    let sets = ancestry::Index::build(
+                        &existing_layer_refs,
+                        stored,
+                        &layers,
+                        DEFAULT_MAX_SPLIT_COMMIT_GRAPH_BYTES,
+                    )?;
                     &*ancestor_sets.insert(sets)
                 }
             };
@@ -920,7 +933,7 @@ pub async fn load_split_commit_graph(
     }
     let graph = SplitCommitGraph::new(descriptor, layers)?;
     if Encoding::for_descriptor(&graph.descriptor) == Encoding::Paged {
-        ancestry::Index::build(&[], Vec::new(), &graph.layers)?
+        ancestry::Index::build(&[], Vec::new(), &graph.layers, max_bytes)?
             .validate_layers(&ancestry_roots, &ancestry_nodes)?;
     }
     Ok(graph)

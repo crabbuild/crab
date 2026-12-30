@@ -29,6 +29,7 @@ fn membership_storage_growth_is_bounded_for_linear_branch_and_merge_shapes() {
                     base_ordinal: 0,
                     records,
                 }],
+                u64::MAX,
             )
             .unwrap();
             let bytes = index
@@ -49,6 +50,27 @@ fn membership_storage_growth_is_bounded_for_linear_branch_and_merge_shapes() {
 }
 
 #[test]
+fn sets_that_cannot_be_stored_end_the_build_before_its_last_commits() {
+    let mut records = (0..1_000_u32)
+        .map(|ordinal| CommitGraphRecord {
+            oid: [0; 20],
+            tree_oid: [0; 20],
+            commit_time: 0,
+            corrected_generation: 0,
+            parents: ordinal.checked_sub(1).into_iter().collect(),
+        })
+        .collect::<Vec<_>>();
+    // A build that comes to this commit fails with another error.
+    records.last_mut().unwrap().parents = vec![u32::MAX];
+    let layers = [CommitGraphLayer {
+        base_ordinal: 0,
+        records,
+    }];
+    let built = Index::build(&[], Vec::new(), &layers, 100 * LEAST_NODE_BYTES);
+    assert!(matches!(built, Err(MetadataError::CommitGraphSize { .. })));
+}
+
+#[test]
 fn a_small_append_reads_few_of_the_stored_sets() {
     let record = |ordinal: u32| {
         let mut oid = [0; 20];
@@ -66,7 +88,7 @@ fn a_small_append_reads_few_of_the_stored_sets() {
         base_ordinal: 0,
         records: (0..count).map(record).collect(),
     }];
-    let sets = Index::build(&[], Vec::new(), &layers).unwrap();
+    let sets = Index::build(&[], Vec::new(), &layers, u64::MAX).unwrap();
     let (bytes, pages) = super::super::paged::encode_layer(&layers[0], &sets).unwrap();
     let reference = CommitGraphLayerRef {
         hash: String::new(),
@@ -81,7 +103,7 @@ fn a_small_append_reads_few_of_the_stored_sets() {
         records: vec![record(count)],
     });
 
-    let appended = Index::build(&[reference], vec![bytes.into()], &layers).unwrap();
+    let appended = Index::build(&[reference], vec![bytes.into()], &layers, u64::MAX).unwrap();
 
     // `nodes` has every set that the append read or made.
     let (used, stored) = (appended.nodes.len(), sets.nodes.len());
@@ -108,7 +130,7 @@ proptest::proptest! {
             oid:[0;20], tree_oid:[0;20], commit_time:0, corrected_generation:0,
             parents: if i == 0 { Vec::new() } else { edges.iter().map(|edge| u32::from(*edge) % i as u32).collect() },
         }).collect::<Vec<_>>();
-        let mut index = Index::build(&[], Vec::new(), &[CommitGraphLayer {base_ordinal:0, records:records.clone()}]).unwrap();
+        let mut index = Index::build(&[], Vec::new(), &[CommitGraphLayer {base_ordinal:0, records:records.clone()}], u64::MAX).unwrap();
         for ordinal in 0..records.len() {
             let mut expected=BTreeSet::new(); let mut pending=vec![ordinal as u32];
             while let Some(current)=pending.pop() { if expected.insert(current) { pending.extend(records[current as usize].parents.iter().copied()); } }
@@ -123,7 +145,7 @@ proptest::proptest! {
             oid:[0;20],tree_oid:[0;20],commit_time:0,corrected_generation:0,
             parents: [(i>0 && s&1!=0).then_some(i.saturating_sub(1) as u32), (i>1 && s&2!=0).then_some(i.saturating_sub(2) as u32)].into_iter().flatten().collect(),
         }).collect::<Vec<_>>();
-        let mut index = Index::build(&[], Vec::new(), &[CommitGraphLayer {base_ordinal:0, records:records.clone()}]).unwrap();
+        let mut index = Index::build(&[], Vec::new(), &[CommitGraphLayer {base_ordinal:0, records:records.clone()}], u64::MAX).unwrap();
         for ordinal in 0..records.len() {
             let mut expected=BTreeSet::new(); let mut pending=vec![ordinal as u32];
             while let Some(current)=pending.pop() { if expected.insert(current) { pending.extend(records[current as usize].parents.iter().copied()); } }

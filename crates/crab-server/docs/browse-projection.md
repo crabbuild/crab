@@ -65,6 +65,10 @@ Commit of the page
   [Browse indexing](browser.md#browse-indexing).
 - After a build that failed, `retry_after_ms` names the time until the next one can
   start. No request starts one before.
+- A repository with more than about 230,000 commits gets no index, because its
+  [commit graph](../../crab-metadata/docs/browse.md#limit-the-size-of-a-graph) outgrows
+  the limit. The log then says `CommitGraphSize`. Its folder pages stay at 202, and
+  file histories and blames read the commits one by one.
 - The path state always belongs to the commit graph of the same captured
   source, so an answer never mixes two snapshots.
 

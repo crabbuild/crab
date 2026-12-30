@@ -2990,6 +2990,24 @@ async fn an_index_pass_that_outgrows_path_state_publishes_the_other_indexes() {
     browsed.session.runtime.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_commit_graph_that_readers_would_refuse_is_never_uploaded() {
+    let mut browsed = Browsed::new(4, 42).await;
+    browsed.push(40).await;
+    let limits = ObjectLimits {
+        max_commit_graph_bytes: 1_024,
+        ..browsed.options.object_limits()
+    };
+    let operations = browsed.options.operation_limits();
+    browsed.options = RepositoryOptions::new(limits, operations).unwrap();
+    assert!(browsed.try_index(&CancellationToken::new()).await.is_err());
+    let layout = &browsed.session.layout;
+    let layers = layout.repo_path("metadata/commit-graph");
+    let stored = layout.store().list_prefix(&layers).await.unwrap();
+    assert!(stored.is_empty());
+    browsed.session.runtime.shutdown().await;
+}
+
 /// Run with `FILES`, `BRANCHES` and `PUSHES` to change the repository.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "measures push preparation; run it alone in release mode"]
