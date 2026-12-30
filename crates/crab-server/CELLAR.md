@@ -1071,10 +1071,14 @@ knob.
 
 When a busy Cell's restore chain reaches 16 files, Cellar can merge up to
 32 files at a time in the background. Each merge reads the source data and
-writes a replacement to object storage. After at least a minute the owner
-can list its epoch again, confirm ownership and delete files covered by the
-replacement. This reduces the number of files a restore must read. It leaves
-Git objects and refs alone.
+writes a replacement to object storage so a restore reads fewer files.
+
+Readers may still use an earlier listing, so Cellar keeps replaced files
+for at least a minute. Before deleting any files, the owner lists the
+current epoch again, checks that a replacement covers each file in full
+and confirms it still owns the Cell. Only files in that epoch qualify.
+Epoch GC removes earlier epochs once restores no longer need them.
+Neither operation deletes Git objects or refs.
 
 Paged replicas use foreground faulting. Background prefetch is off, through the
 SDK's supported `hydrate_bytes_per_second = 0` policy. The reason is a live
