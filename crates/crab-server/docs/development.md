@@ -63,15 +63,9 @@ peer_ca = "/run/secrets/crab-peer/ca.crt"
 url = "s3://your-bucket/repositories"
 ```
 
-`[cells] durability` defaults to `"fleet"`, which permits follower-fsynced
-proof before an exact object root is published. For a fresh S3 deployment that
-requires object-root proof before every acknowledgement, set
-`durability = "object"` on every node.
-
-The object profile still retains the
-follower store and log transport for recovery of older log epochs. Do not roll
-an active fleet to object mode until all fleet owners have drained, every
-accepted ticket has exact object coverage, and their node logs have retired.
+The default [durability profile](#choose-a-durability-profile) is `bucket`.
+Before upgrading nodes that previously omitted this setting, follow the
+fleet migration steps below.
 
 Choose exactly one URL form per deployment:
 
@@ -144,7 +138,7 @@ without a pin, adoption rechecks the visible Git state after verification.
 Keep writers and GC stopped until publication finishes. The Git state check
 and catalog write are separate object-store operations.
 
-The explicit initializer publishes schema using object durability, joins its
+The explicit initializer publishes schema using bucket durability, joins its
 native node, and waits for its temporary lease to expire before marking the
 catalog ready. Repeating create/adopt resumes the same repository identity.
 Existing catalog-ready repositories require their native schema; missing state
@@ -242,15 +236,28 @@ Unexpected cancellation cannot be relabeled as a graceful drain.
 
 ## Choose a durability profile
 
-For a new S3-backed Cell deployment that requires every acknowledged mutation
-to have an exact object root, set `durability = "object"` in `[cells]` on every
-node. This uses the existing object publication proof and does not recruit
-durability-log followers. The default `fleet` profile can acknowledge a
-follower-fsynced cut before the object root is published.
+Set `durability` in `[cells]` consistently on every node.
 
-Switching a running fleet requires draining its old owner sessions, proving object coverage of
-their accepted cuts, and retiring their logs before relying on the all-node-loss
-contract.
+| Value | What Cellule waits for |
+| --- | --- |
+| `bucket` (default) | The transaction log reaches object storage |
+| `fleet` | The required follower logs reach disk or the transaction reaches the bucket |
+
+The single-container profile in `v2.0.0-alpha.4` wrote `object` to the
+persisted `server.toml`. Crab accepts that spelling as `bucket` so setup can
+verify the previous bucket binding before refreshing the file. Use
+`bucket` in new configurations.
+
+**Before upgrading a deployment that omitted this setting**, treat it
+as an existing fleet. To keep its behavior, set `durability = "fleet"`
+explicitly before upgrading. HTTP replicas with `dataset_workers = 0`
+require this mode.
+
+To switch to bucket, stop writes and gracefully drain all fleet owners.
+Verify successful shutdown, bucket coverage of acknowledged transactions
+and retirement of the old logs. Preserve every data directory until then.
+Start every node in bucket mode together. Changing the mode cannot supply
+[missing follower history](../CELLAR.md#fleet-durability).
 
 Reads use the authoritative owner; configurable replicas and explicit replica
 reads are retired in the Cellar migration.

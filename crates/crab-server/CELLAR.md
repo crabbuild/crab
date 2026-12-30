@@ -910,8 +910,8 @@ ready matrix ranges and their digest changes with that representation.
 - Serving a catalog-ready repository without that schema fails. It does not
   recreate an empty collaboration database.
 - Serving nodes initialize a pending repository through their Cellar runtime
-  before marking the catalog ready. Offline CLI commands use an object-durable
-  maintenance node and wait for its lease to expire after shutdown.
+  before marking the catalog ready. Offline CLI commands run a maintenance
+  node in bucket mode and wait for its lease to expire after shutdown.
 
 ### Request path
 
@@ -1008,8 +1008,9 @@ permits an applied acknowledgement.
 
 ### Durability and the single-container profile
 
-The private single-container profile uses `cells.durability = "object"`. Native
-mutations need bucket proof before they are acknowledged.
+Crab Server defaults to `cells.durability = "bucket"`. The private
+single-container profile sets it explicitly. Cellule waits for the
+transaction to reach the bucket before acknowledging each mutation.
 
 The profile generates its peer CA and key and keeps them in the named data
 volume. It prepares Directory through the explicit private command before it
@@ -1021,10 +1022,13 @@ configuration.
 
 ### Fleet durability
 
-With `cells.durability = "fleet"`, a commit is durable once every follower of its
-Cell has the log entry on disk. A Cell has two followers, or one while no third
-node runs, and no commit waits for object storage. A node without a follower, and
-`"object"`, wait for a write to the bucket.
+With explicit `cells.durability = "fleet"`, Cellule can acknowledge a commit
+when every required follower has flushed the log entry to disk. Bucket
+publication can also prove the commit. A Cell uses up to two followers.
+A node without a follower waits for bucket publication.
+
+Before upgrading nodes that relied on the old fleet default, follow the
+[durability migration steps](docs/development.md#choose-a-durability-profile).
 
 [`runtime.rs`](src/cells/runtime.rs) changes three of Cellar's defaults:
 
@@ -1051,7 +1055,14 @@ through followers, that takes the copy of one of them:
   records where its journal ends with the next commit, or about 10 ms later. If a
   crash comes first and the disk also damages both copies of that last commit,
   recovery takes it for an interrupted write and cannot report the loss.
-- Where all disks can fail at once, use `"object"`.
+- Where all disks can fail at once, use `"bucket"`.
+
+If recovery blocks, stop writes, preserve the bucket and restore the original
+follower disks with their peer identities. Start the peers together. Cellule
+needs a verified complete follower log for an unsealed epoch marked
+`may_have_fleet_acks`. A loss record reports missing proof. Deleting it or
+changing the setting cannot recover the missing history. Without a complete
+copy, use a verified consistent backup and account for any later pushes.
 
 ### Object storage layout
 

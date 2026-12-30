@@ -82,7 +82,7 @@ struct Fleet {
 
 impl Fleet {
     fn new() -> Self {
-        Self::with_durability(CellDurabilityMode::Object)
+        Self::with_durability(CellDurabilityMode::Bucket)
     }
 
     /// Hosts that share the bucket of `requests` with the accounts of their clients.
@@ -442,7 +442,7 @@ async fn lose_owner(fleet: Fleet) {
     // An owner copies its commits to two other nodes if there are any.
     let follower = match fleet.durability {
         CellDurabilityMode::Fleet => Some(fleet.start("follower", &requests.peer()).await),
-        CellDurabilityMode::Object => None,
+        CellDurabilityMode::Bucket => None,
     };
     let (repo, path) = fleet.repository(&first).await;
     requests.hold(LEAVES);
@@ -457,7 +457,7 @@ async fn lose_owner(fleet: Fleet) {
     match fleet.durability {
         // Only the follower can tell what this owner accepted last.
         CellDurabilityMode::Fleet => first.crash().await,
-        CellDurabilityMode::Object => first.stop(ShutdownMode::Handoff).await,
+        CellDurabilityMode::Bucket => first.stop(ShutdownMode::Handoff).await,
     }
     assert_eq!(tip_after_takeover(&path, &second).await, third);
     // Recovery finished before that read, so the bucket alone proves the push.

@@ -12,7 +12,7 @@ The benchmark compares the object-backed catalog at `f23a41a9249` with the
 Cellar catalog at `0d419684ea8`. Build both binaries with the same embedded UI
 and `cargo build --locked --release -p crab-server --bin crab-server`. The
 benchmark boots two Crab processes per binary against a fresh, isolated
-same-host RustFS bucket in Cellar object durability mode.
+same-host RustFS bucket in Cellar bucket durability mode.
 
 The run used an Apple M2 Max with 12 logical CPUs, macOS 26.5.2, Rust 1.99.1,
 and RustFS 1.0.0-rc.1. At the end of setup, Repository Cell ownership split
@@ -123,7 +123,7 @@ above with the partitioned catalog implementation. Each deployment had two
 Crab nodes, eight repositories, and 128 grants on the primary repository.
 Eight workers split requests across both public listeners. The runs used
 the same optimized profile, embedded UI, workload counts, and local RustFS
-object durability. The direction of each pair alternated by trial.
+bucket durability. The direction of each pair alternated by trial.
 
 The original load cap of 12 did not admit a timed sample while both
 deployments were ready. The follow-up reused those seeded deployments
@@ -177,7 +177,7 @@ passed in isolation, including on the build with the Git publication drain fix.
 ## Hosted creation on RustFS
 
 The hosted [CLI round trip](../../../crab/scripts/e2e/run_serverless_git_rustfs.py)
-starts a standalone server with Cellar object durability and a fresh local
+starts a standalone server with Cellar bucket durability and a fresh local
 RustFS bucket. The first private `crab repo create demo --private --clone`
 used to prepare all 17 row partitions during reservation, audit acknowledgement
 and publication. Each prepare also scheduled durable recovery. On a USB-backed

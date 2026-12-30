@@ -58,7 +58,7 @@ management_listen = "127.0.0.1:19141"
 [storage]
 url = "s3://crab-actions-demo/demo"
 [cells]
-durability = "object"
+durability = "bucket"
 data_dir = "$PWD/cells"
 local_disk_limit_bytes = 21474836480
 peer_advertise = "https://127.0.0.1:19141"

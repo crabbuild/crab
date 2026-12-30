@@ -293,7 +293,7 @@ kills the original owner. Only the read probe retries while leases expire.
 
 The test requires the exact published tip and repository description,
 then continues the incremental push, fetch and pull sequence against the
-surviving peer. This uses object durability and a single HTTPS entry point.
+surviving peer. This uses bucket durability and a single HTTPS entry point.
 
 The [`--node-loss`](../../scripts/e2e/hosted_node_loss.py) scenario runs three
 nodes with `fleet` durability. Six writers and two readers keep working while

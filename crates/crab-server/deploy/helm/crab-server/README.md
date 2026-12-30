@@ -18,7 +18,11 @@ disruption budgets and network policy. Ingress and autoscaling are optional.
 
 Every pod reads one durable catalog and its repositories from the same object-storage root.
 
-A push is on the scratch volumes of its pod and up to two others when it succeeds, and reaches that storage a moment later. Losing one pod loses nothing. Stop pods gracefully: force-deleting all of them at once can lose the latest pushes and keep the next ones from starting. See [Fleet durability](../../../CELLAR.md#fleet-durability).
+The generated configuration uses the server default, `bucket`. Cellule
+persists the push transaction in object storage before Git receives success.
+Before upgrading pods that used the previous fleet default, follow the
+[drain and migration steps](../../../docs/development.md#choose-a-durability-profile).
+Losing every scratch volume before draining can block fleet recovery.
 
 ```text
 Browser, Git or LFS → HTTPS ingress → ClusterIP Service

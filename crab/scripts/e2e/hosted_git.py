@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -149,7 +150,7 @@ class Browser:
                 raise ValueError(method, path.split("?")[0], response.status)
             return json.loads(data) if data else None
 
-    def allow_rewrites(self, repo, patterns):
+    def repository_id(self, repo):
         # A replica may see the new repository only after its next catalog refresh.
         deadline = time.monotonic() + 60
         while not (identity := next((r["id"] for r in self.request("/api/repos")["repositories"]
@@ -157,6 +158,10 @@ class Browser:
             if time.monotonic() > deadline:
                 raise RuntimeError("The new repository is missing from the catalog")
             time.sleep(0.2)
+        return identity
+
+    def allow_rewrites(self, repo, patterns):
+        identity = self.repository_id(repo)
         rule = dict(id=str(uuid.uuid4()), name="Disposable branches", target="branch",
                     enforcement="active", include=patterns, exclude=[], force_pushes="allow",
                     restrict_creations=False, restrict_deletions=False, require_pull_request=False,
@@ -193,7 +198,8 @@ class Browser:
 
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
                       benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1,
-                      disk_gib=32):
+                      disk_gib=32, durability=None):
+    durability_setting = f'durability = "{durability}"' if durability else ""
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
             runner = run_client if args[0] == "crab" else subprocess.run
@@ -303,7 +309,7 @@ management_listen = "127.0.0.1:{management}"
 url = "s3://crab-test/repositories"
 {transfer_setting}
 [cells]
-durability = "{"fleet" if nodes > 1 else "object"}"
+{durability_setting}
 data_dir = "{data}"
 local_disk_limit_bytes = {disk_gib * 1024**3}
 peer_advertise = "https://127.0.0.1:{management}"
@@ -412,6 +418,9 @@ state_key_file = "{root}/state"
         def join(config, api, executable=binary):
             """Add a distinct Cellar node with the same public URL and isolated bucket."""
             peer = start(executable, "--config", config, "serve", stderr=server_stderr)
+            return ready(peer, api)
+
+        def ready(peer, api):
             deadline = time.monotonic() + 60
             while peer.poll() is None and time.monotonic() < deadline:
                 try:
@@ -467,18 +476,37 @@ state_key_file = "{root}/state"
                         scenario.kill()
             return
         if benchmark:
-            def restart(executable):
+            def restart(executable, *, after_crash=None, keep_disks=False):
                 nonlocal app, fleet
                 for node in (app, *fleet):
-                    node.terminate()
-                # A fresh process can recover even when its predecessor failed
-                # to drain. Check every shutdown before accepting a restart.
+                    if after_crash:
+                        node.kill()
+                    else:
+                        node.terminate()
                 exits = [node.wait(timeout=120) for node in (app, *fleet)]
-                if any(exits):
+                if after_crash:
+                    assert exits == [-signal.SIGKILL] * nodes, exits
+                    if not keep_disks:
+                        # No surviving follower disk may help a bucket-only restore.
+                        for directory in [root / "cells", *(path.with_suffix("") for path, _ in peers)]:
+                            directory.rename(directory.with_suffix(".lost"))
+                    # Let the old serving leases expire before reusing the peer addresses.
+                    expires = time.monotonic() + 10
+                    after_crash()
+                    time.sleep(max(0, expires - time.monotonic()))
+                elif any(exits):
                     raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
                 started = time.perf_counter()
-                app = serve(executable)
-                fleet = [join(*peer, executable) for peer in peers]
+                if after_crash:
+                    # Recovery can ask a follower for its log before the owner serves HTTP.
+                    configs = [(root / "server.toml", public), *peers]
+                    app, *fleet = [start(executable, "--config", config, "serve", stderr=server_stderr)
+                                   for config, _ in configs]
+                    for peer, (_, api) in zip((app, *fleet), configs, strict=True):
+                        ready(peer, api)
+                else:
+                    app = serve(executable)
+                    fleet = [join(*peer, executable) for peer in peers]
                 return round((time.perf_counter() - started) * 1000, 3)
 
             credential = browser.sign_in(issuer, origin)

@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
@@ -606,6 +607,32 @@ api = "127.0.0.1:{api}"
         benchmark(args, "enroute-fleet", root, env, f"{origin}/alice/perf.git", traffic=traffic)
 
 
+@contextmanager
+def storage_delay(env, milliseconds):
+    """Delay each S3 response independently, leaving Git and peer connections untouched."""
+    if milliseconds is None:
+        yield
+        return
+    from run_concurrent_push_smoke import RequestCountingProxy
+
+    class DelayedStorage(RequestCountingProxy):
+        def gate_ref_journal_response(self, method, path, status):
+            if milliseconds:
+                time.sleep(milliseconds / 1000)
+
+    upstream = env["AWS_ENDPOINT_URL_S3"]
+    proxy = DelayedStorage(upstream, "repositories")
+    proxy.start()
+    try:
+        env["AWS_ENDPOINT_URL_S3"] = proxy.url
+        yield
+    finally:
+        env["AWS_ENDPOINT_URL_S3"] = upstream
+        proxy.close()
+    if not proxy.requests or proxy.proxy_errors:
+        raise RuntimeError("Storage delay proxy missed traffic or failed")
+
+
 def hosted(root, env, binary, *, scenario, run_client, args):
     def exercise(root, env, browser, credential, restart):
         home, client = isolated_client(root, env)
@@ -630,7 +657,9 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         # lockfile can differ from the release binary supplied with --bin.
         command = [binary, "--config", root / "server.toml", "cells", "status", "--owner", owner, "--name", "perf"]
         status = json.loads(subprocess.check_output(command, env=env, cwd=root, timeout=60))
-        print(json.dumps(dict(target="crab", runtime=status["runtime"], version=status["version"])), flush=True)
+        config = tomllib.loads((root / "server.toml").read_text())
+        print(json.dumps(dict(target="crab", runtime=status["runtime"], version=status["version"],
+                              durability=config["cells"]["durability"], storage_delay_ms=args.storage_delay_ms)), flush=True)
 
     if args.node_workers is not None:
         env["TOKIO_WORKER_THREADS"] = str(args.node_workers)
@@ -642,10 +671,15 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
     if args.trace_replication or args.append_requests is not None:
         env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
-    with counted_storage(root, env) as traffic, tempfile.TemporaryFile() as log:
+    with (
+        storage_delay(env, args.storage_delay_ms),
+        counted_storage(root, env) as traffic,
+        tempfile.TemporaryFile() as log,
+    ):
         try:
             hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe,
-                              server_stderr=log, nodes=args.nodes, disk_gib=args.cellar_disk_gib)
+                              server_stderr=log, nodes=args.nodes, disk_gib=args.cellar_disk_gib,
+                              durability=args.durability)
         finally:
             # The proxy has stopped. Drain the access log before accepting a
             # clean run, including errors hidden by a successful client retry.
@@ -700,8 +734,11 @@ if __name__ == "__main__":
     parser.add_argument("--seed-files", type=int, default=0, help="Files in the base branch")
     parser.add_argument("--seed-bytes", type=int, default=4096, help="Size of each base branch file")
     parser.add_argument("--nodes", type=int, default=1,
-                        help="Servers of Crab and enroute-fleet behind the proxy. With one Crab server, object "
-                             "storage proves each commit. With more, fsyncs on the nodes do")
+                        help="Servers of Crab and enroute-fleet behind the proxy")
+    parser.add_argument("--durability", choices=("bucket", "fleet"), default="bucket",
+                        help="Crab only. Defaults to bucket at every node count")
+    parser.add_argument("--storage-delay-ms", type=int,
+                        help="Crab only. Delay S3 responses locally. Use 0 to measure the extra proxy alone")
     node_options(parser)
     parser.add_argument("--trace-replication", action="store_true",
                         help="Record Cellule replication timings on a separate diagnostic run")
@@ -710,6 +747,8 @@ if __name__ == "__main__":
                         help="Crab only. An organization's repository checks membership and policy as well")
     parser.add_argument("--bin", type=Path, default=Path("target/debug"))
     args = parser.parse_args()
+    if args.storage_delay_ms is not None and args.storage_delay_ms < 0:
+        parser.error("--storage-delay-ms cannot be negative")
     if args.public_reads and args.strategy not in ("fetch", "pull"):
         parser.error("--public-reads requires fetch or pull")
     if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.nodes < 1 or args.read_rounds < 1 or min(

@@ -364,11 +364,13 @@ impl ActionsExecutorConfig {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CellDurabilityMode {
-    /// Use Cellar's native fleet durability policy.
+    /// Require Cellule to publish the transaction to the bucket before acknowledging it.
     #[default]
+    // Container setup reads the previous server.toml before refreshing a persisted volume.
+    #[serde(alias = "object")]
+    Bucket,
+    /// Allow Cellule to acknowledge a transaction after follower log flushes.
     Fleet,
-    /// Require Cellar object-store publication before acknowledgement.
-    Object,
 }
 
 /// One resolved repository from the durable application catalog.

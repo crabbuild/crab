@@ -220,7 +220,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         "grant-first",
         &files,
         (bucket.clone(), bucket.clone()),
-        crate::CellDurabilityMode::Object,
+        crate::CellDurabilityMode::Bucket,
     )
     .await;
     let second = Host::start(
@@ -228,7 +228,7 @@ async fn organization_team_removal_revokes_existing_browser_git_and_lfs_access_a
         "grant-second",
         &files,
         (bucket.clone(), bucket),
-        crate::CellDurabilityMode::Object,
+        crate::CellDurabilityMode::Bucket,
     )
     .await;
     first

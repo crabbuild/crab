@@ -11,7 +11,7 @@ async fn public_http_uses_the_cellar_catalog_and_executes_on_the_current_owner()
     let bucket = Bucket::open_dev(&local.path().join("objects.sqlite")).unwrap();
     let buckets = (bucket.clone(), bucket);
     let files = crate::tests::tls::IdentityFiles::generate();
-    let durability = crate::CellDurabilityMode::Object;
+    let durability = crate::CellDurabilityMode::Bucket;
     let root = crate::storage_root::StorageRoot::memory(
         Store::new(Arc::new(object_store::memory::InMemory::new())),
         "catalog-cutover",
@@ -253,7 +253,7 @@ async fn a_browser_change_finds_a_repository_created_on_another_replica() {
     let root = crate::storage_root::StorageRoot::memory(store, "late-repository");
     let start = |name| {
         let buckets = (bucket.clone(), bucket.clone());
-        let durability = crate::CellDurabilityMode::Object;
+        let durability = crate::CellDurabilityMode::Bucket;
         let root = Some(root.clone());
         Host::start_with_catalog(local.path(), name, &files, buckets, durability, root)
     };

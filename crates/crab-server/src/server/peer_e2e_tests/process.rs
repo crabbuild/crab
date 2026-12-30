@@ -144,7 +144,7 @@ peer_tls_server_name = "localhost"
 peer_certificate = {:?}
 peer_private_key = {:?}
 peer_ca = {:?}
-durability = "object"
+durability = "bucket"
 [auth]
 issuer = "{}"
 client_id = "crab-browser"

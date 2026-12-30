@@ -31,14 +31,14 @@ class OutageVerdictTests(unittest.TestCase):
                 qualification.ordinary_fence_exit(
                     {"lastState": {"terminated": terminated}}, "containerd://original")
 
-    def test_fleet_remains_default_and_object_is_explicit(self):
+    def test_bucket_is_default_and_fleet_is_explicit(self):
         required = ["--kubeconfig", "owned", "--cluster", "owned", "--image", "candidate",
                     "--source-revision", "candidate", "--artifacts", "owned"]
         default = qualification.arguments(required)
-        self.assertEqual(default.durability, "fleet")
+        self.assertEqual(default.durability, "bucket")
         self.assertEqual(default.large_file_bytes, 3 * 1024**3)
-        self.assertEqual(qualification.arguments(required + ["--durability", "object"]).durability,
-                         "object")
+        self.assertEqual(qualification.arguments(required + ["--durability", "fleet"]).durability,
+                         "fleet")
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
             qualification.arguments(required + ["--durability", "unsupported"])
         self.assertEqual(failure.exception.code, 2)

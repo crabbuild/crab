@@ -169,7 +169,7 @@ management_listen = "127.0.0.1:{private}"
 [storage]
 url = "s3://{bucket}/repositories"
 [cells]
-durability = "object"
+durability = "bucket"
 data_dir = "{work}/{label}-data"
 local_disk_limit_bytes = 34359738368
 peer_advertise = "https://127.0.0.1:{private}"
@@ -379,7 +379,7 @@ def main():
     report = {
         "host": platform.platform(), "logical_cpus": os.cpu_count(), "repositories": args.repositories,
         "primary_members": args.primary_members, "rows": [],
-        "workload": "persistent loopback HTTP, two processes, fresh RustFS object durability",
+        "workload": "persistent loopback HTTP, two processes, fresh RustFS bucket durability",
         "binaries": {}, "max_one_minute_load": args.max_load,
     }
     print(f"Writing measurements to {run / 'results.json'}", flush=True)

@@ -33,7 +33,7 @@ async fn start(
         name,
         files,
         bucket,
-        CellDurabilityMode::Object,
+        CellDurabilityMode::Bucket,
         Some(StorageRoot::memory(store, "registry-recovery")),
     )
     .await

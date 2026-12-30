@@ -261,15 +261,22 @@ fn storage_root_accepts_each_cloud_provider() {
 }
 
 #[test]
-fn cell_durability_defaults_to_fleet_and_accepts_object_proof() {
+fn cell_durability_defaults_to_bucket_and_requires_explicit_fleet() {
     let config = local_config("s3://bucket/repositories");
-    assert_eq!(config.cells.durability, CellDurabilityMode::Fleet);
-    let object = CELLS.replace("peer_ca=", "durability='object'\npeer_ca=");
-    let config: Config = toml::from_str(&format!(
-        "listen='127.0.0.1:8788'\nmanagement_listen='127.0.0.1:8789'\n[storage]\nurl='s3://bucket/repositories'{object}"
-    ))
-    .unwrap();
-    assert_eq!(config.cells.durability, CellDurabilityMode::Object);
+    assert_eq!(config.cells.durability, CellDurabilityMode::Bucket);
+    let parse = |name: &str| {
+        toml::from_str::<Config>(&format!(
+            "listen='127.0.0.1:8788'\nmanagement_listen='127.0.0.1:8789'\n[storage]\nurl='s3://bucket/repositories'{CELLS}durability='{name}'"
+        ))
+    };
+    for (name, mode) in [
+        ("bucket", CellDurabilityMode::Bucket),
+        ("object", CellDurabilityMode::Bucket),
+        ("fleet", CellDurabilityMode::Fleet),
+    ] {
+        assert_eq!(parse(name).unwrap().cells.durability, mode);
+    }
+    assert!(parse("quorum").is_err());
 }
 
 #[test]

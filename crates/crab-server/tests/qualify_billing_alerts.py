@@ -211,7 +211,7 @@ management_listen = "{private}"
 [storage]
 url = "s3://billing/qualification"
 [cells]
-durability = "object"
+durability = "bucket"
 data_dir = "{work}/cells"
 local_disk_limit_bytes = 34359738368
 peer_advertise = "https://{private}"
