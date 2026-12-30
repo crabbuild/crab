@@ -644,8 +644,13 @@ fn inventory_bytes(path: &Path) -> Result<u64, Error> {
     }
     let mut bytes = 0_u64;
     for entry in if_present(std::fs::read_dir(path))?.into_iter().flatten() {
+        // Where a directory is deleted while it is read, macOS reports that, and Linux
+        // ends the list.
+        let Some(entry) = if_present(entry)? else {
+            break;
+        };
         bytes = bytes
-            .checked_add(inventory_bytes(&entry?.path())?)
+            .checked_add(inventory_bytes(&entry.path())?)
             .ok_or(Error::TooLarge)?;
     }
     Ok(bytes)
