@@ -769,8 +769,9 @@ async fn a_page_holds_the_largest_entries_that_the_log_takes() {
         push.entry.fits(push.leaf.as_ref())
     };
     // The first push almost makes up a page. The next one is as large as an entry can be.
+    // Zstd does not shorten the text of a leaf that stands beside so many random bytes.
     let room = PAGE - text(&owner.prepare(1, 64).await.0);
-    let (first, _) = owner.prepare(1, room / 4 * 3 - 1024).await;
+    let (first, _) = owner.prepare(1, room / 4 * 3 - 4096).await;
     assert!((PAGE - PAGE / 64..PAGE).contains(&text(&first)));
     let longest = (ENTRY_TEXT - text(&largest(0).await)) / (2 * MAX_COMMANDS);
     assert!(!fits(&largest(longest + 1).await));
