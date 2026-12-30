@@ -281,6 +281,7 @@ pub(crate) enum Change {
     },
 }
 
+#[expect(clippy::large_enum_variant, reason = "one value per command")]
 #[derive(Deserialize, Serialize)]
 pub(crate) enum Changed {
     Saved(Connection),

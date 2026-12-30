@@ -14,6 +14,7 @@ use crate::api::contents::{self, TableFile};
 
 pub(super) type Files = BTreeMap<String, Staged>;
 
+#[expect(clippy::large_enum_variant, reason = "one value per file of a commit")]
 pub(in crate::api::datasets) enum Staged {
     Inline(Bytes),
     Lfs {

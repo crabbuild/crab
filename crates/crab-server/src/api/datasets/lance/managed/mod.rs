@@ -110,13 +110,12 @@ impl Access {
         let actor = self.actor(None).await?;
         let cell = app::repository_cell(&self.server, &self.repo)?;
         let command = (index::scope(&self.repo), self.id, actor, action);
-        Ok(cell
-            .client
+        cell.client
             .command::<Change>(cell.target, app::mutation_identity()?, command)
             .await
             .map_err(app::Error::Cell)?
             .output
-            .ok_or(Problem::LanceConflict)?)
+            .ok_or(Problem::LanceConflict)
     }
 
     async fn owned(&self) -> Result<(Entry, bool), Problem> {

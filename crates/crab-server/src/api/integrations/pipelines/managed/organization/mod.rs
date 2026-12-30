@@ -316,6 +316,7 @@ async fn write(server: Arc<Server>, principal: Principal, id: Uuid, change: Chan
     }
 }
 
+#[expect(clippy::large_enum_variant, reason = "one value per request")]
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Connection {
