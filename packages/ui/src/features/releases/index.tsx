@@ -316,7 +316,7 @@ function SourceArchive({
         >
           <DownloadIcon aria-hidden="true" />
           <span className="release-asset-name">{asset.name}</span>
-          <small className="release-asset-digest">
+          <small className="release-asset-digest" title={asset.digest}>
             {shortDigest(asset.digest)}
           </small>
           <small className="release-asset-meta">
@@ -324,6 +324,19 @@ function SourceArchive({
           </small>
         </a>
       ))}
+      {release.immutable && assets.length > 0 && (
+        <details className="p-3 text-sm">
+          <summary className="cursor-pointer">SHA-256 checksums</summary>
+          <pre className="mt-2 overflow-x-auto select-all">
+            {assets
+              .map(
+                (asset) =>
+                  `${asset.digest.replace(/^sha256:/, "")}  ${asset.name}`,
+              )
+              .join("\n")}
+          </pre>
+        </details>
+      )}
     </Disclosure>
   );
 }
@@ -368,6 +381,9 @@ function ReleaseCard({
                   {release.title}
                 </Link>
               </h3>
+              {release.immutable && (
+                <Badge variant="secondary">Immutable</Badge>
+              )}
               {release.draft && <Badge variant="secondary">Draft</Badge>}
               {!release.draft && isLatest && (
                 <Badge className="release-badge-latest">Latest</Badge>
@@ -387,7 +403,7 @@ function ReleaseCard({
                   currentTag={release.tag_name}
                 />
               )}
-              {manage && (
+              {manage && !release.immutable && (
                 <>
                   <Button
                     aria-label={`Edit ${release.title}`}
@@ -416,7 +432,7 @@ function ReleaseCard({
             </div>
           )}
         </header>
-        {confirming && manage && (
+        {confirming && manage && !release.immutable && (
           <div className="release-delete-confirm">
             <div>
               <strong>Delete this release?</strong>

@@ -1580,6 +1580,7 @@ impl Turn {
                     );
                     return Ok(Commit::Accepted);
                 }
+                Outcome::ReleaseLocked => return Err(ReceiveError::RefRule(super::RELEASE_LOCKED)),
                 Outcome::Busy => return Ok(Commit::Direct),
                 Outcome::Expired => {
                     tracing::info!(repository = %repo.id, "Git push authority expired before its commit");

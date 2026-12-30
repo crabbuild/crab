@@ -4,9 +4,23 @@ import type {
   ReleaseRepository,
 } from "./recovery-storage";
 import type { RequestLifetime } from "@/lib/request-lifetime";
-import { endpoint, type Ref, type Repository } from "@/lib/api";
+import { endpoint, useRequest, type Ref, type Repository } from "@/lib/api";
+
+export interface ReleasePolicy {
+  mirror?: boolean;
+  version: number;
+  lock_future_releases: boolean;
+}
+
+export function useReleasePolicy(repo: Repository, enabled = true) {
+  return useRequest<ReleasePolicy>(
+    enabled ? endpoint(repo, "settings/releases") : null,
+    repo.id,
+  );
+}
 
 export interface ReleaseCreate {
+  policy_version?: number;
   request_id: string;
   tag_name: string;
   target_oid: string;
@@ -17,6 +31,8 @@ export interface ReleaseCreate {
 }
 
 export interface Release {
+  immutable: boolean;
+  locked_at_ms: number | null;
   number: number;
   tag_name: string;
   tag_oid: string | null;

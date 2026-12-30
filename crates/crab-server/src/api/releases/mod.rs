@@ -68,6 +68,7 @@ struct Release {
     draft: bool,
     #[serde(skip)]
     publication_pending: Option<ReleasePublication>,
+    immutable: bool,
     version: u64,
     created_at: u64,
     published_at: Option<u64>,
@@ -79,6 +80,7 @@ struct Release {
 
 #[derive(Clone, Debug)]
 struct ReleasePublication {
+    sealing: bool,
     expected_version: u64,
 }
 
@@ -100,6 +102,7 @@ mod storage;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewRelease {
+    policy_version: Option<u64>,
     request_id: String,
     tag_name: String,
     target_oid: String,
@@ -112,6 +115,7 @@ struct NewRelease {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReleaseEdit {
+    policy_version: Option<u64>,
     version: u64,
     title: String,
     body: String,
@@ -167,6 +171,10 @@ impl ListParameters {
 
 pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/settings/releases",
+            get(policy).put(set_policy),
+        )
         .route("/api/repos/{owner}/{name}/releases", get(list).post(create))
         .route(
             "/api/repos/{owner}/{name}/releases/generate-notes",
@@ -190,6 +198,63 @@ pub(crate) fn routes(server: Arc<Server>) -> Router<Arc<Server>> {
         )
         .layer(axum::extract::DefaultBodyLimit::max(80 * 1024))
         .route_layer(middleware::from_fn_with_state(server, app::admit))
+}
+
+use crate::cells::repository::releases::protection::{
+    Attempt, Change, GetPolicy, Policy, SetPolicy,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyChange {
+    request_id: String,
+    expected_version: u64,
+    lock_future_releases: bool,
+}
+
+async fn policy(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(key): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    let repo = app::repository(&server, &principal, &key)?;
+    let routed = app::repository_cell(&server, &repo)?;
+    let policy = app::query_output(
+        routed
+            .client
+            .query::<GetPolicy>(&routed.target, None, ())
+            .await,
+    )?;
+    Ok(Json(json!({
+        "version": policy.version,
+        "lock_future_releases": policy.lock_future_releases,
+        "mirror": repo.mirror.is_some(),
+    })))
+}
+
+async fn set_policy(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(key): Path<(String, String)>,
+    input: std::result::Result<Json<PolicyChange>, JsonRejection>,
+) -> Result<Json<Policy>> {
+    let repo = app::repository(&server, &principal, &key)?;
+    if !principal.can_admin(repo.id) || repo.mirror.is_some() {
+        return Err(Error::Forbidden);
+    }
+    let Json(input) = input?;
+    let change = Change {
+        actor: (&app::actor(&principal)?).into(),
+        request_id: app::submission_id(&input.request_id)?,
+        expected_version: input.expected_version,
+        lock_future_releases: input.lock_future_releases,
+    };
+    let routed = app::repository_cell(&server, &repo)?;
+    let result = routed
+        .client
+        .command::<SetPolicy>(&routed.target, app::mutation_identity()?, change)
+        .await;
+    Ok(Json(app::command_output(result)?.ok_or(Error::Conflict)?))
 }
 
 fn tag_name(value: &str) -> Result<(String, String)> {
@@ -259,6 +324,8 @@ fn view(release: &Release) -> Value {
         "body": release.body,
         "prerelease": release.prerelease,
         "draft": release.draft,
+        "immutable": release.immutable,
+        "locked_at_ms": release.published_at.filter(|_| release.immutable),
         "version": release.version,
         "author": release.author.name,
         "created_at": release.created_at,
@@ -303,6 +370,7 @@ fn publication_error(error: ReceiveError) -> Error {
 }
 
 async fn ensure_tag(
+    attempt: Option<Attempt>,
     server: Arc<Server>,
     principal: Principal,
     key: (String, String),
@@ -314,6 +382,7 @@ async fn ensure_tag(
         return Ok(oid);
     }
     let published = receive::create_tag(
+        attempt,
         Arc::clone(&server),
         principal,
         key,
@@ -344,7 +413,26 @@ async fn finish_publication(
     let target =
         ObjectId::from_hex(release.target_oid.as_bytes()).map_err(|_| Error::ReleaseConflict)?;
     let (_, reference) = tag_name(&release.tag_name)?;
-    let tag_oid = ensure_tag(
+    if release.immutable {
+        let tag = current_tag(server, repo, &reference, target)
+            .await?
+            .ok_or(Error::ReleaseConflict)?;
+        return if release.tag_oid == Some(tag.to_string()) {
+            Ok(release)
+        } else {
+            Err(Error::ReleaseConflict)
+        };
+    }
+    let attempt = release
+        .publication_pending
+        .as_ref()
+        .filter(|p| p.sealing)
+        .map(|p| Attempt {
+            number: release.number,
+            expected_version: p.expected_version,
+        });
+    let tag_oid = match ensure_tag(
+        attempt,
         Arc::clone(server),
         principal.clone(),
         key,
@@ -352,8 +440,24 @@ async fn finish_publication(
         reference,
         target,
     )
-    .await?
-    .to_string();
+    .await
+    {
+        Ok(oid) => oid.to_string(),
+        Err(error) => {
+            if let Some(attempt) = attempt
+                && matches!(
+                    error,
+                    Error::ReleaseConflict
+                        | Error::RefRule(_)
+                        | Error::ReleasePermission
+                        | Error::Archived
+                )
+            {
+                storage::abort(server, repo, attempt).await?;
+            }
+            return Err(error);
+        }
+    };
     if release.publication_pending.is_none() {
         return if release.tag_oid.as_deref() == Some(&tag_oid) {
             Ok(release)
@@ -385,10 +489,11 @@ async fn create(
     let target_oid = statuses::require_commit(&server, repo, target).await?;
     current_tag(&server, repo, &reference, target).await?;
     let actor = app::actor(&principal)?;
-    let release = match storage::create(
+    let release = storage::create(
         &server,
         repo,
         storage::NewRelease {
+            policy_version: input.policy_version,
             submission_id: request_id,
             author: actor,
             tag_name,
@@ -399,15 +504,8 @@ async fn create(
             draft: input.draft,
         },
     )
-    .await?
-    {
-        storage::ReleaseMutation::Ready(release) => {
-            finish_publication(&server, &principal, key, repo, release).await?
-        }
-        storage::ReleaseMutation::PublicationPending(release) => {
-            finish_publication(&server, &principal, key, repo, release).await?
-        }
-    };
+    .await?;
+    let release = finish_publication(&server, &principal, key, repo, release).await?;
     Ok((StatusCode::CREATED, Json(view(&release))))
 }
 
@@ -719,6 +817,7 @@ async fn edit(
         repo,
         app::number(number)?,
         storage::ReleaseUpdate {
+            policy_version: input.policy_version,
             version: input.version,
             title,
             body: input.body,

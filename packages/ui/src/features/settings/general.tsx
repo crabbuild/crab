@@ -12,6 +12,7 @@ import { DescriptionSettings } from "./description";
 import { DeleteRepositorySettings } from "./delete-repository";
 import { ForkingSettings } from "./forking";
 import { MergeMethodSettings } from "./merge-methods";
+import { ReleaseSettings } from "./releases";
 import { RenameSettings } from "./rename";
 import { TopicSettings } from "./topics";
 import { TransferSettings } from "./transfer";
@@ -68,6 +69,7 @@ export function GeneralSettings({
         />
       )}
       <MergeMethodSettings repo={repo} csrf={csrf} />
+      {repo.can_admin && <ReleaseSettings repo={repo} csrf={csrf} />}
       {repo.forking && csrf && (
         <ForkingSettings
           key={`${repo.id}:${repo.forking.version}:${repo.forking.organization_allows}`}

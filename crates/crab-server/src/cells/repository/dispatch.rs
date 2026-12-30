@@ -552,6 +552,12 @@ pub(in crate::cells) fn dispatch_mutation(
         <TransitionPullMerge as Mutation>::ID => {
             invoke_mutation::<TransitionPullMerge>(context, input)
         }
+        releases::protection::Abort::ID => {
+            invoke_mutation::<releases::protection::Abort>(context, input)
+        }
+        releases::protection::SetPolicy::ID => {
+            invoke_mutation::<releases::protection::SetPolicy>(context, input)
+        }
         <CreateRelease as Mutation>::ID => invoke_mutation::<CreateRelease>(context, input),
         <UpdateRelease as Mutation>::ID => invoke_mutation::<UpdateRelease>(context, input),
         <CompleteReleasePublication as Mutation>::ID => {
@@ -990,6 +996,12 @@ pub(in crate::cells) fn dispatch_read(
         }
         releases::asset_state::GetWorkspace::ID => {
             invoke_read::<releases::asset_state::GetWorkspace>(context, input)
+        }
+        releases::protection::GetPolicy::ID => {
+            invoke_read::<releases::protection::GetPolicy>(context, input)
+        }
+        releases::protection::CheckTags::ID => {
+            invoke_read::<releases::protection::CheckTags>(context, input)
         }
         <GetRelease as Read>::ID => invoke_read::<GetRelease>(context, input),
         <GetReleaseByTag as Read>::ID => invoke_read::<GetReleaseByTag>(context, input),

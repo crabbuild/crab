@@ -23,6 +23,10 @@ async function fixture(page: Page) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
+    if (url.pathname.endsWith("/settings/releases"))
+      return route.fulfill({
+        json: { version: 0, lock_future_releases: false },
+      });
     if (url.pathname === "/api/session")
       return route.fulfill({
         json: {
@@ -92,6 +96,8 @@ async function fixture(page: Page) {
           version: 1,
           author: "Alice",
           created_at: 1_700_000_000_000,
+          immutable: false,
+          locked_at_ms: null,
           published_at: input.draft ? null : 1_700_000_000_000,
           updated_at: 1_700_000_000_000,
           assets: [],

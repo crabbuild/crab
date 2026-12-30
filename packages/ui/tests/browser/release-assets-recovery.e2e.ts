@@ -26,6 +26,8 @@ async function fixture(page: Page, pending = 0) {
     version: 1,
     author: "Alice",
     created_at: 1,
+    immutable: false,
+    locked_at_ms: null,
     published_at: 1,
     updated_at: 1,
     assets: [],

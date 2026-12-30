@@ -965,7 +965,15 @@ pub(crate) async fn create_branch(
     name: String,
     new: gix_hash::ObjectId,
 ) -> Result<()> {
-    create_reference(server, principal, key, name, new).await
+    create_reference(
+        server,
+        principal,
+        key,
+        name,
+        new,
+        publish::Publication::NativePush,
+    )
+    .await
 }
 
 pub(crate) struct IssueBranchPublication {
@@ -1015,14 +1023,28 @@ pub(crate) async fn issue_branch_committed(
     .await
 }
 
+const RELEASE_LOCKED: &str = "The tag is protected by an immutable release";
+
 pub(crate) async fn create_tag(
+    release: Option<crate::cells::repository::releases::protection::Attempt>,
     server: Arc<Server>,
     principal: Principal,
     key: (String, String),
     name: String,
     new: gix_hash::ObjectId,
 ) -> Result<()> {
-    create_reference(server, principal, key, name, new).await
+    create_reference(
+        server,
+        principal,
+        key,
+        name,
+        new,
+        release.map_or(
+            publish::Publication::NativePush,
+            publish::Publication::ReleaseTag,
+        ),
+    )
+    .await
 }
 
 async fn create_reference(
@@ -1031,6 +1053,7 @@ async fn create_reference(
     key: (String, String),
     name: String,
     new: gix_hash::ObjectId,
+    publication: publish::Publication,
 ) -> Result<()> {
     publish_ref(
         server,
@@ -1042,7 +1065,7 @@ async fn create_reference(
                 old: None,
                 new: Some(new),
             },
-            publication: Box::new(publish::Publication::NativePush),
+            publication: Box::new(publication),
         },
     )
     .await

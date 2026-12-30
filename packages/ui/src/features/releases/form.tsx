@@ -40,7 +40,12 @@ import {
 } from "@/lib/api";
 import { Editor } from "@/components/discussion/editor";
 import { Failure } from "@/components/discussion/failure";
-import { removeReleaseAsset, type Release, type ReleaseAsset } from "./api";
+import {
+  removeReleaseAsset,
+  useReleasePolicy,
+  type Release,
+  type ReleaseAsset,
+} from "./api";
 import { Result } from "@/components/request/result";
 import { formatBytes, short } from "@/lib/format";
 import { ReleaseNotesGenerator } from "./generate-notes";
@@ -447,6 +452,7 @@ function EditReleaseForm({
 }) {
   const account = useContext(RequestIdentity);
   const commands = useReleaseCommands();
+  const policy = useReleasePolicy(repo, release.draft);
   const [initial] = useState(() => {
     let raw: string | null = null;
     try {
@@ -585,11 +591,22 @@ function EditReleaseForm({
     }
   }
   const update = async (draft: boolean) => {
-    if (!account || pending || stale || storageError) return;
+    if (
+      !account ||
+      pending ||
+      stale ||
+      storageError ||
+      (release.draft && !draft && !policy.data)
+    )
+      return;
     const lifetime = capture();
     setPendingAction(draft ? "draft" : "publish");
     setError(undefined);
-    const body = { ...proposal, draft };
+    const body = {
+      ...proposal,
+      draft,
+      policy_version: draft ? undefined : policy.data?.version,
+    };
     try {
       const checkpoint = save(body);
       if (!checkpoint) return;
@@ -686,6 +703,13 @@ function EditReleaseForm({
               to review a new edit; the proposal is never rebased automatically.
             </p>
           )}
+          <Failure message={policy.error} />
+          {policy.data?.lock_future_releases && (
+            <p role="status">
+              Publishing permanently locks the tag, release notes and attached
+              files. Finish all uploads before publishing.
+            </p>
+          )}
           <Failure message={storageError || error} />
           <Failure message={commands.error} />
           {commands.locked && !commands.pending && (
@@ -717,13 +741,20 @@ function EditReleaseForm({
                 type={release.draft ? "button" : "submit"}
                 variant="default"
                 className="release-publish-btn"
-                disabled={pending || stale || !!storageError}
+                disabled={
+                  pending ||
+                  stale ||
+                  !!storageError ||
+                  (release.draft && !policy.data)
+                }
                 onClick={release.draft ? () => void update(false) : undefined}
               >
                 {release.draft
                   ? pendingAction === "publish"
                     ? "Publishing…"
-                    : "Publish release"
+                    : policy.data?.lock_future_releases
+                      ? "Publish and lock release"
+                      : "Publish release"
                   : pending
                     ? "Updating…"
                     : "Update release"}
@@ -756,16 +787,22 @@ export function EditRelease({
   );
   return (
     <Result state={release}>
-      {(current) => (
-        <EditReleaseForm
-          key={`${account}:${repo.id}:${current.number}:${current.version}`}
-          repo={repo}
-          release={current}
-          tags={refs.refs.filter((ref) => ref.name.startsWith("refs/tags/"))}
-          csrf={csrf}
-          onPublished={onPublished}
-        />
-      )}
+      {(current) =>
+        current.immutable ? (
+          <p role="status">
+            This release is immutable. Publish a new tag to make changes.
+          </p>
+        ) : (
+          <EditReleaseForm
+            key={`${account}:${repo.id}:${current.number}:${current.version}`}
+            repo={repo}
+            release={current}
+            tags={refs.refs.filter((ref) => ref.name.startsWith("refs/tags/"))}
+            csrf={csrf}
+            onPublished={onPublished}
+          />
+        )
+      }
     </Result>
   );
 }

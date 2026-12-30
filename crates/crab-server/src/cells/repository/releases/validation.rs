@@ -94,6 +94,9 @@ pub(super) fn release_digest(input: &CreateReleaseInput) -> blake3::Hash {
         hash_text(&mut hasher, value);
     }
     hasher.update(&[u8::from(input.prerelease), u8::from(input.draft)]);
+    if let Some(version) = input.policy_version {
+        hasher.update(&version.to_be_bytes());
+    }
     hasher.finalize()
 }
 

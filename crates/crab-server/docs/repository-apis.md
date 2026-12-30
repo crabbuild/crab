@@ -3704,6 +3704,7 @@ Release routes use durable request reservations and versioned records:
 | Method and route | Purpose |
 | --- | --- |
 | `GET/POST /api/repos/{owner}/{name}/releases` | List or create releases |
+| `GET/PUT /api/repos/{owner}/{name}/settings/releases` | Read the publication policy or change it as a repository administrator |
 | `GET /api/repos/{owner}/{name}/releases/generate-notes` | Preview generated Markdown for an exact target commit |
 | `GET/PATCH/DELETE /api/repos/{owner}/{name}/releases/{number}` | Read, edit, or tombstone one release |
 | `GET /api/repos/{owner}/{name}/releases/tag/{tag}` | Read by unique tag, including slash-containing tags; same draft visibility as numbered reads |
@@ -3778,6 +3779,55 @@ Release limits include:
 | Asset | 512 MiB |
 
 Release asset POST requires request_id/name/version/size/sha256 (64 lowercase hex, no prefix). It reserves exact byte identity before streaming to immutable digest paths. The record stores asset ID, name, content type, byte size, SHA-256 digest, uploader, and creation time. Duplicate names return HTTP 422. Deleting a release keeps its Git tag and records a durable tombstone.
+
+### Lock future releases
+
+The default is off. In **Settings → General → Immutable releases**, an
+administrator can lock releases on publication. Existing publications remain
+editable. The setting applies to new publications, including prereleases and
+previously saved drafts. Disabling it leaves existing locks intact. Pull
+mirrors cannot enable it.
+
+Read `settings/releases` for `version`, `lock_future_releases` and `mirror`.
+To enable locking at version zero, send the following JSON with PUT. Use a
+fresh UUID per change and reuse it only for an identical retry.
+
+```json
+{
+  "request_id": "5dd04795-78a1-4903-9ed2-6377fb1ce7f1",
+  "expected_version": 0,
+  "lock_future_releases": true
+}
+```
+
+The response contains the new version and setting. A stale version or
+conflicting UUID returns HTTP 409. Include the reviewed `policy_version`
+when creating a published release or publishing a draft with PATCH. A
+changed policy returns HTTP 409 before reservation. Clients omitting the
+field accept the policy in effect at reservation.
+
+1. Create a draft, upload all files and verify their sizes and SHA-256
+   digests. Publishing directly locks an empty file list.
+2. Finish or cancel outstanding uploads. Otherwise publication returns
+   HTTP 409 with `release_assets_pending`.
+3. Publish the draft with its current `version` and `draft: false`.
+   Inspect `immutable`, `locked_at_ms`, `tag_oid`, `target_oid` and
+   `assets` on the release. Unlocked releases have a null lock time.
+4. Use a new tag for corrections. A locked release rejects edits,
+   withdrawal, deletion and asset changes with HTTP 409 and `release_locked`.
+   Git rejects a push that moves or deletes its tag, including an atomic
+   push with other refs. Administrators have no override.
+
+After an ambiguous response, read the release and retry the same publication
+if still pending. A refused tag creation can leave an editable draft with
+a new version. Review it before publishing again.
+
+**Deployment requirement.** Use a fully upgraded set of Crab Server writers
+with exclusive control of the repository and a prepared release asset
+ledger. Older writers and direct storage edits can bypass enforcement.
+Keep incompatible writers offline even if the setting is later disabled.
+See the [qualification and recovery plan](../../../crab/docs/architecture/crab-immutable-releases.md)
+before enabling in production.
 
 ### Recover uploads and prepare existing release asset ledgers
 

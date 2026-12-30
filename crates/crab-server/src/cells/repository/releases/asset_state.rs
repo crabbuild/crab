@@ -221,7 +221,7 @@ fn prepare_row(
     number: u64,
     id: [u8; 16],
 ) -> crate::cells::Result<()> {
-    let release = load_release_query(context, number)?
+    let release = load_release(context, number)?
         .ok_or(crate::cells::Error::Invalid("release asset has no release"))?;
     let rows = context.query("SELECT payload_digest, expected_version, name, attached FROM repository_release_asset_submissions WHERE release_number = ? AND request_id = ?", &[integer(number)?, SqlValue::Blob(id.to_vec())])?;
     let row = rows.rows.first().ok_or(crate::cells::Error::Invalid(
@@ -328,7 +328,7 @@ impl Read for GetWorkspace {
         let Some(number) = number else {
             return Ok(None);
         };
-        let Some(release) = load_release_query(context, number)? else {
+        let Some(release) = load_release(context, number)? else {
             return Ok(None);
         };
         let pending = if ready(context)? {

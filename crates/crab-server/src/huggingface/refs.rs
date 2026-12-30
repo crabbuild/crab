@@ -309,6 +309,7 @@ pub(super) async fn create_tag(
         .map_err(HubError::publication)?;
     } else {
         receive::create_tag(
+            None,
             Arc::clone(&hub.server),
             writer,
             key,

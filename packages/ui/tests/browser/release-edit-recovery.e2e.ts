@@ -5,7 +5,8 @@ const id = "00000000-0000-4000-8000-000000000099";
 const account = JSON.stringify(["https://identity.example", "alice"]);
 const draftKey = `crab.releases.draft.v1:${encodeURIComponent(account)}:${id}:edit:1`;
 const journalKey = `crab.releases.submission.v1:${account}`;
-async function fixture(page: Page) {
+async function fixture(page: Page, lock = false) {
+  let policyVersion = 3;
   const state = {
     denied: false,
     readonly: false,
@@ -25,6 +26,8 @@ async function fixture(page: Page) {
       version: 1,
       author: "Alice",
       created_at: 1,
+      immutable: false,
+      locked_at_ms: null,
       published_at: null,
       updated_at: 1,
       assets: [],
@@ -34,6 +37,18 @@ async function fixture(page: Page) {
   await page.route("**/api/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
+    if (path.endsWith("/settings/releases")) {
+      if (request.method() === "PUT") {
+        const body = request.postDataJSON();
+        expect(body.expected_version).toBe(policyVersion);
+        expect(body.request_id).toMatch(/^[a-f0-9-]{36}$/);
+        lock = body.lock_future_releases;
+        policyVersion++;
+      }
+      return route.fulfill({
+        json: { version: policyVersion, lock_future_releases: lock },
+      });
+    }
     if (path === "/api/session")
       return route.fulfill({
         json: {
@@ -84,6 +99,8 @@ async function fixture(page: Page) {
       state.release = {
         ...state.release,
         ...body,
+        immutable: lock && !body.draft,
+        locked_at_ms: lock && !body.draft ? 3 : null,
         version: state.release.version + 1,
       };
       const result = { ...state.release };
@@ -398,4 +415,43 @@ test("clearing the old durable baseline retains newer unsaved text for an exact 
   await expect(
     recovery.getByRole("link", { name: "Export release draft", exact: true }),
   ).toHaveCount(0);
+});
+
+test("administrators can change the policy for future publications", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto("/team/project/settings");
+  await page.getByRole("button", { name: "Lock future releases" }).click();
+  await expect(
+    page.getByText("Future releases will lock on publication."),
+  ).toBeVisible();
+  await page.reload();
+  await page
+    .getByRole("button", { name: "Allow edits to future releases" })
+    .click();
+  await expect(
+    page.getByText("Future releases will remain editable."),
+  ).toBeVisible();
+});
+
+test("publishing a locked draft sends the reviewed policy and removes edit controls", async ({
+  page,
+}) => {
+  const state = await fixture(page, true);
+  await expect(page.getByText(/Publishing permanently locks/)).toBeVisible();
+  await page.getByRole("button", { name: "Publish and lock release" }).click();
+  await expect(page.getByText("Immutable", { exact: true })).toBeVisible();
+  expect(JSON.parse(state.requests[0])).toMatchObject({
+    draft: false,
+    policy_version: 3,
+  });
+  await expect(page.getByRole("button", { name: "Edit Original" })).toHaveCount(
+    0,
+  );
+  await expect(
+    page.getByRole("button", { name: "Delete Original" }),
+  ).toHaveCount(0);
+  await page.goto("/team/project/releases/edit/v1");
+  await expect(page.getByText(/This release is immutable/)).toBeVisible();
 });

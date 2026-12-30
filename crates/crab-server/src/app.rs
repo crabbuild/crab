@@ -220,6 +220,10 @@ pub(crate) enum Error {
     TablePublication(String),
     #[error("A release already exists for this tag or the tag points to another commit")]
     ReleaseConflict,
+    #[error("This release is immutable")]
+    ReleaseLocked,
+    #[error("Finish or cancel pending uploads before publishing")]
+    ReleaseAssetsPending,
     #[error("Git writes are busy")]
     ReleaseBusy,
     #[error("Release staging failed")]
@@ -752,6 +756,16 @@ impl IntoResponse for Error {
                 StatusCode::BAD_REQUEST,
                 "release_notes_yaml",
                 "Use valid YAML with supported changelog fields in the release note configuration",
+            ),
+            Self::ReleaseLocked => (
+                StatusCode::CONFLICT,
+                "release_locked",
+                "This release is immutable",
+            ),
+            Self::ReleaseAssetsPending => (
+                StatusCode::CONFLICT,
+                "release_assets_pending",
+                "Finish or cancel pending uploads before publishing",
             ),
             Self::ReleaseConflict => (
                 StatusCode::CONFLICT,
