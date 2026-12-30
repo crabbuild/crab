@@ -257,15 +257,13 @@ jobs:
           path: ${{ runner.temp }}/tests.jsonl
           if-no-files-found: error
 
-      - name: Check HTTP server
-        run: |
-          cargo clippy -p crab-server --all-targets --locked -- -D warnings
-          python3 scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
-
-      - name: Compare native planning with GitHub Actions language services
-        run: |
-          npm ci --prefix server/tests/actions/language --ignore-scripts
-          python3 scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+      # Compile the shared server harness outside the browser time limit.
+      # Check the wire types before exercising the embedded frontend.
+      - name: Verify browser contracts for Crab Agent
+        if: needs.changes.outputs.agent == 'true'
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: npm run contracts:check --prefix packages/ui
 
       - name: Verify Crab Agent through the embedded UI and Cellar
         if: needs.changes.outputs.agent == 'true'
@@ -299,6 +297,16 @@ jobs:
             grep -Fx "$name: test" <<< "$listing"
           done
           "${suite[@]}" --test-threads=1 --nocapture
+
+      - name: Check HTTP server
+        run: |
+          cargo clippy -p crab-server --all-targets --locked -- -D warnings
+          python3 crab/scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
+
+      - name: Compare native planning with GitHub Actions language services
+        run: |
+          npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
+          python3 crab/scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-

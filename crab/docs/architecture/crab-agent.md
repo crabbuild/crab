@@ -3027,8 +3027,9 @@ effect or child retirement.
 ### Local checks during implementation
 
 The [Rust CI job](../../../.github/workflows/rust.yml) selects four
-loopback tests for Agent changes, manual runs and merge groups. It reuses
-the server test build with Node 24 and headless Chromium. The tests cover
+loopback tests for Agent changes, manual runs and merge groups. It checks
+the browser contracts first and reuses the resulting server test build
+with Node 24 and headless Chromium before server linting. The tests cover
 Ask continuation in the embedded UI, Cellar owner handoff, command refusal
 without an executor and [repair through a draft PR](../../../crates/crab-server/CELLAR.md#repair-a-committed-crab-checkout).
 Keep signed Linux commands and paid provider trials on dedicated hosts.
