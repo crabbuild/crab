@@ -56,10 +56,16 @@ You can also view diffs, review and merge pull requests. Use the browser to requ
 
 From the repository directory, substitute a real pull request number. Check both the review summary and the diff before submitting a decision.
 
-```sh
-gh pr view 42
-gh pr diff 42
-```
+<GuideExample
+  title="Inspect a pull request in your clone"
+  kind="shell"
+  flow={["gh", "Crab API", "Pull request"]}
+  examples={[
+    ["List", "gh pr list", "Find the number of the pull request you want to inspect."],
+    ["Summary", "gh pr view 42", "Read the description and check the target branch. Replace 42 with your number."],
+    ["Diff", "gh pr diff 42", "Inspect the proposed changes before submitting a review."],
+  ]}
+/>
 
 For line-level suggestions, open [Files changed](/docs/server/collaboration/reviews) in the browser. The compatible API accepts complete summary reviews. A fork pull request needs a remote pointing to that fork for checkout because Crab does not publish synthetic pull request head refs.
 

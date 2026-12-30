@@ -18,20 +18,17 @@ Open **Code** and select a branch, tag or commit before following a path through
 3. Open the commit details and compare the patch with its parent. Switch between split and unified views to read a change side by side or in context.
 4. Share the commit link and file path. A link that follows the branch may show a later push by the time a teammate opens it.
 
-<PathTrace
-  title="Which version are you reading?"
-  steps={[
-    ["FolderGit2","Tree","The selected branch determines the initial directory listing."],
-    ["File","File","Source shows the stored text. A preview renders a supported format."],
-    ["FileCheck","Blame","A blame range leads to the commit that last changed those lines along first-parent history."],
-  ]}
-/>
-
 Blame follows first-parent history. At a merge, inspect the pull request and its individual commits to find the original discussion. In a local clone, replace the revision and path to inspect the same history.
 
-```sh
-git log --first-parent -- README.md
-git show HEAD:README.md
-```
+<GuideExample
+  title="Read the same file three ways"
+  kind="shell"
+  flow={["Commit", "Tree", "Path"]}
+  examples={[
+    ["Tree", "git ls-tree HEAD -- README.md", "Check the path, mode and blob ID at the selected revision."],
+    ["Contents", "git show HEAD:README.md", "See the bytes in the commit without changing your working tree."],
+    ["History", "git log --first-parent --oneline -- README.md", "Trace changes along the first parent. Inspect a merge separately for its topic history."],
+  ]}
+/>
 
 For unfamiliar paths, [search the repository](/docs/server/repositories/search). For binary files or large artifacts, check the [download options](/docs/server/integrations/downloads).

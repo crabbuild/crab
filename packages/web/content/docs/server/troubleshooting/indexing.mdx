@@ -11,6 +11,15 @@ meta:
 
 A successful push and a complete browser index are separate events. If a teammate sees a commit in Git but the directory still loads, identify the exact revision before retrying the push.
 
+<Diagnosis
+  cases={[
+    ["Branch missing", "Inspect the remote ref", "Run git ls-remote origin and compare the branch name and commit ID with the push result."],
+    ["Directory loading", "Read the tree response", "A 202 response means the index is catching up. Follow retry guidance and avoid repeating the push."],
+    ["No search results", "Select the right scope", "Search inside the repository at the pushed commit. Clear path and case filters before changing the query."],
+    ["Preview omitted", "Download the full file", "An omitted_size result can mean the preview exceeded 1 MiB. Check the directory size and download at the selected commit."],
+  ]}
+/>
+
 ## Verify the Git view
 
 Use an authorized clone. Replace the example branch and path, then compare the remote ID with the commit shown in the browser.
@@ -22,15 +31,6 @@ git ls-tree origin/main -- data/survey.parquet
 ```
 
 If the entry is missing from that tree, check spelling, case and the branch that received the change. A missing remote branch calls for [push diagnostics](/docs/server/troubleshooting/pushes). If the entry exists, select the same commit in the repository browser.
-
-<PathTrace
-  title="Why a pushed commit can appear in stages"
-  steps={[
-    ["GitBranch","Ref","Read the remote branch to confirm the intended commit is visible to Git."],
-    ["Layers","Indexes","Background work builds the commit graph and path metadata separately from receive."],
-    ["File","Browser","The selected view may need an index or may omit a preview because of size."],
-  ]}
-/>
 
 ## Interpret the response
 

@@ -22,17 +22,24 @@ printf '\nRainfall is measured in millimeters.\n' >> README.md
 git diff -- README.md
 git add README.md
 git commit -m "Document rainfall units"
-git push -u origin docs/rainfall
 ```
 
-<PathTrace
-  title="Which changes will reviewers see?"
-  steps={[
-    ["GitBranch","Base","The target branch receives the change. Select the default branch to use closing references."],
-    ["File","Head","The latest pushed topic commit supplies the proposed files. Local edits stay on your machine."],
-    ["Users","Review","Reviewers see the comparison and can discuss individual lines before a merge."],
+<GuideExample
+  title="Review before you push"
+  kind="shell"
+  flow={["Base tip", "Topic branch", "Review"]}
+  examples={[
+    ["Commits", "git log --oneline origin/main..HEAD", "Check which commits your topic branch adds to the fetched base."],
+    ["Files", "git diff --stat origin/main...HEAD", "Compare against the shared ancestor. Confirm that only intended files changed."],
+    ["Patch", "git diff origin/main...HEAD -- README.md", "Read the proposed README change before requesting review."],
   ]}
 />
+
+After reviewing the patch, publish the branch.
+
+```sh
+git push -u origin docs/rainfall
+```
 
 ## Open the comparison
 

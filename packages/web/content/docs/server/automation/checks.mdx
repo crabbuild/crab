@@ -11,20 +11,15 @@ meta:
 
 Open the pull request merge panel before rerunning CI. Record the required check name, the expected reporter and the full commit ID. A passing build for a previous push cannot satisfy a check on a new head.
 
+Try a named context with both a commit status and a check run. Change one condition at a time to see what the reviewer still needs.
+
+<MergeGates example="checks" />
+
 | Requirement | Evidence |
 | --- | --- |
 | Named context | Latest status and latest check run for the name must both pass if both exist |
 | CI connection | Successful result from that active connection on the specified commit |
 | [Crab Actions](/docs/server/automation/actions) | Approved workflow identity and its tested merge |
-
-<PathTrace
-  title="Which result counts?"
-  steps={[
-    ["GitBranch","Target SHA","Use the precise head or candidate commit named in the merge panel."],
-    ["Server","Reporter","A named result and a result from a specific CI connection are separate requirements."],
-    ["FileCheck","Decision","Crab evaluates the latest applicable reports before allowing publication."],
-  ]}
-/>
 
 ## Example commit status
 

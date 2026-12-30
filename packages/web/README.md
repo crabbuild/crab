@@ -210,7 +210,7 @@ Follow these conventions:
 - Reserve `mermaid` fences for sequence diagrams. Preview them in the local MDX renderer.
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
 
-Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. For an interactive Server workflow, see the three steps in [Create a repository](content/docs/server/repositories/create.mdx) and the [PathTrace component](app/diagrams/path-trace.tsx).
+Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). For a flow, use [PathTrace](app/diagrams/path-trace.tsx). Choose a focused interactive diagram for comparisons such as [merge history](app/diagrams/merge-history.tsx).
 
 The CLI’s top-level order is defined in `content/docs/cli/meta.json`. When you add a new top-level category, update that file and add a matching icon in `components/docs/docs-sidebar-icons.tsx` if the section needs a custom sidebar icon.
 

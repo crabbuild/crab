@@ -19,7 +19,7 @@ Adoption brings an existing Crab repository under the server catalog. It needs c
 | Serving reads during a same-root handoff | Stage the exact generation using the [live handoff procedure](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#switch-publication-while-serving-reads) |
 | Different provider root or physical prefix | Follow the [offline copy and verification steps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#recovering-large-files) |
 
-<PathTrace
+<PathTrace view="network"
   title="Moving publication to the server"
   steps={[
     ["HardDrive","Snapshot","Locate the physical prefix and all shared content needed by reachable history."],

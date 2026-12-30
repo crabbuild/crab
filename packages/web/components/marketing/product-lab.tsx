@@ -1,5 +1,10 @@
 "use client"
 
+import {
+  Predictions,
+  SchemaHistory,
+  RegistryRoute,
+} from "@/app/diagrams/product-evidence"
 import { useState } from "react"
 import { GitCommitHorizontal } from "lucide-react"
 import type { Product } from "@/lib/products"
@@ -39,7 +44,7 @@ export function ProductLab({ product }: { product: Product }) {
   const { title, options } = examples[product]
   const [format, publish, install] = registries[index]
   return (
-    <figure className="schematic rounded-2xl border bg-card p-5 sm:p-7">
+    <figure className="schematic not-prose rounded-2xl border bg-card p-4 text-foreground sm:p-6">
       <figcaption className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xl font-bold">{title}</span>
         <span className="font-mono text-xs text-muted-foreground">
@@ -66,7 +71,8 @@ export function ProductLab({ product }: { product: Product }) {
       <div aria-live="polite" className="border-t pt-5">
         {product === "packages" && (
           <>
-            <div className="flex items-center gap-3 font-mono text-sm text-primary">
+            <RegistryRoute format={format} />
+            <div className="sr-only">
               <span className="size-2 bg-current" />
               {format} registry
             </div>
@@ -88,6 +94,7 @@ export function ProductLab({ product }: { product: Product }) {
               <GitCommitHorizontal size={19} className="text-primary" />
               {index ? "a341bc9" : "12e056a"} · reef-classifier
             </div>
+            <Predictions correct={index ? 932 : 908} />
             <dl className="mt-3 divide-y text-sm">
               {[
                 [
@@ -149,6 +156,11 @@ export function ProductLab({ product }: { product: Product }) {
             <p className="font-mono text-sm text-primary">
               ocean.survey · schema {index + 1}
             </p>
+            <div className="mt-4 mb-2 flex justify-between text-xs text-muted-foreground">
+              <span>Original fields</span>
+              <span>Selected snapshot</span>
+            </div>
+            <SchemaHistory updated={index === 1} />
             <table className="mt-3 w-full text-left text-sm">
               <thead className="text-muted-foreground">
                 <tr>

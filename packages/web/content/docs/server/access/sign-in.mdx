@@ -15,15 +15,6 @@ Open the HTTPS address supplied by your team. Select sign-in and finish the conf
 
 If two accounts use the same email, check which one the identity provider selected. Crab uses the OIDC subject or numeric GitHub user ID for membership. Changing a display name cannot move a grant to a different account.
 
-<PathTrace
-  title="How a session gets access"
-  steps={[
-    ["Users","Provider","Your primary provider identifies the account by a stable subject."],
-    ["KeyRound","Session","Crab verifies the callback and establishes your browser session."],
-    ["FolderGit2","Repository","Each repository checks your current permissions before showing private work."],
-  ]}
-/>
-
 | Symptom | Next check |
 | --- | --- |
 | Sign-in completes, catalog is empty | Confirm the owner, private repository grant and any outstanding invitation |
@@ -36,8 +27,14 @@ Tenant SSO proves access to that tenant. The primary provider continues to suppl
 
 Register the exact public callback with the chosen provider. For example, a deployment at `git.example.com` uses this URL.
 
-```text
-https://git.example.com/auth/callback
-```
+<GuideExample
+  title="Verify the sign-in path"
+  kind="request"
+  flow={["Browser", "Provider", "Crab Server"]}
+  examples={[
+    ["Callback", "https://git.example.com/auth/callback", "Register this path with the identity provider using your public HTTPS origin."],
+    ["Qualification", "https://git.example.com/auth/qualify", "Open this path in your browser and complete the prompt. Verify the returned provider and result before enrolling an account."],
+  ]}
+/>
 
 Visit `/auth/qualify` on the server and complete a fresh provider prompt. A response containing `verified: true` checks the exchange without enrolling an account or replacing a session. Follow with a real login and a private repository read. See [authentication diagnostics](/docs/server/troubleshooting/authentication).

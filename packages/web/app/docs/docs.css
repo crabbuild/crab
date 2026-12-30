@@ -79,3 +79,53 @@
 .docs-site .prose :is(h2, h3) {
   text-wrap: balance;
 }
+
+.docs-site .guide-choice {
+  background: var(--card);
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+  padding: .5rem .8rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  font-size: .855rem;
+  font-weight: 550;
+}
+.docs-site .guide-choice:hover {
+  border-color: var(--primary);
+}
+.docs-site .guide-choice[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.docs-site .prose[data-guide="Tutorial"] > ol {
+  counter-reset: guide-step;
+  list-style: none;
+  padding: 0;
+}
+.docs-site .prose[data-guide="Tutorial"] > ol > li {
+  counter-increment: guide-step;
+  position: relative;
+  padding-left: 2.6rem;
+  margin-block: 1rem;
+}
+.docs-site .prose[data-guide="Tutorial"] > ol > li::before {
+  content: counter(guide-step);
+  position: absolute;
+  inset: 0 auto auto 0;
+  width: 1.8rem;
+  height: 1.8rem;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  background: var(--primary-muted);
+  color: var(--primary);
+  border-radius: 50%;
+  font: 600 .82rem var(--font-mono);
+}
+
+.docs-site .prose[data-guide="Troubleshooting"] > h2 {
+  padding-top: 1.2rem;
+  border-top: 1px solid var(--border);
+}

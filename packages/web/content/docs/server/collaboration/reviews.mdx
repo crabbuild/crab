@@ -15,14 +15,7 @@ Open **Files changed** and check the base and head. Select a line or range on ei
 
 A summary comment leaves the previous approval or change request intact. Look for **Eligible approval** in the reviewer sidebar. A reader can leave feedback, but an approval marked **Write access required** cannot satisfy the merge requirement. After a push, revisit outdated conversations and any active request for changes.
 
-<PathTrace
-  title="What makes an approval count?"
-  steps={[
-    ["FileCheck","Revision","An approval must cover the current head when the rule requires it."],
-    ["Users","Reviewer","A visible review can come from someone without a durable Write grant."],
-    ["Lock","Ownership","A code owner rule can require a specific reviewer in addition to an approval count."],
-  ]}
-/>
+<MergeGates example="reviews" />
 
 ## Example ownership rules
 

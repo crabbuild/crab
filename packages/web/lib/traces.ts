@@ -3,6 +3,7 @@ import type { Trace } from "@/app/diagrams/path-trace"
 // Only the current three steps cross the server/client boundary.
 export const traces = {
   team: {
+    view: "network",
     title: "One team push",
     steps: [
       [
@@ -23,6 +24,7 @@ export const traces = {
     ],
   },
   review: {
+    view: "history",
     title: "The life of a pull request",
     steps: [
       [
@@ -43,6 +45,7 @@ export const traces = {
     ],
   },
   direct: {
+    view: "network",
     title: "A direct Git push",
     steps: [
       [
@@ -83,6 +86,7 @@ export const traces = {
     ],
   },
   cache: {
+    view: "network",
     title: "Read one immutable object",
     steps: [
       [
@@ -103,6 +107,7 @@ export const traces = {
     ],
   },
   auth: {
+    view: "network",
     title: "Temporary access to storage",
     steps: [
       [
@@ -123,6 +128,7 @@ export const traces = {
     ],
   },
   cost: {
+    view: "records",
     title: "What drives a storage bill?",
     steps: [
       [
@@ -143,6 +149,7 @@ export const traces = {
     ],
   },
   releases: {
+    view: "records",
     title: "Choose a release channel",
     steps: [
       [
@@ -163,6 +170,7 @@ export const traces = {
     ],
   },
   experiment: {
+    view: "records",
     title: "Reproduce an experiment",
     steps: [
       [
@@ -183,6 +191,7 @@ export const traces = {
     ],
   },
   sdk: {
+    view: "network",
     title: "A repeatable Rust read",
     steps: [
       [
@@ -203,6 +212,7 @@ export const traces = {
     ],
   },
   restore: {
+    view: "records",
     title: "Resolve a missing file",
     steps: [
       [
@@ -223,6 +233,7 @@ export const traces = {
     ],
   },
   mount: {
+    view: "network",
     title: "Follow a mounted read",
     steps: [
       [
@@ -243,6 +254,7 @@ export const traces = {
     ],
   },
   inspect: {
+    view: "records",
     title: "Inspect a working copy",
     steps: [
       [
@@ -263,6 +275,7 @@ export const traces = {
     ],
   },
   storage: {
+    view: "records",
     title: "What keeps bytes reachable?",
     steps: [
       [

@@ -32,6 +32,8 @@ Developer ── HTTPS ──→ Crab Server ──→ Object storage
 
 Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/sign-in.md) for identity provider setup.
 
+<PathTrace view="network" title="Which listener gets the request?" steps={[["Users","Team","The public HTTPS origin handles browser sign-in, Git and application API requests."],["Server","Service","Keep the management listener on the private network. Use mutual TLS for operator access."],["Cloud","Storage","Grant the workload access to its storage root. Developers authenticate to the server."]]} />
+
 ## Verify access before onboarding a team
 
 1. Sign in as a reader. Open the repository and [clone over HTTPS](/docs/server/git).

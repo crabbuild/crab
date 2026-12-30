@@ -23,12 +23,14 @@ For a dataset and its metadata, stage the large object first. Include its SHA-25
 
 Each route is relative to `/api/repos/{owner}/{name}/`. Browser writes require a session, CSRF token and repository identity. Paths use hexadecimal bytes. Inline data is limited to 900 KiB per file, 4 MiB decoded per batch and 8 MiB for the JSON request.
 
-<PathTrace
-  title="When uploaded bytes become visible"
-  steps={[
-    ["Boxes","Payloads","A staged LFS object alone does not modify the branch."],
-    ["GitBranch","Head check","Crab compares the expected branch tip with the tip currently published."],
-    ["FileCheck","One commit","An accepted batch changes the selected paths together."],
+<GuideExample
+  title="Choose a file request"
+  kind="request"
+  flow={["File data", "Head check", "Commit"]}
+  examples={[
+    ["Create", "POST /api/repos/team/field-notes/contents", "Provide the branch, expected head, message, request UUID and a hex-encoded path with the new content."],
+    ["Edit", "PATCH /api/repos/team/field-notes/contents", "Capture the version being edited. If another writer changed the branch, refresh before submitting a different edit."],
+    ["Batch", "POST /api/repos/team/field-notes/uploads", "Send the related file entries together. A successful response identifies one commit for the batch."],
   ]}
 />
 

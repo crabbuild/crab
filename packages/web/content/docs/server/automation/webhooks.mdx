@@ -21,12 +21,14 @@ Use a public HTTPS destination without embedded credentials or a fragment on aut
 | `X-Hub-Signature-256` | Verify the raw request with the shared signing secret |
 | `X-Crab-Delivery` | Deduplicate by delivery UUID |
 
-<PathTrace
-  title="What the receiver must verify"
-  steps={[
-    ["Server","Event","The subscription selects the event family and operation."],
-    ["Lock","Signature","Verify the signature against the exact bytes received before parsing JSON."],
-    ["Database","Delivery ID","Remember the delivery UUID so a retried event does not repeat a side effect."],
+<GuideExample
+  title="Read a sample delivery"
+  kind="request"
+  flow={["Crab Server", "Signed event", "Receiver"]}
+  examples={[
+    ["Event", "X-Crab-Event: push", "Use the event family to choose the payload handler after verification."],
+    ["Identity", "X-Crab-Delivery: 77e07f34-3fb0-4a57-815d-f7412de283d5", "A delivery ID identifies the event across attempts. Record it before repeating any downstream work."],
+    ["Signature", "X-Hub-Signature-256: sha256=<digest>", "Verify the signature against the unmodified request body and the receiver’s signing secret."],
   ]}
 />
 

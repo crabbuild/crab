@@ -115,11 +115,11 @@ for (const file of files) {
   const text = prose(body);
   const words = text === "" ? 0 : text.split(/\s+/).length;
   const contentType = data.meta?.contentType;
-  const hasDiagram = /<(?:DocsPathDiagram|PathTrace)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
+  const hasDiagram = /<(?:DocsPathDiagram|PathTrace|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
     body,
   );
   const hasTable = /^\|.+\|$/m.test(body) && /^\|\s*:?-+/m.test(body);
-  const hasExample = /(^|\n)#{2,4}\s+.*(?:example|workflow|try|verify|use|run|inspect)/i.test(body) || code.hasCode;
+  const hasExample = /<GuideExample\b/.test(body) || /(^|\n)#{2,4}\s+.*(?:example|workflow|try|verify|use|run|inspect)/i.test(body) || code.hasCode;
   const wordingSource = body.replaceAll(/Glacier Instant Retrieval/gi, "provider storage class");
   const risky = [...wordingSource.matchAll(/\b(?:easy|easily|simple|simply|quick|quickly|very|just|really|instant|instantly)\b/gi)].map(
     (match) => match[0].toLowerCase(),

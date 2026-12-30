@@ -3,6 +3,7 @@ import { WorkflowExample } from "@/components/marketing/workflow-example"
 import { examples } from "./examples"
 import { notFound } from "next/navigation"
 import { ArrowRight, ArrowUpRight } from "lucide-react"
+import { BluePlanet } from "@/app/diagrams/blue-planet"
 import { PathTrace } from "@/app/diagrams/path-trace"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { ProductLab } from "@/components/marketing/product-lab"
@@ -31,6 +32,7 @@ export default async function ProductPage({ params }: Props) {
   const { product } = await params
   const item = products[product]
   if (!item) notFound()
+  const data = product === "datasets"
   const docs = `/docs/server/${product}`
   return (
     <MarketingLayout>
@@ -39,13 +41,26 @@ export default async function ProductPage({ params }: Props) {
         headline={item.headline}
         subheadline={item.description}
         primaryCTA={{ href: docs, label: item.guide, icon: ArrowRight }}
-        secondaryCTA={{ href: "#example", label: "Try the example" }}
-        diagram={<PathTrace {...item.trace} />}
+        secondaryCTA={{
+          href: "#example",
+          label: data ? "Try a query" : "Explore the workflow",
+        }}
+        diagram={data ? <BluePlanet /> : <ProductLab product={product} />}
       />
       <section id="example" className="border-y bg-muted/35">
         <div className="site-width grid items-center gap-10 py-12 lg:grid-cols-[1.1fr_1fr] lg:gap-20 lg:py-16">
-          <ProductLab product={product} />
-          <div>
+          {data ? (
+            <ProductLab product={product} />
+          ) : (
+            <PathTrace {...item.trace} />
+          )}
+          <div
+            className={
+              product === "tables" || product === "models"
+                ? "lg:order-first"
+                : undefined
+            }
+          >
             <h2 className="text-3xl font-bold">
               Working with {item.name.toLowerCase()}
             </h2>

@@ -15,22 +15,18 @@ Use a check run when a commit status needs more detail. A run can include a Mark
 
 The native routes below use a sample repository. Substitute the actual full commit ID and returned run ID for the placeholders.
 
-```text
-POST  /api/repos/team/field-notes/check-runs
-PATCH /api/repos/team/field-notes/commits/{sha}/check-runs/{id}
-GET   /api/repos/team/field-notes/commits/{sha}/check-runs
-```
-
-Runs progress from `queued` through `in_progress` to `completed`. Supply a conclusion on completion. Start a new run for another attempt.
-
-<PathTrace
-  title="How findings reach a review"
-  steps={[
-    ["Terminal","Scanner","Scan the exact commit selected by the pull request."],
-    ["Braces","Report","Send the result with the full head SHA and a stable scanner category."],
-    ["FileCheck","Review","The completed check shows whether the scan passed its severity threshold."],
+<GuideExample
+  title="Follow check run requests"
+  kind="request"
+  flow={["Scanner", "Check run", "Review"]}
+  examples={[
+    ["Create", "POST /api/repos/team/field-notes/check-runs", "Record the returned run ID and keep the exact commit sent by your scanner."],
+    ["Update", "PATCH /api/repos/team/field-notes/commits/{sha}/check-runs/{id}", "Substitute the full revision and the run ID. Use the same reporter for the update."],
+    ["List", "GET /api/repos/team/field-notes/commits/{sha}/check-runs", "Check the completed conclusion and annotations at the tested revision."],
   ]}
 />
+
+Runs progress from `queued` through `in_progress` to `completed`. Supply a conclusion on completion. Start a new run for another attempt.
 
 ## Publish scanner output
 

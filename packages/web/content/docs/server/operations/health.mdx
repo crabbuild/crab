@@ -18,24 +18,20 @@ A process can answer HTTP while a repository is unavailable. Check the public li
 | Private `/capacity` and `/integrityz` | Admission limits and integrity diagnostics |
 | Private `/metrics` | Prometheus samples for requests, transfers, catalog and native runtime |
 
-<PathTrace
-  title="Which check answers which question?"
-  steps={[
-    ["Server","Liveness","The application listener can answer a request."],
-    ["Database","Readiness","Check catalog, admission and repository read health on the private network."],
-    ["FileCheck","User path","Verify sign-in and fetch a private repository using the real public address."],
-  ]}
-/>
-
 ## Inspect a running node
 
 Use the deployment's management configuration and replace the sample repository. Run these commands from an authorized operator environment.
 
-```sh
-crab-server --config /etc/crab/server.toml cells capacity --json --live
-crab-server --config /etc/crab/server.toml cells metrics
-crab-server --config /etc/crab/server.toml cells status --owner team --name project
-```
+<GuideExample
+  title="Choose an operator check"
+  kind="shell"
+  flow={["Operator", "Private mTLS", "Live node"]}
+  examples={[
+    ["Capacity", "crab-server --config /etc/crab/server.toml cells capacity --json --live", "Check current admission limits on a running node."],
+    ["Metrics", "crab-server --config /etc/crab/server.toml cells metrics", "Inspect transfer and admission rejections in the Prometheus samples."],
+    ["Repository", "crab-server --config /etc/crab/server.toml cells status --owner team --name project", "Substitute the owner and repository to inspect one project."],
+  ]}
+/>
 
 Compare transfer and admission rejections with memory, file descriptors and [disk limits](/docs/server/operations/limits). A long download remains in flight while the body streams. Metrics omit repository names and paths, so use the repository status command for a specific project.
 

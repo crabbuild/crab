@@ -1,6 +1,15 @@
+import { UploadBudget } from "@/app/diagrams/upload-budget"
 import { PathTrace } from "@/app/diagrams/path-trace"
 import { GuideTools } from "@/components/docs/guide-tools"
-import { GuideTrace } from "@/components/docs/guide-trace"
+import { BluePlanet } from "@/app/diagrams/blue-planet"
+import { GitAccess } from "@/app/diagrams/git-access"
+import { MergeGates } from "@/app/diagrams/merge-gates"
+import { MergeHistory } from "@/app/diagrams/merge-history"
+import { RepositoryMap } from "@/app/diagrams/repository-map"
+import { SearchExample } from "@/app/diagrams/code-search"
+import { ServerPaths } from "@/app/diagrams/server-paths"
+import { Diagnosis, GuideExample } from "@/components/docs/guide-example"
+import { ProductLab } from "@/components/marketing/product-lab"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 import { DocsBody, DocsPage } from "fumadocs-ui/page"
@@ -33,15 +42,24 @@ export default async function ServerDocPage({
       <StructuredData data={structuredData} />
       <DocsPage toc={page.data.toc} id="main-content">
         <GuideTools product="server" kind={page.data.meta?.contentType} />
-        <DocsBody>
-          <MDX components={getMDXComponents({ PathTrace })} />
+        <DocsBody data-guide={page.data.meta?.contentType}>
+          <MDX
+            components={getMDXComponents({
+              PathTrace,
+              UploadBudget,
+              BluePlanet,
+              GitAccess,
+              MergeGates,
+              MergeHistory,
+              RepositoryMap,
+              SearchExample,
+              ServerPaths,
+              Diagnosis,
+              GuideExample,
+              ProductLab,
+            })}
+          />
         </DocsBody>
-        <GuideTrace
-          product="server"
-          slugs={page.slugs}
-          title={page.data.title}
-          description={page.data.description}
-        />
       </DocsPage>
     </>
   )

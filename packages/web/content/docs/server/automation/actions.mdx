@@ -22,7 +22,7 @@ GET /api/repos/team/field-notes/actions/skipped
 
 Crab reads direct YAML children of `.github/workflows/` on the default branch. Check the reported commit and diagnostics. An individual source over 64 KiB, an unsupported file type or an empty repository can explain a missing workflow.
 
-<PathTrace
+<PathTrace view="records"
   title="From source file to required result"
   steps={[
     ["File","Discovery","Crab reads workflow files at the default branch tip."],

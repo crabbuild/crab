@@ -13,16 +13,9 @@ Use a Crab Server with team sign-in and a canonical HTTPS origin. Package routes
 
 ## Choose a client
 
-| Registry | Publish | Consume |
-| --- | --- | --- |
-| OCI | Docker, Helm or ORAS | Pull a tag or digest |
-| npm | npm publish | npm install |
-| PyPI | Twine | pip or uv |
-| Cargo | Cargo publish | Cargo sparse index |
-| Maven | Maven deploy or browser | Maven or Gradle |
-| NuGet | dotnet nuget push | NuGet V3 |
-| RubyGems | gem push | Bundler or gem install |
-| Generic | Browser or HTTP PUT | HTTP GET |
+Select the format your client uses. Check the publish and download tools before issuing a registry token. Under **CLI & CI Setup**, copy the endpoint for that registry. The Generic example below uses an HTTP upload and a separate read credential.
+
+<ProductLab product="packages" />
 
 ## Publish a generic release
 

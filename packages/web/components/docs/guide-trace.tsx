@@ -1,43 +1,12 @@
 import { PathTrace, type Trace } from "@/app/diagrams/path-trace"
 import { traces } from "@/lib/traces"
-import { products } from "@/lib/products"
-
-const server: Record<string, Trace> = {
-  "": traces.team,
-  quickstart: traces.survey,
-  git: {
-    title: "Publish a Git LFS checkpoint",
-    steps: [
-      [
-        "File",
-        "Track",
-        "Commit the tracking rule in .gitattributes so the next checkout knows which paths use Git LFS.",
-      ],
-      [
-        "Cloud",
-        "Upload",
-        "The pre-push hook checks which objects the server needs and uploads missing bytes before publishing the branch.",
-      ],
-      [
-        "GitBranch",
-        "Verify",
-        "Open the branch and confirm the commit. A fresh checkout with Git LFS can now fetch the matching weights.",
-      ],
-    ],
-  },
-  "github-cli": traces.review,
-  architecture: traces.architecture,
-  deployment: traces.team,
-  models: products.models.trace,
-  datasets: products.datasets.trace,
-  tables: products.tables.trace,
-  packages: products.packages.trace,
-}
+import { GuideExample } from "./guide-example"
 
 const sdk: Record<string, Trace> = {
   "getting-started": traces.sdk,
   "api-reference": traces.sdk,
   "remote-repositories": {
+    view: "records",
     title: "Two ways to read a path",
     steps: [
       [
@@ -58,6 +27,7 @@ const sdk: Record<string, Trace> = {
     ],
   },
   "managed-repositories": {
+    view: "network",
     title: "Resolve a managed locator",
     steps: [
       [
@@ -98,6 +68,7 @@ const sdk: Record<string, Trace> = {
     ],
   },
   recovery: {
+    view: "records",
     title: "A missing reply",
     steps: [
       [
@@ -139,40 +110,39 @@ export function GuideTrace({
   title,
   description,
 }: {
-  product: "server" | "sdk" | "cli"
+  product: "sdk" | "cli"
   slugs: string[]
   title?: string
   description?: string
 }) {
   const [section = "", command] = slugs
-  let trace = { server, sdk, cli }[product][section]
   if (product === "cli" && section === "reference") {
-    const help =
+    const commands =
       command?.startsWith("crab-") && title?.startsWith("crab ")
-        ? title
-        : "crab"
-    trace = {
-      title: title ?? "Command reference",
-      steps: [
-        [
-          "Terminal",
-          "Version",
-          "Run crab version on the machine that will execute the command. Two workstations can have different option sets.",
-        ],
-        [
-          "Braces",
-          "Purpose",
-          description ??
-            "Choose the operation that matches your task, then inspect the supported arguments.",
-        ],
-        [
-          "FileCheck",
-          "Check syntax",
-          `Inspect ${help} --help before using the examples. Confirm the arguments and defaults against that installation.`,
-        ],
-      ],
-    }
+        ? title.split(" and ")
+        : ["crab"]
+    return (
+      <GuideExample
+        title="Check your installed CLI"
+        kind="shell"
+        flow={["Version", "Options", "Command"]}
+        examples={[
+          ...commands.map((name): [string, string, string] => [
+            name + " --help",
+            name + " --help",
+            description ??
+              "Check the supported flags and arguments before running this command.",
+          ]),
+          [
+            "Version",
+            "crab version",
+            "Compare the version on this computer with the one used by your team or CI runner.",
+          ],
+        ]}
+      />
+    )
   }
+  const trace = { sdk, cli }[product][section]
   if (!trace) return null
   return (
     <aside className="mt-8" aria-label="Explore the workflow">

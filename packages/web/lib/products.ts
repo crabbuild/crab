@@ -23,6 +23,7 @@ export const products: Record<Product, ProductPage> = {
       "Review weights, configuration and training code together. Fetch the revision that produced a result, even after the branch moves.",
     trace: {
       title: "From training to evaluation",
+      view: "history",
       steps: [
         [
           "File",
@@ -87,6 +88,7 @@ export const products: Record<Product, ProductPage> = {
       "Inspect Apache Iceberg schema changes, compare retained snapshots and run SQL at a pinned Git revision.",
     trace: {
       title: "How a table read resolves",
+      view: "records",
       steps: [
         [
           "GitBranch",
@@ -119,6 +121,7 @@ export const products: Record<Product, ProductPage> = {
       "Create an organization registry for each package ecosystem. Publish with the tools your team uses and verify the artifact by digest.",
     trace: {
       title: "From a build to an install",
+      view: "network",
       steps: [
         [
           "Box",

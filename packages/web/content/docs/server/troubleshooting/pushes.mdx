@@ -11,6 +11,15 @@ meta:
 
 Keep the full rejection text, local commit ID and target ref. If the connection dropped, the server may have committed the change before the reply was lost. Pause automated retries while you inspect the destination.
 
+<Diagnosis
+  cases={[
+    ["Protected branch", "Open a pull request", "Check matching rules, push the change to a topic branch and target the protected branch for review."],
+    ["Stale tip", "Compare both histories", "Fetch the new tip. Review the commits introduced by the other writer before integrating them."],
+    ["Locked file", "Check the lock owner", "Run git lfs locks from the clone. Coordinate with the owner even when the edit is on another branch."],
+    ["Lost connection", "Read before retrying", "Compare git rev-parse HEAD with git ls-remote origin for the target ref. Preserve the request details if the outcome remains uncertain."],
+  ]}
+/>
+
 ## Inspect the branch
 
 Run these commands in the affected clone. Replace `docs/rainfall` with the actual branch. None of these commands updates the remote.
@@ -22,15 +31,6 @@ git ls-remote origin refs/heads/docs/rainfall
 ```
 
 If the advertised tip already matches your local commit, open the commit in **Code** and verify its files. A matching tip confirms the current state. It cannot establish which historical request published it.
-
-<PathTrace
-  title="How far did the push get?"
-  steps={[
-    ["Boxes","Objects","The LFS hook can upload files before Git attempts the ref change."],
-    ["Lock","Validation","The server evaluates the proposed tips, reachable content, file locks and branch rules."],
-    ["GitBranch","Ref","Read the published branch after a disconnect before deciding what to do next."],
-  ]}
-/>
 
 ## Match the rejection
 

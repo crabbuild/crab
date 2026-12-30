@@ -20,19 +20,12 @@ Assign the lowest role that lets someone complete their work. Each row adds capa
 | Maintain | Edit topics, descriptions and ordinary merge settings |
 | Admin | Manage access, protected settings, archival and transfer |
 
-<PathTrace
-  title="How a team grant reaches a person"
-  steps={[
-    ["Users","Team","Direct membership determines who participates in the team."],
-    ["Layers","Parent team","A nested team can inherit repository permissions from its ancestors."],
-    ["FolderGit2","Project","Check the highest applicable role and the credential used for this request."],
-  ]}
-/>
-
 ## Inspect inherited access
 
 An organization owner can select **People → View repository access** for a member. Compare direct grants with active team grants and organization ownership. Review parent teams before removing a direct role. Members of a child team inherit repository permissions from its ancestors.
 
 For example, a triager with inherited Write access can still push after a direct Write grant is removed. Check the parent team and any organization base permission before changing the roster.
+
+<GitAccess />
 
 A credential can reduce effective access. A [read token](/docs/server/access/credentials) cannot upload even when the account has Write. For a directory-managed roster, check [SCIM provisioning](/docs/server/access/provisioning).

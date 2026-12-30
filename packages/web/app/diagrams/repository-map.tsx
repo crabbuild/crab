@@ -57,7 +57,7 @@ const lanes = [
   },
 ]
 
-export function RepositoryMap() {
+export function RepositoryMap({ compact = false }: { compact?: boolean }) {
   const [selected, setSelected] = useState(2)
   const id = useId()
   const current = lanes[selected]
@@ -65,21 +65,31 @@ export function RepositoryMap() {
     <section
       id="architecture"
       aria-labelledby={id}
-      className="site-width grid items-center gap-9 py-14 lg:grid-cols-[1fr_1.24fr] lg:gap-16 lg:py-20"
+      className={
+        compact
+          ? "not-prose my-6 grid gap-4"
+          : "site-width grid items-center gap-9 py-14 lg:grid-cols-[1fr_1.24fr] lg:gap-16 lg:py-20"
+      }
     >
       <div>
-        <p className="section-kicker">Inside Crab Server</p>
-        <h2 id={id} className="section-heading">
+        {!compact && <p className="section-kicker">Inside Crab Server</p>}
+        <h2 id={id} className={compact ? "sr-only" : "section-heading"}>
           Where does each change go?
         </h2>
-        <p className="mt-4 max-w-lg leading-7 text-muted-foreground">
-          Follow a file or a review through Crab Server. Git records the
-          revision. Your object store holds the bytes.
-        </p>
+        {!compact && (
+          <p className="mt-4 max-w-lg leading-7 text-muted-foreground">
+            Follow a file or a review through Crab Server. Git records the
+            revision. Your object store holds the bytes.
+          </p>
+        )}
         <div
           role="group"
           aria-label="Follow a data path"
-          className="my-6 grid grid-cols-2 gap-2"
+          className={
+            compact
+              ? "mb-4 grid grid-cols-2 gap-2 sm:grid-cols-4"
+              : "my-6 grid grid-cols-2 gap-2"
+          }
         >
           {lanes.map(({ name, icon: Icon, label }, index) => (
             <button
@@ -103,13 +113,15 @@ export function RepositoryMap() {
           <p className="min-h-24 text-[.96rem] leading-6 text-muted-foreground">
             {current.note}
           </p>
-          <Link
-            href={current.href}
-            prefetch={false}
-            className="mt-4 inline-flex items-center gap-2 font-semibold text-primary hover:underline"
-          >
-            {current.action} <ArrowRight size={16} />
-          </Link>
+          {!compact && (
+            <Link
+              href={current.href}
+              prefetch={false}
+              className="mt-4 inline-flex items-center gap-2 font-semibold text-primary hover:underline"
+            >
+              {current.action} <ArrowRight size={16} />
+            </Link>
+          )}
         </div>
       </div>
       <figure className="schematic overflow-hidden rounded-2xl border">

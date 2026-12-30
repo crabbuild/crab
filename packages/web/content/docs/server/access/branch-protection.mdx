@@ -26,14 +26,7 @@ protected_branches = [
 ]
 ```
 
-<PathTrace
-  title="Which rules govern a merge?"
-  steps={[
-    ["GitBranch","Target","Match the base branch against exact rules and active ruleset patterns."],
-    ["Users","Reviews","An approval count and required code owner reviews can apply independently."],
-    ["FileCheck","Checks","Verify the required results against the commit identified by the merge panel."],
-  ]}
-/>
+<MergeGates example="protection" />
 
 ## Verify both outcomes
 

@@ -18,15 +18,6 @@ You need an account on a team server, Git and permission to create a repository.
 3. Name the repository `field-notes`. Choose **Private** for this exercise. A public repository lets signed-out readers browse and clone its contents, including history.
 4. Create the repository. Check the owner and the proposed default branch on the empty Code page. An organization can choose a different branch name from `main`.
 
-<PathTrace
-  title="Who controls the first push"
-  steps={[
-    ["Users","Owner","Choose the namespace that should keep the repository when the project changes hands."],
-    ["Lock","Visibility","Check who can read the contents before you publish a commit."],
-    ["GitBranch","First branch","The first push creates the branch that the empty repository advertises."],
-  ]}
-/>
-
 ## Publish the first commit
 
 Open **Git access** and create a write token. Copy the HTTPS clone URL. Replace the example host, namespace and branch below with the values from your page. Run these commands from a directory where you want to keep the new project.
@@ -46,12 +37,18 @@ Enter `crab` for the username and paste the token at the password prompt. Keep t
 
 ## Verify the result
 
-```sh
-git rev-parse HEAD
-git ls-remote origin refs/heads/main
-```
+<GuideExample
+  title="Verify the new project"
+  kind="shell"
+  flow={["Local HEAD", "Push", "Remote tip"]}
+  examples={[
+    ["Local ID", "git rev-parse HEAD", "Read the full ID of the commit on your current branch."],
+    ["Remote ID", "git ls-remote origin refs/heads/main", "Replace main if needed. Once pushed, the first column should match your local commit ID."],
+    ["Default branch", "git ls-remote --symref origin HEAD", "Check that the advertised HEAD points to your intended branch."],
+  ]}
+/>
 
-The two commit IDs should match. Refresh **Code** and open the README. Check the author, subject and branch before inviting another contributor.
+Run both **Local ID** and **Remote ID**. The two commit IDs should match. Refresh **Code** and open the README. Check the author, subject and branch before inviting another contributor.
 
 If a teammate published the first commit while you were preparing yours, fetch and inspect the remote history before proceeding. Start your next change on a [topic branch](/docs/server/repositories/branches) and [open a pull request](/docs/server/collaboration/pull-requests).
 

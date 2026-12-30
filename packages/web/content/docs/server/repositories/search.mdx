@@ -29,14 +29,7 @@ org:team content:retry NOT (is:fork OR is:archived)
 | `org:team` | Repositories under an organization namespace |
 | `is:fork` or `is:archived` | Repository state |
 
-<PathTrace
-  title="How a result stays reproducible"
-  steps={[
-    ["FolderGit2","Scope","A repository search can target a particular branch, tag or commit."],
-    ["Braces","Query","Use a field qualifier to separate a symbol definition from text that mentions its name."],
-    ["File","Result","Each excerpt points to a file and line at the searched commit."],
-  ]}
-/>
+<SearchExample />
 
 ## Inspect an unexpected result
 

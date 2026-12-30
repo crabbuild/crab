@@ -20,24 +20,20 @@ Begin with the [example server.toml](https://github.com/crabbuild/crab/blob/main
 | `auth.state_key_file` | All replicas mount the same protected key |
 | `import.allowed_hosts` | Approved sources for [imports](/docs/server/repositories/import) are reachable over HTTPS |
 
-<PathTrace
-  title="Where clients connect"
-  steps={[
-    ["Cloud","Public HTTPS","The application origin serves the browser, Git and application APIs."],
-    ["Server","Private mTLS","Peers and operators use a separate management listener with client certificates."],
-    ["Database","Storage root","Replicas share the configured root and use the workload identity to access it."],
-  ]}
-/>
-
 ## Run preflight checks
 
 Use the installed server binary with the deployment configuration and workload credentials. Adjust the path to match your installation.
 
-```sh
-crab-server --config /etc/crab/server.toml storage-probe
-crab-server --config /etc/crab/server.toml cells capacity --json
-crab-server --config /etc/crab/server.toml cells runtime
-```
+<GuideExample
+  title="Check the service before starting"
+  kind="shell"
+  flow={["Config", "Workload", "Storage root"]}
+  examples={[
+    ["Storage", "crab-server --config /etc/crab/server.toml storage-probe", "Check that the deployment identity can access the configured root."],
+    ["Capacity", "crab-server --config /etc/crab/server.toml cells capacity --json", "Review the startup budget before allocating workloads."],
+    ["Runtime", "crab-server --config /etc/crab/server.toml cells runtime", "Inspect the runtime used by your configured server."],
+  ]}
+/>
 
 Resolve storage or capacity errors before startup. Test [sign-in](/docs/server/access/sign-in) separately because these commands cannot verify the external provider exchange.
 

@@ -22,7 +22,7 @@ A Git clone covers only part of a managed repository. A recovery drill should al
 
 The physical repository prefix can differ from its current name after a rename. Check catalog placement before planning a copy. For a repository-only offline restore, stop writers and garbage collection first. Copying a Git prefix alone can leave pointers without their content.
 
-<PathTrace
+<PathTrace view="records"
   title="What a recovery drill must prove"
   steps={[
     ["Boxes","Git and files","Select an older commit as well as the current tip and verify the original file bytes."],

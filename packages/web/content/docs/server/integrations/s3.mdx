@@ -20,12 +20,14 @@ aws --profile crab --region us-east-1 --endpoint-url https://s3.crab.example.com
   s3 ls s3://acme/datasets/main/train/
 ```
 
-<PathTrace
-  title="How Crab interprets an S3 path"
-  steps={[
-    ["Database","Bucket","The bucket name selects a repository owner in the catalog."],
-    ["FolderGit2","Key prefix","The first two key components identify the repository and Git revision."],
-    ["File","File","The rest of the key names a file in the selected tree."],
+<GuideExample
+  title="Read the ref in an S3 key"
+  kind="query"
+  flow={["Bucket", "Project + ref", "File"]}
+  examples={[
+    ["Branch", "s3://acme/datasets/main/train/part-0001.parquet", "The owner is acme and the repository is datasets. A branch name moves with new commits."],
+    ["Nested branch", "s3://acme/datasets/feature%2Fdata/train/part-0001.parquet", "The encoded slash keeps feature/data in one ref segment."],
+    ["Tag", "s3://acme/datasets/refs%2Ftags%2Fv1/train/part-0001.parquet", "A tag is a read-only target through the S3 listener."],
   ]}
 />
 

@@ -11,20 +11,20 @@ meta:
 
 Start with the operation that failed. Signing in, viewing a private repository, reading a branch and publishing changes require different permissions. Record the time, hostname, repository and client. Keep passwords, cookies, request headers and access tokens out of issue reports.
 
+<Diagnosis
+  cases={[
+    ["Sign-in loops", "Check the browser origin", "Compare the public hostname with the registered callback. Have an operator try /auth/qualify before changing grants."],
+    ["Private project missing", "Check the account", "Confirm the invitation was accepted with this identity. Ask an owner to check team and individual grants."],
+    ["Git prompts again", "Inspect the saved credential", "Check the repository path and whether the browser session ended. Replace only the affected entry."],
+    ["Only CI fails", "Inspect the job secret", "Check the deploy token’s expiry and repository. Reproduce the read from the runner."],
+  ]}
+/>
+
 ## Check browser identity
 
 Open the server's public HTTPS address in a browser. Complete sign-in and check the account on the profile page. If an invitation is pending, accept it with the account that received it. Check whether the organization requires an additional tenant sign-in.
 
 If the provider rejects the callback, have an operator compare the registered URL with the public origin and run [provider verification](/docs/server/access/sign-in). If sign-in succeeds but a private repository is missing, ask an owner to inspect the [effective role](/docs/server/access/teams).
-
-<PathTrace
-  title="Where did access fail?"
-  steps={[
-    ["Users","Identity","Confirm the account selected by the provider and any required tenant sign-in."],
-    ["FolderGit2","Grant","Open the exact private project in a browser and verify its current owner."],
-    ["KeyRound","Credential","Test the failing client using the hostname, path and credential type it expects."],
-  ]}
-/>
 
 ## Inspect the failing client
 

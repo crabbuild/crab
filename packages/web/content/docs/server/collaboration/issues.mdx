@@ -22,12 +22,14 @@ gh issue create --title "Survey preview omits units" --body "The rainfall column
 
 Open the resulting issue in your browser. Assign an owner and choose a label. With Triage access you can organize the work without gaining permission to push code.
 
-<PathTrace
-  title="From report to resolution"
-  steps={[
-    ["File","Issue","Record the observed behavior, expected result and affected revision."],
-    ["Users","Triage","Label and assign the issue. Track a dependency separately from a duplicate."],
-    ["GitMerge","Resolution","A closing reference in a pull request can close the issue on merge into the default branch."],
+<GuideExample
+  title="Narrow the issue list"
+  kind="query"
+  flow={["Issue list", "Filter", "Matches"]}
+  examples={[
+    ["Unresolved", "is:issue is:open", "Limit the issue workspace to open reports."],
+    ["Defects", "is:open label:\"bug\" deployment", "Look for deployment reports with the bug label."],
+    ["Discussion", "is:open comments:>=3", "Focus on open reports with at least three comments."],
   ]}
 />
 

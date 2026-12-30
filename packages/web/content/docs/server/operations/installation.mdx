@@ -30,28 +30,24 @@ python3 crates/crab-server/deploy/setup.py --configure-only
 3. Select the identity provider, enter the first owner's identifier and register the exact callback URL shown by setup.
 4. Review the generated configuration. Keep the private installation directory and its secrets outside version control. Use a separate directory for each storage root.
 
-<PathTrace
-  title="What the setup prepares"
-  steps={[
-    ["HardDrive","Host","Docker runs the application and optional local storage on one host."],
-    ["KeyRound","Identity","The callback and the first owner must refer to the same provider and client."],
-    ["FolderGit2","Project","Create a private repository and verify its contents with another account."],
-  ]}
-/>
-
 ## Start and verify
 
 ```sh
 python3 crates/crab-server/deploy/setup.py
-python3 crates/crab-server/deploy/setup.py compose ps
 ```
 
 Open the displayed address and [sign in](/docs/server/access/sign-in). Confirm that the first organization appears. [Create a private repository](/docs/server/repositories/create), publish a commit and test a clone using a second authorized account.
 
-If startup fails, review service logs locally. Remove sensitive values before sharing diagnostics.
+If startup fails, inspect the service status and logs from the same checkout. Remove sensitive values before sharing diagnostics.
 
-```sh
-python3 crates/crab-server/deploy/setup.py compose logs --follow server directory-init proxy
-```
+<GuideExample
+  title="Manage the setup from the checkout"
+  kind="shell"
+  flow={["Setup", "Compose", "Services"]}
+  examples={[
+    ["Status", "python3 crates/crab-server/deploy/setup.py compose ps", "Once setup finishes, inspect the state of each service."],
+    ["Logs", "python3 crates/crab-server/deploy/setup.py compose logs --follow server directory-init proxy", "Follow the application, directory and proxy logs. Redact sensitive details before sharing."],
+  ]}
+/>
 
 Keep the installation directory and Compose volumes in your [recovery plan](/docs/server/operations/recovery). For existing storage, follow the [replacement procedure](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/operations.md#replace-a-version-or-restore-a-deployment) before serving traffic.

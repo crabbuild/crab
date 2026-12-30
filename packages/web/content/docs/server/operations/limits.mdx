@@ -11,6 +11,8 @@ meta:
 
 Check the operation that failed before changing the server's storage configuration. A rendered preview, an inline edit and a Git transfer have independent budgets.
 
+<UploadBudget />
+
 | Operation | Limit or behavior |
 | --- | --- |
 | File preview | 1 MiB, larger files can return `omitted_size` |
@@ -20,15 +22,6 @@ Check the operation that failed before changing the server's storage configurati
 | Upload JSON body | 8 MiB including encoding and paths |
 
 Use a [download](/docs/server/integrations/downloads) for the complete file. For large additions, use [Git LFS](/docs/server/git) or the [staged upload path](/docs/server/repositories/files).
-
-<PathTrace
-  title="Where a size limit applies"
-  steps={[
-    ["File","Preview","The browser can omit a preview while the underlying file is available."],
-    ["HardDrive","Staging","Transfers and Git processing need temporary space on the serving node."],
-    ["Database","Storage","The provider has its own object limits and retention settings."],
-  ]}
-/>
 
 ## Inspect capacity
 

@@ -22,7 +22,7 @@ scim_token_file = "/run/secrets/crab-scim-token"
 
 Configure the provider with the public HTTPS URL ending in `/scim/v2`. Map `externalId` to the exact case-sensitive OIDC `sub`. Profile names and email addresses cannot substitute for the subject. Provision the owner before the next login.
 
-<PathTrace
+<PathTrace view="network"
   title="How a directory group reaches a repository"
   steps={[
     ["KeyRound","OIDC subject","SCIM externalId must match the exact subject signed for the Crab application."],

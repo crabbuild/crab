@@ -17,12 +17,13 @@ A CI connection asks a provider to start a configured build for a ready pull req
 2. Pin the trusted revision containing the job definition. Keep provider credentials separate from untrusted build steps. Review the permissions needed to fetch private inputs.
 3. Inspect open pull requests before enabling the connection. Existing ready requests can trigger builds immediately and consume provider minutes.
 
-<PathTrace
-  title="What a connected build runs"
-  steps={[
-    ["Lock","Control ref","The pinned control revision defines the trusted build steps."],
-    ["GitBranch","Input SHA","The steps fetch the proposed source from Crab over Git HTTP."],
-    ["FileCheck","Result","Check the dispatch and commit together before requiring the connection."],
+<GuideExample
+  title="Follow a candidate build"
+  kind="shell"
+  flow={["Candidate", "CI runner", "Checks"]}
+  examples={[
+    ["Fetch", "git fetch origin refs/crab/merge-queue/42", "Use a prepared candidate and the actual pull request number. The input is separate from your pinned pipeline definition."],
+    ["Verify", "git show --no-patch --format='%H %P' FETCH_HEAD", "Compare the fetched commit with the candidate SHA in Checks. Stop if the comparison has changed."],
   ]}
 />
 
