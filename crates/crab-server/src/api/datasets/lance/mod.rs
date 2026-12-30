@@ -17,6 +17,7 @@ pub(super) use managed::reconcile;
 pub(crate) use managed::recover_lance_publications;
 mod nearest;
 mod releases;
+pub(super) use releases::resolve as resolve_release;
 pub(super) mod worker;
 
 pub(crate) use catalog::{catalog_read, managed_write};

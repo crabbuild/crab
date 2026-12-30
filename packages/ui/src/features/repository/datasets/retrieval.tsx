@@ -33,6 +33,93 @@ type Props = {
   csrf: string;
 };
 
+type Release = {
+  generation: number;
+  decision: string;
+  actor: string;
+  activated_ms: number;
+  rollback_after_ms: number | null;
+  additional: unknown[];
+  rollout: { basis_points: number; candidate: boolean } | null;
+};
+
+function ReleaseSummary({ repo }: Pick<Props, "repo">) {
+  const [release, setRelease] = useState<Release | null>();
+  const [loading, setLoading] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const capture = useRequestLifetime({
+    scope: repo.id,
+    reset: () => {
+      setRelease(undefined);
+      setFailed(false);
+      setLoading(false);
+    },
+  });
+  async function refresh() {
+    const lifetime = capture();
+    setLoading(true);
+    setFailed(false);
+    setRelease(undefined);
+    try {
+      const { data } = await lifetime.read(() =>
+        read<Release | null>(
+          endpoint(repo, "datasets/lance/releases"),
+          AbortSignal.timeout(10000),
+          repo.id,
+          undefined,
+          undefined,
+          lifetime.current,
+        ),
+      );
+      if (lifetime.current()) setRelease(data);
+    } catch {
+      if (lifetime.current()) setFailed(true);
+    } finally {
+      if (lifetime.current()) setLoading(false);
+    }
+  }
+  return (
+    <div className="my-3 flex flex-wrap items-center gap-2 text-xs">
+      <Button
+        type="button"
+        variant="outline"
+        size="sm"
+        disabled={loading}
+        onClick={() => void refresh()}
+      >
+        {loading ? "Checking…" : "Check repository release"}
+      </Button>
+      <span role="status">
+        {failed && "Could not load the release."}
+        {release === null && "No active release."}
+        {release && (
+          <>
+            Generation {release.generation} · {1 + release.additional.length}{" "}
+            table(s)
+            {release.rollout && (
+              <>
+                {" "}
+                · {release.rollout.candidate ? "Canary" : "Control"} (
+                {release.rollout.basis_points / 100}% canary)
+              </>
+            )}
+            {release.activated_ms > 0 && (
+              <>
+                {" "}
+                · {release.decision} by <code>{release.actor}</code> ·{" "}
+                {new Date(release.activated_ms).toLocaleString()}
+              </>
+            )}
+            {release.rollback_after_ms != null && (
+              <> · restored after {release.rollback_after_ms} ms</>
+            )}
+          </>
+        )}
+      </span>
+    </div>
+  );
+}
+
 export function Retrieval({ repo, rev, base, split, csrf }: Props) {
   const request = useMutation(csrf, repo);
   const [result, setResult] = useState<
@@ -160,6 +247,7 @@ export function Retrieval({ repo, rev, base, split, csrf }: Props) {
           ? "Replay one vector from the same embedding model on both revisions. Keys must be unique across each split (up to 16,384 rows)."
           : "Select a revision above to compare rankings."}
       </p>
+      <ReleaseSummary key={repo.id} repo={repo} />
       <form
         onChange={clear}
         onSubmit={(event) => {

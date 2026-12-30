@@ -384,6 +384,61 @@ def run(config, ci):
         timeout=15,
     )
     assert stale.status_code == 409
+    candidate = {
+        "commit": second,
+        "config": "default",
+        "split": "train",
+        "run": runs[second],
+        "spec": builds[second],
+    }
+
+    def transition(generation, action, expected=None):
+        body = {
+            "request_id": uid(),
+            "expected_generation": generation,
+            "action": action,
+        }
+        result = write(route, body, expected=expected)
+        if result:
+            assert write(route, body) == result
+        return result
+
+    stage = {"kind": "stage", "tables": [candidate], "basis_points": 2500}
+    transition(3, dict(stage, tables=[candidate, candidate]), 409)
+    transition(
+        3, dict(stage, tables=[candidate, dict(candidate, run=runs[failed])]), 409
+    )
+    staged = transition(3, stage)
+    view = browser.get(base + route, timeout=15).json()
+    assert view["id"] == staged["id"] and view["rollout"]["basis_points"] == 2500
+    rollout = view["rollout"]
+    selected = second if rollout["candidate"] else fixed
+    other = fixed if selected == second else second
+    write(
+        "/datasets/retrieve",
+        dict(ranking, release=staged["id"], rev=selected, spec=builds[selected]),
+    )
+    write(
+        "/datasets/retrieve",
+        dict(ranking, release=staged["id"], rev=other, spec=builds[other]),
+        expected=409,
+    )
+    advance = {
+        "kind": "advance",
+        "basis_points": 5000,
+        "recall_at_10_bps": 9800,
+        "p99_ms": 65,
+    }
+    transition(3, advance, 409)
+    assert transition(4, advance)["rollout"]["seed"] == rollout["seed"]
+    halt = transition(5, dict(advance, basis_points=10000, p99_ms=125))
+    assert halt["decision"] == "halt" and halt["manifest"] == first["manifest"]
+    assert halt["rollback_after_ms"] >= 0 and halt["rollout"] is None
+    transition(6, stage)
+    assert transition(7, dict(advance, recall_at_10_bps=9300))["decision"] == "halt"
+    transition(8, stage)
+    live = transition(9, dict(advance, basis_points=10000))
+    assert live["manifest"] == current["manifest"] and live["rollout"] is None
     merge(fixed)
     assert browser.get(base + "/pulls/1", timeout=15).json()["state"] == "merged"
 

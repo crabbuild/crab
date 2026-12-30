@@ -251,7 +251,13 @@ async fn execute(
                 .await?
                 .ok_or(Problem::SearchPending)?;
             if let Some(id) = release {
-                let manifest = active(&server, &repo, id).await?;
+                let pointer = lance::resolve_release(&server, &repo, &principal, Some(id))
+                    .await?
+                    .ok_or(Problem::LanceConflict)?;
+                let manifest = pointer
+                    .members()
+                    .find(|m| m.data.config == request.config && m.data.split == request.split)
+                    .ok_or(Problem::LanceConflict)?;
                 // The runner scores unfiltered top-k vectors. A row seed excludes
                 // itself and a smaller probe budget can change the winning hit.
                 let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
@@ -321,7 +327,9 @@ async fn execute(
         .await;
         data.operation.finish(Ok(())).await?;
         if let Some(id) = release {
-            active(&server, &repo, id).await?;
+            lance::resolve_release(&server, &repo, &principal, Some(id))
+                .await?
+                .ok_or(Problem::LanceConflict)?;
         }
         app::membership(&server, &principal, &repo).await?;
         result
@@ -332,23 +340,6 @@ async fn execute(
         no_store(([(header::CONTENT_TYPE, content_type)], result)),
         admission,
     ))
-}
-
-async fn active(
-    server: &Server,
-    repo: &Repository,
-    id: uuid::Uuid,
-) -> Result<crate::cells::repository::lance_releases::Manifest, Problem> {
-    use crate::cells::repository::lance_releases::Serving;
-    let cell = app::repository_cell(server, repo)?;
-    lance::current_placement(server, repo).await?;
-    let current = cell
-        .client
-        .query::<Serving>(cell.target, None, (index::scope(repo), id))
-        .await
-        .map_err(app::Error::Cell)?
-        .output;
-    current.ok_or(Problem::LanceConflict)
 }
 
 fn project(batch: &RecordBatch, spec: &SearchSpec) -> Result<Vec<u8>, Error> {
