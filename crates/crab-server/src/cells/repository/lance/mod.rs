@@ -8,6 +8,7 @@ use super::{CLASS, Mutation, MutationResult, Read, Transaction, dataset_jobs::Sc
 use crate::cells::{Result, directory::IdentityKey};
 
 mod ledger;
+pub(crate) mod namespace;
 mod policy;
 pub(crate) use ledger::{History, Unsettled};
 pub(crate) use policy::{Permissions, Policy, ReplaceGrants, Right};
@@ -444,6 +445,9 @@ impl Mutation for Change {
             let used = ledger::used(cx)? + ledger::bytes(&plan);
             if used > QUOTA
                 || cx
+                    .document::<bool>(&format!("lance/namespace/v1/managed/{}", plan.table))?
+                    .is_some()
+                || cx
                     .document::<(String, String)>(&ledger::table(plan.table))?
                     .is_some_and(|(config, split)| config != plan.config || split != plan.split)
             {
@@ -480,4 +484,4 @@ impl Mutation for Change {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

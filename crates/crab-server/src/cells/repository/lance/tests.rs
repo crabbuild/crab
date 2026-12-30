@@ -33,6 +33,97 @@ fn actor() -> IdentityKey {
     }
 }
 
+pub(in crate::cells::repository) struct SeedLedger;
+
+impl Mutation for SeedLedger {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 550;
+    type Input = Vec<Entry>;
+    type Output = ();
+
+    fn execute(cx: &mut Transaction<'_>, entries: Self::Input) -> Result<MutationResult<()>> {
+        cx.put_document("lance/managed/v1", &entries)?;
+        Ok(MutationResult::Success(()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_single_ledger_migrates_without_changing_the_original_receipt() {
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let scope = Scope {
+        repository,
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let mut snapshot = plan(scope);
+    snapshot.files.clear();
+    let entries = (0..32)
+        .map(|_| Entry {
+            plan: Plan {
+                request_id: Uuid::now_v7(),
+                ..snapshot.clone()
+            },
+            scope,
+            digest: "c".repeat(64),
+            actor: actor(),
+            readers: vec![actor()],
+            expires: DAY,
+            state: State::Attached,
+            uploaded: 0,
+            commit: Some(snapshot.parent.clone()),
+        })
+        .collect::<Vec<_>>();
+    let first = entries[0].plan.clone();
+    node.client
+        .command::<SeedLedger>(repository, app::mutation_identity().unwrap(), entries)
+        .await
+        .unwrap();
+    let inspect = || {
+        node.client
+            .query::<Inspect>(repository, None, (scope, first.request_id))
+    };
+    let before = inspect().await.unwrap().output.unwrap().0;
+    let reserve = |plan: Plan| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (
+                scope,
+                plan.request_id,
+                actor(),
+                Action::Reserve(Box::new(plan)),
+            ),
+        )
+    };
+    let last = reserve(snapshot).await.unwrap().output.unwrap();
+    let replay = reserve(first.clone()).await.unwrap().output.unwrap();
+    assert!(
+        before.plan == replay.plan
+            && before.digest == replay.digest
+            && before.readers == replay.readers
+    );
+    let page = node
+        .client
+        .query::<History>(repository, None, (scope, 0))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(page.requests[0], first.request_id);
+    assert_eq!(page.next, Some(32));
+    let end = node
+        .client
+        .query::<History>(repository, None, (scope, 32))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(end.requests, vec![last.plan.request_id]);
+    assert_eq!(end.next, None);
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() {
     let local = tempfile::tempdir().unwrap();
@@ -451,4 +542,106 @@ fn moving_a_receipt_preserves_intent_and_fences_old_writers_and_grants() {
     assert!(entry.reconcile(transfer, oid.clone(), DAY));
     assert!(entry.readers.is_empty());
     assert!(!entry.reconcile(destination, oid, DAY));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_replacement_and_revocation_fence_namespace_commits() {
+    use namespace::{Commit, Intent, Open, Snapshot, Subject, Write};
+    let local = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(local.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::now_v7();
+    node.client.initialize(repository).await.unwrap();
+    let scope = Scope {
+        repository,
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let table = Uuid::now_v7();
+    let open = |request, expected, admin| Open {
+        name: ["default".into(), "test".into()],
+        version: None,
+        subject: Subject {
+            scope,
+            identity: actor(),
+            admin,
+        },
+        intent: Some(Intent {
+            request,
+            expected,
+            right: Right::Insert,
+            digest: [1; 32],
+        }),
+    };
+    let commit = |open| {
+        node.client.command::<Commit>(
+            repository,
+            app::mutation_identity().unwrap(),
+            Write {
+                open,
+                file: "YWJj".into(),
+                rows: 1,
+                affected: 1,
+            },
+        )
+    };
+    assert!(matches!(
+        commit(open(table, 0, true)).await.unwrap().output,
+        Snapshot::Applied(_)
+    ));
+    let rights = serde_json::from_value(serde_json::json!([
+        {"identity":actor(),"rights":["insert"]}
+    ]))
+    .unwrap();
+    let replace = |policy| {
+        node.client.command::<ReplaceGrants>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (actor(), policy),
+        )
+    };
+    let mut policy = replace(Policy {
+        scope,
+        table,
+        revision: 0,
+        grants: rights,
+    })
+    .await
+    .unwrap()
+    .output
+    .unwrap();
+    let pending = open(Uuid::now_v7(), 1, false);
+    assert!(matches!(
+        node.client
+            .query::<namespace::Load>(repository, None, pending.clone())
+            .await
+            .unwrap()
+            .output,
+        Snapshot::Current(_, _)
+    ));
+    policy.grants.clear();
+    replace(policy).await.unwrap().output.unwrap();
+    assert!(matches!(
+        commit(pending).await.unwrap().output,
+        Snapshot::Forbidden
+    ));
+    let (a, b) = tokio::join!(
+        commit(open(Uuid::now_v7(), 1, true)),
+        commit(open(Uuid::now_v7(), 1, true))
+    );
+    let outcomes = [a.unwrap().output, b.unwrap().output];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| matches!(result,Snapshot::Applied(r) if r.version == 2))
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|result| matches!(result, Snapshot::Conflict))
+            .count(),
+        1
+    );
+    runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }

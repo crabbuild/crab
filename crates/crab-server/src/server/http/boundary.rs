@@ -212,7 +212,7 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             || (request.method() == axum::http::Method::POST
                 && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
     });
-    // Only the explicit coordinator accepts a repository Git write token.
+    // Only the explicit coordinator and managed table edits accept write tokens.
     // It remains a mutation and takes the normal archive and publication checks.
     let lance_commit = matches!(
         (request.method(), repository_tail(request.uri().path())),
@@ -221,7 +221,10 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             Some("datasets/lance/commit")
         )
     );
+    let managed_write = repository_tail(request.uri().path())
+        .is_some_and(|tail| crate::api::datasets::managed_write(request.method(), tail));
     let dataset_request = dataset_read
+        || managed_write
         || lance_commit
         || matches!(
             *request.method(),

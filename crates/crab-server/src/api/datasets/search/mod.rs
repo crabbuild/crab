@@ -16,7 +16,7 @@ mod build;
 mod ivf;
 mod remote;
 pub(super) use build::build;
-pub(super) use remote::query_table;
+pub(super) use remote::{predicate, query_table};
 
 const MAX_PARTS: usize = 32;
 const MAX_ROWS: usize = 16_384;

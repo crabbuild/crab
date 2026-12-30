@@ -19,6 +19,8 @@ use crate::{
     },
 };
 
+mod mutation;
+mod namespace;
 mod overlay;
 mod recovery;
 pub(super) use overlay::Overlay;
@@ -28,7 +30,7 @@ pub(in crate::api::datasets) use recovery::reconcile;
 pub(crate) use recovery::recover_lance_publications;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
-    Router::new()
+    namespace::routes()
         .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/grants",
             get(grants)

@@ -19,7 +19,7 @@ mod nearest;
 mod releases;
 pub(super) mod worker;
 
-pub(crate) use catalog::catalog_read;
+pub(crate) use catalog::{catalog_read, managed_write};
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     catalog::routes()
@@ -65,6 +65,7 @@ pub(super) enum Scan<'a> {
     Validate(&'a commit::Files),
     Append(&'a [crate::cells::repository::lance::Entry]),
     Snapshot(&'a [crate::cells::repository::lance::Entry], u64, usize),
+    Normalize(&'a [u8]),
     Seal(&'a [u8]),
     Unseal(&'a [u8]),
     Parquet(&'a [u8], &'a [u8]),

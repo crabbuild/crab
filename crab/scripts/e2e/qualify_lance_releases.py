@@ -13,6 +13,7 @@ from threading import Thread
 
 import lance
 import lance_namespace as namespace
+import managed_namespace
 import pyarrow as pa
 import requests
 from qualify_dataset_lance_private import git, manifest
@@ -86,7 +87,9 @@ def run(config, ci):
     builds, runs = {}, {}
     remote = origin + "/git/team/private.git"
     git("init", "-q", "-b", "main")
-    vectors = pa.array([[0, 1], [4, 1], [5, 1], [7, 1], [9, 1]], type=pa.list_(pa.float32(), 2))
+    vectors = pa.array(
+        [[0, 1], [4, 1], [5, 1], [7, 1], [9, 1]], type=pa.list_(pa.float32(), 2)
+    )
     table = lance.write_dataset(
         pa.table({"id": [0, 4, 5, 7, 9], "vector": vectors}), "data.lance"
     )
@@ -324,6 +327,17 @@ def run(config, ci):
             timeout=15,
         )
         assert denied.status_code == 409, (change, denied.status_code)
+    ranking = {
+        "config": "default",
+        "split": "train",
+        "rev": fixed,
+        "spec": builds[fixed],
+        "query": {"vector": [5, 1], "model": "survey", "revision": "r1"},
+        "release": restored["id"],
+        "k": 1,
+    }
+    assert write("/datasets/retrieve", ranking)["rows"][0]["row"]["id"] == 4
+    write("/datasets/retrieve", dict(ranking, nprobes=1), expected=409)
     managed = base + "/datasets/lance/managed"
     attach = {
         "scope": restored["scope"],
@@ -353,6 +367,8 @@ def run(config, ci):
     assert browser.put(policy_url, json=policy, timeout=15).status_code == 409
     saved["grants"] = []
     assert browser.put(policy_url, json=saved, timeout=15).json()["revision"] == 2
+    actor = browser.get(managed + "/" + ids[0], timeout=15).json()["entry"]["actor"]
+    managed_namespace.verify(browser, base, repo, writer, reader, actor)
     page = browser.get(managed, timeout=15).json()
     assert page["requests"] == ids[:32]
     last = browser.get(managed, params={"after": page["next"]}, timeout=15).json()

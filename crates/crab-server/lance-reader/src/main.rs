@@ -240,6 +240,9 @@ async fn main() -> Result<()> {
     if args.peek().is_some_and(|arg| arg == "--probe") {
         return Ok(());
     }
+    if args.peek().is_some_and(|arg| arg == "--normalize") {
+        return partition::normalize();
+    }
     if let Some(mode @ ("--seal" | "--unseal")) = args.peek().map(String::as_str) {
         return partition::process(mode == "--seal").await;
     }

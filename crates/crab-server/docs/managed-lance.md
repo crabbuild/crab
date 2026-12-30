@@ -170,3 +170,42 @@ adds one GET for the intent. A missing marker adds one GET for the
 coordinator. Verification adds one GET per retained part, up to 256 MiB
 per repository. A 64 MiB file with two small dependencies adds 18 GETs. Verified entries skip further part GETs. An uncertain publication stays in
 the queue until its proof arrives, even on the original placement.
+
+## Write private tables with Lance Namespace
+
+Set the REST client's URI to
+`/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/managed`
+on the Crab Server origin. Pass a two-component table ID (configuration,
+split). The [Python qualification](../../../crab/scripts/e2e/managed_namespace.py)
+shows the headers and payloads. Commit-pinned Git catalogs stay read-only.
+
+1. Use administrator browser headers for create. For later calls, a
+   repository write token needs the matching table grant. A repository
+   read token also needs select. The table UUID is the create request UUID,
+   returned in `properties["crab.table"]`.
+2. Set `x-crab-request-id` to a fresh UUID and `x-crab-expected-version` to
+   0 for create or the current version for each mutation. Retry the exact
+   operation with the same credentials and ID after a timeout. A changed
+   command or stale version returns 409. Reopen the table before rebasing.
+3. Send one Arrow IPC stream or file batch to create or append. The limit
+   is 1 MiB of input and 16,384 rows across up to 64 fields. Use boolean,
+   int32, int64, float32, float64, UTF-8 or fixed-length float32 vectors.
+   Append requires the same field order and types.
+4. Update or delete with one comparison, such as `id = 2`. Use an integer,
+   boolean or single-quoted string without spaces. Update accepts up to
+   16 distinct literal assignments. Complex expressions are unsupported.
+5. Describe the head or an explicit version. Use `count_table_rows` only
+   for the unfiltered head. The qualified client omits predicates and
+   versions from its count requests. Read a complete bounded Arrow
+   stream from `GET /v1/table/{config}%24{split}/rows?version={version}`.
+   A table with no rows still returns the schema. Earlier versions remain
+   readable with current select rights.
+
+Each nonempty version is a self-describing Lance file up to 1 MiB. An
+empty version retains the schema as IPC. The Repository Cell atomically
+stores the bytes, head and receipt. Each edit rewrites one bounded version
+and consumes its retained size from the shared 256 MiB quota. This path
+adds Cell replication and backup bytes and no direct data-bucket calls.
+There is no pruning or multi-file import here. Use the Git-backed snapshot
+flow for large appends. Private Namespace versions do not advance Git refs
+or automatically rebuild a prepared search index.
