@@ -39,6 +39,12 @@ Trace one path: `crates/crab-server/src/git/receive/validate.rs` → `validate` 
   Source: `crates/crab-git/src/receive_plan/graph.rs`.
 - Import, receive and the CLI push share one object rule set; change it only in `object_check`, or one publisher accepts objects another rejects. Pack installation verifies identities only; Git's own fsck severities differ from these rules.
   Sources: `crates/crab-git/src/object_check.rs`, `crates/crab-git/src/import_graph.rs`, `crates/crab-git/src/receive_plan/mod.rs` (`check_object`).
+- A stored delta may build on an object that only another pack holds, and a merge cannot
+  see how long the chain goes on there. So a merge never drops the only way that ends in
+  its sources, and stores an object in full if its copies leave through different bases.
+  Preferring the first or the last copy looks right in a test of one merge, but chains
+  then grow with each further one until nobody can read the object.
+  Source: `crates/crab-git/src/repack/deduplicate.rs`.
 - Read `GIT_DIR` with `var_os`; an explicit OS path must not disappear because
   it is non-Unicode. Check the feature-gated CLI config resolver sibling too.
   Sources: `crates/crab-git/src/discover.rs`, `crates/crab-cli/src/core/config_resolver.rs`.

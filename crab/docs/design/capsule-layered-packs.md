@@ -1009,9 +1009,8 @@ that must not be conflated:
 
 * The pack-set/repack path is structurally layered. A metadata-only checkpoint
   carries immutable capsule-run and pack-layer descriptors. When a geometric
-  suffix is selected, `consolidate_pack_suffix` first attempts byte-preserving
-  concatenation for disjoint complete packs, then falls back to selected-pack
-  `git pack-objects`. The stable prefix is not downloaded or rewritten.
+  suffix is selected, `consolidate_committed_packs` joins its compressed entries
+  without native Git. The stable prefix is not downloaded or rewritten.
 * The CP05 foreground path is metadata-minimal with respect to visibility and
   frontier bodies. The ordinal proof is bound to the source catalog digest,
   and `CRBRUN04` carries a bounded authenticated transaction/control bundle

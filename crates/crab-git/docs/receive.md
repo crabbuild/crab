@@ -87,13 +87,15 @@ tenth of the room, and a small edit in a hundredth.
 
 A thin pack has deltas whose bases only the repository holds. The stored pack refers
 to such a base and declares it as an outside base. It brings a full copy of the base
-instead in three cases:
+instead in four cases:
 
 - A read would apply more than seven deltas in all. Each of them can cost a read of
   another pack.
 - The base builds on an object that the push itself brings. An object that comes back
   must never depend on itself.
 - The reader does not tell what the base builds on.
+- The pack refers to 65,536 other bases already. The footers that name them have a limit
+  of 8 MiB, and every reader of the repository starts with them.
 
 Other packs and readers have to work with a kept pack. If one breaks a rule,
 quarantine stores all of its objects and preparation writes a new pack from them:
@@ -137,7 +139,7 @@ identity, and exact object inventory. Tests compare these artifacts byte for
 byte with native `git index-pack`, repair external-base packs through native Git,
 and reconstruct every object with Git.
 
-### Thin-pack installation and consolidation
+### Thin-pack installation
 
 Native thin-pack installation uses one private repair workspace and an explicit
 destination object directory for base lookup.
@@ -162,36 +164,42 @@ their objects:
 
 Both keep one entry of each object, and prefer entries that lead to a full object.
 
-Bounded consolidation structurally concatenates disjoint pack inventories. If
-selected packs overlap, callers provide the REF_DELTA bases discovered by the
-header scan; consolidation installs those verified objects temporarily, repairs
-the selected thin packs with native Git, and emits a self-contained pack whose
-index must equal the selected OID set. This preserves cross-pack deduplication
-without requiring the stable pack prefix to participate in the rewrite.
+### Consolidate committed packs
 
-Overlapping consolidation feeds Git the verified index OID union directly,
-avoiding `--stdin-packs`' revision/tree walk for optional packing name hints.
-Consolidation retains exact output-set checks; loss of
-those hints can change compression/layout and must be included in qualification.
+`consolidate_committed_packs` joins the packs of a merge into one, without native Git.
+The result has each object once and keeps the compressed bytes of its entry.
 
-Committed inventories with duplicate OIDs can also retain compressed
-entries: structural assembly emits the first occurrence and checks every source
-entry CRC, including discarded entries. Intact source bodies retain their OFS
-links byte-for-byte; bodies that lose entries rewrite them as OID-based REF
-links without recompression.
+It checks the CRC of every source entry, including discarded ones. Intact source bodies
+retain their OFS links byte for byte. Bodies that lose entries rewrite them as OID-based
+REF links. Deltas can build on objects that only other packs of the repository hold.
 
-Disjoint sources retain the whole-body copy path, including proven cross-pack REF
-dependencies.
+The first source of an object supplies its entry, unless its chain of deltas
 
-The first source of an object supplies its entry, with two exceptions:
+- has more than eight deltas,
+- is part of a circle or builds on one, or
+- leaves the union, although another source has a chain that ends in it.
 
-- The entry makes a chain of more than eight deltas. Otherwise every push of a large
-  file would add a step to the chain that a reader of its newest version follows.
-- The entry is part of a delta cycle, or builds on one. Two pushes can each store an
-  object as a delta of the other's.
+The union then takes the shortest chain that its sources offer.
 
-The union then takes the shortest chain that its sources offer. If they offer none for
-an object, consolidation needs the bases of the deltas and native Git.
+#### Keep chains of deltas short
+
+A push stores a delta only if a reader of its base follows at most seven others.
+Otherwise it adds a full copy of the base, which ends the chain. A merge that dropped such
+copies would make chains grow with every push, until nobody can read the object.
+
+So a merge also has to store some objects in full. `objects_to_store_whole` names them:
+
+| Object | Without a full copy |
+| --- | --- |
+| Its copies build on different bases outside of the union | The merge drops all but one of its chains, and others can rely on each |
+| One of a circle of deltas that nothing in the union ends | Nobody can read these objects from the merged pack |
+| Its chain has more than the 64 deltas that a push may bring | Chains get longer with each merge |
+| A base outside of the union, beyond those that the caller allows | The footer has no room to name all of them |
+
+The caller reads these objects and passes a pack from `pack_full_copies` as one more
+source. An object whose chain ends in some source then has such a chain in every later
+merge. Reading any object takes at most 7 + 64 deltas, however many pushes and merges
+follow each other. In practice it takes fewer than 20.
 
 ### Receive validation and publication ownership
 

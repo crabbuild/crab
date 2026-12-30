@@ -1401,22 +1401,29 @@ fn prepared_artifacts_are_deterministic_and_empty_packs_need_no_artifacts() {
 /// Prepares a pack for a repository that stores each of `known` as a delta of the next
 /// one, and the last one in full.
 fn prepare_for(known: &[&[u8]], entries: &[(Header, Vec<u8>)]) -> Option<PreparedPack> {
-    use std::sync::atomic::AtomicBool;
-    let temp = tempfile::tempdir().unwrap();
     let oids = known.iter().map(|data| object_id(Kind::Blob, data));
     let oids = oids.collect::<Vec<_>>();
+    prepare_with(entries, |oid| {
+        let place = oids.iter().position(|known| known == oid)?;
+        Some(StoredBase {
+            chain: Some(oids[place + 1..].to_vec()),
+            ..blob(known[place])
+        })
+    })
+}
+
+fn prepare_with(
+    entries: &[(Header, Vec<u8>)],
+    stored: impl Fn(&ObjectId) -> Option<StoredBase>,
+) -> Option<PreparedPack> {
+    use std::sync::atomic::AtomicBool;
+    let temp = tempfile::tempdir().unwrap();
     let accepted = quarantine(
         Cursor::new(pack(entries)),
         &ScratchSpace::new(temp.path(), limits()),
         limits(),
         || false,
-        |oid, _| {
-            let place = oids.iter().position(|known| known == oid);
-            Ok(place.map(|place| StoredBase {
-                chain: Some(oids[place + 1..].to_vec()),
-                ..blob(known[place])
-            }))
-        },
+        |oid, _| Ok(stored(oid)),
     )
     .unwrap();
     accepted
@@ -1497,6 +1504,26 @@ fn a_thin_push_brings_a_base_whose_chain_would_get_too_long() {
     assert!(is_packed(&mixed, known[0]) && !is_packed(&mixed, known[1]));
     let outside = object_id(Kind::Blob, known[1]);
     assert_eq!(mixed.external_delta_bases(), [outside]);
+}
+
+#[test]
+fn a_thin_push_brings_the_bases_that_no_footer_has_room_for() {
+    let known = (0..MAX_OUTSIDE_BASES as u32 + 2).map(u32::to_be_bytes);
+    let known = known.map(|data| (object_id(Kind::Blob, &data), data));
+    let known = known.collect::<BTreeMap<_, _>>();
+    let entries = known.values().map(|data| appended(data, b'x'));
+    let entries = entries.collect::<Vec<_>>();
+    let pack = prepare_with(&entries, |oid| {
+        Some(StoredBase {
+            chain: Some(Vec::new()),
+            ..blob(known.get(oid)?)
+        })
+    });
+    let pack = pack.unwrap();
+    let outside = known.keys().copied().take(MAX_OUTSIDE_BASES);
+    assert!(outside.eq(pack.external_delta_bases().iter().copied()));
+    let brought = known.values().filter(|data| is_packed(&pack, *data));
+    assert_eq!(brought.count(), 2);
 }
 
 #[test]

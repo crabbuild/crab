@@ -2820,7 +2820,8 @@ fn join_resident_payloads(mut payloads: Vec<GitPackPayload>) -> Result<Vec<GitPa
     });
     let joined = crab_git::repack::join_packs(&resident.collect::<Vec<_>>())
         .map_err(|error| corrupt_path("capsule Git pack", error.to_string()))?;
-    // Deltas that build on each other can still get their bases from another pack.
+    // The joined pack would need full copies of some objects. The merge reads these, so
+    // it gets every pack as it is.
     let Some(joined) = joined else {
         return Ok(payloads);
     };

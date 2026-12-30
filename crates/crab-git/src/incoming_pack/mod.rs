@@ -52,7 +52,7 @@ const MAX_DECODED: u64 = 1024 * 1024;
 
 /// The longest delta chain that is stored as it came. Git makes chains of up to
 /// 50 deltas unless told otherwise. A read follows one of them step by step.
-const MAX_KEPT_DEPTH: u32 = 64;
+pub(crate) const MAX_KEPT_DEPTH: u32 = 64;
 
 /// How many objects of the largest size such a chain may hold. A read builds each
 /// object of the chain, and has a limit for all that it inflates.
@@ -62,6 +62,11 @@ const MAX_KEPT_CHAIN: u64 = 8;
 /// starts from, if that one is in another pack. Each push of a file that changes all the
 /// time makes the chain longer, and each step can cost a read of another pack.
 const MAX_STORED_DEPTH: usize = MAX_KEPT_CHAIN as usize - 1;
+
+/// How many objects of other packs the deltas of a stored pack may build on. A footer
+/// names them all, which has a limit, and every reader of the repository starts with it.
+/// The pack holds copies of any further ones.
+pub const MAX_OUTSIDE_BASES: usize = if cfg!(test) { 256 } else { 64 * 1024 };
 
 /// Longest pack entry for `bytes` of an object or delta.
 ///
@@ -351,7 +356,7 @@ impl IncomingPack {
     /// pack limit and build checksummed standard index sidecars. This path is for objects
     /// constructed by the caller, not untrusted Git pack input.
     pub fn from_generated_objects<C>(
-        objects: impl IntoIterator<Item = (Kind, Vec<u8>)>,
+        objects: impl IntoIterator<Item = (Kind, impl Into<Bytes>)>,
         directory: &Path,
         limits: ReceiveLimits,
         cancelled: C,

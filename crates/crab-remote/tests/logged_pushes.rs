@@ -2634,36 +2634,83 @@ async fn a_checkpoint_forgets_the_older_tips_of_a_branch_that_was_rewritten() {
     session.runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
-    const PUSHES: usize = 40;
+/// Commit `count` versions of a file with that many random bytes. Each version changes
+/// one small block of it. Returns every commit with its file.
+fn versions(directory: &Path, bytes: u32, count: usize) -> Vec<(ObjectId, ObjectId)> {
     const BLOCK: usize = 32;
-    let directory = tempfile::tempdir().unwrap();
-    // One full copy takes far more bytes than the deltas of many pushes.
-    let mut content = (0..40 * 1024_u32)
+    let mut content = (0..bytes / 32)
         .flat_map(|block| *blake3::hash(&block.to_le_bytes()).as_bytes())
         .collect::<Vec<_>>();
     let mut stream = Vec::new();
-    for push in 0..PUSHES {
-        let changed = blake3::hash(format!("push {push}").as_bytes());
-        let offset = push * 997 * BLOCK;
+    for version in 0..count {
+        let changed = blake3::hash(format!("push {version}").as_bytes());
+        let offset = version * 997 * BLOCK % content.len();
         content[offset..offset + BLOCK].copy_from_slice(changed.as_bytes());
-        writeln!(stream, "commit {MAIN}\nmark :{}", push + 1).unwrap();
+        writeln!(stream, "commit {MAIN}\nmark :{}", version + 1).unwrap();
         writeln!(stream, "committer {PERSON}\ndata 4\npush").unwrap();
         let length = content.len();
-        writeln!(stream, "M 100644 inline large\ndata {length}").unwrap();
+        writeln!(stream, "M 100644 inline file\ndata {length}").unwrap();
         stream.extend_from_slice(&content);
         stream.push(b'\n');
     }
-    let commits = import(directory.path(), &stream);
+    let commits = import(directory, &stream).into_iter();
+    let versions = commits.map(|commit| {
+        let file = git(directory, &["rev-parse", &format!("{commit}:file")], b"");
+        (commit, ObjectId::from_hex(file.trim_ascii_end()).unwrap())
+    });
+    versions.collect()
+}
+
+/// The origin never has the newest pushes when a checkpoint starts. So their deltas build
+/// on objects that the merges since then also have as deltas.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_stays_few_deltas_long_while_checkpoints_run_beside_its_pushes() {
+    let directory = tempfile::tempdir().unwrap();
+    let versions = versions(directory.path(), 64 * 1024, 60);
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()));
+    let mut session = Session::new(store).await;
+    let mut old = None;
+    for (push, (commit, _)) in versions.iter().enumerate() {
+        let name = MAIN.to_owned();
+        let new = Some(*commit);
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+        if push % 4 == 3 {
+            session.install_first(session.waiting.len() - 2).await;
+            session.checkpoint_origin().await;
+        }
+    }
+    let view = session.open().await;
+    let repository = session.repository(&view).await;
+    let cancel = CancellationToken::new();
+    let operation = repository.operation(OperationKind::Content, &cancel);
+    let operation = operation.await.unwrap();
+    let files = versions.iter().map(|(_, file)| *file).collect::<Vec<_>>();
+    let read = operation.read_objects(&files).await;
+    let read = operation.finish(read).await.unwrap();
+    // `None` stands for more than eight deltas.
+    let deltas = read.iter().map(|file| Some(file.chain.as_ref()?.len()));
+    let deltas = deltas.collect::<Vec<_>>();
+    assert!(deltas.iter().all(Option::is_some), "{deltas:?}");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
+    const PUSHES: usize = 40;
+    // One full copy takes far more bytes than the deltas of many pushes.
+    const BYTES: u32 = 1280 * 1024;
+    let directory = tempfile::tempdir().unwrap();
+    let versions = versions(directory.path(), BYTES, PUSHES);
     let reads = Arc::new(Reads::default());
     let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
         .with_storage_observer(reads.clone());
     let mut session = Session::new(store).await;
     let mut old = None;
-    for (push, new) in commits.iter().copied().enumerate() {
+    for (push, (commit, _)) in versions.iter().enumerate() {
         let name = MAIN.to_owned();
-        let new = Some(new);
+        let new = Some(*commit);
         let update = RefUpdate { name, old, new };
         session.push(directory.path(), vec![update]).await;
         old = new;
@@ -2676,10 +2723,7 @@ async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
     let view = session.open().await;
     let runtime = Arc::new(RemoteGitRuntime::default());
     let repository = repository(&session.layout, &runtime, &view).await;
-    for commit in [commits[PUSHES - 1], commits[PUSHES / 2], commits[0]] {
-        let file = format!("{commit}:large");
-        let file = git(directory.path(), &["rev-parse", &file], b"");
-        let file = ObjectId::from_hex(file.trim_ascii_end()).unwrap();
+    for (_, file) in [versions[PUSHES - 1], versions[PUSHES / 2], versions[0]] {
         reads.0.lock().unwrap().clear();
         let cancel = CancellationToken::new();
         let operation = repository.operation(OperationKind::Content, &cancel);
@@ -2690,7 +2734,7 @@ async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
         let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
         println!("{} requests, {bytes} bytes", read.len());
         // One full copy, and few deltas on top of it.
-        assert!(read.len() <= 24 && bytes < 2 * content.len() as u64);
+        assert!(read.len() <= 24 && bytes < 2 * u64::from(BYTES));
     }
     runtime.shutdown().await;
     session.runtime.shutdown().await;

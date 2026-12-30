@@ -35,11 +35,11 @@ fn apply(costs: &mut Vec<Cost>, merges: Vec<Range<usize>>) -> u64 {
 #[test]
 fn merge_limit_leaves_room_for_every_copy() {
     // Two copies in memory.
-    assert_eq!(merge_limit(2 * GIB, u64::MAX, REWRITE_COPIES), GIB);
+    assert_eq!(merge_limit(2 * GIB, u64::MAX), GIB);
     // Four copies and the workspace on disk.
-    assert_eq!(merge_limit(2 * GIB, 432 * MIB, REWRITE_COPIES), 100 * MIB);
-    assert_eq!(merge_limit(2 * GIB, 31 * MIB, REWRITE_COPIES), 0);
-    assert_eq!(merge_limit(0, 332 * MIB, COMPRESSED_COPIES), 100 * MIB);
+    assert_eq!(merge_limit(2 * GIB, 432 * MIB), 100 * MIB);
+    assert_eq!(merge_limit(0, 432 * MIB), 100 * MIB);
+    assert_eq!(merge_limit(2 * GIB, 31 * MIB), 0);
 }
 
 #[test]
@@ -226,16 +226,16 @@ fn maintenance_reads_only_packs_that_fit_the_limit() {
     let sources = [cost(400 * MIB, 1), cost(20 * MIB, 500), cost(20 * MIB, 500)];
 
     for (scratch, expected) in [
-        (256 * MIB, Some(1..3)),
+        (288 * MIB, Some(1..3)),
         (192 * MIB, Some(2..3)),
         (80 * MIB, None),
     ] {
-        let limit = merge_limit(0, scratch, COMPRESSED_COPIES);
+        let limit = merge_limit(0, scratch);
         assert_eq!(plan_recent(&sources, limit), expected, "{scratch}");
     }
-    let limit = merge_limit(0, 256 * MIB, COMPRESSED_COPIES);
+    let limit = merge_limit(0, 288 * MIB);
     assert_eq!(plan_recent(&[cost(1, 32_768)], limit), None);
-    let unlimited = merge_limit(0, u64::MAX, COMPRESSED_COPIES);
+    let unlimited = merge_limit(0, u64::MAX);
     assert_eq!(plan_recent(&[cost(u64::MAX, 500)], unlimited), None);
 }
 

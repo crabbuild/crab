@@ -2,7 +2,8 @@
 //!
 //! A delta's base is in its own source or an earlier one, and replacing neighbours in
 //! place keeps that order. So a merge that drops a repeated encoding of an object never
-//! drops the last one that can be decoded.
+//! drops the last one that can be decoded. How it keeps chains of deltas short is told
+//! at [`crab_git::repack::objects_to_store_whole`].
 use super::*;
 
 // A pack is four files. Block rounding makes many tiny packs cost far more
@@ -16,21 +17,20 @@ const SIMILAR_SIZE: u64 = 4;
 
 /// Room for the temporary Git directory beside the pack copies.
 pub(super) const FIXED_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
-/// Scratch copies of the input when Git may have to rewrite it.
-pub(super) const REWRITE_COPIES: u64 = 4;
-/// Scratch copies when compressed entries are only concatenated.
-pub(super) const COMPRESSED_COPIES: u64 = 3;
+/// How much scratch a merge may use, in copies of its input. The sources and the merged
+/// pack take two. The rest is for sidecars and for objects that the merge stores in full.
+const SCRATCH_COPIES: u64 = 4;
 
 /// Largest input for one merge that fits the caller's memory and scratch space.
 ///
 /// Memory holds the merged pack twice while it is published.
-pub(super) fn merge_limit(maximum_bytes: u64, scratch_bytes: u64, scratch_copies: u64) -> u64 {
+pub(super) fn merge_limit(maximum_bytes: u64, scratch_bytes: u64) -> u64 {
     let memory = if maximum_bytes == 0 {
         u64::MAX
     } else {
         maximum_bytes / 2
     };
-    memory.min(scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES) / scratch_copies)
+    memory.min(scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES) / SCRATCH_COPIES)
 }
 
 /// Merges that let `sources` fit one checkpoint.

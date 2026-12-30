@@ -259,6 +259,31 @@ fn footer_admission_reaches_member_heavy_run_without_rewriting_older_prefix() {
 }
 
 #[test]
+fn footer_admission_replaces_the_longest_lists_of_bases_with_copies() {
+    let thin_source = |length, bases: u32| {
+        let mut value = serde_json::to_value(source(length)).unwrap();
+        let names = (0..bases).map(|base| format!("{base:040x}"));
+        value["members"][0]["external_delta_bases"] = names.collect::<Vec<_>>().into();
+        serde_json::from_value(value).unwrap()
+    };
+    let sources = vec![
+        source(100_000),
+        thin_source(1_000, 200),
+        thin_source(1_000, 20),
+        thin_source(2_000, 300),
+        source(1),
+    ];
+    let footer_bytes = serde_json::to_vec(&sources).unwrap().len();
+    let admission =
+        |limit| footer_admission(&sources, footer_bytes, footer_bytes / 2, limit).unwrap();
+
+    // The names of two sources take more than half of the footer, those of one less.
+    assert_eq!(admission(2_000), (vec![1..2, 3..4], 0));
+    // Without the larger one, only a merge can make room.
+    assert_eq!(admission(1_999), (vec![3..5], MAX_OUTSIDE_BASES));
+}
+
+#[test]
 fn footer_admission_keeps_small_rollup_when_singleton_tail_can_cover_excess() {
     let sources = vec![
         source(100_000),

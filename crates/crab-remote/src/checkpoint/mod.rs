@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
+use crab_git::incoming_pack::MAX_OUTSIDE_BASES;
 use crab_git::pack::VerifiedPackIdentity;
 use crab_git::repack::{GeometricRepackedPack, RepackSource};
 use crab_metadata::capsule_protocol::{
@@ -28,7 +29,7 @@ use base_verification::BASE_VERIFICATION_BYTES;
 mod format_upgrade;
 pub use format_upgrade::upgrade_repository_format;
 mod merge_plan;
-use merge_plan::{REWRITE_COPIES, admission_merges, maintenance_merge, merge_limit, repack_merges};
+use merge_plan::{admission_merges, maintenance_merge, merge_limit, repack_merges};
 mod scratch;
 pub use scratch::{
     maintenance_is_due, repack_capsule_checkpoint_from_receipt_with_scratch_limit,
@@ -44,8 +45,8 @@ const LAYERED_PACK_MEMBER_TARGET: usize = 8;
 const LAYERED_SUFFIX_BYTE_BUDGET: u64 = 512 * 1024 * 1024;
 // For callers that do not measure the disk behind their temporary directory.
 const UNMEASURED_SCRATCH: u64 = u64::MAX;
-// Each takes some room in memory, and a merge can have thousands.
-const BASES_READ_TOGETHER: usize = 256;
+// Each takes some room in memory, and a merge can need thousands.
+const OBJECTS_READ_TOGETHER: usize = 256;
 
 /// What the publisher of a checkpoint adds to the view that it captured.
 #[derive(Clone, Copy, Default)]
@@ -163,8 +164,6 @@ pub struct CheckpointPublication {
 pub enum CheckpointError {
     #[error("checkpoint pack-body accounting overflowed")]
     AccountingOverflow,
-    #[error("bounded checkpoint maintenance requires native rewriting")]
-    MaintenanceRequiresRewrite,
     #[error("checkpoint consolidation cancelled")]
     Cancelled,
     #[error("capsule repository read failed")]
@@ -417,7 +416,7 @@ async fn maintain_repository(
     // tell. Complete metadata lists every object that a ref reaches, so to open
     // it first would cost more after each push than the push itself.
     if !logical_due {
-        let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES);
+        let limit = merge_limit(maximum_bytes, maximum_scratch_bytes);
         let merge = match &stored {
             Some(pointer) => {
                 let checkpoint = load_layered_checkpoint_control(layout, pointer).await?;
@@ -577,7 +576,7 @@ fn repack_plan(
     repack_merges(
         sources,
         existing_sources(view),
-        merge_limit(maximum_bytes, UNMEASURED_SCRATCH, REWRITE_COPIES),
+        merge_limit(maximum_bytes, UNMEASURED_SCRATCH),
     )
 }
 
@@ -826,7 +825,7 @@ async fn publish_checkpoint(
     let merges = admission_merges(
         &sources,
         existing_sources(view),
-        merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES),
+        merge_limit(maximum_bytes, maximum_scratch_bytes),
     )?;
     merge_and_publish(
         layout,
@@ -861,8 +860,8 @@ async fn merge_and_publish(
         merges,
         MergePolicy {
             maximum_bytes,
+            outside_bases: MAX_OUTSIDE_BASES,
             cancel,
-            compressed_only: false,
         },
     )
     .await?;
@@ -968,7 +967,7 @@ async fn repack_checkpoint_from_view(
     let checkpoint = view.layered_checkpoint().ok_or_else(|| {
         layered_admission_error("physical maintenance requires a layered checkpoint")
     })?;
-    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes, REWRITE_COPIES);
+    let limit = merge_limit(maximum_bytes, maximum_scratch_bytes);
     let Some(merge) = maintenance_merge(checkpoint.sources(), limit)? else {
         return Ok(CheckpointPublication::default());
     };
@@ -1072,20 +1071,14 @@ async fn publish_layered_sources(
                 // A few member-heavy runs can exhaust the footer below its source
                 // count limit. Admit the replacement before any root publication.
                 let started = Instant::now();
-                let start = footer_admission_suffix_start(&sources, bytes, maximum)?;
-                let suffix = start..sources.len();
-                let merged = merge_sources(
-                    layout,
-                    view,
-                    sources,
-                    vec![suffix],
-                    MergePolicy {
-                        maximum_bytes,
-                        cancel,
-                        compressed_only: false,
-                    },
-                )
-                .await?;
+                let limit = merge_limit(maximum_bytes, UNMEASURED_SCRATCH);
+                let (merges, outside_bases) = footer_admission(&sources, bytes, maximum, limit)?;
+                let policy = MergePolicy {
+                    maximum_bytes,
+                    outside_bases,
+                    cancel,
+                };
+                let merged = merge_sources(layout, view, sources, merges, policy).await?;
                 checkpoint_phase("footer_consolidation", started);
                 sources = merged.sources;
                 member_oids.extend(merged.member_oids);
@@ -1149,6 +1142,45 @@ fn checkpoint_phase(phase: &'static str, started: Instant) {
     );
 }
 
+/// What to merge for a smaller footer, and how many objects of other sources each result
+/// may build on. `limit` bounds a source that is written again by itself.
+fn footer_admission(
+    sources: &[PackSourceDescriptor],
+    footer_bytes: usize,
+    maximum_footer_bytes: usize,
+    limit: u64,
+) -> Result<(Vec<Range<usize>>, usize), CheckpointError> {
+    // The footer names each object that a source needs from another one, in quotes and
+    // with a comma. A merge with neighbours can keep all these names.
+    let mut named = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        let members = source.members().iter();
+        let bases = members.flat_map(|member| member.external_delta_bases());
+        let bytes = bases.map(|base| base.len() + 3).sum::<usize>();
+        if source.compressed_bytes()? <= limit {
+            named.push((index, bytes));
+        }
+    }
+    // The next checkpoints need room as well, or each of them would have to do this.
+    let mut excess = footer_bytes.saturating_sub(maximum_footer_bytes / 2);
+    if named.iter().map(|(_, bytes)| bytes).sum::<usize>() < excess {
+        let start = footer_admission_suffix_start(sources, footer_bytes, maximum_footer_bytes)?;
+        return Ok((vec![start..sources.len()], MAX_OUTSIDE_BASES));
+    }
+    // Full copies of the objects take the place of their names, one source at a time.
+    named.sort_unstable_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+    let mut merges = Vec::new();
+    for (index, bytes) in named {
+        if excess == 0 {
+            break;
+        }
+        excess = excess.saturating_sub(bytes);
+        merges.push(index..index + 1);
+    }
+    merges.sort_unstable_by_key(|merge| merge.start);
+    Ok((merges, 0))
+}
+
 fn footer_admission_suffix_start(
     sources: &[PackSourceDescriptor],
     footer_bytes: usize,
@@ -1195,8 +1227,9 @@ fn footer_admission_suffix_start(
 #[derive(Clone, Copy)]
 struct MergePolicy<'a> {
     maximum_bytes: u64,
+    /// How many objects of other sources a merged pack may build on.
+    outside_bases: usize,
     cancel: &'a CancellationToken,
-    compressed_only: bool,
 }
 
 /// Replace each range of neighbouring sources with one merged pack layer.
@@ -1234,8 +1267,8 @@ async fn merge_group(
 ) -> Result<LayeredConsolidation, CheckpointError> {
     let MergePolicy {
         maximum_bytes,
+        outside_bases,
         cancel,
-        compressed_only,
     } = policy;
     // Installation can join small packs, so their files don't tell what it reads.
     let mut pack_bytes_read = 0_u64;
@@ -1283,72 +1316,54 @@ async fn merge_group(
         )
         .await?;
     check_cancelled(cancel)?;
-    let sources_for_repack = repack_sources(installed, &mut delta_base_ids)?;
-    if compressed_only
-        && !crab_git::repack::supports_compressed_committed_consolidation(&sources_for_repack)?
-    {
-        return Err(CheckpointError::MaintenanceRequiresRewrite);
-    }
-    // Compressed concatenation preserves REF_DELTA streams. Re-verify their
-    // admitted external source/dependency bytes in a fixed-size buffer instead
-    // of reconstructing historical objects that this strategy does not consume.
-    // Bases that only pending runs hold are inflated to verify them, and so are those
-    // whose sources would take more reads than the merge. Native rewriting needs all.
-    let required_bases = crab_git::repack::selected_pack_ref_delta_base_ids(&sources_for_repack)?;
-    let declared_bases = delta_base_ids.len();
     let started = Instant::now();
-    let is_rewritten = !required_bases.is_empty();
-    delta_base_ids.extend(required_bases);
-    let verified_source_bytes = if is_rewritten {
-        None
-    } else {
-        base_verification::verify_sources(
-            layout,
-            view,
-            &delta_base_ids,
-            pack_bytes_read.max(BASE_VERIFICATION_BYTES),
-            cancel,
-        )
-        .await?
-    };
-    let delta_bases = match verified_source_bytes {
-        Some(_) => Vec::new(),
-        None => {
-            read_delta_bases(
-                layout,
-                view,
-                &delta_base_ids,
-                is_rewritten,
-                maximum_bytes,
-                cancel,
-            )
-            .await?
-        }
-    };
-    // Compressed-only maintenance runs beside foreground writes. One index
-    // worker avoids competing with their CPU preparation pool; explicit
-    // foreground maintenance keeps its usual parallelism.
-    let index_concurrency = if compressed_only {
-        1
-    } else {
-        std::thread::available_parallelism().map_or(1, |parallelism| parallelism.get().min(8))
-    };
+    let sources_for_repack = repack_sources(installed, &mut delta_base_ids)?;
+    let (mut sources_for_repack, whole) = tokio::task::spawn_blocking(move || {
+        let whole = crab_git::repack::objects_to_store_whole(&sources_for_repack, outside_bases)?;
+        Ok::<_, CheckpointError>((sources_for_repack, whole))
+    })
+    .await??;
+    let whole = whole.into_iter().collect::<Vec<_>>();
+    // Without them, chains of deltas would grow with every merge until no reader can
+    // follow them any more, or the footer would name more bases than it has room for.
+    let full_copies = read_objects(
+        layout,
+        view,
+        &whole,
+        Some(workspace.path()),
+        maximum_bytes,
+        cancel,
+    )
+    .await?;
+    sources_for_repack.extend(repack_sources(full_copies, &mut delta_base_ids)?);
+    // A merge keeps the streams of deltas. Re-verify the admitted sources of the bases
+    // that only other packs hold in a fixed-size buffer, instead of reconstructing
+    // historical objects that the merge does not consume. Bases that only pending runs
+    // hold are inflated to verify them, and so are those whose sources would take more
+    // reads than the merge.
+    let verified_source_bytes = base_verification::verify_sources(
+        layout,
+        view,
+        &delta_base_ids,
+        pack_bytes_read.max(BASE_VERIFICATION_BYTES),
+        cancel,
+    )
+    .await?;
+    if verified_source_bytes.is_none() {
+        let bases = delta_base_ids.iter().copied().collect::<Vec<_>>();
+        read_objects(layout, view, &bases, None, maximum_bytes, cancel).await?;
+    }
     tracing::info!(
         phase = "base_resolution",
-        declared_bases,
-        inflated_bases = delta_bases.len(),
-        index_workers = index_concurrency,
+        declared_bases = delta_base_ids.len(),
+        full_copies = whole.len(),
         bytes = verified_source_bytes.unwrap_or_default(),
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git checkpoint phase completed"
     );
     let worker_cancel = cancel.clone();
     let packs = tokio::task::spawn_blocking(move || {
-        let replacement = crab_git::repack::consolidate_committed_pack_suffix_with_delta_bases(
-            &sources_for_repack,
-            &delta_bases,
-            index_concurrency,
-        )?;
+        let replacement = crab_git::repack::consolidate_committed_packs(&sources_for_repack)?;
         let mut kinds = BTreeMap::new();
         for source in &sources_for_repack {
             check_cancelled(&worker_cancel)?;
@@ -1568,18 +1583,19 @@ fn layered_admission_error(reason: impl Into<String>) -> CheckpointError {
     })
 }
 
-/// Inflate and verify outside delta bases, and return them only if they are `kept`.
+/// Read and verify objects of the repository. If a directory is given, write packs with
+/// full copies of them there, and return where these are.
 ///
-/// A merge of many pushes can have more of them than fit in memory together.
-async fn read_delta_bases(
+/// A merge of many pushes can need more objects than fit in memory together.
+async fn read_objects(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
-    base_ids: &BTreeSet<gix_hash::ObjectId>,
-    kept: bool,
+    mut oids: &[gix_hash::ObjectId],
+    directory: Option<&Path>,
     maximum_bytes: u64,
     cancel: &CancellationToken,
-) -> Result<Vec<crab_git::repack::RepackDeltaBase>, CheckpointError> {
-    if base_ids.is_empty() {
+) -> Result<Vec<PathBuf>, CheckpointError> {
+    if oids.is_empty() {
         return Ok(Vec::new());
     }
     check_cancelled(cancel)?;
@@ -1590,9 +1606,8 @@ async fn read_delta_bases(
             .map_err(|error| crab_read::ReadError::Internal(error.to_string()))?;
     let options = crab_read::upload_pack_repository_options()
         .map_err(|error| crab_read::ReadError::Internal(error.to_string()))?;
-    let requested = base_ids.iter().copied().collect::<Vec<_>>();
     let runtime = Arc::new(crab_remote_git::RemoteGitRuntime::default());
-    let bases: crab_read::Result<_> = async {
+    let packs: crab_read::Result<_> = async {
         let repository = view
             .git_repository_from_store(
                 layout.clone(),
@@ -1608,25 +1623,29 @@ async fn read_delta_bases(
             .operation(crab_remote_git::OperationKind::Repository, cancel)
             .await
             .map_err(|error| crab_read::ReadError::Internal(error.to_string()))?;
-        let bases = async {
-            let mut bases = Vec::new();
-            for requested in requested.chunks(BASES_READ_TOGETHER) {
-                let objects = operation.read_objects(requested).await?;
-                if !objects.iter().map(|object| &object.oid).eq(requested) {
-                    return Ok(None);
+        let packs = async {
+            let mut packs = Vec::new();
+            let mut size = OBJECTS_READ_TOGETHER;
+            while !oids.is_empty() {
+                let (now, later) = oids.split_at(size.min(oids.len()));
+                let objects = match operation.read_objects(now).await {
+                    Err(error) if now.len() > 1 && error.is_short_of_memory() => {
+                        size = now.len() / 2;
+                        continue;
+                    }
+                    objects => objects?,
+                };
+                match pack_full_copies(now, objects, directory).await {
+                    Ok(pack) => packs.extend(pack),
+                    Err(error) => return Ok(Err(error)),
                 }
-                let objects = objects.into_iter().filter(|_| kept);
-                bases.extend(objects.map(|object| crab_git::repack::RepackDeltaBase {
-                    oid: object.oid,
-                    kind: object.kind,
-                    data: object.data.to_vec(),
-                }));
+                oids = later;
             }
-            crab_remote_git::Result::Ok(Some(bases))
+            crab_remote_git::Result::Ok(Ok(packs))
         }
         .await;
         operation
-            .finish(bases)
+            .finish(packs)
             .await
             .map_err(|error| crab_read::ReadError::Internal(error.to_string()))
     }
@@ -1634,12 +1653,32 @@ async fn read_delta_bases(
     // This runtime has no longer-lived owner. Finish/drop the context before
     // draining its tracked work, including when opening or reading failed.
     runtime.shutdown().await;
-    bases?.ok_or_else(|| {
-        CheckpointError::Repack(crab_git::repack::RepackError::SourceIntegrity {
-            pack_id: "layered-merge".to_owned(),
-            reason: "external REF_DELTA base read returned the wrong object set".to_owned(),
-        })
-    })
+    packs?
+}
+
+/// Check that `objects` are those with the names `oids`, and pack full copies of them.
+async fn pack_full_copies(
+    oids: &[gix_hash::ObjectId],
+    objects: Vec<crab_remote_git::RemoteGitObject>,
+    directory: Option<&Path>,
+) -> Result<Option<PathBuf>, CheckpointError> {
+    if !objects.iter().map(|object| &object.oid).eq(oids) {
+        return Err(CheckpointError::Repack(
+            crab_git::repack::RepackError::SourceIntegrity {
+                pack_id: "layered-merge".to_owned(),
+                reason: "a read for the merge returned the wrong object set".to_owned(),
+            },
+        ));
+    }
+    let Some(directory) = directory.map(Path::to_owned) else {
+        return Ok(None);
+    };
+    let pack = tokio::task::spawn_blocking(move || {
+        let objects = objects.into_iter();
+        let objects = objects.map(|object| (object.kind, object.data));
+        crab_git::repack::pack_full_copies(objects, &directory)
+    });
+    Ok(Some(pack.await??))
 }
 
 fn repack_sources(
