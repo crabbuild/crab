@@ -43,27 +43,54 @@ this crate opens no stored manifest or ref journal.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
 - Preserve operation work budgets and cancellation through object lookup/decode, including cache hits; individual request limits do not bound aggregate work.
   Source: `crates/crab-remote-git/src/operation/mod.rs`.
-- Views of one placement share cached pack indexes and raw pack windows and
-  entries, because the pack ID alone determines them. Check an entry from the cache
+- Views of one placement share cached pack indexes, raw pack windows and entries,
+  because the pack ID alone determines them. They also share deltas between two
+  objects, which the IDs of both determine. Check an entry from the cache
   like one from the origin. Key decoded objects, misses and generated
   packs by the view's snapshot digest. A shared object would hide that a view's
   own inventory lacks it.
   Source: `crates/crab-remote-git/src/runtime/mod.rs`.
 - A delta in a response may name a base outside it only if the client provably has that base. It said so (`thin_bases`), or one of the `CompletedClosures` holds the object and the response leaves it out. Send any other delta as a whole object, because a client cannot install a pack whose base it lacks.
   Source: `crates/crab-remote-git/src/pack.rs`.
+- A response must install in a client that has any of its objects already. Git before
+  2.50 then fails on a delta that stands before its base, if the base's own chain leaves
+  the response. `DeltaOrder` prevents that, and a stored pack goes out as a response only
+  if it holds all bases of its deltas. Newer versions of Git hide a wrong order, so read
+  it from the response in tests.
+  Sources: `crates/crab-remote-git/src/delta_order.rs` and `pack.rs`.
+- `copy_packed_entries` writes every response that needs no walk by Git itself. It
+  copies stored entries and compresses only an object that must be whole, so the first
+  clone after a push waits for no new pack. New deltas are the one exception. They
+  join versions of one path in a fetch of `RELATED_OBJECTS`. Keep that work bounded and
+  optional: without it, every stored entry must still be right.
+  Sources: `crates/crab-remote-git/src/pack.rs` and `versions.rs`.
 - A response pack holds `ResponseSpace` for its files until they are deleted, also
   while a cancelled caller's blocking work still runs. Create those files through
   it, so that they land on the disk whose space was counted. Take the space of source
-  packs and of their response in one step. Two responses that each held only
-  their sources would wait for each other. Run Git through `SourcePacks::build`,
+  packs and of their response, with all its parts, in one step. Two responses that each
+  held only their sources would wait for each other. Run Git through `SourcePacks::build`,
   which takes more space while Git writes and stops Git when none is left or its
   caller is gone.
   Sources: `crates/crab-remote-git/src/pack_space.rs` and `pack.rs`.
 - All reads of a process share `ResidentBudget`, and a read that finds no memory fails
   at once. Whatever a read keeps for later has to give way first, as the caches and the
-  spare delta bases do. Pack generation waits in a `Room` before it reads a part. Never
-  wait for a room while holding a permit of the same one.
-  Sources: `crates/crab-remote-git/src/resident.rs` and `reader/mod.rs`.
+  spare delta bases do. Pack generation waits in a `Room` before it reads a part, and a
+  walk before it reads ahead. Generation admits its parts in the order in which it writes
+  them, and writing a part waits for no more room of that kind. Nothing else may wait for
+  a room while it holds a permit of the same one.
+  Sources: `crates/crab-remote-git/src/resident.rs`, `reader/mod.rs` and
+  `OperationContext::read_packed_parts`.
+- A `GrowingPack` hands out bytes before the pack is checked as a whole. Never change
+  bytes that are already in its file, and end a reply as complete only after the call
+  that generates its pack has succeeded.
+  Sources: `crates/crab-remote-git/src/sideband.rs` and `pack.rs`.
+- Walks along the history of a path read ahead through `PathChanges`. That may only fill
+  caches: it charges requests and bytes but no logical work, and never fails or changes the
+  walk. Results and logical charges must be the same with and without it. Charge what it
+  reads through `OperationBudget::for_versions_ahead`. The first charge that an operation's
+  own budget refuses ends the operation, also for others who wait for the same blame.
+  Sources: `crates/crab-remote-git/src/snapshot/path_changes.rs`,
+  `operation/version_prefetch.rs`, `budget/mod.rs`.
 - Preserve complete-path byte ordering and exclusive continuation when seeking recursive blob pages; an S3-sized page must not traverse or hydrate the complete repository.
   Source: `crates/crab-remote-git/src/tree_listing.rs`.
 

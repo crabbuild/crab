@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
-use std::process::Command;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 
 use gix_object::Kind;
 
 use super::*;
-use crate::incoming_pack::{IncomingPack, PreparedPack, ReceiveLimits, object_id};
+use crate::incoming_pack::{
+    ExternalDeltaBase, IncomingPack, PreparedPack, ReceiveLimits, object_id,
+};
+use crate::pack_locator::encode_pack_kind_metadata;
 
 const LIMIT: u64 = 1024 * 1024;
 
@@ -30,6 +34,74 @@ fn whole(objects: &[(Kind, Vec<u8>)]) -> PreparedPack {
         .prepare(&std::env::temp_dir(), LIMIT, &AtomicBool::new(false))
         .unwrap()
         .unwrap()
+}
+
+/// Contents that differ in few bytes.
+fn versions<const COUNT: usize>() -> [Vec<u8>; COUNT] {
+    std::array::from_fn(|version| {
+        let mut bytes = vec![b'.'; 4096];
+        bytes[version * 100] = b'!';
+        bytes
+    })
+}
+
+/// Pack blobs, each as a delta of the other content if there is one.
+fn changed(blobs: &[(&Vec<u8>, Option<&Vec<u8>>)]) -> PreparedPack {
+    let oid = |bytes: &Vec<u8>| object_id(Kind::Blob, bytes);
+    let objects = blobs.iter().map(|(blob, _)| (Kind::Blob, blob.to_vec()));
+    let deltas = blobs
+        .iter()
+        .filter_map(|(blob, base)| base.map(|base| (oid(blob), base)));
+    let bases = deltas.clone().map(|(blob, base)| (blob, oid(base)));
+    let outside = deltas.map(|(blob, base)| {
+        let base = ExternalDeltaBase::new(oid(base), Kind::Blob, base.clone(), 0);
+        (blob, base)
+    });
+    received(&objects.collect::<Vec<_>>())
+        .prepare_with_external_delta_bases(
+            &std::env::temp_dir(),
+            LIMIT,
+            &AtomicBool::new(false),
+            &bases.collect(),
+            &outside.collect(),
+            8,
+            LIMIT as usize,
+        )
+        .unwrap()
+        .unwrap()
+}
+
+fn join(packs: &[PreparedPack]) -> Option<JoinedPack> {
+    let packs = packs.iter().map(Parts::of).collect::<Vec<_>>();
+    let sources = packs.iter().map(Parts::source).collect::<Vec<_>>();
+    join_packs(&sources).unwrap()
+}
+
+/// Let Git install a pack in a repository that holds `known`, and read `blobs` there.
+fn assert_git_reads(pack: &Bytes, known: Option<&Vec<u8>>, blobs: &[&Vec<u8>]) {
+    let repository = tempfile::tempdir().unwrap();
+    let git = |args: &[&str], input: &[u8]| {
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(repository.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        output.stdout
+    };
+    git(&["init", "--bare", "--quiet"], b"");
+    let is_thin = known.map(|known| git(&["hash-object", "-w", "--stdin"], known));
+    let install = ["index-pack", "--stdin", "--fix-thin"];
+    git(&install[..2 + usize::from(is_thin.is_some())], pack);
+    for blob in blobs {
+        let oid = object_id(Kind::Blob, blob).to_string();
+        assert_eq!(git(&["cat-file", "blob", &oid], b""), **blob);
+    }
 }
 
 /// The parts of a [`JoinSource`], which tests can damage.
@@ -79,11 +151,7 @@ fn a_joined_pack_holds_every_object_once_and_git_indexes_it_alike() {
         vec![blob("shared"), blob("second")],
         vec![blob("third"), (Kind::Tree, Vec::new())],
     ];
-    let mut join = PackJoin::default();
-    for pack in &packs {
-        assert!(join.add(&Parts::of(&whole(pack)).source()).unwrap());
-    }
-    let joined = join.finish().unwrap().unwrap();
+    let joined = join(&packs.each_ref().map(|pack| whole(pack))).unwrap();
 
     let expected = packs
         .iter()
@@ -131,30 +199,51 @@ fn a_joined_pack_holds_every_object_once_and_git_indexes_it_alike() {
 }
 
 #[test]
-fn a_pack_with_a_delta_is_left_out() {
-    let base = (Kind::Blob, vec![7; 4096]);
-    let mut changed = base.1.clone();
-    changed[2048] ^= 1;
-    let changed = (Kind::Blob, changed);
-    let delta = received(&[base.clone(), changed.clone()])
-        .prepare_with_delta_bases(
-            &std::env::temp_dir(),
-            LIMIT,
-            &AtomicBool::new(false),
-            &BTreeMap::from([(object_id(changed.0, &changed.1), object_id(base.0, &base.1))]),
-            1,
-            LIMIT as usize,
-        )
-        .unwrap()
-        .unwrap();
-    let kept = whole(&[blob("kept")]);
+fn joined_deltas_build_on_what_they_did_before() {
+    let [outside, first, second, third, fourth, last] = versions();
+    let joined = join(&[
+        // What this one builds on follows in the next pack.
+        changed(&[(&second, Some(&first))]),
+        changed(&[(&first, Some(&outside))]),
+        changed(&[(&third, None), (&fourth, Some(&third))]),
+        // The third version is here again, and what builds on it stays without it.
+        changed(&[(&third, Some(&second)), (&last, Some(&third))]),
+    ])
+    .unwrap();
+    assert_eq!(joined.object_count, 5);
+    let outside_oid = object_id(Kind::Blob, &outside);
+    assert_eq!(joined.external_delta_bases, BTreeSet::from([outside_oid]));
+    let blobs = [&first, &second, &third, &fourth, &last];
+    assert_git_reads(&joined.pack, Some(&outside), &blobs);
 
-    let mut join = PackJoin::default();
-    assert!(!join.add(&Parts::of(&delta).source()).unwrap());
-    assert!(join.add(&Parts::of(&kept).source()).unwrap());
-    let joined = join.finish().unwrap().unwrap();
-    assert_eq!(joined.pack, kept.body().read().unwrap());
-    assert!(PackJoin::default().finish().unwrap().is_none());
+    // A join checks that the sidecars of its packs match the entries.
+    let parts = Parts {
+        git_checksum: ObjectId::from(joined.identity.git_sha1).to_string(),
+        object_count: joined.object_count,
+        pack: joined.pack.clone(),
+        index: joined.index.clone(),
+        reverse_index: joined.reverse_index.clone(),
+        kinds: joined.kinds.clone(),
+    };
+    let again = join_packs(&[parts.source()]).unwrap().unwrap();
+    assert_eq!((again.pack, again.kinds), (joined.pack, joined.kinds));
+    assert_eq!(again.external_delta_bases, joined.external_delta_bases);
+}
+
+#[test]
+fn packs_that_build_on_each_other_need_a_way_out() {
+    let [first, second] = versions();
+    let circle = [
+        changed(&[(&first, Some(&second))]),
+        changed(&[(&second, Some(&first))]),
+    ];
+    assert!(join(&circle).is_none());
+
+    let [one, other] = circle;
+    let joined = join(&[one, other, changed(&[(&second, None)])]).unwrap();
+    assert!(joined.external_delta_bases.is_empty());
+    assert_git_reads(&joined.pack, None, &[&first, &second]);
+    assert!(join(&[]).is_none());
 }
 
 #[test]
@@ -172,13 +261,18 @@ fn a_damaged_pack_is_refused() {
         bytes[content..].copy_from_slice(&checksum);
         Bytes::from(bytes)
     };
-    let checksum = gix_hash::ObjectId::from_hex(intact.git_checksum.as_bytes()).unwrap();
+    let kinds = |parts: &Parts, kinds: &[Kind]| {
+        let checksum = ObjectId::from_hex(parts.git_checksum.as_bytes()).unwrap();
+        Bytes::from(encode_pack_kind_metadata(checksum, kinds).unwrap())
+    };
+    let [outside, inside] = versions();
+    let thin = Parts::of(&changed(&[(&inside, Some(&outside))]));
     let first_crc = 8 + 256 * 4 + 2 * CHECKSUM_LEN;
     let damaged = [
         (
             "pack checksum does not match its index",
             Parts {
-                pack: flip(&intact.pack, HEADER_LEN + 2),
+                pack: flip(&intact.pack, 14),
                 ..intact.clone()
             },
         ),
@@ -197,24 +291,30 @@ fn a_damaged_pack_is_refused() {
             },
         ),
         (
-            "pack entry does not match its index",
+            "entry CRC does not match its committed index",
             Parts {
                 index: reseal(flip(&intact.index, first_crc)),
                 ..intact.clone()
             },
         ),
         (
-            "pack entry does not match its index",
+            "pack entry does not match its kind sidecar",
             Parts {
-                kinds: encode_pack_kind_metadata(checksum, &[Kind::Blob, Kind::Tree])
-                    .unwrap()
-                    .into(),
+                kinds: kinds(&intact, &[Kind::Blob, Kind::Tree]),
                 ..intact.clone()
+            },
+        ),
+        (
+            // Nobody would know that a read needs another pack.
+            "pack entry does not match its kind sidecar",
+            Parts {
+                kinds: kinds(&thin, &[Kind::Blob]),
+                ..thin
             },
         ),
     ];
     for (expected, parts) in damaged {
-        let error = PackJoin::default().add(&parts.source()).unwrap_err();
+        let error = join_packs(&[parts.source()]).unwrap_err();
         assert!(
             matches!(&error, RepackError::SourceIntegrity { pack_id, reason }
                 if pack_id == "source" && reason == expected),
@@ -226,8 +326,8 @@ fn a_damaged_pack_is_refused() {
         ..intact.clone()
     };
     assert!(matches!(
-        PackJoin::default().add(&unsealed.source()),
+        join_packs(&[unsealed.source()]),
         Err(RepackError::Locator { .. })
     ));
-    assert!(PackJoin::default().add(&intact.source()).unwrap());
+    assert!(join_packs(&[intact.source()]).unwrap().is_some());
 }

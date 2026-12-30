@@ -30,6 +30,9 @@ pub(super) struct KeptPack {
     /// follow that the client left out because the repository has them.
     entries: Vec<KeptEntry>,
     received: usize,
+    /// For each of the latter, how many deltas the stored object is made of. `None` for
+    /// one of which this pack needs a copy.
+    stored: Vec<Option<u32>>,
     reader: Mutex<Reader>,
 }
 
@@ -87,7 +90,9 @@ impl Reader {
         kind: Kind,
         data: Vec<u8>,
     ) -> Result<Bytes> {
-        if object_id(kind, &data) != entries[index].oid {
+        // Bytes that never left memory are still those of the first check.
+        let is_checked = self.inflated.is_in_memory() && self.decoded.is_in_memory();
+        if !is_checked && object_id(kind, &data) != entries[index].oid {
             return Err(IncomingPackError::Invalid("object identity mismatch"));
         }
         let data = Bytes::from(data);
@@ -114,12 +119,14 @@ impl KeptPack {
         pack: ClientPack,
         entries: Vec<KeptEntry>,
         received: usize,
+        stored: Vec<Option<u32>>,
         reader: Reader,
     ) -> Self {
         Self {
             pack,
             entries,
             received,
+            stored,
             reader: Mutex::new(reader),
         }
     }
@@ -129,9 +136,39 @@ impl KeptPack {
         &self.entries[..self.received]
     }
 
-    /// The objects that the client left out because the repository has them.
-    pub(super) fn missing(&self) -> &[KeptEntry] {
-        &self.entries[self.received..]
+    /// The objects that the client left out, and that this pack needs a copy of.
+    pub(super) fn missing(&self) -> impl Iterator<Item = &KeptEntry> {
+        let supplied = self.entries[self.received..].iter().zip(&self.stored);
+        supplied.filter_map(|(entry, stored)| stored.is_none().then_some(entry))
+    }
+
+    /// Whether this pack leaves an object to the repository, although deltas need it.
+    pub(super) fn is_outside(&self, index: usize) -> bool {
+        self.stored_depth(index).is_some()
+    }
+
+    fn stored_depth(&self, index: usize) -> Option<u32> {
+        let supplied = index.checked_sub(self.received)?;
+        self.stored.get(supplied).copied().flatten()
+    }
+
+    /// The object outside this pack that an entry builds on directly.
+    pub(super) fn outside_base(&self, entry: &KeptEntry) -> Option<ObjectId> {
+        let base = entry.base?.position();
+        self.is_outside(base).then(|| self.entries[base].oid)
+    }
+
+    /// How many deltas a read applies for an entry, with those outside this pack.
+    pub(super) fn depth(&self, entry: &KeptEntry) -> u32 {
+        // Most packs lack nothing, and some have a million objects.
+        let mut next = entry.base.filter(|_| !self.stored.is_empty());
+        while let Some(base) = next.map(Link::position) {
+            if let Some(depth) = self.stored_depth(base) {
+                return depth + entry.depth;
+            }
+            next = self.entries[base].base;
+        }
+        entry.depth
     }
 
     /// Tells what turns one tree into another, if the deltas between them do.

@@ -428,6 +428,11 @@ impl<T: gix_pack::FileData + Sync> PackLocationIter<T> {
                 .all(|(actual, expected)| actual == expected.as_bytes())
     }
 
+    /// Whether the pack holds `oid`, wherever this iterator stands.
+    pub(crate) fn holds(&self, oid: &gix_hash::ObjectId) -> bool {
+        self.index.lookup(oid).is_some()
+    }
+
     /// Return object IDs in the index's lexicographic order without reading pack bodies.
     pub fn sorted_object_ids(&self) -> impl Iterator<Item = gix_hash::ObjectId> + '_ {
         (0..self.object_count).map(|index| self.index.oid_at_index(index).to_owned())

@@ -4,6 +4,7 @@ mod delta_plan;
 mod edge_batch;
 mod edge_entry;
 mod index_batch;
+mod local_files;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ use crab_storage::{
     repo_pack_reverse_index_path,
 };
 use crab_xet::hash::MerkleHash;
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream::{self, StreamExt, TryStreamExt};
 use gix_pack::data::entry::Header;
 use object_store::path::Path as ObjectPath;
 use sha1::{Digest, Sha1};
@@ -102,6 +103,19 @@ pub struct RemoteGitObject {
     pub kind: gix_object::Kind,
     /// Canonical uncompressed object payload, without the Git hash header.
     pub data: Bytes,
+    /// The objects that a read of the stored one builds first, its own base ahead of
+    /// that one's. The list of an object that is stored in full is empty. `None` stands
+    /// for a chain of more than eight objects.
+    pub chain: Option<Arc<[gix_hash::ObjectId]>>,
+}
+
+impl RemoteGitObject {
+    /// What a read builds first for a delta of this object.
+    fn chain_of_delta(&self) -> Option<Arc<[gix_hash::ObjectId]>> {
+        let chain = self.chain.as_deref()?;
+        let base = std::iter::once(self.oid);
+        (chain.len() < SHORT_CHAIN).then(|| base.chain(chain.iter().copied()).collect())
+    }
 }
 
 pub(crate) type GitObject = RemoteGitObject;
@@ -118,6 +132,9 @@ const MAX_COALESCED_SOURCE_GAP_BYTES: u64 = 64 * 1024;
 const MAX_COALESCED_SOURCE_EXTRA_BYTES: u64 = 4 * 1024 * 1024;
 const DELTA_PREFETCH_BATCH_SIZE: usize = 50_000;
 const MATERIALIZE_CHUNK_SIZE: usize = 256;
+// The longest chain of deltas that an object lists, and that a read of one object builds
+// without keeping what lies between. Pushes make no longer ones.
+const SHORT_CHAIN: usize = 8;
 // Share of the read memory for delta bases that wait for the object cache.
 const SPARE_BASE_SHARE: usize = 32;
 pub(crate) const SCAN_BLOCK_BYTES: u64 = 64 * 1024;
@@ -158,6 +175,15 @@ struct PackedRangePlan {
     selected: HashMap<PackedEntryKey, (gix_hash::ObjectId, GitObjectLocator)>,
 }
 
+/// A part of a response that has room in memory and can be read.
+pub(crate) struct AdmittedPart {
+    locators: Vec<GitObjectLocator>,
+    cached: HashMap<PackedEntryKey, Bytes>,
+    is_retained: bool,
+    plan: PackedRangePlan,
+    room: crate::resident::RoomPermit,
+}
+
 struct DeltaReadState {
     max_object_bytes: u64,
     root_size_limit: Option<u64>,
@@ -192,6 +218,8 @@ pub(crate) struct RemoteGitPackedEntry {
     pub(crate) decompressed_size: u64,
     pub(crate) header_size: usize,
     pub(crate) base_oid: Option<gix_hash::ObjectId>,
+    /// Whether the pack is known to lack that base.
+    pub(crate) has_outside_base: bool,
     pub(crate) bytes: Bytes,
 }
 
@@ -298,15 +326,31 @@ struct LazyPackSidecars {
 
 #[derive(Debug, Clone)]
 struct LazyPackIndex {
-    kinds: Option<RemoteGitSidecarRange>,
+    kinds: Option<LazyPackKinds>,
     source_size: u64,
     index: RemoteGitSidecarRange,
     reverse_index: RemoteGitSidecarRange,
 }
 
+/// The sidecar with the kinds of a pack's objects.
+#[derive(Debug, Clone)]
+struct LazyPackKinds {
+    range: RemoteGitSidecarRange,
+    /// Whether deltas of the pack need bases from other packs.
+    lacks_bases: bool,
+}
+
 impl RemoteGitPackSource {
-    /// Bind an optional kind sidecar without expanding index reads or fetching pack bodies.
-    pub fn with_lazy_kinds(mut self, range: RemoteGitSidecarRange) -> Result<Self> {
+    /// Bind the sidecar that tells the kinds of the pack's objects.
+    ///
+    /// `lacks_bases` tells whether deltas of the pack need bases from other packs. Such a
+    /// pack must never be a complete response. The sidecar lists these bases, but nothing
+    /// reads it before something asks for a kind.
+    pub fn with_lazy_kinds(
+        mut self,
+        range: RemoteGitSidecarRange,
+        lacks_bases: bool,
+    ) -> Result<Self> {
         let invalid = || Error::RepositoryState {
             reason: RepositoryStateError::InconsistentGeneration,
         };
@@ -320,12 +364,18 @@ impl RemoteGitPackSource {
         {
             return Err(invalid());
         }
-        lazy.kinds = Some(range);
+        lazy.kinds = Some(LazyPackKinds { range, lacks_bases });
         Ok(self)
     }
 
     pub(crate) fn pack_size(&self) -> u64 {
         self.pack_size
+    }
+
+    /// Whether a sidecar tells the kinds of the pack's objects.
+    pub(crate) fn tells_kinds(&self) -> bool {
+        let lazy = self.lazy_index.as_ref();
+        self.kind_metadata.is_some() || lazy.is_some_and(|lazy| lazy.kinds.is_some())
     }
 
     fn authenticated_object_size(&self) -> Option<u64> {
@@ -585,85 +635,132 @@ impl RemoteGitReader {
         self.inventory.source(pack_id)
     }
 
-    pub(crate) async fn object_kind(
+    /// Tell the kinds of located objects, in their order.
+    ///
+    /// What a locator does not tell comes from the sidecar of its pack, so this reads one
+    /// range per touched pack and no object. `None` stands for a pack without a sidecar.
+    pub(crate) async fn object_kinds(
         &self,
-        locator: &GitObjectLocator,
-        oid: gix_hash::ObjectId,
+        locators: Vec<GitObjectLocator>,
+        oids: &[gix_hash::ObjectId],
+        concurrency: usize,
         budget: &OperationBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Option<gix_object::Kind>> {
+    ) -> Result<Vec<Option<gix_object::Kind>>> {
         use crab_metadata::git_object_locator::GitObjectKind;
         use gix_object::Kind;
-        if let Some(kind) = locator.metadata.kind {
-            return Ok(Some(match kind {
-                GitObjectKind::Commit => Kind::Commit,
-                GitObjectKind::Tree => Kind::Tree,
-                GitObjectKind::Blob => Kind::Blob,
-                GitObjectKind::Tag => Kind::Tag,
-            }));
+        let open = locators
+            .iter()
+            .filter(|locator| locator.metadata.kind.is_none());
+        let packs = open.map(|locator| locator.pack_id).collect::<HashSet<_>>();
+        let mut loads = Vec::with_capacity(packs.len());
+        for pack_id in packs {
+            loads.push(async move {
+                let index = self.index_with_kinds(pack_id, budget, cancellation).await?;
+                Ok::<_, Error>((pack_id, index))
+            });
         }
-        let Some(source) = self.pack_source(&locator.pack_id) else {
-            return Ok(None);
+        let indexes = futures_util::stream::iter(loads)
+            .buffer_unordered(concurrency)
+            .try_collect::<HashMap<_, _>>()
+            .await?;
+        let work = size_of_val(locators.as_slice()) as u64;
+        let oids = oids.to_vec();
+        let find = move || {
+            let kinds = locators.iter().zip(&oids).map(|(locator, oid)| {
+                if let Some(kind) = locator.metadata.kind {
+                    return Ok(Some(match kind {
+                        GitObjectKind::Commit => Kind::Commit,
+                        GitObjectKind::Tree => Kind::Tree,
+                        GitObjectKind::Blob => Kind::Blob,
+                        GitObjectKind::Tag => Kind::Tag,
+                    }));
+                }
+                let index = indexes.get(&locator.pack_id).and_then(Option::as_ref);
+                index
+                    .map(|index| index.kind_at(locator.location.pack_offset, oid))
+                    .transpose()
+            });
+            kinds.collect()
         };
-        let Some(lazy) = &source.lazy_index else {
-            return Ok(None);
-        };
-        let Some(range) = &lazy.kinds else {
+        self.runtime.run_sized(work, cancellation, find).await
+    }
+
+    /// Load the index of a pack with the kinds of its objects. Returns `None` if no
+    /// sidecar tells them.
+    async fn index_with_kinds(
+        &self,
+        pack_id: MerkleHash,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Arc<PackIndex>>> {
+        let source = self
+            .pack_source(&pack_id)
+            .filter(|source| source.tells_kinds());
+        let Some(source) = source else {
             return Ok(None);
         };
         let corrupt = || Error::Corrupt {
             stage: CorruptionStage::PackIndex,
         };
-        let index = self
-            .load_pack_index(locator.pack_id, budget, cancellation)
-            .await?;
-        let position = index
-            .offset_position(locator.location.pack_offset)
-            .ok_or_else(corrupt)?;
-        if index.object_ids.get(index.offset_order[position] as usize) != Some(&oid) {
-            return Err(corrupt());
-        }
-        // One authenticated range per touched pack. The retained Bytes keep
-        // their admission charge until the cache drops this index, and a failed
-        // or cancelled load is retryable.
-        let verified = index
-            .kinds
-            .get_or_try_init(|| async {
-                let range = range.clone();
-                let count = index.object_ids.len() as u64;
-                let checksum = gix_hash::ObjectId::from(index.pack_checksum);
-                if range.length
-                    > crab_git::max_pack_kind_metadata_size(count).ok_or_else(corrupt)?
-                {
-                    return Err(corrupt());
-                }
-                let scratch = crab_git::max_pack_kind_metadata_external_bases(range.length, count)
-                    .checked_mul(size_of::<(u64, gix_hash::ObjectId)>() as u64)
-                    .ok_or_else(corrupt)?;
-                let reservation = self
-                    .runtime
-                    .reserve_bytes(usize_limit(scratch, "resident read bytes")?)
-                    .await?;
-                read_index_window_from_store(
-                    &self.store,
-                    &self.runtime,
-                    source.path.as_ref().ok_or_else(corrupt)?,
-                    Some(lazy.source_size),
-                    range.offset..range.offset + range.length,
-                    budget.read_admission(cancellation.clone()),
-                    cancellation,
-                    move |bytes, cancel| {
-                        let _scratch = &reservation;
-                        let bytes = verified_lazy_sidecar(&bytes, range.offset, &range, cancel)?;
-                        crab_git::pack_locator::PackKinds::decode(bytes, checksum, count)
-                            .map_err(|_| corrupt())
-                    },
-                )
-                .await
-            })
-            .await?;
+        let index = self.load_pack_index(pack_id, budget, cancellation).await?;
+        // The retained Bytes keep their admission charge until the cache drops this
+        // index, and a failed or cancelled load is retryable.
+        let load = || async {
+            let count = index.object_ids.len() as u64;
+            let checksum = gix_hash::ObjectId::from(index.pack_checksum);
+            let lazy = source.lazy_index.as_ref();
+            let lazy = lazy.and_then(|lazy| Some((lazy.source_size, &lazy.kinds.as_ref()?.range)));
+            let resident = source.kind_metadata.as_ref();
+            let length = lazy
+                .map(|(_, range)| range.length)
+                .or(resident.map(|bytes| bytes.len() as u64))
+                .ok_or_else(corrupt)?;
+            if length > crab_git::max_pack_kind_metadata_size(count).ok_or_else(corrupt)? {
+                return Err(corrupt());
+            }
+            let scratch = crab_git::max_pack_kind_metadata_external_bases(length, count)
+                .checked_mul(size_of::<(u64, gix_hash::ObjectId)>() as u64)
+                .ok_or_else(corrupt)?;
+            let reservation = self
+                .runtime
+                .reserve_bytes(usize_limit(scratch, "resident read bytes")?)
+                .await?;
+            let decode = move |bytes: Bytes| {
+                let _scratch = &reservation;
+                crab_git::pack_locator::PackKinds::decode(bytes, checksum, count)
+                    .map_err(|_| corrupt())
+            };
+            let Some((source_size, range)) = lazy else {
+                // Copy them. The source's bytes are a part of its whole run, which a cached
+                // index would keep in memory.
+                let buffer = usize_limit(length, "resident read bytes")?;
+                let buffer = self.runtime.reserve_bytes(buffer).await?;
+                let bytes = Bytes::copy_from_slice(resident.ok_or_else(corrupt)?);
+                let bytes = buffer.bind(bytes)?;
+                let decode = move || decode(bytes);
+                return self.runtime.run_sized(length, cancellation, decode).await;
+            };
+            let range = range.clone();
+            // One authenticated range per pack.
+            read_index_window_from_store(
+                &self.store,
+                &self.runtime,
+                source.path.as_ref().ok_or_else(corrupt)?,
+                Some(source_size),
+                range.offset..range.offset + range.length,
+                budget.read_admission(cancellation.clone()),
+                cancellation,
+                move |bytes, cancel| {
+                    let bytes = verified_lazy_sidecar(&bytes, range.offset, &range, cancel)?;
+                    decode(bytes)
+                },
+            )
+            .await
+        };
+        index.kinds.get_or_try_init(load).await?;
         check_cancelled(cancellation)?;
-        verified.at(position).map(Some).ok_or_else(corrupt)
+        Ok(Some(index))
     }
 
     fn pack_path_range(
@@ -671,9 +768,9 @@ impl RemoteGitReader {
         pack_id: &MerkleHash,
         start: u64,
         end: u64,
-    ) -> Result<Option<(ObjectPath, std::ops::Range<u64>)>> {
+    ) -> Result<(ObjectPath, std::ops::Range<u64>)> {
         let Some(source) = self.pack_source(pack_id) else {
-            return Ok(None);
+            return Ok((repo_pack_path(&self.repo_prefix, pack_id), start..end));
         };
         if start > end || end > source.pack_size {
             return Err(Error::Corrupt {
@@ -690,7 +787,7 @@ impl RemoteGitReader {
             .ok_or(Error::Corrupt {
                 stage: CorruptionStage::PackEntry,
             })?;
-        Ok(Some((path, range)))
+        Ok((path, range))
     }
 
     async fn read_pack_range(
@@ -834,20 +931,13 @@ impl RemoteGitReader {
                     .await?,
             ),
         };
-        let (path, range) = self
-            .pack_path_range(pack_id, fetch_start, fetch_end)?
-            .unwrap_or_else(|| {
-                (
-                    repo_pack_path(&self.repo_prefix, pack_id),
-                    fetch_start..fetch_end,
-                )
-            });
+        let (path, range) = self.pack_path_range(pack_id, fetch_start, fetch_end)?;
         let store = self.store.clone().with_read_admission(admission);
         let origin_permit = self.runtime.origin_permit(cancellation).await?;
         let bytes = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Error::Cancelled),
-            bytes = store.range_get(&path, range) => bytes?,
+            bytes = store.range_get_immutable(&path, range) => bytes?,
         };
         observe_storage_read("range_get", bytes.len() as u64);
         drop(origin_permit);
@@ -962,7 +1052,6 @@ impl RemoteGitReader {
         .await;
         match result {
             Ok(object) => {
-                self.verify_read_object(&object, cancellation).await?;
                 self.runtime
                     .insert_object(key, Arc::new(object.clone()))
                     .await;
@@ -1548,27 +1637,49 @@ impl RemoteGitReader {
         order_completed_objects(requested, &completed)
     }
 
-    /// Read one part of a pack in caller order, once it has room in memory.
-    ///
-    /// The caller keeps the returned room as long as the entries.
-    pub(crate) async fn read_packed_part(
-        self: &Arc<Self>,
+    /// Plan one part of a response, and wait until it has room in memory.
+    pub(crate) async fn admit_packed_part(
+        &self,
         requested: &[gix_hash::ObjectId],
-        locators: &[GitObjectLocator],
-        concurrency: usize,
-        budget: &OperationBudget,
+        locators: Vec<GitObjectLocator>,
         cancellation: &CancellationToken,
-    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
+    ) -> Result<AdmittedPart> {
         // Fetches of one repository send much of the same recent history. Its entries are
         // small and lie apart, so the ranges that hold them read many times as much.
-        let cached = self.runtime.cached_pack_entries(&self.identity, locators);
+        let cached = self.runtime.cached_pack_entries(&self.identity, &locators);
         let is_retained = cached.is_some();
         let cached = cached.unwrap_or_default();
-        let plan = self.plan_packed_ranges(requested, locators, &cached)?;
+        let plan = self.plan_packed_ranges(requested, &locators, &cached)?;
         // An entry keeps the whole range that it was read with.
         let bytes = plan.ranges.iter().map(|range| range.end - range.start);
         let room = self.runtime.packed_room.take(bytes.sum(), cancellation);
         let room = room.await?;
+        Ok(AdmittedPart {
+            locators,
+            cached,
+            is_retained,
+            plan,
+            room,
+        })
+    }
+
+    /// Read an admitted part in caller order.
+    ///
+    /// The caller keeps the returned room as long as the entries.
+    pub(crate) async fn read_admitted_part(
+        &self,
+        part: AdmittedPart,
+        concurrency: usize,
+        budget: &OperationBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<(Vec<RemoteGitPackedEntry>, crate::resident::RoomPermit)> {
+        let AdmittedPart {
+            locators,
+            cached,
+            is_retained,
+            plan,
+            room,
+        } = part;
         let mut entries = self
             .read_packed_ranges_at_origin(&plan, concurrency, budget, cancellation)
             .await?;
@@ -1586,14 +1697,14 @@ impl RemoteGitReader {
         // Pack generation already requests physical order. Keep a contiguous
         // verified range intact, but restore caller order after concurrent reads.
         if entries.len() == locators.len()
-            && entries.iter().zip(locators).all(|(entry, locator)| {
+            && entries.iter().zip(&locators).all(|(entry, locator)| {
                 entry.pack_id == locator.pack_id
                     && entry.pack_offset == locator.location.pack_offset
             })
         {
             return Ok((entries, room));
         }
-        let mut completed = HashMap::with_capacity(requested.len());
+        let mut completed = HashMap::with_capacity(locators.len());
         for entry in entries {
             completed.insert((entry.pack_id, entry.pack_offset), entry);
         }
@@ -1635,11 +1746,8 @@ impl RemoteGitReader {
             })?;
             let parsed = self
                 .parse_packed_entry(*oid, locator, bytes, &plan.selected, budget, cancellation)
-                .await;
-            if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
-                self.runtime.discard_pack_bytes().await;
-            }
-            entries.push(parsed?);
+                .await?;
+            entries.push(parsed);
         }
         Ok(())
     }
@@ -1704,13 +1812,8 @@ impl RemoteGitReader {
                 let bytes = self
                     .read_coalesced_range(range, budget, cancellation)
                     .await?;
-                let parsed = self
-                    .parse_packed_range(range, bytes, &plan.selected, budget, cancellation)
-                    .await;
-                if matches!(parsed, Err(Error::PackedEntryCrcMismatch { .. })) {
-                    self.runtime.discard_pack_bytes().await;
-                }
-                parsed
+                self.parse_packed_range(range, bytes, &plan.selected, budget, cancellation)
+                    .await
             })
             .buffer_unordered(concurrency)
             .collect::<Vec<_>>()
@@ -1784,9 +1887,7 @@ impl RemoteGitReader {
         cancellation: &CancellationToken,
     ) -> Result<RemoteGitPackedEntry> {
         let (pack_id, pack_offset) = (locator.pack_id, locator.location.pack_offset);
-        if gix_features::hash::crc32(&bytes) != locator.location.crc32 {
-            return Err(Error::PackedEntryCrcMismatch { oid });
-        }
+        self.verify_packed_entry_crc(oid, locator, &bytes).await?;
         let parsed = gix_pack::data::Entry::from_bytes(&bytes, pack_offset, 20)
             .map_err(|source| Error::PackEntry { oid, source })?;
         let maximum = if parsed.header.as_kind().is_some() {
@@ -1839,6 +1940,7 @@ impl RemoteGitReader {
             decompressed_size: parsed.decompressed_size,
             header_size,
             base_oid,
+            has_outside_base: names_outside_base(locator, parsed.header),
             bytes,
         })
     }
@@ -1988,11 +2090,11 @@ impl RemoteGitReader {
                             .is_some_and(|oid| !cached_bases.contains_key(&oid))
                         && entry.base_locator.is_none()
                 })
-                .map(|(key, entry)| (*key, entry.header))
+                .map(|(key, entry)| (*key, entry.header, entry.has_outside_base))
                 .collect::<Vec<_>>();
             let pending = !unresolved.is_empty();
             let mut external = Vec::new();
-            for (key, header) in unresolved {
+            for (key, header, is_outside) in unresolved {
                 let Header::RefDelta { base_id } = header else {
                     return Err(Error::Corrupt {
                         stage: CorruptionStage::Delta,
@@ -2005,6 +2107,10 @@ impl RemoteGitReader {
                     .await?
                 {
                     cached_bases.insert(base_id, base.as_ref().clone());
+                    continue;
+                }
+                if is_outside {
+                    external.push((key, base_id));
                     continue;
                 }
                 match self
@@ -2232,7 +2338,8 @@ impl RemoteGitReader {
         let mut pending = Vec::new();
         // Boxing recursive futures bounds their allocation, not the poll stack.
         // Keep physical traversal and delta unwinding iterative at every depth.
-        let (mut base, mut cached) = loop {
+        // The flag tells whether an object is checked, but not in the cache yet.
+        let (mut base, mut is_new) = loop {
             check_cancelled(cancellation)?;
             let (oid, locator) = current;
             let physical = (locator.pack_id, locator.location.pack_offset);
@@ -2242,6 +2349,8 @@ impl RemoteGitReader {
                     stage: CorruptionStage::Delta,
                 });
             }
+            // The last way below checks a full object, and puts it in the cache.
+            let is_checked = first_entry.is_none() && delta.root_size_limit.is_none();
             let packed = match (first_entry.take(), delta.root_size_limit.take()) {
                 (Some(entry), _) => entry,
                 (None, Some(maximum)) => {
@@ -2264,9 +2373,12 @@ impl RemoteGitReader {
                     oid,
                     kind,
                     data: packed.inflated,
+                    chain: packed.chain,
                 };
-                self.verify_read_object(&object, cancellation).await?;
-                break (object, false);
+                if !is_checked {
+                    self.verify_read_object(&object, cancellation).await?;
+                }
+                break (object, !is_checked);
             }
             if delta.remaining_depth == 0 {
                 delta.replan.store(true, Ordering::Release);
@@ -2283,6 +2395,7 @@ impl RemoteGitReader {
                 .copied();
             let local_base = match planned {
                 Some(base) => Some(base),
+                None if names_outside_base(&locator, packed.header) => None,
                 None => {
                     self.local_delta_base(
                         locator.pack_id,
@@ -2314,7 +2427,7 @@ impl RemoteGitReader {
                 .verified_cached_object(&key, delta.max_object_bytes, cancellation)
                 .await?
             {
-                break (object.as_ref().clone(), true);
+                break (object.as_ref().clone(), false);
             }
             let locator = match local_base {
                 Some((_, locator)) => locator,
@@ -2323,9 +2436,12 @@ impl RemoteGitReader {
             current = (base_oid, locator);
             delta.remaining_depth -= 1;
         };
+        // The hash of the requested object covers all that it is built from. A check of
+        // each step pays off in long chains only, where later reads can start from it.
+        let keeps_steps = pending.len() > SHORT_CHAIN;
         while let Some((oid, instructions)) = pending.pop() {
             check_cancelled(cancellation)?;
-            if !cached {
+            if is_new {
                 let key =
                     crate::runtime::ObjectCacheKey::new(&self.identity, self.generation, base.oid);
                 self.runtime
@@ -2340,6 +2456,8 @@ impl RemoteGitReader {
                 .charge(BudgetDimension::InflatedBytes, result_size as u64)
                 .await?;
             let token = cancellation.clone();
+            let is_checked = keeps_steps || pending.is_empty();
+            let chain = base.chain_of_delta();
             let kind = base.kind;
             let base_data = base.data;
             let reservation = self.runtime.resident.reserve(result_size)?;
@@ -2350,13 +2468,20 @@ impl RemoteGitReader {
                         .map_err(|error| map_delta_error(error, oid))?;
                     let data = delta::apply(&base_data, parsed, || token.is_cancelled())
                         .map_err(|error| map_delta_error(error, oid))?;
-                    verify_object(oid, kind, &data)?;
+                    if is_checked {
+                        verify_object(oid, kind, &data)?;
+                    }
                     check_cancelled(&token)?;
                     reservation.bind(Bytes::from(data))
                 })
                 .await?;
-            base = GitObject { oid, kind, data };
-            cached = false;
+            base = GitObject {
+                oid,
+                kind,
+                data,
+                chain,
+            };
+            is_new = is_checked;
         }
         Ok(base)
     }
@@ -2481,7 +2606,7 @@ impl RemoteGitReader {
         let bytes = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(Error::Cancelled),
-            bytes = store.range_get(path, start..end) => bytes?,
+            bytes = store.range_get_immutable(path, start..end) => bytes?,
         };
         observe_storage_read("range_get", bytes.len() as u64);
         drop(origin_permit);
@@ -2616,6 +2741,7 @@ impl RemoteGitReader {
                         return Ok(PackedEntry {
                             header,
                             inflated: object.data.clone(),
+                            chain: object.chain.clone(),
                         });
                     }
                     let maximum = shared_budget.remaining(BudgetDimension::FetchedBytes).await;
@@ -2676,21 +2802,16 @@ impl RemoteGitReader {
                                     oid,
                                     kind,
                                     data: packed.inflated.clone(),
+                                    chain: packed.chain.clone(),
                                 }),
                             )
                             .await;
                     }
-                    Ok(PackedEntry {
-                        header: packed.header,
-                        inflated: packed.inflated,
-                    })
+                    Ok(packed)
                 },
             )
             .await?;
-        Ok(PackedEntry {
-            header: packed.header,
-            inflated: packed.inflated.clone(),
-        })
+        Ok(packed.as_ref().clone())
     }
 
     async fn checked_packed_entry_end(
@@ -2877,6 +2998,11 @@ impl RemoteGitReader {
             // Reject this read without retrying origin. A later request must
             // not inherit a speculative window containing corrupt entry bytes.
             self.runtime.discard_pack_bytes().await;
+            let start = locator.location.pack_offset;
+            let end = start.saturating_add(locator.location.entry_len);
+            if let Ok((path, range)) = self.pack_path_range(&locator.pack_id, start, end) {
+                self.store.drop_local_blocks(&path, &range);
+            }
             return Err(Error::PackedEntryCrcMismatch { oid });
         }
         Ok(())
@@ -3340,28 +3466,25 @@ impl RemoteGitReader {
         Ok(index)
     }
 
-    /// Return the checksum of a pack if it holds exactly `object_ids`, with the bases
-    /// that its deltas need from outside of it.
+    /// Return the checksum of a pack if it holds exactly `object_ids`, and all bases that
+    /// its deltas need.
     pub(crate) async fn pack_of_exact_objects(
         &self,
         pack_id: MerkleHash,
         object_ids: &[gix_hash::ObjectId],
         budget: &OperationBudget,
         cancellation: &CancellationToken,
-    ) -> Result<Option<([u8; 20], Vec<gix_hash::ObjectId>)>> {
+    ) -> Result<Option<[u8; 20]>> {
         let index = self.load_pack_index(pack_id, budget, cancellation).await?;
-        if index.object_ids.len() != object_ids.len() {
-            return Ok(None);
-        }
-        let matches = object_ids
-            .iter()
-            .all(|oid| index.object_ids.binary_search(oid).is_ok());
-        if !matches {
-            return Ok(None);
-        }
-        let bases = index.external_delta_bases.iter().map(|(_, base)| *base);
-        let outside = bases.filter(|base| index.object_ids.binary_search(base).is_err());
-        Ok(Some((index.pack_checksum, outside.collect())))
+        let source = self.pack_source(&pack_id);
+        let lacks_bases = match source.and_then(|source| source.lazy_index.as_ref()) {
+            // An index that was read alone does not tell what its pack lacks.
+            Some(lazy) => lazy.kinds.as_ref().is_none_or(|kinds| kinds.lacks_bases),
+            None => !index.external_delta_bases.is_empty(),
+        };
+        let holds = |oid| index.object_ids.binary_search(oid).is_ok();
+        let is_exact = index.object_ids.len() == object_ids.len() && object_ids.iter().all(holds);
+        Ok((is_exact && !lacks_bases).then_some(index.pack_checksum))
     }
 
     pub(crate) async fn download_pack_to_path(
@@ -3477,11 +3600,7 @@ impl RemoteGitReader {
                 .await?;
             stream::once(async move { Ok(pack) }).boxed()
         } else {
-            let (path, range) =
-                self.pack_path_range(&pack_id, 0, expected_size)?
-                    .ok_or(Error::Corrupt {
-                        stage: CorruptionStage::PackEntry,
-                    })?;
+            let (path, range) = self.pack_path_range(&pack_id, 0, expected_size)?;
             let store = self
                 .store
                 .clone()
@@ -4364,6 +4483,14 @@ impl RemoteGitReader {
     }
 }
 
+/// Whether the captured row of an entry tells that its pack lacks the base.
+///
+/// Such a row needs no pack index. It can also describe an older entry of the same
+/// object, so it says nothing about a delta that names its base by an offset.
+fn names_outside_base(locator: &GitObjectLocator, header: Header) -> bool {
+    matches!(header, Header::RefDelta { .. }) && locator.metadata.delta_base_oid.is_some()
+}
+
 fn collect_missing_delta_bases(
     key: PackedEntryKey,
     depth: usize,
@@ -4639,6 +4766,7 @@ impl PackedEntryResolver {
             oid,
             kind,
             data: packed.inflated,
+            chain: packed.chain,
         })
     }
 
@@ -4663,6 +4791,7 @@ impl PackedEntryResolver {
             oid,
             kind: base.kind,
             data: reservation.bind(Bytes::from(data))?,
+            chain: base.chain_of_delta(),
         })
     }
 
@@ -4737,9 +4866,13 @@ fn order_completed_objects(
     Ok(ordered)
 }
 
+#[derive(Clone)]
 pub(crate) struct PackedEntry {
     pub(crate) header: Header,
     pub(crate) inflated: Bytes,
+    /// What [`RemoteGitObject::chain`] tells of a full object, which can come from the
+    /// cache.
+    pub(crate) chain: Option<Arc<[gix_hash::ObjectId]>>,
 }
 
 struct MetadataDelta {
@@ -4810,6 +4943,20 @@ impl PackIndex {
             pack_offset,
             entry_len,
             crc32,
+        })
+    }
+
+    /// Tell the kind of the entry at `pack_offset`, which must hold `oid`. The kinds are
+    /// loaded.
+    fn kind_at(&self, pack_offset: u64, oid: &gix_hash::ObjectId) -> Result<gix_object::Kind> {
+        let kind = || {
+            let position = self.offset_position(pack_offset)?;
+            let entry = *self.offset_order.get(position)? as usize;
+            let is_same = self.object_ids.get(entry) == Some(oid);
+            self.kinds.get().filter(|_| is_same)?.at(position)
+        };
+        kind().ok_or(Error::Corrupt {
+            stage: CorruptionStage::PackIndex,
         })
     }
 
@@ -4931,6 +5078,7 @@ fn inflate_entry(
     Ok(PackedEntry {
         header: entry.header,
         inflated: reservation.bind(Bytes::from(inflated))?,
+        chain: Some(Arc::default()),
     })
 }
 

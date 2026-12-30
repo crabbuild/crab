@@ -1,14 +1,19 @@
 //! Bounded reads from roots authenticated by the captured checkpoint footer.
 use super::*;
 use crate::capsule_protocol::decode;
-use crate::pages::{PageCache, PageWork};
+use crate::pages::{LAYER_READS, PageCache, PageWork};
 use crab_storage::{Store, StoreLayout};
+use futures_util::{StreamExt, TryStreamExt};
+use std::collections::HashSet;
 use std::sync::{Arc, OnceLock, Weak};
 use tokio::sync::Mutex;
 
 /// Section bytes of a complete index that stays in memory with its reader, with one bit
 /// more for each object and ref. The index takes about three times as much.
 const KEPT_BYTES: u64 = 512 * 1024;
+
+/// Stored bytes of a row in the set that belongs to one closure alone.
+const SET_ROW: usize = 24;
 
 /// Captured checkpoint dictionary and ref-closure pages; retention never grants visibility.
 #[derive(Debug)]
@@ -99,6 +104,15 @@ impl LayeredVisibilityReader {
             .await
     }
 
+    /// Open the sets that the closures share, or `None` if each has its own.
+    fn shared<'a>(&'a self, store: &'a Store) -> Result<Option<shared::Reader<'a>>> {
+        let shared = self.descriptor.shared.as_ref();
+        let (offset, bytes) = (self.range.offset(), self.descriptor.body_bytes);
+        let open =
+            |shared| shared::Reader::new(store, &self.path, &self.cache, offset, bytes, shared);
+        shared.map(open).transpose()
+    }
+
     fn body(&self) -> Result<std::ops::Range<u64>> {
         let start = self.range.offset();
         let end = start
@@ -158,25 +172,9 @@ impl LayeredVisibilityReader {
         store: &Store,
         oids: &[[u8; 20]],
         work: &mut PageWork,
-    ) -> Result<Vec<bool>> {
-        if let Some(shared) = &self.descriptor.shared {
-            let positions = shared::Reader::new(
-                store,
-                &self.path,
-                &self.cache,
-                self.range.offset(),
-                self.descriptor.body_bytes,
-                shared,
-            )?
-            .positions(oids, work)
-            .await?;
-            if self.descriptor.member_admission {
-                self.admission_members(store, &positions, work).await?;
-            }
-            return Ok(positions
-                .into_iter()
-                .map(|position| position.is_some())
-                .collect());
+    ) -> Result<Vec<Option<u32>>> {
+        if let Some(shared) = self.shared(store)? {
+            return shared.positions(oids, work).await;
         }
         let keys = oids.iter().map(|oid| oid.to_vec()).collect::<Vec<_>>();
         self.rows(
@@ -190,18 +188,25 @@ impl LayeredVisibilityReader {
         .into_iter()
         .map(|value| {
             let Some(value) = value else {
-                return Ok(false);
+                return Ok(None);
             };
             if let Some(member) = member(&value, self.descriptor.member_admission)? {
                 member.validate_sources(&self.sources)?;
             }
-            Ok(true)
+            Ok(Some(0))
         })
         .collect()
     }
 
-    /// Inspect retained object presence; these results do not authorize a ref read.
-    pub async fn dictionary_contains(&self, store: &Store, oids: &[[u8; 20]]) -> Result<Vec<bool>> {
+    /// Find objects in the retained dictionary, in requested order.
+    ///
+    /// An object there need not be visible. Its ordinal is meant for
+    /// [`Self::contains_in_refs`]. If each closure has a set of its own, all have 0.
+    pub(crate) async fn ordinals(
+        &self,
+        store: &Store,
+        oids: &[[u8; 20]],
+    ) -> Result<Vec<Option<u32>>> {
         self.dictionary(store, oids, &mut self.work()).await
     }
 
@@ -211,21 +216,12 @@ impl LayeredVisibilityReader {
         store: &Store,
         oids: &[[u8; 20]],
     ) -> Result<Vec<Option<&PackMemberDescriptor>>> {
-        if let Some(shared) = &self.descriptor.shared {
+        if let Some(shared) = self.shared(store)? {
             if !self.descriptor.member_admission {
                 return Ok(vec![None; oids.len()]);
             }
             let mut work = self.work();
-            let positions = shared::Reader::new(
-                store,
-                &self.path,
-                &self.cache,
-                self.range.offset(),
-                self.descriptor.body_bytes,
-                shared,
-            )?
-            .positions(oids, &mut work)
-            .await?;
+            let positions = shared.positions(oids, &mut work).await?;
             return self.admission_members(store, &positions, &mut work).await;
         }
         let keys = oids.iter().map(|oid| oid.to_vec()).collect::<Vec<_>>();
@@ -308,70 +304,100 @@ impl LayeredVisibilityReader {
             .collect()
     }
 
-    /// Inspect one actual ref closure, preserving requested order and absent-ref distinction.
-    pub async fn contains_in_ref(
+    /// Tell which objects any of some refs' closures holds, in requested order. Each name
+    /// comes with objects that do not count as its own, and each object with its ordinal
+    /// from [`Self::ordinals`].
+    ///
+    /// The number of reads that follow one another hardly grows with that of the refs.
+    pub(crate) async fn contains_in_refs(
         &self,
         store: &Store,
-        name: &str,
-        oids: &[[u8; 20]],
-    ) -> Result<Option<Vec<bool>>> {
+        refs: Vec<(&str, HashSet<[u8; 20]>)>,
+        objects: &[([u8; 20], u32)],
+    ) -> Result<Vec<bool>> {
         let mut work = self.work();
-        let Some(row) = self
-            .ref_rows(store, &[name], &mut work)
-            .await?
-            .pop()
-            .flatten()
-        else {
-            return Ok(None);
-        };
-        let present = if let Some(shared) = &self.descriptor.shared {
-            shared::Reader::new(
-                store,
-                &self.path,
-                &self.cache,
-                self.range.offset(),
-                self.descriptor.body_bytes,
-                shared,
-            )?
-            .lookup(row.shared.as_ref(), oids, &mut work)
-            .await?
-        } else {
-            let keys = oids.iter().map(|oid| oid.to_vec()).collect::<Vec<_>>();
-            self.rows(
-                store,
-                row.objects.as_ref(),
-                Kind::CheckpointSets,
-                &keys,
-                &mut work,
-            )
-            .await?
-            .into_iter()
-            .map(|value| {
-                if value.as_ref().is_some_and(|value| !value.is_empty()) {
-                    return Err(corrupt("checkpoint closure row has unexpected payload"));
-                }
-                Ok(value.is_some())
-            })
-            .collect::<Result<Vec<_>>>()?
-        };
-        // Loaded closure hits must also belong to the retained dictionary. The
-        // dictionary alone cannot grant membership in this or another ref.
-        let hits = oids
-            .iter()
-            .zip(&present)
-            .filter_map(|(oid, present)| present.then_some(*oid))
-            .collect::<Vec<_>>();
-        if self
-            .dictionary(store, &hits, &mut work)
-            .await?
-            .iter()
-            .any(|present| !present)
-        {
-            return Err(corrupt(
-                "checkpoint closure escapes its retained dictionary",
-            ));
+        let (names, without): (Vec<_>, Vec<_>) = refs.into_iter().unzip();
+        let rows = self.captured_rows(store, &names, &mut work).await?;
+        if let Some(shared) = self.shared(store)? {
+            let sets = rows.iter().zip(without);
+            let sets = sets.filter_map(|(row, without)| Some((row.shared.as_ref()?, without)));
+            let ordinals = objects.iter().map(|(_, ordinal)| *ordinal);
+            let ordinals = ordinals.collect::<Vec<_>>();
+            return shared.contains_in_any(sets, &ordinals, &mut work).await;
         }
-        Ok(Some(present))
+        let asked = objects.iter().map(|(oid, _)| *oid);
+        let asked = asked.collect::<HashSet<_>>();
+        let mut held = HashSet::new();
+        let roots = rows.iter().filter_map(|row| row.objects.as_ref());
+        let total = roots.map(|root| root.count as usize).sum();
+        let lookups = asked.len().saturating_mul(rows.len());
+        if shared::reads_whole_tree(lookups, total, SET_ROW) {
+            let add = |oid| {
+                if asked.contains(&oid) {
+                    held.insert(oid);
+                }
+            };
+            self.visit_sets(store, &rows, &without, &mut work, add)
+                .await?;
+        } else {
+            let lookups = rows.iter().zip(&without).map(|(row, without)| {
+                let keys = asked.iter().filter(|oid| !without.contains(*oid));
+                let keys = keys.map(|oid| oid.to_vec()).collect::<Vec<_>>();
+                let mut work = work.clone();
+                async move {
+                    let (root, kind) = (row.objects.as_ref(), Kind::CheckpointSets);
+                    let found = self.rows(store, root, kind, &keys, &mut work).await?;
+                    let found = keys.iter().zip(found);
+                    let found = found.filter_map(|(oid, value)| Some(set_object(oid, &value?)));
+                    found.collect::<Result<Vec<_>>>()
+                }
+            });
+            let lookups = futures_util::stream::iter(lookups.collect::<Vec<_>>());
+            let mut lookups = lookups.buffer_unordered(LAYER_READS);
+            while let Some(found) = lookups.try_next().await? {
+                held.extend(found);
+            }
+        }
+        Ok(objects.iter().map(|(oid, _)| held.contains(oid)).collect())
+    }
+
+    /// Show what each of some refs holds in a set of its own, except for the objects that
+    /// do not count there.
+    async fn visit_sets(
+        &self,
+        store: &Store,
+        rows: &[RefRow],
+        without: &[HashSet<[u8; 20]>],
+        work: &mut PageWork,
+        mut show: impl FnMut([u8; 20]),
+    ) -> Result<()> {
+        let sets = rows.iter().zip(without);
+        let sets = sets.filter_map(|(row, without)| Some((row.objects.as_ref()?, without)));
+        let mut sets = sets.collect::<Vec<_>>();
+        // Trees that lie side by side share reads.
+        sets.sort_by_key(|(root, _)| root.offset);
+        let (roots, without): (Vec<_>, Vec<_>) = sets.into_iter().unzip();
+        let visit = |set: usize, oid: &[u8], value: &[u8]| {
+            let oid = set_object(oid, value)?;
+            if !without[set].contains(&oid) {
+                show(oid);
+            }
+            Ok(())
+        };
+        self.visit(store, &roots, Kind::CheckpointSets, work, visit)
+            .await
+    }
+
+    /// Read the rows of refs that this checkpoint was captured with.
+    async fn captured_rows(
+        &self,
+        store: &Store,
+        names: &[&str],
+        work: &mut PageWork,
+    ) -> Result<Vec<RefRow>> {
+        let rows = self.ref_rows(store, names, work).await?.into_iter();
+        let rows = rows.collect::<Option<Vec<_>>>();
+        rows.ok_or_else(|| corrupt("captured initial ref is absent"))
     }
 
     /// List the recorded steps of one ref from its newest backwards, without
@@ -437,28 +463,93 @@ impl LayeredVisibilityReader {
             return Ok(Vec::new());
         };
         let (body, kind) = (self.body()?, Kind::CheckpointSets);
-        let rows = self
-            .history
-            .scan(store, &self.path, 0, body, root, kind, &mut self.work())
+        let mut objects = Vec::with_capacity(root.count as usize);
+        let add = |_, oid: &[u8], value: &[u8]| {
+            objects.push(set_object(oid, value)?);
+            Ok(())
+        };
+        let mut work = self.work();
+        self.history
+            .visit(store, &self.path, 0, body, &[root], kind, &mut work, add)
             .await?;
-        rows.into_iter()
-            .map(|(oid, value)| {
-                <[u8; 20]>::try_from(oid)
-                    .ok()
-                    .filter(|_| value.is_empty())
-                    .ok_or_else(|| corrupt("checkpoint transition object is invalid"))
-            })
-            .collect()
+        Ok(objects)
     }
 
-    /// List one ref closure in ascending order. The complete section serves it
-    /// in a single read and is not retained.
-    pub(crate) async fn objects_in_ref(
+    /// List what the closures of some refs hold together, in ascending order. Each name
+    /// comes with objects that do not count as its own.
+    ///
+    /// This reads the pages of those closures and of the dictionary, but no other ref's.
+    pub(crate) async fn objects_in_refs(
         &self,
         store: &Store,
-        name: &str,
-    ) -> Result<Option<Vec<[u8; 20]>>> {
-        Ok(self.snapshot(store).await?.objects_in_ref(name))
+        refs: Vec<(&str, HashSet<[u8; 20]>)>,
+    ) -> Result<Vec<[u8; 20]>> {
+        let mut work = self.work();
+        let (names, without): (Vec<_>, Vec<_>) = refs.into_iter().unzip();
+        let rows = self.captured_rows(store, &names, &mut work).await?;
+        if let Some(shared) = self.shared(store)? {
+            let sets = rows.iter().zip(without);
+            let sets = sets.filter_map(|(row, without)| Some((row.shared.as_ref()?, without)));
+            return shared.objects(sets, &mut work).await;
+        }
+        let mut objects = Vec::new();
+        let add = |oid| objects.push(oid);
+        self.visit_sets(store, &rows, &without, &mut work, add)
+            .await?;
+        objects.sort();
+        objects.dedup();
+        self.prove_retained(store, &objects, &mut work).await?;
+        Ok(objects)
+    }
+
+    /// Check that the dictionary holds all of these ascending `objects` of a closure.
+    async fn prove_retained(
+        &self,
+        store: &Store,
+        objects: &[[u8; 20]],
+        work: &mut PageWork,
+    ) -> Result<()> {
+        let mut found = 0;
+        let total = self.descriptor.object_count as usize;
+        match &self.descriptor.objects {
+            Some(root) if shared::reads_whole_tree(objects.len(), total, shared::OID_ROW) => {
+                let find = |_, oid: &[u8], value: &[u8]| {
+                    if objects.get(found).is_some_and(|object| object == oid) {
+                        if let Some(member) = member(value, self.descriptor.member_admission)? {
+                            member.validate_sources(&self.sources)?;
+                        }
+                        found += 1;
+                    }
+                    Ok(())
+                };
+                self.visit(store, &[root], Kind::CheckpointObjects, work, find)
+                    .await?;
+            }
+            _ => {
+                let retained = self.dictionary(store, objects, work).await?;
+                found = retained.into_iter().flatten().count();
+            }
+        }
+        if found != objects.len() {
+            return Err(corrupt(
+                "checkpoint closure escapes its retained dictionary",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn visit(
+        &self,
+        store: &Store,
+        roots: &[&PageRef],
+        kind: Kind,
+        work: &mut PageWork,
+        visit: impl FnMut(usize, &[u8], &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let body = self.body()?;
+        self.cache
+            .visit(store, &self.path, 0, body, roots, kind, work, visit)
+            .await
     }
 
     /// Build the complete index for bulk inspection, or share the one of other callers.
@@ -494,8 +585,9 @@ impl LayeredVisibilityReader {
                 "complete checkpoint visibility exceeds its byte budget",
             ));
         }
+        let section = self.range.offset()..self.range.end()?;
         let bytes = store
-            .range_get(&self.path, self.range.offset()..self.range.end()?)
+            .range_get_immutable(&self.path, section.clone())
             .await?;
         let (range, descriptor) = (self.range.clone(), self.descriptor.clone());
         let snapshot = decode::run(move || {
@@ -508,10 +600,18 @@ impl LayeredVisibilityReader {
             }
             LayeredVisibilitySnapshot::decode(&bytes)
         });
-        let snapshot = snapshot.await?;
+        let snapshot = snapshot
+            .await
+            .inspect_err(|_| store.drop_local_blocks(&self.path, &section))?;
         for member in snapshot.member_admission().unwrap_or_default() {
             member.validate_sources(&self.sources)?;
         }
         Ok(snapshot)
     }
+}
+
+/// Decode one row of a set of objects.
+fn set_object(oid: &[u8], value: &[u8]) -> Result<[u8; 20]> {
+    let oid = oid.try_into().ok().filter(|_| value.is_empty());
+    oid.ok_or_else(|| corrupt("checkpoint object set has an invalid row"))
 }

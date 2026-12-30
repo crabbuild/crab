@@ -36,7 +36,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
-        || id == lance::Change::ID
+        || matches!(id, lance::Change::ID | lance::Reconcile::ID)
+        || id == lance_releases::Activate::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
         || id == actions::Prepare::ID
@@ -60,6 +61,8 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == actions::schedules::Refuse::ID
         || id == actions::Finish::ID
         || id == file_commands::Prepare::ID
+        || id == iceberg_replay::Reserve::ID
+        || id == iceberg_replay::Reclaim::ID
         || id == file_commands::Reserve::ID
         || id == file_commands::Freeze::ID
         || id == file_commands::FreezeIceberg::ID
@@ -125,6 +128,7 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         git_log::tests::Exercise::ID => invoke_mutation::<git_log::tests::Exercise>(context, input),
         git_log::Settle::ID => invoke_mutation::<git_log::Settle>(context, input),
+        github_import::Import::ID => invoke_mutation::<github_import::Import>(context, input),
         stars::Set::ID => invoke_mutation::<stars::Set>(context, input),
         <issues::transfer::Stage as Mutation>::ID => {
             invoke_mutation::<issues::transfer::Stage>(context, input)
@@ -361,9 +365,15 @@ pub(in crate::cells) fn dispatch_mutation(
         pending_reviews::Change::ID => invoke_mutation::<pending_reviews::Change>(context, input),
         pending_reviews::Submit::ID => invoke_mutation::<pending_reviews::Submit>(context, input),
         #[cfg(test)]
+        file_commands::ReclaimLater::ID => {
+            invoke_mutation::<file_commands::ReclaimLater>(context, input)
+        }
+        #[cfg(test)]
         file_commands::Unprepare::ID => invoke_mutation::<file_commands::Unprepare>(context, input),
         dataset_exports::Change::ID => invoke_mutation::<dataset_exports::Change>(context, input),
+        lance_releases::Activate::ID => invoke_mutation::<lance_releases::Activate>(context, input),
         lance::Change::ID => invoke_mutation::<lance::Change>(context, input),
+        lance::Reconcile::ID => invoke_mutation::<lance::Reconcile>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),
         iceberg_controls::Change::ID => invoke_mutation::<iceberg_controls::Change>(context, input),
         iceberg_compute::Set::ID => invoke_mutation::<iceberg_compute::Set>(context, input),
@@ -454,6 +464,8 @@ pub(in crate::cells) fn dispatch_mutation(
             invoke_mutation::<dataset_jobs::RetireReceipt>(context, input)
         }
         file_commands::Prepare::ID => invoke_mutation::<file_commands::Prepare>(context, input),
+        iceberg_replay::Reserve::ID => invoke_mutation::<iceberg_replay::Reserve>(context, input),
+        iceberg_replay::Reclaim::ID => invoke_mutation::<iceberg_replay::Reclaim>(context, input),
         file_commands::Reserve::ID => invoke_mutation::<file_commands::Reserve>(context, input),
         file_commands::Freeze::ID => invoke_mutation::<file_commands::Freeze>(context, input),
         file_commands::FreezeIceberg::ID => {
@@ -573,6 +585,9 @@ pub(in crate::cells) fn dispatch_read(
     input: serde_json::Value,
 ) -> crate::cells::Result<serde_json::Value> {
     match id {
+        github_import::ReviewSources::ID => {
+            invoke_read::<github_import::ReviewSources>(context, input)
+        }
         asset_retention::List::ID => invoke_read::<asset_retention::List>(context, input),
         asset_retention::Baseline::ID => invoke_read::<asset_retention::Baseline>(context, input),
         git_publication::Admit::ID => invoke_read::<git_publication::Admit>(context, input),
@@ -822,6 +837,10 @@ pub(in crate::cells) fn dispatch_read(
         viewed::GetViewedFiles::ID => invoke_read::<viewed::GetViewedFiles>(context, input),
         pending_reviews::Get::ID => invoke_read::<pending_reviews::Get>(context, input),
         dataset_exports::Inspect::ID => invoke_read::<dataset_exports::Inspect>(context, input),
+        lance_releases::Current::ID => invoke_read::<lance_releases::Current>(context, input),
+        lance_releases::Serving::ID => invoke_read::<lance_releases::Serving>(context, input),
+        lance::Ancestors::ID => invoke_read::<lance::Ancestors>(context, input),
+        lance::Pending::ID => invoke_read::<lance::Pending>(context, input),
         lance::Inspect::ID => invoke_read::<lance::Inspect>(context, input),
         dataset_sql::Inspect::ID => invoke_read::<dataset_sql::Inspect>(context, input),
         dataset_sql::History::ID => invoke_read::<dataset_sql::History>(context, input),

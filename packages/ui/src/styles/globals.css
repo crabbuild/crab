@@ -12539,9 +12539,25 @@ body:has(dialog.data-results:modal) {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
   }
+  .data-explorer-toolbar[data-table-tools],
   .data-results .data-explorer-toolbar[data-table-tools] {
     display: flex;
-    flex-wrap: wrap;
+    flex-flow: row wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: --spacing(2);
+  }
+  .data-explorer-toolbar[data-table-tools] .grid-summary {
+    flex: 1 1 100%;
+    justify-content: flex-start;
+  }
+  .data-explorer-toolbar[data-table-tools] .grid-summary span[role="status"] {
+    flex-basis: 100%;
+    font-size: var(--text-xs);
+  }
+  .data-query-presets[data-table-tools] {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .data-results .data-explorer-toolbar .grid-summary {
     display: contents;

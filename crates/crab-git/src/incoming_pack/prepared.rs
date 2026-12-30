@@ -19,7 +19,7 @@ use super::{
     scratch::{ScratchDirectory, ScratchReader},
 };
 use crate::{
-    PackLocatorError, encode_pack_kind_metadata_with_external_deltas,
+    PackLocatorError, delta, encode_pack_kind_metadata_with_external_deltas,
     pack_locator::{PackIndexEntry, encode_pack_index_v2, encode_pack_reverse_index},
 };
 
@@ -204,13 +204,16 @@ impl PreparedPack {
 }
 
 impl IncomingPack {
-    /// Prepares self-contained artifacts without Git, an object database or storage writes.
+    /// Prepares artifacts without Git, an object database or storage writes.
     ///
-    /// Returns `None` if there is nothing to store. Each object that the client of a small
-    /// pack sent becomes a full zlib entry in OID order; this trades delta compression for
-    /// independent readability, and leaves out the bases that the repository supplied.
-    /// A large received pack keeps its entries, and missing thin bases follow them in
-    /// full. `max_pack_bytes` bounds the output, not the input.
+    /// Returns `None` if there is nothing to store. A received pack keeps its entries as
+    /// they came. Its deltas can refer to objects outside it, which
+    /// [`PreparedPack::external_delta_bases`] lists. A base follows the entries in full
+    /// instead if reads would otherwise apply too many deltas, if the object that it
+    /// builds on came again with this pack, or if the lookup did not tell how it is
+    /// stored. Of a pack that cannot stay as it is, each object that the client sent
+    /// becomes a full zlib entry in OID order, as each generated one does.
+    /// `max_pack_bytes` bounds the output, not the input.
     /// Use a blocking worker and an existing temporary volume directory. Peak
     /// additional disk is two bounded packs; the sidecars stay in memory. Indexing
     /// uses one worker and allocations bounded by quarantine's object count and
@@ -410,7 +413,7 @@ impl IncomingPack {
         }))
     }
 
-    /// Makes a client's pack self-contained. Its entries stay as they came.
+    /// Adds the objects to a client's pack that it lacks. Its entries stay as they came.
     fn complete(
         &self,
         kept: &KeptPack,
@@ -418,22 +421,23 @@ impl IncomingPack {
         max_pack_bytes: u64,
         cancelled: &AtomicBool,
     ) -> Result<WrittenPack> {
-        let mut index_entries = kept
-            .received()
-            .iter()
-            .map(|entry| PackIndexEntry {
+        let mut index_entries = Vec::with_capacity(self.objects.len());
+        let mut delta_depths = BTreeMap::new();
+        let mut external_delta_bases = HashMap::new();
+        for entry in kept.received() {
+            index_entries.push(PackIndexEntry {
                 oid: entry.oid,
                 crc32: entry.crc32,
                 offset: entry.offset,
-            })
-            .collect::<Vec<_>>();
-        let mut delta_depths = kept
-            .received()
-            .iter()
-            .map(|entry| (entry.oid, entry.depth))
-            .collect::<BTreeMap<_, _>>();
+            });
+            delta_depths.insert(entry.oid, kept.depth(entry));
+            external_delta_bases.extend(kept.outside_base(entry).map(|base| (entry.oid, base)));
+        }
+        let external_delta_count = u32::try_from(external_delta_bases.len())
+            .map_err(|_| PreparePackError::Mismatch("object count"))?;
         let pack = &kept.pack;
-        if kept.missing().is_empty() {
+        let mut missing = kept.missing().peekable();
+        if missing.peek().is_none() {
             if pack.size > max_pack_bytes {
                 return Err(PreparePackError::Limit);
             }
@@ -444,8 +448,8 @@ impl IncomingPack {
                 git_sha1: pack.checksum,
                 index_entries,
                 delta_depths,
-                external_delta_count: 0,
-                external_delta_bases: HashMap::new(),
+                external_delta_count,
+                external_delta_bases,
             });
         }
         let max_body = max_pack_bytes
@@ -478,7 +482,7 @@ impl IncomingPack {
             return Err(PreparePackError::Mismatch("truncated received pack"));
         }
         let mut decoded = self.decoded_objects()?;
-        for oid in kept.missing().iter().map(|entry| entry.oid) {
+        for oid in missing.map(|entry| entry.oid) {
             check(cancelled)?;
             let object = self
                 .objects
@@ -523,19 +527,24 @@ impl IncomingPack {
             git_sha1,
             index_entries,
             delta_depths,
-            external_delta_count: 0,
-            external_delta_bases: HashMap::new(),
+            external_delta_count,
+            external_delta_bases,
         })
     }
 
     /// The IDs of the objects that a prepared pack holds.
     ///
-    /// The repository has the bases that it supplied. Only the deltas of a kept pack
-    /// need another copy of them.
+    /// The repository has the bases that it supplied. A kept pack needs its own copy of
+    /// some of them.
     fn stored(&self) -> impl Iterator<Item = &ObjectId> {
-        let is_kept = matches!(self.decoded, Decoded::Kept(_));
-        let stored = self.objects.iter();
-        stored.filter_map(move |(oid, object)| (is_kept || !object.base).then_some(oid))
+        let stored = self
+            .objects
+            .iter()
+            .filter(|(_, object)| match &self.decoded {
+                Decoded::Kept(kept) => !kept.is_outside(object.offset as usize),
+                _ => !object.base,
+            });
+        stored.map(|(oid, _)| oid)
     }
 
     fn stored_count(&self) -> Result<u32> {
@@ -863,7 +872,7 @@ fn prepare_delta(
     let encoded = if object.prefix_delta_base == Some(*base_oid) {
         append_prefix_delta(base_bytes.len(), &object_bytes)?
     } else {
-        prefix_suffix_delta(&base_bytes, &object_bytes)?
+        delta::encode(&base_bytes, &object_bytes)
     };
     let Some(bytes) = encoded else {
         return Ok(None);
@@ -947,67 +956,8 @@ impl<R: Read> Read for ObjectHashReader<R> {
     }
 }
 
-fn prefix_suffix_delta(base: &[u8], target: &[u8]) -> Result<Option<Vec<u8>>> {
-    // Most bytes in successive trees are unchanged. Compare whole blocks so
-    // long common edges use slice equality instead of one branch per byte.
-    let prefix_blocks = base
-        .as_chunks::<64>()
-        .0
-        .iter()
-        .zip(target.as_chunks::<64>().0)
-        .take_while(|(left, right)| left == right)
-        .count()
-        * 64;
-    let prefix = prefix_blocks
-        + base[prefix_blocks..]
-            .iter()
-            .zip(&target[prefix_blocks..])
-            .take_while(|(left, right)| left == right)
-            .count();
-    let base_tail = &base[prefix..];
-    let target_tail = &target[prefix..];
-    let suffix_blocks = base_tail
-        .rchunks_exact(64)
-        .zip(target_tail.rchunks_exact(64))
-        .take_while(|(left, right)| left == right)
-        .count()
-        * 64;
-    let suffix = suffix_blocks
-        + base_tail[..base_tail.len() - suffix_blocks]
-            .iter()
-            .rev()
-            .zip(
-                target_tail[..target_tail.len() - suffix_blocks]
-                    .iter()
-                    .rev(),
-            )
-            .take_while(|(left, right)| left == right)
-            .count();
-    let literal = &target[prefix..target.len() - suffix];
-    let capacity = literal
-        .len()
-        .saturating_add(literal.len().div_ceil(127))
-        .saturating_add(64);
-    let mut delta = Vec::new();
-    delta
-        .try_reserve_exact(capacity)
-        .map_err(|source| PreparePackError::Allocation {
-            requested: capacity,
-            source,
-        })?;
-    encode_delta_size(base.len(), &mut delta);
-    encode_delta_size(target.len(), &mut delta);
-    append_delta_copy(0, prefix, &mut delta)?;
-    append_delta_insert(literal, &mut delta);
-    append_delta_copy(base.len().saturating_sub(suffix), suffix, &mut delta)?;
-    if delta.len().saturating_add(16) >= target.len() {
-        return Ok(None);
-    }
-    Ok(Some(delta))
-}
-
 fn append_prefix_delta(base_bytes: usize, target: &[u8]) -> Result<Option<Vec<u8>>> {
-    if base_bytes > target.len() {
+    if base_bytes > target.len() || u32::try_from(base_bytes).is_err() {
         return Ok(None);
     }
     let suffix = &target[base_bytes..];
@@ -1022,70 +972,14 @@ fn append_prefix_delta(base_bytes: usize, target: &[u8]) -> Result<Option<Vec<u8
             requested: capacity,
             source,
         })?;
-    encode_delta_size(base_bytes, &mut delta);
-    encode_delta_size(target.len(), &mut delta);
-    append_delta_copy(0, base_bytes, &mut delta)?;
-    append_delta_insert(suffix, &mut delta);
+    delta::push_size(base_bytes, &mut delta);
+    delta::push_size(target.len(), &mut delta);
+    delta::push_copy(0, base_bytes, &mut delta);
+    delta::push_insert(suffix, &mut delta);
     if delta.len().saturating_add(16) >= target.len() {
         return Ok(None);
     }
     Ok(Some(delta))
-}
-
-#[cfg(test)]
-#[path = "prepared_tests.rs"]
-mod tests;
-
-fn encode_delta_size(mut value: usize, output: &mut Vec<u8>) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        output.push(byte);
-        if value == 0 {
-            return;
-        }
-    }
-}
-
-fn append_delta_insert(mut bytes: &[u8], output: &mut Vec<u8>) {
-    while !bytes.is_empty() {
-        let count = bytes.len().min(0x7f);
-        output.push(count as u8);
-        output.extend_from_slice(&bytes[..count]);
-        bytes = &bytes[count..];
-    }
-}
-
-fn append_delta_copy(mut offset: usize, mut size: usize, output: &mut Vec<u8>) -> Result<()> {
-    while size > 0 {
-        let count = size.min(0x00ff_ffff);
-        let encoded_offset = u32::try_from(offset).map_err(|_| PreparePackError::Limit)?;
-        let encoded_count = u32::try_from(count).map_err(|_| PreparePackError::Limit)?;
-        let mut command = 0x80;
-        let mut arguments = Vec::with_capacity(7);
-        for (mask, shift) in [(0x01, 0), (0x02, 8), (0x04, 16), (0x08, 24)] {
-            let byte = (encoded_offset >> shift) as u8;
-            if byte != 0 {
-                command |= mask;
-                arguments.push(byte);
-            }
-        }
-        for (mask, shift) in [(0x10, 0), (0x20, 8), (0x40, 16)] {
-            let byte = (encoded_count >> shift) as u8;
-            if byte != 0 {
-                command |= mask;
-                arguments.push(byte);
-            }
-        }
-        output.push(command);
-        output.extend_from_slice(&arguments);
-        size -= count;
-        offset = offset.checked_add(count).ok_or(PreparePackError::Limit)?;
-    }
-    Ok(())
 }
 
 /// Tree object IDs compress poorly. Favor bounded encoding latency for growing

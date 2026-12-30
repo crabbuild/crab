@@ -14,6 +14,7 @@ use bytes::Bytes;
 use crab_git::{
     incoming_pack::{
         self, BaseObject, IncomingPack, PreparedPack, ReceiveLimits, ScratchBody, ScratchSpace,
+        StoredBase,
     },
     receive_plan::{
         self, GraphLimits, GraphSource, ReceivedGraph, RefPolicy, RefUpdate, RefVisibility,
@@ -27,7 +28,9 @@ use crab_metadata::{
     },
     git_visibility::GitVisibilityEdit,
 };
-use crab_remote_git::{OperationContext, OperationKind, RemoteGitRepository, RepositoryRefs};
+use crab_remote_git::{
+    OperationContext, OperationKind, RemoteGitObject, RemoteGitRepository, RepositoryRefs,
+};
 use gix_hash::ObjectId;
 use gix_object::Kind;
 use tokio::io::AsyncReadExt;
@@ -39,6 +42,7 @@ mod history;
 mod native;
 
 use evidence::{Described, Known, Tip};
+use history::Line;
 
 pub use crab_write::capsule_protocol::PublicationDecision;
 pub use history::BranchHistory;
@@ -115,8 +119,8 @@ pub struct Options<P> {
     /// names those refs. Refs of one push build on each other in any case, because
     /// they move together.
     pub borrow_closures: bool,
-    /// What [`Prepared::take_history`] returned for the first push of this repository,
-    /// if no checkpoint has recorded it yet.
+    /// What [`Prepared::take_history`] returned last for this repository. It only
+    /// makes the plan cheaper.
     pub history: Option<Arc<BranchHistory>>,
 }
 
@@ -127,7 +131,7 @@ pub struct Prepared {
     plan: ValidatedRefUpdates,
     visibility: BTreeMap<String, GitVisibilityEdit>,
     lenders: BTreeMap<String, String>,
-    history: Option<BranchHistory>,
+    history: Option<Arc<BranchHistory>>,
     pack: Option<PreparedPack>,
     content: Option<PreparedContent>,
     updates: Vec<RefUpdate>,
@@ -663,8 +667,9 @@ impl Prepared {
         &self.plan
     }
 
-    /// Take the older tips of a repository's first push. They hold once it commits.
-    pub fn take_history(&mut self) -> Option<BranchHistory> {
+    /// Take the history of a long branch that this push brought. It holds once the
+    /// push commits.
+    pub fn take_history(&mut self) -> Option<Arc<BranchHistory>> {
         self.history.take()
     }
 
@@ -1012,8 +1017,8 @@ pub(crate) type Result<T> = std::result::Result<T, Error>;
 /// Objects per visibility question. Each one keeps its pages in memory.
 const QUESTION: usize = 64 * 1024;
 
-/// Checkpoint closures that one question reads by page. A repository can have
-/// thousands of refs, so a longer question reads the whole checkpoint instead.
+/// Checkpoint closures that a push asks one by one. A repository can have thousands of
+/// refs, so a longer search reads the whole checkpoint instead.
 const PAGED_CLOSURES: usize = 64;
 
 /// Runs storage reads from the blocking worker that prepares a push.
@@ -1064,7 +1069,7 @@ struct Source<'a> {
     visible: HashMap<ObjectId, bool>,
     /// Where the current walk ends. None of them reaches another one.
     priors: Vec<Known>,
-    history: Option<Arc<BranchHistory>>,
+    line: Option<Line>,
     inspect_visible_tip: Option<ObjectId>,
     subtree: Option<receive_plan::SubtreeObserver>,
     watched_directory: Option<receive_plan::WatchedDirectory>,
@@ -1089,6 +1094,19 @@ impl Source<'_> {
             .collect::<Vec<_>>();
         unknown.sort_unstable();
         unknown.dedup();
+        if let Some(line) = self.line.as_ref().filter(|line| !line.is_new) {
+            // Whatever reaches the newest commit of a line reaches all of them.
+            let history = Arc::clone(&line.history);
+            let newest = history.newest();
+            let is_older = |oid: &ObjectId| *oid != newest && history.place(oid).is_some();
+            if unknown.iter().any(is_older) && self.visible(&[newest])? == [true] {
+                let (older, others) = unknown.into_iter().partition::<Vec<_>, _>(is_older);
+                self.visible
+                    .extend(older.into_iter().map(|oid| (oid, true)));
+                unknown = others;
+                unknown.retain(|oid| *oid != newest);
+            }
+        }
         for unknown in unknown.chunks(QUESTION) {
             let found = self.find(unknown)?;
             self.visible.extend(unknown.iter().copied().zip(found));
@@ -1102,15 +1120,9 @@ impl Source<'_> {
         let tips = oids.iter().filter_map(|oid| self.tips.get(oid));
         let likely = self.likely.iter().chain(tips.take(PAGED_CLOSURES));
         let likely = likely.copied().collect::<Vec<_>>();
-        let mut closures = PAGED_CLOSURES;
-        loop {
-            let found = self.reads.wait(self.proof.find(&raw, &likely, closures))?;
-            if let Some(found) = found.into_iter().collect() {
-                return Ok(found);
-            }
-            self.load_checkpoint()?;
-            closures = usize::MAX;
-        }
+        let found = self.proof.find(&raw, &likely, usize::MAX);
+        let found = self.reads.wait(found)?.into_iter();
+        Ok(found.map(|found| found == Some(true)).collect())
     }
 
     /// Tell which objects the ref `name` reaches.
@@ -1120,9 +1132,41 @@ impl Source<'_> {
             None => Ok(vec![false; oids.len()]),
         }
     }
+
+    /// Read one object that a ref reaches.
+    fn object(&mut self, oid: &ObjectId) -> SourceResult<RemoteGitObject> {
+        self.walked += 1;
+        if self.walked == LONG_WALK {
+            self.operation.read_packs_ahead();
+        }
+        let read = self.operation.read_object(*oid);
+        Ok(self.reads.handle.block_on(read)?)
+    }
+
+    /// Read what a received delta builds on, and tell how the repository stores it.
+    fn stored_base(
+        &mut self,
+        oid: &ObjectId,
+        outside: &[ObjectId],
+    ) -> SourceResult<Option<StoredBase>> {
+        if !self.visible.contains_key(oid) {
+            // A ref that ends at a commit which the push continues most likely holds
+            // the bases too. A question about a base alone would not lead to that ref.
+            self.visible(outside)?;
+        }
+        // A locator hit alone cannot authorize a thin base.
+        if self.visible(&[*oid])?.contains(&false) {
+            return Ok(None);
+        }
+        let object = self.object(oid)?;
+        Ok(Some(StoredBase {
+            object: base_object(&object),
+            chain: object.chain.as_deref().map(<[ObjectId]>::to_vec),
+        }))
+    }
 }
 
-fn base_object(object: &crab_remote_git::RemoteGitObject) -> BaseObject {
+fn base_object(object: &RemoteGitObject) -> BaseObject {
     BaseObject {
         kind: object.kind,
         data: object.data.to_vec(),
@@ -1154,9 +1198,15 @@ impl GraphSource for Source<'_> {
 
     fn trusted_kinds(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<Kind>>> {
         let visible = self.visible(oids)?;
+        // Only commits lie on a line.
+        let line = self.line.as_ref().map(|line| Arc::clone(&line.history));
+        let is_on_line = |oid: &ObjectId| {
+            let place = line.as_ref().and_then(|line| line.place(oid));
+            place.is_some()
+        };
         let proven = oids.iter().zip(&visible);
-        let proven = proven.filter_map(|(oid, visible)| visible.then_some(*oid));
-        let proven = proven.collect::<Vec<_>>();
+        let proven = proven.filter(|(oid, visible)| **visible && !is_on_line(oid));
+        let proven = proven.map(|(oid, _)| *oid).collect::<Vec<_>>();
         let handle = &self.reads.handle;
         let found = handle.block_on(self.operation.pinned_object_kinds(&proven))?;
         let mut kinds = Vec::with_capacity(proven.len());
@@ -1169,10 +1219,13 @@ impl GraphSource for Source<'_> {
             });
         }
         let mut kinds = kinds.into_iter();
-        let answers = visible.into_iter();
-        Ok(answers
-            .map(|visible| if visible { kinds.next() } else { None })
-            .collect())
+        let answers = visible.into_iter().zip(oids);
+        let answers = answers.map(|(visible, oid)| match visible {
+            false => None,
+            true if is_on_line(oid) => Some(Kind::Commit),
+            true => kinds.next(),
+        });
+        Ok(answers.collect())
     }
 
     fn may_hold(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<bool>> {
@@ -1184,7 +1237,7 @@ impl GraphSource for Source<'_> {
     }
 
     fn read(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
-        // A locator hit alone cannot authorize a dangling object or thin base.
+        // A locator hit alone cannot authorize a dangling object.
         if self.visible(&[*oid])?.contains(&false) {
             return Ok(None);
         }
@@ -1192,13 +1245,7 @@ impl GraphSource for Source<'_> {
     }
 
     fn read_proven(&mut self, oid: &ObjectId) -> SourceResult<Option<BaseObject>> {
-        self.walked += 1;
-        if self.walked == LONG_WALK {
-            self.operation.read_packs_ahead();
-        }
-        let read = self.operation.read_object(*oid);
-        let object = self.reads.handle.block_on(read)?;
-        Ok(Some(base_object(&object)))
+        Ok(Some(base_object(&self.object(oid)?)))
     }
 
     fn read_proven_together(&mut self, oids: &[ObjectId]) -> SourceResult<Vec<Option<BaseObject>>> {
@@ -1303,7 +1350,7 @@ pub async fn prepare_capsule_with_commit_observer(
         move |source, base, flag, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
-            source.history = options.history;
+            source.line = options.history.map(|history| Line::new(history, false));
             let incoming = match input {
                 None => IncomingPack::empty(&space),
                 Some(mut input) => {
@@ -1317,7 +1364,7 @@ pub async fn prepare_capsule_with_commit_observer(
                             &space,
                             options.pack,
                             || cancel.is_cancelled(),
-                            |oid| source.read(oid),
+                            |oid, outside| source.stored_base(oid, outside),
                         )?
                     }
                 }
@@ -1433,7 +1480,7 @@ pub async fn plan_verified(
 ) -> Result<(
     ValidatedRefUpdates,
     BTreeMap<String, GitVisibilityEdit>,
-    Option<BranchHistory>,
+    Option<Arc<BranchHistory>>,
 )> {
     let store = options.layout.store().clone();
     with_source(
@@ -1446,7 +1493,7 @@ pub async fn plan_verified(
         move |source, base, _, cancel| {
             source.subtree = options.subtree;
             source.watched_directory = options.watched_directory;
-            source.history = options.history;
+            source.line = options.history.map(|history| Line::new(history, false));
             let (plan, visibility, _, history) = plan_refs(
                 &received,
                 base,
@@ -1560,7 +1607,7 @@ async fn with_source<T: Send + 'static>(
             likely: likely.iter().map(String::as_str).collect(),
             visible: HashMap::new(),
             priors: Vec::new(),
-            history: None,
+            line: None,
             inspect_visible_tip,
             subtree: None,
             watched_directory: None,
@@ -1593,12 +1640,12 @@ async fn with_source<T: Send + 'static>(
 }
 
 /// The validated updates, the evidence for every new tip, the ref that each borrowed
-/// closure comes from, and the older tips of a first push.
+/// closure comes from, and the history of a branch that these updates brought.
 type RefPlan = (
     ValidatedRefUpdates,
     BTreeMap<String, GitVisibilityEdit>,
     BTreeMap<String, String>,
-    Option<BranchHistory>,
+    Option<Arc<BranchHistory>>,
 );
 
 /// Validate one ref batch and plan exact visibility evidence for every new tip.
@@ -1648,10 +1695,25 @@ fn plan_refs<R: receive_plan::Received>(
         "Git receive phase completed"
     );
     let started = Instant::now();
+    // Every object is at hand now. A later walk would have to read them from storage.
+    let history = BranchHistory::plan(&mut received, updates, source, limits)?;
+    let history = match history {
+        None => None,
+        Some((history, closure)) => {
+            source.fill(Arc::clone(&history), &closure)?;
+            tracing::info!(
+                phase = "history",
+                elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                "Git receive phase completed"
+            );
+            Some(history)
+        }
+    };
+    let started = Instant::now();
     let mut visibility = BTreeMap::new();
     let mut lenders = BTreeMap::new();
     let mut count = 0usize;
-    let tips = source.in_order(&mut received, updates, limits)?;
+    let tips = source.in_order(&mut received, updates, borrow_closures, limits)?;
     for (position, tip) in tips.iter().enumerate() {
         let Tip { update, new, .. } = *tip;
         let observer = commit_observer
@@ -1726,18 +1788,5 @@ fn plan_refs<R: receive_plan::Received>(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git receive phase completed"
     );
-    // Every object is at hand now. A later walk would have to read them from storage.
-    let history = if base.is_empty() {
-        let started = Instant::now();
-        let history = BranchHistory::plan(&mut received, &tips, source, limits)?;
-        tracing::info!(
-            phase = "history",
-            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-            "Git receive phase completed"
-        );
-        history
-    } else {
-        None
-    };
     Ok((plan, visibility, lenders, history))
 }

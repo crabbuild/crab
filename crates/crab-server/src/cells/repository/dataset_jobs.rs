@@ -119,7 +119,7 @@ impl Target {
         }
         let domain = match &split.search {
             None => "Crab dataset preparation v1",
-            Some(spec) if spec.valid() => "Crab exact search v1 Lance 11 file 2.0",
+            Some(spec) if spec.valid() => "Crab IVF search v3 routed Lance 11 file 2.0",
             Some(_) => return Err(Error::Invalid("Invalid dataset search specification")),
         };
         let hash = blake3::derive_key(domain, &serde_json::to_vec(self)?);
@@ -631,9 +631,15 @@ impl Read for GetSearch {
         }) else {
             return Ok(None);
         };
-        let Some(mut job) = context.document::<Job>(&target.scope.job_key(&id)?)? else {
+        let key = target.scope.job_key(&id)?;
+        let Some(mut job) = context.document::<Job>(&key)? else {
             return Ok(None);
         };
+        // The latest pointer can outlive an index layout change. Refuse an
+        // older partition layout before a query or release reads its root.
+        if job.target.key()? != key {
+            return Ok(None);
+        }
         let Some(spec) = job.target.split.search.take() else {
             return Ok(None);
         };

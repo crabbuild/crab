@@ -79,6 +79,7 @@ impl Blobs {
             header_size,
             base_oid,
             bytes: bytes.into(),
+            has_outside_base: false,
         }
     }
 
@@ -164,13 +165,15 @@ proptest! {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits() {
-    const DEPTH: u8 = 64;
+/// A reader of one pack, whose blobs are deltas of one another except for the first.
+async fn chain_reader(
+    length: u8,
+    max_delta_depth: usize,
+) -> (Arc<RemoteGitReader>, Vec<gix_hash::ObjectId>) {
     let mut pack = b"PACK\0\0\0\x02".to_vec();
-    pack.extend(u32::from(DEPTH + 1).to_be_bytes());
+    pack.extend(u32::from(length + 1).to_be_bytes());
     let mut rows: Vec<(gix_hash::ObjectId, GitObjectLocation)> = Vec::new();
-    for depth in 0..=DEPTH {
+    for depth in 0..=length {
         let body = vec![b'x'; usize::from(depth) + 1];
         let oid =
             gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, &body).unwrap();
@@ -210,7 +213,6 @@ async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits
         .put(&repo_pack_path("repository", &pack_id), Bytes::from(pack))
         .await
         .unwrap();
-    let target = rows.last().unwrap().0;
     let identity = RepositoryIdentity::new("memory", "repository", 1).unwrap();
     let mut indexed = rows.clone();
     indexed.sort_unstable_by_key(|(oid, _)| *oid);
@@ -228,79 +230,105 @@ async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits
         kinds: Default::default(),
         source_bytes: 1072 + indexed.len() as u64 * 28,
     });
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let key = crate::runtime::PackIndexCacheKey::new(&identity, pack_id);
+    runtime.insert_pack_index(key, index).await;
+    let mut reader = RemoteGitReader::from_pinned(
+        store,
+        "repository",
+        [GitPackInventoryEntry {
+            pack_id,
+            object_count: rows.len() as u64,
+            pack_size,
+        }],
+        ReaderLimits {
+            max_delta_depth,
+            ..Default::default()
+        },
+        runtime,
+        identity,
+        1,
+    )
+    .unwrap();
+    reader.inline_locators = Some(Arc::new(
+        rows.iter()
+            .enumerate()
+            .map(|(index, (oid, location))| {
+                (
+                    oid.as_bytes().try_into().unwrap(),
+                    GitObjectLocator {
+                        ordinal: index as u32,
+                        pack_id,
+                        location: *location,
+                        metadata: Default::default(),
+                    },
+                )
+            })
+            .collect(),
+    ));
+    let oids = rows.into_iter().map(|(oid, _)| oid).collect();
+    (Arc::new(reader), oids)
+}
+
+async fn read_blob(
+    reader: &Arc<RemoteGitReader>,
+    oid: gix_hash::ObjectId,
+    is_batch: bool,
+) -> Result<RemoteGitObject> {
+    let session = GitObjectLocatorSession::without_catalog();
+    let budget = OperationBudget::new(crate::OperationLimits::default(), reader.runtime.clone());
+    let cancel = CancellationToken::new();
+    let result = if is_batch {
+        let oids = [oid];
+        let objects = reader.read_many_with_session(&session, &oids, 1, &budget, &cancel);
+        objects.await.map(|mut objects| objects.remove(0))
+    } else {
+        reader
+            .read_with_session(&session, oid, &budget, &cancel)
+            .await
+    };
+    session.close().await.unwrap();
+    result
+}
+
+#[tokio::test]
+async fn an_object_lists_what_a_read_builds_first_unless_that_is_long() {
+    for (length, is_batch) in [0, 1, 8, 9]
+        .into_iter()
+        .flat_map(|length| [(length, false), (length, true)])
+    {
+        let (reader, oids) = chain_reader(length, 128).await;
+        let (target, bases) = oids.split_last().unwrap();
+        let bases = bases.iter().rev().copied().collect::<Vec<_>>();
+        let expected = (length <= 8).then_some(bases);
+        for place in ["storage", "cache"] {
+            let object = read_blob(&reader, *target, is_batch).await.unwrap();
+            assert_eq!(
+                object.chain.as_deref(),
+                expected.as_deref(),
+                "length={length}, is_batch={is_batch}, place={place}"
+            );
+        }
+        reader.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn deep_delta_reads_fit_the_default_worker_stack_and_preserve_depth_limits() {
+    const DEPTH: u8 = 64;
     for (maximum, batch) in [
         (usize::from(DEPTH), false),
         (usize::from(DEPTH), true),
         (usize::from(DEPTH) - 1, false),
         (usize::from(DEPTH) - 1, true),
     ] {
-        let runtime = Arc::new(RemoteGitRuntime::default());
-        runtime
-            .insert_pack_index(
-                crate::runtime::PackIndexCacheKey::new(&identity, pack_id),
-                index.clone(),
-            )
-            .await;
-        let mut reader = RemoteGitReader::from_pinned(
-            store.clone(),
-            "repository",
-            [GitPackInventoryEntry {
-                pack_id,
-                object_count: rows.len() as u64,
-                pack_size,
-            }],
-            ReaderLimits {
-                max_delta_depth: maximum,
-                ..Default::default()
-            },
-            runtime.clone(),
-            identity.clone(),
-            1,
-        )
-        .unwrap();
-        reader.inline_locators = Some(Arc::new(
-            rows.iter()
-                .enumerate()
-                .map(|(index, (oid, location))| {
-                    (
-                        oid.as_bytes().try_into().unwrap(),
-                        GitObjectLocator {
-                            ordinal: index as u32,
-                            pack_id,
-                            location: *location,
-                            metadata: Default::default(),
-                        },
-                    )
-                })
-                .collect(),
-        ));
-        let reader = Arc::new(reader);
-        let budget = OperationBudget::new(crate::OperationLimits::default(), runtime.clone());
+        let (reader, oids) = chain_reader(DEPTH, maximum).await;
+        let target = *oids.last().unwrap();
+        let runtime = reader.runtime.clone();
         // Poll on a default Tokio worker, rather than the test runner's larger
         // stack. A boxed recursive future still recursively polls its children.
-        let result = tokio::spawn(async move {
-            let session = GitObjectLocatorSession::without_catalog();
-            let result = if batch {
-                reader
-                    .read_many_with_session(
-                        &session,
-                        &[target],
-                        1,
-                        &budget,
-                        &CancellationToken::new(),
-                    )
-                    .await
-                    .map(|mut objects| objects.remove(0))
-            } else {
-                reader
-                    .read_with_session(&session, target, &budget, &CancellationToken::new())
-                    .await
-            };
-            session.close().await.unwrap();
-            result
-        })
-        .await
-        .unwrap();
+        let read = tokio::spawn(async move { read_blob(&reader, target, batch).await });
+        let result = read.await.unwrap();
         runtime.shutdown().await;
         if maximum == usize::from(DEPTH) {
             assert_eq!(

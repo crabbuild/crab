@@ -172,12 +172,14 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    compaction, branch review, pinned reads and restore. The
    [mixed workload](iceberg-scale-qualification.md#mixed-traffic-during-compaction-failover)
    interrupts the same job during output and after publication while
-   producers append and readers scan the live branch and a tag. A separate RustFS test
-   races two compaction claims and checks one history entry plus tagged rows.
+   producers append and readers scan the live branch and a tag. The same
+   test completes a staged multipart upload and replays a lost completion
+   reply on both survivors. A separate RustFS test races two compaction
+   claims and checks one history entry plus tagged rows.
    The [repository sweep](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs)
    overlaps a range read, upload and GC using live leases and simulated
-   object ages. Add interrupted multipart completion, replay after failover
-   and GC during a long distributed SQL scan. Require exactly one commit
+   object ages. Add loss during multipart assembly and GC during a long
+   distributed SQL scan. Require exactly one commit
    for a replayed key, no partial transaction, identical old tag results and
    zero reachable objects collected. Run separate S3, GCS and Azure jobs
    before claiming backend support. RustFS exercises the S3-compatible path.
@@ -204,7 +206,7 @@ distributed joins and shuffles.
 | Managed SQL | Operators can submit SQL to Spark. DuckDB-WASM runs locally on flat boolean, numeric and string fields. The server resolves legacy and equality deletes for bounded previews. Complex schemas require external engines. | Extend the opt-in streaming DataFusion worker to nested types, temporal values, views, larger exchanges and operator spill beyond the bounded file-backed shuffle. Enforce per-identity quotas, statement deadlines, cancellation and result expiry. Show bytes scanned, elapsed time, resolved revision and an engine handoff for unsupported queries. |
 | Governance | SigV4 and short-lived table credentials use repository permissions. The gate renews a grant and tests sibling isolation. Structured request logs cover admitted catalog operations. DuckDB and Trino fixtures disable credential vending. | Exercise expiry, refresh, revocation and simultaneous identities in real engines. Add workload identity, durable auditing and direct file read attribution. Resolve direct object access before promising row filters or column masking. |
 | Catalog and migration | Paged catalogs, SQL views and registration are available. Registration requires managed storage. CTAS imports one snapshot into a new history. | Test cross-engine view dialects, long listings under concurrent changes and resumable migration of full histories including deletes, refs and statistics. Verify a manifest-by-manifest inventory before cutover. |
-| Git and table UX | The browser pins history links to a commit, pages through retained snapshots in groups of 50, compares totals, estimates referenced storage cost and restores a recent branch snapshot. Conflicting edits to the same pointer need resolution. | Add searchable history, named refs, policy dry runs and an explicit review flow for restores. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
+| Git and table UX | The browser pins history links to a commit, pages through retained snapshots in groups of 50, compares totals and previews restores. Writers can edit schemas and stage compatible v2 Parquet appends in a same-repository PR. | Add searchable history, named refs and policy dry runs. Show the exact ref retaining storage. Qualify safe append replay independently from destructive changes. |
 
 ### Tables priorities after handoff qualification
 
@@ -215,10 +217,10 @@ as the baseline for these checks.
    an 8 MiB budget per repository and commit. Page past that limit, evict
    the index and change owners. Check for gaps and duplicate matches at
    the pinned commit. Measure cold and warm catalog requests.
-2. **Preview schema edits before publication.** Compare already flags
-   top-level risks and previews a projection. Check proposed nested changes
-   by field ID against server validation, including reused names, defaults
-   and required fields. Refuse to apply a plan against a changed branch.
+2. **Qualify schema edits across engines.** The editor validates a proposed
+   field-ID patch against a pinned head before publication. Check nested
+   edits, reused names, defaults and required fields in independent readers.
+   Include schema and data changes on both sides of a pull request.
 3. **Deliver quality failures outside Tables.** Scheduled checks retain
    results and the dashboard can show alerts while open. Test delivery
    with no browser running, access revoked and a replica lost between

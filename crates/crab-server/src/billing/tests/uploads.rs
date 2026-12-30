@@ -350,7 +350,7 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
                 max_delta_depth: 8,
             },
             || false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         )
         .err()
         .unwrap();

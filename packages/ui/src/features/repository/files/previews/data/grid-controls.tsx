@@ -312,7 +312,7 @@ export function useGrid(columns: string[], gutter = 52, storageKey?: string) {
                     storageKey,
                     JSON.stringify({ columns, hidden, pins, widths, compact }),
                   );
-                  setNotice("Saved on this device for this split and commit.");
+                  setNotice("Layout saved on this device.");
                 } catch {
                   setNotice(
                     "Browser storage unavailable. Layout applies to this visit only.",

@@ -37,6 +37,14 @@ pub trait ReadAdmission: Send + Sync {
     /// Implementations must finish promptly without I/O; cancellation drains an
     /// observation for an already consumed frame before reporting its outcome.
     async fn received(&self, _bytes: u64) {}
+
+    /// Whether the caller will soon want the same bytes again, or others near them.
+    ///
+    /// [`LocalBlocks`](crate::LocalBlocks) then keep long reads too. They leave those out
+    /// otherwise, because most of them belong to a clone, which reads everything once.
+    fn wants_copies(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct AdmittedStore {

@@ -27,6 +27,10 @@ mod replacement;
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
+            "/api/repos/{owner}/{name}/pulls/{number}/update-branch/appends",
+            axum::routing::post(appends).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/api/repos/{owner}/{name}/pulls/{number}/update-branch",
             get(preview)
                 .post(update)
@@ -272,6 +276,70 @@ async fn preview_destination(
         "merge_blocked": merge_blocked,
         "head_is_default": head_is_default,
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppendInput {
+    version: u64,
+    base_oid: String,
+    head_oid: String,
+    path_hex: String,
+    stage: bool,
+}
+
+async fn appends(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(path): Path<PullPath>,
+    Json(input): Json<AppendInput>,
+) -> Result<Json<crate::iceberg::maintenance::appends::Review>> {
+    let destination = Destination::for_route(&server, &principal, path, false)?;
+    destination.permit(&server, &principal).await?;
+    let pull = destination.pull(&server).await?;
+    require_active(&server, &destination.head, &pull).await?;
+    let _read = crate::api::read_admission::acquire_bulk(&server).map_err(|_| Error::MergeBusy)?;
+    if server.s3.is_none()
+        || pull.version != input.version
+        || capture(&server, &destination, &pull)
+            .await?
+            .is_none_or(|tips| tips.base_oid != input.base_oid || tips.head_oid != input.head_oid)
+    {
+        return Err(Error::BranchUpdateChanged);
+    }
+    let git = git_for_update(&server, &destination.head, &pull).await?;
+    let head = crate::api::statuses::parse_oid(&input.head_oid)?;
+    let base = crate::api::statuses::parse_oid(&input.base_oid)?;
+    // Trust only the three blobs from this pull's actual merge base and
+    // exact tips. A client supplies neither table locations nor manifests.
+    let file = merge::preview_conflicts(&git, &server.cancellation, head, base)
+        .await
+        .map_err(branch_conflict)?
+        .into_iter()
+        .find(|file| file.path_hex == input.path_hex)
+        .ok_or(Error::BranchUpdateChanged)?;
+    let pointers = file
+        .pointers
+        .ok_or(Error::Invalid("Select a table conflict"))?;
+    let review = crate::iceberg::maintenance::appends::review(
+        &server,
+        &principal,
+        &destination.head,
+        &file.path,
+        pointers,
+        input.stage,
+    )
+    .await
+    .map_err(|error| match error {
+        crate::iceberg::CatalogError::Forbidden(_) => Error::Forbidden,
+        error if error.replayable() => Error::TablePublication(error.to_string()),
+        error => {
+            tracing::warn!(%error,"Table merge preview deferred");
+            Error::MergeBusy
+        }
+    })?;
+    destination.permit(&server, &principal).await?;
+    Ok(Json(review))
 }
 
 async fn update(

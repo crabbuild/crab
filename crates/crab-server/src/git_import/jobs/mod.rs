@@ -22,12 +22,13 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const MAX_ACTIVE_JOBS: usize = 4;
 const MAX_JOB_BYTES: u64 = 144 * 1024;
 const LEASE: Duration = Duration::from_secs(60);
-pub(super) const HEARTBEAT: Duration = Duration::from_secs(15);
+const HEARTBEAT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Default)]
 pub(super) struct Admission {
@@ -110,7 +111,9 @@ pub(super) struct Status {
     default_branch_only: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) mirror: bool,
-    state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) github: Option<GitHubProgress>,
+    pub(super) state: State,
     message: String,
     #[serde(default)]
     pub(super) resumable: bool,
@@ -120,6 +123,34 @@ pub(super) struct Status {
     legacy_publication: Option<LegacyPublication>,
     #[serde(skip_serializing_if = "Option::is_none")]
     repository: Option<Repository>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct GitHubProgress {
+    pub(super) state: State,
+    #[serde(flatten)]
+    pub(super) counts: crate::cells::repository::github_import::Counts,
+    pub(super) stage: GitHubStage,
+    pub(super) reviewed_pulls: u64,
+    pub(super) page: u32,
+    pub(super) message: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum GitHubStage {
+    Labels,
+    Issues,
+    Pulls,
+    Comments,
+    InlineComments,
+    Reviews,
+}
+
+impl GitHubProgress {
+    fn active(&self) -> bool {
+        matches!(self.state, State::Queued | State::Running)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -236,12 +267,28 @@ impl Document {
         self.status.resumable = !blocked_legacy
             && self.description.is_some()
             && matches!(self.status.state, State::Failed | State::Interrupted);
+        if self.status.state == State::Succeeded
+            && let Some(progress) = &mut self.status.github
+        {
+            if progress.active() && now_ms()? >= self.expires_at_ms {
+                progress.state = State::Interrupted;
+            }
+            self.status.resumable = matches!(progress.state, State::Failed | State::Interrupted);
+        }
         Ok(self.status)
     }
 
     fn active(&self) -> Result<bool, ImportError> {
-        Ok(matches!(self.status.state, State::Queued | State::Running)
-            && now_ms()? < self.expires_at_ms)
+        let github = self.status.state == State::Succeeded
+            && self
+                .status
+                .github
+                .as_ref()
+                .is_some_and(GitHubProgress::active);
+        Ok(
+            (matches!(self.status.state, State::Queued | State::Running) || github)
+                && now_ms()? < self.expires_at_ms,
+        )
     }
 }
 
@@ -390,19 +437,11 @@ impl Jobs {
                 fork_head: status.fork_head.clone(),
                 default_branch_only: status.default_branch_only,
                 mirror: false,
+                include_issues_and_pulls: false,
                 token: None,
             }
         } else {
-            source::stored_request(
-                status.source.clone(),
-                status.owner.clone(),
-                status.name.clone(),
-                description,
-                status.visibility,
-                token,
-                status.mirror,
-                allowed_hosts,
-            )?
+            source::stored_request(&status, description, token, allowed_hosts)?
         };
         request.properties.clone_from(&status.properties);
         if document.digest != digest(&request)? {
@@ -420,13 +459,26 @@ impl Jobs {
         if document.digest != digest(request)? {
             return Err(ImportError::SubmissionConflict);
         }
-        if !self.projected(document.clone()).await?.resumable {
+        let status = self.projected(document.clone()).await?;
+        if !status.resumable {
             return Ok(None);
         }
         document.lease = Uuid::now_v7();
         document.expires_at_ms = now_ms()? + LEASE.as_millis();
-        document.status.state = State::Queued;
-        document.status.message = "Queued to resume import".into();
+        document.status = status;
+        document.status.resumable = false;
+        if document.status.state == State::Succeeded {
+            let github = document
+                .status
+                .github
+                .as_mut()
+                .ok_or(ImportError::DestinationChanged)?;
+            github.state = State::Queued;
+            github.message = None;
+        } else {
+            document.status.state = State::Queued;
+            document.status.message = "Queued to resume import".into();
+        }
         let path = self.path(id);
         match self
             .root
@@ -474,6 +526,14 @@ impl Jobs {
             fork_head: request.fork_head.clone(),
             default_branch_only: request.default_branch_only,
             mirror: request.mirror,
+            github: request.include_issues_and_pulls.then_some(GitHubProgress {
+                state: State::Queued,
+                counts: Default::default(),
+                stage: GitHubStage::Labels,
+                reviewed_pulls: 0,
+                page: 1,
+                message: None,
+            }),
             state: State::Queued,
             message: "Queued for import".into(),
             resumable: false,
@@ -640,7 +700,7 @@ impl Writer {
         &self.key
     }
 
-    pub(super) async fn queued(&self) -> Status {
+    pub(super) async fn status(&self) -> Status {
         self.document.lock().await.0.status.clone()
     }
 
@@ -664,6 +724,14 @@ impl Writer {
     }
 
     pub(super) async fn verify(&self) -> Result<(), ImportError> {
+        self.verify_phase(false).await
+    }
+
+    pub(super) async fn verify_github(&self) -> Result<(), ImportError> {
+        self.verify_phase(true).await
+    }
+
+    async fn verify_phase(&self, github: bool) -> Result<(), ImportError> {
         self.verify_retirement().await?;
         let (body, _) = self
             .store
@@ -673,6 +741,7 @@ impl Writer {
         document.validate()?;
         if document.status.id != self.key.id
             || document.lease != self.lease
+            || (document.status.state == State::Succeeded) != github
             || !document.active()?
         {
             return Err(ImportError::LeaseLost);
@@ -692,6 +761,50 @@ impl Writer {
             });
         }
         self.persist(&mut stored, document).await
+    }
+
+    pub(super) async fn github_progress(
+        &self,
+        progress: &GitHubProgress,
+    ) -> Result<(), ImportError> {
+        let mut stored = self.document.lock().await;
+        let mut document = stored.0.clone();
+        document.status.github = Some(progress.clone());
+        self.persist(&mut stored, document).await
+    }
+
+    // Keep polling the worker while a heartbeat waits for the document lock.
+    // Finish any in-flight CAS before the worker writes its terminal status.
+    pub(super) async fn with_heartbeat(
+        &self,
+        cancellation: &CancellationToken,
+        work: impl Future<Output = Result<(), ImportError>>,
+    ) -> Result<(), ImportError> {
+        let finished = CancellationToken::new();
+        let run = async {
+            let result = work.await;
+            finished.cancel();
+            result
+        };
+        let heartbeat = async {
+            let mut interval =
+                tokio::time::interval_at(tokio::time::Instant::now() + HEARTBEAT, HEARTBEAT);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = finished.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(error) = self.heartbeat().await {
+                            tracing::warn!(error = ?error, "Git import status heartbeat failed");
+                            cancellation.cancel();
+                            break;
+                        }
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(run, heartbeat);
+        result
     }
 
     pub(super) async fn heartbeat(&self) -> Result<(), ImportError> {
@@ -760,6 +873,9 @@ fn digest(request: &ValidatedImport) -> Result<String, ImportError> {
     }
     if request.default_branch_only {
         hash.update(b"\0default-branch-only");
+    }
+    if request.include_issues_and_pulls {
+        hash.update(b"\0github-issues-and-pulls");
     }
     if request.mirror {
         hash.update(b"\0pull-mirror");

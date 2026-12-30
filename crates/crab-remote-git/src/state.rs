@@ -136,7 +136,7 @@ impl RepositoryState {
             .with_read_admission(operation.read_admission());
         let runtime_cancellation = self.runtime.background_cancellation();
         let load = self.path_state.get_or_try_init(|| async {
-            PathStateIndex::load(
+            let index = PathStateIndex::load(
                 &store,
                 &self.layout,
                 hash,
@@ -145,8 +145,9 @@ impl RepositoryState {
                 operation.cancellation(),
                 &runtime_cancellation,
             )
-            .await
-            .map(Arc::new)
+            .await?;
+            self.load_local_files(&index);
+            Ok::<_, Error>(Arc::new(index))
         });
         let index = tokio::select! {
             biased;
@@ -155,5 +156,19 @@ impl RepositoryState {
             result = load => result?,
         };
         Ok(Some(index))
+    }
+
+    /// Copy what attribution reads in small pieces to the local disk, if a server has one
+    /// for that. Nobody waits for it: a read goes to the origin as long as its copy is
+    /// missing.
+    fn load_local_files(&self, index: &PathStateIndex) {
+        let mut files = index.files();
+        files.extend(self.reader.iter().flat_map(|reader| reader.local_files()));
+        let store = self.store.clone();
+        let shutdown = self.runtime.background_cancellation();
+        self.runtime.track_cleanup(async move {
+            let load = store.load_local_blocks(&files);
+            shutdown.run_until_cancelled(load).await;
+        });
     }
 }

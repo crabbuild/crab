@@ -98,9 +98,7 @@ pub(in crate::cells::repository) fn append_comment(
         created_at_ms: now,
         updated_at_ms: now,
     };
-    context.sql(&SqlBatch { statements: vec![
-        statement("INSERT INTO repository_pull_comments(pull_number, number, author_issuer, author_subject, author_name, body, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(record.pull)?, integer(record.number)?, SqlValue::Text(record.author.issuer.clone()), SqlValue::Text(record.author.subject.clone()), SqlValue::Text(record.author.name.clone()), SqlValue::Text(record.body.clone()), integer(record.version)?, integer(record.created_at_ms)?, integer(record.updated_at_ms)?]),
-    ] })?;
+    insert(context, &record)?;
     advance_revision(context)?;
     let target = Target::PullComment {
         pull: record.pull,
@@ -123,6 +121,16 @@ pub(in crate::cells::repository) fn append_comment(
         webhooks::CommentAction::Created,
     )?;
     Ok(record)
+}
+
+pub(in crate::cells::repository) fn insert(
+    context: &Transaction<'_>,
+    record: &PullCommentRecord,
+) -> crate::cells::Result<()> {
+    context.sql(&SqlBatch { statements: vec![
+        statement("INSERT INTO repository_pull_comments(pull_number, number, author_issuer, author_subject, author_name, body, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", vec![integer(record.pull)?, integer(record.number)?, SqlValue::Text(record.author.issuer.clone()), SqlValue::Text(record.author.subject.clone()), SqlValue::Text(record.author.name.clone()), SqlValue::Text(record.body.clone()), integer(record.version)?, integer(record.created_at_ms)?, integer(record.updated_at_ms)?]),
+    ] })?;
+    Ok(())
 }
 
 pub(crate) struct UpdatePullComment;

@@ -15,7 +15,7 @@ use crab_lfs::LfsLockManager;
 use crab_metadata::capsule_protocol::CapsuleRun;
 use crab_remote::checkpoint::publish_capsule_checkpoint;
 use crab_remote_git::OperationKind;
-use crab_storage::{Store, StoreLayout, VerifiedReadCache};
+use crab_storage::{LocalBlocks, Store, StoreLayout, VerifiedReadCache};
 use crab_write::capsule_protocol::{InstalledHeads, LogEntry, install_logged, open_root};
 use futures_util::future::join_all;
 use reqwest::{Method, StatusCode};
@@ -132,10 +132,13 @@ impl Fleet {
         name: &str,
         requests: &Arc<Requests>,
     ) -> Host {
-        // The server's own store also reuses verified reads of one bound target.
+        // The server's own store also reuses verified reads of one bound target, and
+        // keeps copies on its disk.
+        let blocks = LocalBlocks::new(tempfile::tempfile().unwrap(), 64 << 20);
         let store = Store::new(requests.clone())
             .with_target_identity([7; 32])
-            .with_verified_read_cache(VerifiedReadCache::new(1 << 20));
+            .with_verified_read_cache(VerifiedReadCache::new(1 << 20))
+            .with_local_blocks(blocks);
         Host::configured(
             self.local.path(),
             name,
@@ -1332,6 +1335,30 @@ fn import_history(path: &Path, files: usize, commits: usize) {
     assert!(import.wait().unwrap().success());
 }
 
+/// It asks for small parts of old metadata and objects, one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_finds_what_it_builds_on_at_its_owner() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.empty_repository(&host).await;
+    import_history(&path, 1_500, 600);
+    push(&path, &url(&host), ["main".to_owned()]).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    checkpoint(&repo).await;
+    success(&path, &["reset", "--hard"]).await;
+    std::fs::write(path.join("d3/f300"), "changed").unwrap();
+    success(&path, &["commit", "--all", "-m", "change"]).await;
+    requests.take();
+    push(&path, &url(&host), ["main".to_owned()]).await;
+    let mut reads = requests.take();
+    let is_immutable = |path: &str| path.starts_with(REPOSITORY) && !path.starts_with(REFS);
+    reads.retain(|(verb, path)| *verb == "GET" && is_immutable(path));
+    assert!(reads.is_empty(), "{reads:#?}");
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+}
+
 /// Every ref must reach exactly the objects that Git finds from its tip.
 async fn assert_closures(host: &Host, repo: &Repository, path: &Path) {
     let server = host.server.as_ref().unwrap();
@@ -1350,42 +1377,47 @@ async fn assert_closures(host: &Host, repo: &Repository, path: &Path) {
 async fn branches_from_commits_inside_the_first_push_store_only_what_they_change() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());
-    let host = fleet.start("owner", &requests).await;
-    let server = host.server.as_ref().unwrap();
-    let (repo, path) = fleet.empty_repository(&host).await;
-    let maintenance = pause_maintenance(&host, &repo).await;
+    let first = fleet.start("first-owner", &requests).await;
+    let server = first.server.as_ref().unwrap();
+    let (repo, path) = fleet.empty_repository(&first).await;
+    let maintenance = pause_maintenance(&first, &repo).await;
     import_history(&path, 1_500, 600);
-    push(&path, &url(&host), ["main".to_owned()]).await;
+    push(&path, &url(&first), ["main".to_owned()]).await;
     let objects = ["rev-list", "--objects", "--no-object-names", "main"];
     let objects = success(&path, &objects).await.lines().count() as u64;
 
     let mut leaves = Vec::new();
-    let mut branch = async |behind: usize| {
+    let mut branch = async |host: &Host, repo: &Repository, behind: usize| {
         let name = format!("from-{behind}");
         let start = format!("main~{behind}");
         let switch = ["switch", "--discard-changes", "--create", &name, &start];
         success(&path, &switch).await;
         commit(&path, &name).await;
-        push(&path, &url(&host), [name.clone()]).await;
-        leaves.push((
-            behind,
-            last_leaf(&repo, &format!("refs/heads/{name}")).await,
-        ));
+        push(&path, &url(host), [name.clone()]).await;
+        let leaf = last_leaf(repo, &format!("refs/heads/{name}")).await;
+        leaves.push((behind, leaf));
     };
     for behind in [5, 100] {
-        branch(behind).await;
+        branch(&first, &repo, behind).await;
     }
-    assert!(server.histories.of(&repo.identity).is_some());
     drop(maintenance);
     let repair = repo.schedule_maintenance(server, MaintenanceTrigger::Repair);
     repair.await.unwrap();
     while repo.maintenance_running().await {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    // The checkpoint tells the older commits from now on.
-    assert!(server.histories.of(&repo.identity).is_none());
     for behind in [6, 101] {
-        branch(behind).await;
+        branch(&first, &repo, behind).await;
+    }
+    // This owner knows what every commit added. The next one has only the older tips
+    // that the checkpoint tells.
+    assert!(server.histories.of(&repo.identity).is_some());
+    let next = fleet.start("next-owner", &requests.peer()).await;
+    first.stop(ShutdownMode::Handoff).await;
+    let server = next.server.as_ref().unwrap();
+    let repo = server.repositories.by_id(repo.id).unwrap();
+    for behind in [7, 102] {
+        branch(&next, &repo, behind).await;
     }
     // A list of every object would take 20 bytes for each. A leaf names the few that
     // each commit behind changed, next to the parts that every leaf has.
@@ -1394,12 +1426,12 @@ async fn branches_from_commits_inside_the_first_push_store_only_what_they_change
         leaves.iter().all(|(_, bytes)| is_small(*bytes)),
         "{leaves:?} for {objects} objects"
     );
-    assert_closures(&host, &repo, &path).await;
+    assert_closures(&next, &repo, &path).await;
     let clone = fleet.local.path().join("clone");
-    let args = ["clone", "--mirror", &url(&host), clone.to_str().unwrap()];
+    let args = ["clone", "--mirror", &url(&next), clone.to_str().unwrap()];
     success(&path, &args).await;
     success(&clone, &["fsck", "--strict"]).await;
-    host.stop(ShutdownMode::Preserve).await;
+    next.stop(ShutdownMode::Preserve).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

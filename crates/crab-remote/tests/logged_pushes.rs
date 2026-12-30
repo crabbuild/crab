@@ -17,17 +17,20 @@ use std::{
 use crab_git::{
     incoming_pack::{ReceiveLimits, ScratchSpace},
     receive_plan::{GraphLimits, RefPolicy, RefUpdate},
+    repack::NativeFetch,
 };
 use crab_metadata::{
     capsule_protocol::{
-        BrowseIndexes, MAX_CAPSULES_PER_RUN, VisibilityReconciliation, load_retained_browse_indexes,
+        BrowseIndexes, CapturedVisibility, Closure, MAX_CAPSULES_PER_RUN, VisibilityReconciliation,
+        load_retained_browse_indexes,
     },
     path_state::{PathStateIndex, load_path_state},
     split_commit_graph::{SplitCommitGraph, load_split_commit_graph},
 };
 use crab_read::{
-    FetchNegotiation, FetchSelection,
+    FetchNegotiation, FetchSelection, PackPlan, ReadError, UploadPackFilter, UploadPackRequest,
     capsule_protocol::{CapsuleReadLimits, CapsuleRepositoryCapture, CapsuleRepositoryView},
+    parse_upload_pack_filter, plan_upload_pack,
 };
 use crab_remote::{
     browse_indexes,
@@ -65,7 +68,7 @@ const PACK: ReceiveLimits = ReceiveLimits {
     max_delta_depth: 128,
 };
 const GRAPH: GraphLimits = GraphLimits {
-    max_ref_updates: 256,
+    max_ref_updates: 1024,
     max_graph_steps: 100_000_000,
     max_object_bytes: 64 * 1024 * 1024,
     max_read_bytes: LIMIT,
@@ -110,10 +113,10 @@ fn try_git(directory: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-/// Import marked commits into a new repository, and list them by mark.
+/// Import marked commits, and list them by mark. Its branches replace earlier ones.
 fn import(directory: &Path, stream: &[u8]) -> Vec<ObjectId> {
     git(directory, &["init", "--bare", "--quiet", "."], b"");
-    let args = ["fast-import", "--quiet", "--export-marks=marks"];
+    let args = ["fast-import", "--force", "--quiet", "--export-marks=marks"];
     git(directory, &args, stream);
     let marks = std::fs::read_to_string(directory.join("marks")).unwrap();
     let mut commits = marks
@@ -213,8 +216,10 @@ struct Session {
     /// Accepted pushes that the origin lacks.
     waiting: Vec<LoggedPublication>,
     installed: InstalledHeads,
-    /// Older tips from the first push, until a checkpoint has them.
+    /// What the commits of a long branch added. A new owner does not know it.
     history: Option<Arc<BranchHistory>>,
+    /// Whether a checkpoint recorded some of these commits.
+    is_recorded: bool,
     /// Whether evidence may build on another ref's current tip.
     borrows: bool,
     /// Refs whose evidence did.
@@ -238,6 +243,7 @@ impl Session {
             waiting: Vec::new(),
             installed: InstalledHeads::default(),
             history: None,
+            is_recorded: false,
             borrows: true,
             borrowed: 0,
             plans: 0,
@@ -313,8 +319,9 @@ impl Session {
 
     /// Fold what the origin has into a checkpoint, while later pushes still wait.
     async fn checkpoint_origin(&mut self) {
-        let history = self.history.take();
-        maintain(&self.layout, history.as_deref()).await;
+        let history = self.history.as_deref().filter(|_| !self.is_recorded);
+        maintain(&self.layout, history).await;
+        self.is_recorded = true;
         self.rebase().await;
     }
 
@@ -411,8 +418,9 @@ impl Session {
             committed,
             crab_remote::prepare::CapsuleCommitOutcome::Committed { .. }
         ));
-        if let Some(history) = history {
-            self.history = Some(Arc::new(history));
+        if history.is_some() {
+            self.history = history;
+            self.is_recorded = false;
         }
         let accepted = accepted.unwrap();
         let refs = accepted.accepted.refs.iter();
@@ -666,27 +674,36 @@ impl Developer {
 
     /// Every object that Git reaches from any of `tips`.
     fn closure<'a>(&self, tips: impl IntoIterator<Item = &'a ObjectId>) -> BTreeSet<ObjectId> {
-        self.missing(tips, &[])
+        missing(self.directory.path(), tips, &[], None)
     }
+}
 
-    /// The objects that Git sends for `tips` to a client that has `held`.
-    fn missing<'a>(
-        &self,
-        tips: impl IntoIterator<Item = &'a ObjectId>,
-        held: &[ObjectId],
-    ) -> BTreeSet<ObjectId> {
-        let args = ["rev-list", "--objects", "--no-object-names", "--stdin"];
-        let tips = tips.into_iter().map(|tip| format!("{tip}\n"));
-        let held = held.iter().map(|have| format!("^{have}\n"));
-        let revisions = tips.chain(held).collect::<String>();
-        let objects = git(self.directory.path(), &args, revisions.as_bytes());
-        let objects = objects
-            .split(|byte| *byte == b'\n')
-            .filter(|oid| !oid.is_empty());
-        objects
-            .map(|oid| ObjectId::from_hex(oid).unwrap())
-            .collect()
-    }
+/// The objects that Git sends for `tips` to a client that has `held`.
+fn missing<'a>(
+    directory: &Path,
+    tips: impl IntoIterator<Item = &'a ObjectId>,
+    held: &[ObjectId],
+    filter: Option<&str>,
+) -> BTreeSet<ObjectId> {
+    let filter = filter.map(|filter| format!("--filter={filter}"));
+    let mut args = vec!["rev-list", "--objects", "--no-object-names", "--stdin"];
+    args.extend(filter.as_deref());
+    let tips = tips.into_iter().map(|tip| format!("{tip}\n"));
+    let held = held.iter().map(|have| format!("^{have}\n"));
+    let revisions = tips.chain(held).collect::<String>();
+    object_ids(&git(directory, &args, revisions.as_bytes()))
+}
+
+fn parsed(filter: Option<&str>) -> UploadPackFilter {
+    let filter = filter.map(|filter| parse_upload_pack_filter(filter).unwrap());
+    filter.unwrap_or_default()
+}
+
+/// Parse one object ID per line.
+fn object_ids(lines: &[u8]) -> BTreeSet<ObjectId> {
+    let lines = lines.split(|byte| *byte == b'\n');
+    let lines = lines.filter(|oid| !oid.is_empty());
+    lines.map(|oid| ObjectId::from_hex(oid).unwrap()).collect()
 }
 
 /// A continued view must equal a fresh one, and its closures what Git reaches.
@@ -751,15 +768,27 @@ async fn assert_closures(view: &CapsuleRepositoryView, developer: &Developer, st
     let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
         panic!("a Git view reads its closures by page");
     };
+    let (mut all, mut together) = (Vec::new(), BTreeSet::new());
     for (name, tip) in view.refs() {
         let expected = developer.reachable(tip);
         assert_eq!(index[name], expected, "{step}: {name}");
         let closure = closures.closure(name).unwrap();
-        let objects = closures.objects_in(closure).await.unwrap();
-        let objects = objects.iter().map(|oid| ObjectId::from(*oid).to_string());
-        assert!(objects.eq(expected), "{step}: {name}");
+        assert!(
+            listed(&closures, &[closure]).await == expected,
+            "{step}: {name}"
+        );
+        all.push(closure);
+        together.extend(expected);
     }
     assert_eq!(index.len(), view.refs().len(), "{step}");
+    assert!(together.into_iter().eq(listed(&closures, &all).await));
+}
+
+/// List what some closures hold together.
+async fn listed(closures: &CapturedVisibility, of: &[Closure]) -> Vec<String> {
+    let objects = closures.objects_in(of).await.unwrap();
+    let objects = objects.iter().map(|oid| ObjectId::from(*oid).to_string());
+    objects.collect()
 }
 
 /// How many objects planned fetches send, and how many Git itself would send.
@@ -771,7 +800,7 @@ struct Fetched {
     bases: usize,
 }
 
-/// Some client's fetch must bring all that it lacks and nothing that it cannot see.
+/// A client's clone or fetch must bring all that it lacks and nothing that it cannot see.
 async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) -> Fetched {
     let cancel = CancellationToken::new();
     let view = session.open().await;
@@ -792,6 +821,12 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
         return Fetched::default();
     }
     let visible = developer.closure(&targets);
+    let mut commits = developer.commits.iter();
+    if let Some(hidden) = commits.find(|commit| !visible.contains(*commit)) {
+        let refused = FetchNegotiation::open(&closures, &refs, &[*hidden], &[], &cancel).await;
+        let is_refused = matches!(refused, Err(ReadError::UnauthorizedObject));
+        assert!(is_refused, "{step}: {hidden}");
+    }
     let reachable = visible.iter().copied().collect::<Vec<_>>();
     let mut wants = Vec::new();
     for _ in 0..=developer.random.below(3) {
@@ -812,10 +847,22 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
             haves.push(have);
         }
     }
+    let mut filter = match developer.random.below(6) {
+        0 => Some("blob:none"),
+        1 => Some("tree:0"),
+        2 => Some("object:type=commit"),
+        _ => None,
+    };
+    // A client asks for content that it left out without telling what it has.
+    if developer.random.below(8) == 0 {
+        wants.extend((0..8).map(|_| developer.random.pick(&reachable)));
+        haves.clear();
+        filter = Some("blob:none");
+    }
     let common = haves.iter().filter(|have| visible.contains(*have));
     let common = common.copied().collect::<Vec<_>>();
 
-    let step = format!("{step}: fetch {wants:?} with {haves:?}");
+    let step = format!("{step}: fetch {wants:?} with {haves:?} and filter {filter:?}");
     let mut negotiation = FetchNegotiation::open(&closures, &refs, &wants, &haves, &cancel)
         .await
         .unwrap();
@@ -832,54 +879,89 @@ async fn assert_fetch(session: &Session, developer: &mut Developer, step: &str) 
     if developer.random.below(4) == 0 {
         assert_eq!(negotiation.common_haves().await.unwrap(), common, "{step}");
     }
-    let include_tags = developer.random.below(2) == 0;
-    let selection = negotiation.plan(&repository, include_tags).await.unwrap();
-    assert_eq!(selection.is_none(), common.is_empty(), "{step}");
-    let plan = match selection {
-        Some(FetchSelection::Planned(plan)) => *plan,
-        Some(FetchSelection::Native(_)) => panic!("{step}: no history here is long"),
-        None => return Fetched::default(),
+    let request = UploadPackRequest {
+        wants: wants.clone(),
+        haves,
+        include_tags: developer.random.below(2) == 0,
+        filter: parsed(filter),
+        ..UploadPackRequest::default()
+    };
+    // No history here is long, and all packs tell the types of their objects.
+    let selection = negotiation.plan(&repository, &request).await.unwrap();
+    let Some(FetchSelection::Planned(plan)) = selection else {
+        panic!("{step}: {selection:?}");
     };
     let sent = plan.object_ids.iter().copied().collect::<BTreeSet<_>>();
     assert_eq!(sent.len(), plan.object_ids.len(), "{step}");
-    let held = developer.closure(&common);
+    let directory = developer.directory.path();
+    let held = missing(directory, &common, &[], filter);
     for tag in &refs.entries {
-        if include_tags && tag.peeled.is_some_and(|peeled| sent.contains(&peeled)) {
+        if request.include_tags && tag.peeled.is_some_and(|peeled| sent.contains(&peeled)) {
             assert!(sent.contains(&tag.target), "{step}: {}", tag.name);
             wants.push(tag.target);
         }
     }
-    let wanted = developer.closure(&wants);
+    // Git drops an object that a request names if its filter first meets that object
+    // below another one. A plan holds whatever the client asks for.
+    let mut wanted = missing(directory, &wants, &[], filter);
+    wanted.extend(&wants);
     let lacked = &(&wanted - &held) - &sent;
     assert!(lacked.is_empty(), "{step}: it lacks {lacked:?}");
     let hidden = &sent - &wanted;
     assert!(hidden.is_empty(), "{step}: it also gets {hidden:?}");
-    let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
-    let pack = repository.generate_pack_with_bases(&plan.object_ids, haves, completed, &cancel);
-    let pack = pack.await.unwrap();
+    let pack = generate(&repository, &plan).await;
     Fetched {
         planned: sent.len(),
-        stock: developer.missing(&wants, &common).len(),
-        bases: receive(developer, &common, &pack, &wants, &step),
+        stock: missing(directory, &wants, &common, filter).len(),
+        bases: receive(directory, filter, &common, &pack, &wanted, &step),
     }
 }
 
-/// Add a pack to a client that has only what `haves` reach. It must then have all
-/// that `wants` reach. Returns how many of its own objects the pack's deltas need.
+/// Plan a request that needs no native Git.
+async fn planned(
+    repository: &RemoteGitRepository,
+    view: &CapsuleRepositoryView,
+    request: &UploadPackRequest,
+) -> PackPlan {
+    let VisibilityReconciliation::Paged(closures) = view.git_visibility().await.unwrap() else {
+        panic!("a Git view reads its closures by page");
+    };
+    let cancel = CancellationToken::new();
+    let (wants, haves) = (&request.wants, &request.haves);
+    let refs = repository.refs();
+    let negotiation = FetchNegotiation::open(&closures, refs, wants, haves, &cancel);
+    let selection = negotiation.await.unwrap().plan(repository, request).await;
+    let Some(FetchSelection::Planned(plan)) = selection.unwrap() else {
+        panic!("a short history needs no native Git");
+    };
+    *plan
+}
+
+/// Generate the planned pack for a client that accepts thin ones.
+async fn generate(repository: &RemoteGitRepository, plan: &PackPlan) -> GeneratedPack {
+    let (haves, completed) = (&plan.common_haves, plan.completed.as_ref());
+    let (objects, versions) = (&plan.object_ids, &plan.versions);
+    let cancel = CancellationToken::new();
+    let pack =
+        repository.generate_pack_with_bases(objects, haves, completed, versions, None, &cancel);
+    pack.await.unwrap()
+}
+
+/// Add a pack to a client that has only what Git sends for `haves`. It must then have
+/// all of `wanted`. Returns how many of its own objects the pack's deltas need.
 fn receive(
-    developer: &Developer,
+    directory: &Path,
+    filter: Option<&str>,
     haves: &[ObjectId],
     pack: &GeneratedPack,
-    wants: &[ObjectId],
+    wanted: &BTreeSet<ObjectId>,
     step: &str,
 ) -> usize {
-    let list = |oids: &[ObjectId]| {
-        oids.iter()
-            .map(|oid| format!("{oid}\n"))
-            .collect::<String>()
-    };
-    let args = ["pack-objects", "--stdout", "--revs", "--quiet"];
-    let held = git(developer.directory.path(), &args, list(haves).as_bytes());
+    let filter = filter.map(|filter| format!("--filter={filter}"));
+    let mut args = vec!["pack-objects", "--stdout", "--revs", "--quiet"];
+    args.extend(filter.as_deref());
+    let haves = haves.iter().map(|have| format!("{have}\n"));
+    let held = git(directory, &args, haves.collect::<String>().as_bytes());
     let client = tempfile::tempdir().unwrap();
     git(client.path(), &["init", "--bare", "--quiet", "."], b"");
     git(client.path(), &["index-pack", "--stdin"], &held);
@@ -887,19 +969,44 @@ fn receive(
     let args = ["index-pack", "--stdin", "--fix-thin"];
     let installed = try_git(client.path(), &args, &sent);
     let installed = installed.unwrap_or_else(|| panic!("{step}: the client lacks a delta base"));
-    let args = ["rev-list", "--objects", "--quiet", "--stdin"];
-    let reached = try_git(client.path(), &args, list(wants).as_bytes());
-    assert!(
-        reached.is_some(),
-        "{step}: the client lacks a wanted object"
-    );
+    let lacked = wanted - &stored(client.path());
+    assert!(lacked.is_empty(), "{step}: the client lacks {lacked:?}");
     // Git appends the bases to the pack, which then counts them too.
     let name = String::from_utf8(installed).unwrap();
     let name = name.trim_end().rsplit('\t').next().unwrap();
-    let path = client.path().join(format!("objects/pack/pack-{name}.pack"));
+    let index = format!("objects/pack/pack-{name}.idx");
+    let listed = git(client.path(), &["verify-pack", "-v", &index], b"");
+    let sent = pack.object_count() as usize;
+    assert_order(&String::from_utf8(listed).unwrap(), sent, step);
+    let path = client.path().join(index).with_extension("pack");
     let installed = std::fs::read(path).unwrap();
     let count = u32::from_be_bytes(installed[8..12].try_into().unwrap());
-    (count - pack.object_count()) as usize
+    count as usize - sent
+}
+
+/// Check where the first `sent` entries of a pack that Git lists stand. Behind them are
+/// the bases that the client had.
+///
+/// A client can have any object of a response already. Git before 2.50 then fails on a
+/// delta that stands before its base, if the chain of that base leaves the response.
+fn assert_order(listed: &str, sent: usize, step: &str) {
+    let entries = listed.lines().map(|line| line.split_whitespace());
+    let entries = entries.map(Iterator::collect::<Vec<_>>);
+    let entries = entries.take_while(|entry| entry[0].len() == 40);
+    let entries = entries.collect::<Vec<_>>();
+    let places = entries.iter().enumerate().map(|(at, entry)| (entry[0], at));
+    let places = places.collect::<BTreeMap<_, _>>();
+    let bases = entries.iter().map(|entry| Some(places[*entry.get(6)?]));
+    let bases = bases.collect::<Vec<_>>();
+    for (at, base) in bases.iter().enumerate() {
+        let mut chain = std::iter::successors(*base, |at| bases[*at]);
+        let leaves = chain.any(|at| at >= sent);
+        let is_early = base.is_some_and(|base| at < base && base < sent);
+        assert!(
+            !(leaves && is_early),
+            "{step}: entry {at} stands before its base"
+        );
+    }
 }
 
 /// Open what the origin shows by itself, without the pushes that it lacks.
@@ -995,7 +1102,7 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
     }
     let mut tips = BTreeMap::new();
     if seed % 4 == 1 {
-        // The first push of a long history also tells some of its older tips.
+        // The push of a long branch also tells what each of its commits added.
         let mut tip = developer.commit(Vec::new());
         for _ in 0..6 {
             let side = developer.random.pick(&developer.commits);
@@ -1098,6 +1205,7 @@ async fn random_pushes(seed: u64, steps: usize) -> (usize, Fetched) {
                     assert_readable(&session, &developer, &crashed).await;
                 }
                 session.installed = InstalledHeads::default();
+                session.history = None;
                 session.install().await;
                 session.rebase().await;
                 assert_origin(&session, &step).await;
@@ -1226,8 +1334,8 @@ async fn a_push_reads_only_the_one_before_it() {
     session.runtime.shutdown().await;
 }
 
-/// Plan a fetch of the default branch's client. Returns the number of objects that
-/// it brings, with the storage reads and bytes that the plan took.
+/// Plan a clone, or a fetch of the default branch's client. Returns the number of
+/// objects that it brings, with the storage reads and bytes that the plan took.
 async fn plan_fetch(
     session: &Session,
     reads: &Reads,
@@ -1245,8 +1353,15 @@ async fn plan_fetch(
     let mut negotiation = FetchNegotiation::open(&closures, refs, &[want], haves, &cancel)
         .await
         .unwrap();
-    assert!(negotiation.is_ready().await.unwrap());
-    let selection = negotiation.plan(&repository, true).await.unwrap();
+    let is_ready = negotiation.is_ready().await.unwrap();
+    assert_eq!(is_ready, !haves.is_empty());
+    let request = UploadPackRequest {
+        wants: vec![want],
+        haves: haves.to_vec(),
+        include_tags: true,
+        ..UploadPackRequest::default()
+    };
+    let selection = negotiation.plan(&repository, &request).await.unwrap();
     let Some(FetchSelection::Planned(plan)) = selection else {
         panic!("a short history needs no native Git");
     };
@@ -1333,6 +1448,235 @@ async fn a_fetch_leaves_out_what_its_client_has_of_one_push() {
     session.runtime.shutdown().await;
 }
 
+/// The commits that a clone makes shallow, and all objects that it gets.
+type Cloned = (BTreeSet<ObjectId>, BTreeSet<ObjectId>);
+
+/// Clone `main` from Git itself.
+fn stock_clone(server: &Path, depth: Option<u32>, filter: Option<&str>) -> Cloned {
+    let client = tempfile::tempdir().unwrap();
+    let depth = depth.map(|depth| format!("--depth={depth}"));
+    let filter = filter.map(|filter| format!("--filter={filter}"));
+    let url = format!("file://{}", server.display());
+    let mut args = vec!["clone", "--quiet", "--bare", "--no-tags", "--single-branch"];
+    args.extend(["--branch", "main"]);
+    args.extend(depth.iter().chain(&filter).map(String::as_str));
+    args.extend([&*url, client.path().to_str().unwrap()]);
+    git(server, &args, b"");
+    let shallow = std::fs::read(client.path().join("shallow")).unwrap_or_default();
+    (object_ids(&shallow), stored(client.path()))
+}
+
+fn stored(client: &Path) -> BTreeSet<ObjectId> {
+    let format = "--batch-check=%(objectname)";
+    object_ids(&git(
+        client,
+        &["cat-file", "--batch-all-objects", format],
+        b"",
+    ))
+}
+
+/// Every kind of clone must get what Git sends, from both of the server's own plans and
+/// from native Git. So must a client without blobs that has only `older`.
+async fn assert_clones(session: &Session, server: &Path, older: ObjectId, tip: ObjectId) {
+    let cancel = CancellationToken::new();
+    let view = session.open().await;
+    let repository = session.repository(&view).await;
+    assert!(repository.tells_object_kinds());
+    let visibility = view.git_visibility_index().await.unwrap();
+    let names = [MAIN.to_owned()];
+    let plans = async |request: &UploadPackRequest| {
+        let paged = planned(&repository, &view, request).await;
+        let complete = plan_upload_pack(&repository, &visibility, &names, request, &cancel);
+        [paged, complete.await.unwrap()]
+    };
+    let received = |pack: &GeneratedPack| {
+        let client = tempfile::tempdir().unwrap();
+        git(client.path(), &["init", "--bare", "--quiet", "."], b"");
+        let pack = std::fs::read(pack.path()).unwrap();
+        let installed = try_git(client.path(), &["index-pack", "--stdin"], &pack);
+        installed.map(|_| stored(client.path()))
+    };
+    for (depth, filter) in [
+        (None, None),
+        (Some(1), None),
+        (Some(3), None),
+        (None, Some("blob:none")),
+        (None, Some("tree:0")),
+        (None, Some("blob:limit=1k")),
+        (Some(1), Some("blob:none")),
+    ] {
+        let (shallow, objects) = stock_clone(server, depth, filter);
+        let request = UploadPackRequest {
+            wants: vec![tip],
+            deepen: depth,
+            filter: parsed(filter),
+            ..UploadPackRequest::default()
+        };
+        for plan in plans(&request).await {
+            let pack = repository.generate_pack(&plan.object_ids, &cancel);
+            let pack = pack.await.unwrap();
+            let boundary = plan.shallow.into_iter().collect::<BTreeSet<_>>();
+            assert!(
+                boundary == shallow && received(&pack).as_ref() == Some(&objects),
+                "planned clone with depth {depth:?} and filter {filter:?}"
+            );
+        }
+        let fetch = NativeFetch {
+            wants: vec![tip],
+            deepen: depth,
+            filter: filter.map(str::to_owned),
+            ..NativeFetch::default()
+        };
+        let pack = repository.generate_native_fetch_pack(&fetch, &cancel);
+        let pack = pack.await.unwrap();
+        let boundary = pack.shallow_boundary().iter().copied();
+        assert!(
+            boundary.collect::<BTreeSet<_>>() == shallow && received(&pack) == Some(objects),
+            "native clone with depth {depth:?} and filter {filter:?}"
+        );
+    }
+    let request = UploadPackRequest {
+        wants: vec![tip],
+        haves: vec![older],
+        filter: UploadPackFilter::BlobNone,
+        ..UploadPackRequest::default()
+    };
+    let filter = Some("blob:none");
+    let wanted = missing(server, [&tip], &[], filter);
+    for plan in plans(&request).await {
+        let pack = generate(&repository, &plan).await;
+        receive(server, filter, &[older], &pack, &wanted, "without blobs");
+    }
+}
+
+/// Commit edits of one line in a large file, beside `files` small ones.
+fn edit_history(
+    directory: &Path,
+    files: usize,
+    edits: impl IntoIterator<Item = usize>,
+) -> Vec<ObjectId> {
+    let line = |number: usize| blake3::hash(&number.to_le_bytes()).to_hex().to_string();
+    let mut lines = (0..1_000).map(line).collect::<Vec<_>>();
+    let mut stream = String::new();
+    for (number, edit) in edits.into_iter().enumerate() {
+        let (mark, written) = (number + 1, person(number));
+        stream.push_str(&format!("commit {MAIN}\nmark :{mark}\n"));
+        stream.push_str(&format!("committer {written}\ndata 4\nedit\n"));
+        lines[500] = line(1_000 + edit);
+        let content = lines.join("\n");
+        let size = content.len();
+        stream.push_str(&format!("M 100644 inline large\ndata {size}\n{content}\n"));
+        for file in (0..files).filter(|_| number == 0) {
+            stream.push_str(&format!("M 100644 inline file-{file:03}\ndata 4\nsame\n"));
+        }
+    }
+    import(directory, stream.as_bytes())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clones_right_after_small_pushes_get_what_git_sends() {
+    // Where there is no other file, a push that edits the large one holds exactly what a
+    // shallow clone gets.
+    for files in [0, 300] {
+        let directory = tempfile::tempdir().unwrap();
+        // The fourth commit takes back the third one.
+        let commits = edit_history(directory.path(), files, [0, 1, 2, 1, 3, 4, 5]);
+        let allow = ["config", "uploadpack.allowFilter", "true"];
+        git(directory.path(), &allow, b"");
+        let mut session =
+            Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+        let mut old = None;
+        for (push, new) in commits.iter().copied().enumerate() {
+            let name = MAIN.to_owned();
+            let new = Some(new);
+            let update = RefUpdate { name, old, new };
+            session.push(directory.path(), vec![update]).await;
+            old = new;
+            if push == 3 {
+                session.checkpoint().await;
+            }
+        }
+        let view = session.open().await;
+        let pushes = view.capsule_run_sources().iter();
+        let pushes = pushes.flat_map(|source| source.members());
+        let thin = pushes.filter(|push| !push.external_delta_bases().is_empty());
+        assert_eq!(thin.count(), 3);
+
+        let (older, tip) = (commits[1], commits[6]);
+        assert_clones(&session, directory.path(), older, tip).await;
+        session.install().await;
+        session.rebase().await;
+        assert_clones(&session, directory.path(), older, tip).await;
+        session.checkpoint().await;
+        assert_clones(&session, directory.path(), older, tip).await;
+        session.runtime.shutdown().await;
+    }
+}
+
+/// Push many versions of a file one by one, from a client that sends deltas of up to
+/// `depth`. Then fetch all but the first one as new deltas, and as they are stored.
+/// Returns the sizes of these packs, and how many objects of the client they build on.
+async fn fetch_many_pushes(depth: usize) -> Vec<[(u64, usize); 2]> {
+    const PUSHES: usize = 40;
+    let directory = tempfile::tempdir().unwrap();
+    let commits = edit_history(directory.path(), 300, 0..=PUSHES);
+    let args = ["config", "pack.depth", &depth.to_string()];
+    git(directory.path(), &args, b"");
+    let mut session =
+        Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let mut old = None;
+    for new in commits.iter().copied().map(Some) {
+        let name = MAIN.to_owned();
+        let update = RefUpdate { name, old, new };
+        session.push(directory.path(), vec![update]).await;
+        old = new;
+    }
+    let (client, tip) = (commits[0], commits[PUSHES]);
+    let wanted = missing(directory.path(), [&tip], &[], None);
+    let request = UploadPackRequest {
+        wants: vec![tip],
+        haves: vec![client],
+        ..UploadPackRequest::default()
+    };
+    let mut fetched = Vec::new();
+    for is_merged in [false, true] {
+        if is_merged {
+            session.checkpoint().await;
+        }
+        let view = session.open().await;
+        let repository = session.repository(&view).await;
+        let plan = planned(&repository, &view, &request).await;
+        // Each commit has its own directory and file.
+        assert_eq!(plan.object_ids.len(), 3 * PUSHES);
+        let related = generate(&repository, &plan).await;
+        let versions = Vec::new();
+        let stored = generate(&repository, &PackPlan { versions, ..plan }).await;
+        fetched.push([related, stored].map(|pack| {
+            let step = "a client that lacks many pushes";
+            let bases = receive(directory.path(), None, &[client], &pack, &wanted, step);
+            (pack.size(), bases)
+        }));
+    }
+    session.runtime.shutdown().await;
+    println!("bytes and bases of related and stored entries: {fetched:?}");
+    fetched
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_builds_whole_versions_on_each_other() {
+    for [related, stored] in fetch_many_pushes(0).await {
+        assert!(20 * related.0 < stored.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_of_many_pushes_builds_on_no_object_of_its_client() {
+    for [related, stored] in fetch_many_pushes(50).await {
+        // As stored, one version of the directory and one of the file need the client's.
+        assert_eq!((related.1, stored.1), (0, 2));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_of_large_directories_shares_its_memory() {
     const COMMITS: usize = 64;
@@ -1410,6 +1754,74 @@ async fn a_fetch_brings_the_files_that_reverted_states_share() {
         assert_eq!(objects, COMMITS + 4 + 3);
         session.runtime.shutdown().await;
     }
+}
+
+/// Store a branch, and another one that ends at the commit of a client. No recorded
+/// change leads from one to the other, so a fetch has to compare them.
+async fn fall_behind(directory: &Path, client: ObjectId, tip: ObjectId) -> (Session, Arc<Reads>) {
+    let reads = Arc::new(Reads::default());
+    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+        .with_storage_observer(reads.clone());
+    let mut session = Session::new(store).await;
+    let updates = vec![created("refs/heads/client", client), created(MAIN, tip)];
+    session.push(directory, updates).await;
+    session.checkpoint().await;
+    (session, reads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_that_lacks_more_than_a_thousand_commits_needs_no_native_git() {
+    const COMMITS: usize = 1_200;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (_, commits) = history(directory, 200, 1, COMMITS);
+    let tip = commits[COMMITS - 1];
+    let (session, reads) = fall_behind(directory, commits[9], tip).await;
+    // What the first client has, a closure tells. The second one has a commit more.
+    for client in &commits[9..=10] {
+        let (objects, requests, bytes) = plan_fetch(&session, &reads, tip, &[*client]).await;
+        println!("{objects} objects: {requests} requests, {bytes} bytes");
+        assert_eq!(objects, missing(directory, [&tip], &[*client], None).len());
+    }
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_neither_reads_nor_sends_a_directory_that_only_moved() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let mut stream = format!("commit {MAIN}\nmark :1\ncommitter {PERSON}\ndata 4\nbase\n");
+    // The names alone take 128 KB, however well they are compressed.
+    for file in 0..4_000_usize {
+        let name = blake3::hash(&file.to_le_bytes()).to_hex();
+        stream.push_str(&format!("M 100644 inline old/{name}\ndata 4\nsame\n"));
+    }
+    stream.push_str(&format!("commit {MAIN}\nmark :2\ncommitter {PERSON}\n"));
+    stream.push_str("data 4\nmove\nR old new/place\n");
+    let commits = import(directory, stream.as_bytes());
+    let (client, tip) = (commits[0], commits[1]);
+    let (session, reads) = fall_behind(directory, client, tip).await;
+    let (objects, _, bytes) = plan_fetch(&session, &reads, tip, &[client]).await;
+    // The commit, its root and the directory `new`.
+    assert!(objects == 3 && bytes < 64 * 1024, "{objects}, {bytes}");
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetch_leaves_out_a_file_that_its_client_has_from_another_branch() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (base, _) = history(directory, 10, 1, 1);
+    let fix = "M 100644 inline fix\ndata 3\nfix\n";
+    let backport = format!("{fix}M 100644 inline version\ndata 3\n1.1\n");
+    let release = branch_off(directory, "release", base, &backport);
+    let main = branch_off(directory, "main", base, fix);
+    let (client, tip) = (release.new.unwrap(), main.new.unwrap());
+    let (session, reads) = fall_behind(directory, client, tip).await;
+    let (objects, ..) = plan_fetch(&session, &reads, tip, &[client, base]).await;
+    // Only the commit and its root are new.
+    assert_eq!(objects, 2);
+    session.runtime.shutdown().await;
 }
 
 fn writes(reads: &Reads) -> Vec<(StorageOperation, u64)> {
@@ -1663,8 +2075,8 @@ async fn a_branch_can_start_inside_the_history_of_the_last_of_many_branches() {
 /// Publish `base` as the default branch and each of `tips` as a branch, delete the
 /// first of these again, and fold everything into a checkpoint.
 ///
-/// One question asks fewer closures than there are branches, so what only the deleted
-/// one had stays undecided.
+/// The checkpoint still stores what only the deleted one had. That no ref reaches it, only
+/// the closures of all others tell together.
 async fn delete_one_of_many_branches(
     directory: &Path,
     base: ObjectId,
@@ -1687,6 +2099,16 @@ async fn delete_one_of_many_branches(
     (session, reads)
 }
 
+/// Create a branch whose only commit makes `change` on top of `parent`.
+fn branch_off(directory: &Path, name: &str, parent: ObjectId, change: &str) -> RefUpdate {
+    let name = format!("refs/heads/{name}");
+    let stream =
+        format!("commit {name}\ncommitter {PERSON}\ndata 4\nnext\nfrom {parent}\n{change}");
+    git(directory, &["fast-import", "--quiet"], stream.as_bytes());
+    let tip = git(directory, &["rev-parse", &name], b"");
+    created(&name, ObjectId::from_hex(tip.trim_ascii_end()).unwrap())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_a_deleted_branch_had_costs_a_push_no_more_than_a_new_one() {
     const BRANCHES: usize = 100;
@@ -1706,16 +2128,7 @@ async fn a_file_that_a_deleted_branch_had_costs_a_push_no_more_than_a_new_one() 
     .into_iter()
     .enumerate()
     {
-        let name = format!("refs/heads/next{push}");
-        let stream =
-            format!("commit {name}\ncommitter {PERSON}\ndata 4\nnext\nfrom {base}\n{change}");
-        git(directory, &["fast-import", "--quiet"], stream.as_bytes());
-        let tip = git(directory, &["rev-parse", &name], b"");
-        let create = RefUpdate {
-            name,
-            old: None,
-            new: Some(ObjectId::from_hex(tip.trim_ascii_end()).unwrap()),
-        };
+        let create = branch_off(directory, &format!("next{push}"), base, change);
         reads.0.lock().unwrap().clear();
         session.push(directory, vec![create]).await;
         requests.push(reads.0.lock().unwrap().len());
@@ -1736,6 +2149,70 @@ async fn a_client_that_has_a_deleted_branch_costs_a_fetch_no_more_than_others() 
     let again = plan_fetch(&session, &reads, want, &[gone, base]).await;
     let other = plan_fetch(&session, &reads, want, &[base]).await;
     assert_eq!(again, other);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clone_of_one_branch_reads_no_closure_of_the_others() {
+    const BRANCHES: usize = 400;
+    let directory = tempfile::tempdir().unwrap();
+    let (base, mut commits) = history(directory.path(), 1_000, BRANCHES, 5 * BRANCHES);
+    let tips = commits.split_off(4 * BRANCHES);
+    let (mut session, reads) = delete_one_of_many_branches(directory.path(), base, &tips).await;
+    // No page of an earlier view is in memory.
+    session.view = None;
+    let (objects, requests, bytes) = plan_fetch(&session, &reads, tips[1], &[]).await;
+    assert_eq!(
+        objects,
+        missing(directory.path(), [&tips[1]], &[], None).len()
+    );
+    let view = session.open().await;
+    reads.0.lock().unwrap().clear();
+    view.git_visibility_index().await.unwrap();
+    let complete = std::mem::take(&mut *reads.0.lock().unwrap());
+    let complete = complete.iter().map(|(_, bytes)| bytes).sum::<u64>();
+    println!("{objects} objects: {requests} requests, {bytes} of {complete} bytes");
+    assert!(requests <= 8 && 2 * bytes < complete);
+    session.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_branch_on_top_of_another_one_reads_no_closure_of_the_rest() {
+    const BRANCHES: usize = 400;
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path();
+    let (base, mut commits) = history(directory, 1_000, BRANCHES, 5 * BRANCHES);
+    let tips = commits.split_off(4 * BRANCHES);
+    let (mut session, reads) = delete_one_of_many_branches(directory, base, &tips).await;
+    let view = session.open().await;
+    reads.0.lock().unwrap().clear();
+    view.git_visibility_index().await.unwrap();
+    drop(view);
+    let cost = || {
+        let read = std::mem::take(&mut *reads.0.lock().unwrap());
+        (read.len(), read.iter().map(|(_, bytes)| bytes).sum::<u64>())
+    };
+    let (_, complete) = cost();
+
+    // Git sends the changed directories as deltas. Only the other branch has their bases.
+    let mut costs = Vec::new();
+    for (name, parent, file) in [
+        ("near", base, "d000/f000000"),
+        ("far", tips[BRANCHES / 2], "perf/200/000000"),
+    ] {
+        // No page of an earlier view is in memory.
+        session.view = None;
+        let change = format!("M 100644 inline {file}\ndata 4\n{name}\n");
+        let create = branch_off(directory, name, parent, &change);
+        cost();
+        session.push(directory, vec![create]).await;
+        costs.push(cost());
+    }
+    println!("{costs:?} requests and bytes, {complete} bytes in all closures");
+    let [near, far] = costs[..] else {
+        panic!("two pushes");
+    };
+    assert!(far.0 <= near.0 + 8 && far.1 <= near.1 + complete / 4);
     session.runtime.shutdown().await;
 }
 
@@ -1834,13 +2311,19 @@ async fn a_branch_from_an_old_release_lists_only_what_follows_it() {
         }
     });
     let everything = std::iter::once(main).chain(releases).collect::<Vec<_>>();
-    for (release, distance, borrows) in [(1, 0, true), (2, 5, true), (2, 0, false)] {
+    let releases = [(1, 0, true), (2, 5, true), (2, 0, false)];
+    // A new owner does not know what the commits of `main` added.
+    let owners = [true, false].into_iter();
+    for (has_history, (release, distance, borrows)) in
+        owners.flat_map(|has_history| releases.map(|release| (has_history, release)))
+    {
         let reads = Arc::new(Reads::default());
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
             .with_storage_observer(reads.clone());
         let mut session = Session::new(store).await;
         session.push(&directory, everything.clone()).await;
         session.checkpoint().await;
+        session.history = session.history.filter(|_| has_history);
         session.borrows = borrows;
         let fix = developer.commit(vec![commits[release * COMMITS + distance]]);
         let create = RefUpdate {
@@ -1888,7 +2371,7 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     };
     let main = create(MAIN, *commits.last().unwrap());
     session.push(&directory, vec![main]).await;
-    // An owner that ends before the next checkpoint loses the older tips.
+    // An owner that ends before the next checkpoint loses its history.
     session.history = None;
     session.checkpoint().await;
     // No release and no earlier push is near.
@@ -1909,72 +2392,115 @@ async fn a_branch_from_an_old_commit_reads_its_history_in_large_steps() {
     session.runtime.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn many_branches_at_old_commits_read_their_history_together() {
-    const COMMITS: usize = 1_200;
-    const BRANCHES: usize = 100;
-    let developer = Developer::new(7);
+/// Import a long branch into a repository that is not empty.
+async fn import_branch(
+    session: &mut Session,
+    developer: &mut Developer,
+    commits: usize,
+) -> Vec<ObjectId> {
     let directory = developer.directory.path().to_owned();
-    let (_, commits) = history(&directory, 1_000, 1, COMMITS);
-    let reads = Arc::new(Reads::default());
-    let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
-        .with_storage_observer(reads.clone());
-    let mut session = Session::new(store).await;
-    let create = |name: String, new| RefUpdate {
-        name,
+    let start = developer.commit(Vec::new());
+    let (_, commits) = history(&directory, 1_000, 1, commits);
+    for (name, new) in [
+        ("refs/heads/start", start),
+        (MAIN, commits[commits.len() - 1]),
+    ] {
+        session.push(&directory, vec![created(name, new)]).await;
+    }
+    commits
+}
+
+fn created(name: &str, new: ObjectId) -> RefUpdate {
+    RefUpdate {
+        name: name.to_owned(),
         old: None,
         new: Some(new),
-    };
-    let main = create(MAIN.to_owned(), *commits.last().unwrap());
-    session.push(&directory, vec![main]).await;
-    // An owner that ends before the next checkpoint loses the older tips.
-    session.history = None;
-    session.checkpoint().await;
-    let updates = commits
-        .iter()
-        .step_by(COMMITS / BRANCHES)
-        .enumerate()
-        .map(|(number, commit)| create(format!("refs/heads/old-{number}"), *commit));
-    reads.0.lock().unwrap().clear();
-    let started = Instant::now();
-    session.push(&directory, updates.collect()).await;
-    let elapsed = started.elapsed();
-    let read = std::mem::take(&mut *reads.0.lock().unwrap());
-    let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
-    let requests = read.len();
-    println!("{requests} requests, {bytes} bytes, {elapsed:?}");
-    assert!(requests <= 25, "{requests} requests");
-    session.runtime.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push() {
+async fn many_refs_at_old_commits_read_their_history_together() {
     const COMMITS: usize = 1_200;
-    for is_recorded in [false, true] {
+    const REFS: usize = 100;
+    // The owner that took the import knows what each commit added. A new one does not.
+    // Either one opens the new checkpoint, which takes about ten requests.
+    for (has_history, most) in [(true, 14), (false, 25)] {
         let mut developer = Developer::new(7);
         let directory = developer.directory.path().to_owned();
-        let (_, commits) = history(&directory, 1_000, 1, COMMITS);
         let reads = Arc::new(Reads::default());
         let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
             .with_storage_observer(reads.clone());
         let mut session = Session::new(store).await;
-        let create = |name: String, new| RefUpdate {
-            name,
-            old: None,
-            new: Some(new),
-        };
-        let tip = *commits.last().unwrap();
-        let main = create(MAIN.to_owned(), tip);
-        session.push(&directory, vec![main]).await;
+        let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+        if !has_history {
+            session.history = None;
+        }
+        session.checkpoint().await;
+        let commits = commits.iter().step_by(COMMITS / REFS).enumerate();
+        let updates = commits.map(|(number, commit)| match number % 3 {
+            0 => annotate(&directory, &format!("v{number}"), "commit", *commit),
+            1 => created(&format!("refs/tags/light-{number}"), *commit),
+            _ => created(&format!("refs/heads/old-{number}"), *commit),
+        });
+        let updates = updates.collect::<Vec<_>>();
+        reads.0.lock().unwrap().clear();
+        let started = Instant::now();
+        session.push(&directory, updates).await;
+        let elapsed = started.elapsed();
+        let read = std::mem::take(&mut *reads.0.lock().unwrap());
+        let bytes = read.iter().map(|(_, bytes)| bytes).sum::<u64>();
+        let requests = read.len();
+        let listed = listed_objects(session.waiting.last().unwrap());
+        println!("{listed} objects, {requests} requests, {bytes} bytes, {elapsed:?}");
+        assert!(requests <= most, "{requests} requests");
+        assert_view(&session, &developer, "old commits").await;
+        session.runtime.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refs_at_old_commits_list_only_how_they_differ_from_their_branch() {
+    const COMMITS: usize = 1_200;
+    /// Whether a checkpoint records the branch, whether its owner still knows what each
+    /// commit added, and whether the branch moves on before.
+    const CASES: [(bool, bool, bool); 4] = [
+        (false, true, false),
+        (true, true, false),
+        (true, true, true),
+        (true, false, true),
+    ];
+    for (is_recorded, has_history, moves_on) in CASES {
+        let mut developer = Developer::new(7);
+        let directory = developer.directory.path().to_owned();
+        let reads = Arc::new(Reads::default());
+        let store = Store::new(Arc::new(object_store::memory::InMemory::new()))
+            .with_storage_observer(reads.clone());
+        let mut session = Session::new(store).await;
+        let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+        let mut tip = commits[COMMITS - 1];
+        for _ in 0..if moves_on { 3 } else { 0 } {
+            let next = RefUpdate {
+                old: Some(tip),
+                ..created(MAIN, developer.commit(vec![tip]))
+            };
+            tip = next.new.unwrap();
+            session.push(&directory, vec![next]).await;
+        }
         if is_recorded {
             session.checkpoint().await;
         }
-        assert_eq!(session.history.is_none(), is_recorded);
+        assert!(session.history.is_some());
+        if !has_history {
+            session.history = None;
+        }
         let everything = developer.closure([&tip]);
+        // The first push after a checkpoint opens it, and follows the chain of deltas
+        // that hold the root tree which it changes.
+        let mut most = if is_recorded { 30 } else { 0 };
         for behind in [1, 40, 300, 1_100] {
             let start = commits[COMMITS - 1 - behind];
             let fix = developer.commit(vec![start]);
-            let branch = create(format!("refs/heads/fix-{behind}"), fix);
+            let branch = created(&format!("refs/heads/fix-{behind}"), fix);
             let tag = annotate(&directory, &format!("v{behind}"), "commit", start);
             for update in [branch, tag] {
                 let new = update.new.unwrap();
@@ -1985,7 +2511,8 @@ async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push
                 println!("{behind} commits behind: {listed} objects, {requests} requests");
                 let changed = &everything ^ &developer.closure([&new]);
                 assert!(listed <= changed.len(), "{listed} of {}", changed.len());
-                assert!(requests <= 30, "{requests} requests");
+                assert!(requests <= most, "{requests} requests");
+                most = if is_recorded { 8 } else { 0 };
             }
         }
         assert_view(&session, &developer, "old commits").await;
@@ -1993,6 +2520,38 @@ async fn branches_from_old_commits_list_only_how_they_differ_from_the_first_push
         assert_view(&session, &developer, "checkpoint").await;
         session.runtime.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_keeps_the_history_of_the_default_branch_or_else_of_the_longest() {
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let mut session =
+        Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let long = |commits: usize| history(&directory, commits, 1, commits).1;
+    let (short, longer, main, longest) = (long(60), long(90), long(50), long(120));
+    let pushes = [
+        vec![("refs/heads/short", &short), ("refs/heads/longer", &longer)],
+        vec![(MAIN, &main)],
+        vec![("refs/heads/longest", &longest)],
+    ];
+    for (pushed, known) in pushes.into_iter().zip([&longer, &main, &main]) {
+        let updates = pushed
+            .iter()
+            .map(|(name, commits)| created(name, commits[commits.len() - 1]));
+        session.push(&directory, updates.collect()).await;
+        // Nothing else tells an owner about the commits between two pushes.
+        let start = known[known.len() / 2];
+        let fix = developer.commit(vec![start]);
+        let name = format!("refs/heads/fix-{fix}");
+        session.push(&directory, vec![created(&name, fix)]).await;
+        let listed = listed_objects(session.waiting.last().unwrap());
+        let tip = known[known.len() - 1];
+        let changed = &developer.closure([&tip]) ^ &developer.closure([&fix]);
+        assert!(listed <= changed.len(), "{listed} of {}", changed.len());
+    }
+    assert_view(&session, &developer, "branches").await;
+    session.runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2027,7 +2586,7 @@ async fn a_large_file_stays_cheap_to_read_after_many_pushes() {
     const PUSHES: usize = 40;
     const BLOCK: usize = 32;
     let directory = tempfile::tempdir().unwrap();
-    // Too large for a push that stores its objects in full.
+    // One full copy takes far more bytes than the deltas of many pushes.
     let mut content = (0..40 * 1024_u32)
         .flat_map(|block| *blake3::hash(&block.to_le_bytes()).as_bytes())
         .collect::<Vec<_>>();

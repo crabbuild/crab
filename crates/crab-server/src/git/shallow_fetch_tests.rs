@@ -344,7 +344,8 @@ async fn native_depth_and_filter_clones_match_git() {
     server.shutdown_runtimes().await.unwrap();
 }
 
-/// Git finds a long difference faster, but needs the packs and a response at once.
+/// Native Git needs local disk for the packs and a response at once. A long request must
+/// not depend on it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_fetch_does_not_need_local_disk_for_every_pack() {
     let mut server = fixtures::fixture().await;
@@ -498,8 +499,8 @@ async fn linear_history(path: &Path) -> Vec<String> {
     commits
 }
 
-/// Fork `side` at `from` with 1,101 commits, more than the native producer's
-/// 1,024-commit walk budget.
+/// Fork `side` at `from` with 1,101 commits. A clone with a depth or a filter leaves more
+/// than 1,024 of them to native Git.
 fn import_long_side_history(path: &Path, from: &str) {
     let commit = "commit refs/heads/side\ncommitter Crab Test <crab@example.invalid> 1 +0000\ndata 4\nside\n";
     let mut side_history =

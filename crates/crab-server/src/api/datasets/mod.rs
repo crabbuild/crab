@@ -25,7 +25,7 @@ pub(crate) mod hub;
 mod index;
 pub(super) mod jobs;
 mod lance;
-pub(crate) use lance::catalog_read;
+pub(crate) use lance::{catalog_read, recover_lance_publications};
 mod queries;
 mod review;
 mod rows;

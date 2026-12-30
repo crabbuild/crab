@@ -1,7 +1,7 @@
-//! Plan what a client lacks when an ordinary fetch continues history it has.
+//! Plan what a client lacks of what it asks for.
 //!
 //! The view's exact closures answer most questions, so the work follows the
-//! difference and not the repository. A response may repeat what the client has.
+//! difference and not the number of refs. A response may repeat what the client has.
 //! It never omits what the client lacks.
 
 use std::cmp::Reverse;
@@ -13,14 +13,16 @@ use std::time::Instant;
 use crab_git::repack::{IncludedTag, NativeFetch};
 use crab_metadata::capsule_protocol::{CapturedVisibility, Closure};
 use crab_remote_git::{
-    CompletedClosures, CorruptionStage, Error, OperationContext, OperationKind, RemoteGitObject,
-    RemoteGitRepository, RepositoryRefs, Result,
+    CompletedClosures, CorruptionStage, Error, OperationContext, OperationKind, RELATED_OBJECTS,
+    RemoteGitObject, RemoteGitRepository, RepositoryRefs, Result, VersionPair,
 };
 use gix_hash::ObjectId;
 use gix_object::{CommitRef, Kind, TagRef, TreeRefIter, tree::EntryRef};
 use tokio_util::sync::CancellationToken;
 
-use crate::upload_pack::{NATIVE_FETCH_COMMITS, PackPlan, UploadPackFilter};
+use crate::upload_pack::{
+    PackPlan, UploadPackFilter, UploadPackRequest, keep_accepted, native_filter, plan_fresh_clone,
+};
 use crate::{ReadError, Result as ReadResult};
 
 /// Objects per question about closures. Each one keeps its pages in memory.
@@ -28,9 +30,8 @@ const QUESTION: usize = 64 * 1024;
 /// Refs that are asked first, and haves that are looked up in them from memory.
 const LIKELY_REFS: usize = 16;
 const RECOLLECTED_HAVES: usize = 256;
-/// Checkpoint closures that one question reads by page. Beyond that, reading the
-/// whole checkpoint once is cheaper.
-const PAGED_CLOSURES: usize = 64;
+/// Checkpoint closures that a question about haves asks at most.
+const HAVE_CLOSURES: usize = 64;
 /// Recorded changes that the plan for one want keeps in memory.
 const RECORDED_OBJECTS: u64 = 256 * 1024;
 /// Closures of the client that each candidate object is looked up in.
@@ -44,8 +45,12 @@ const SHORTENING_COMMITS: usize = 16;
 const WALK_COMMITS: usize = 32;
 /// How often the walk goes on although only commits of the client are left.
 const WALK_PAST: usize = 64;
-/// Links to parents, and trees to compare, that the walk keeps in memory. More of
-/// them count as long history, like too many commits.
+/// Commits that the walk looks up in the client's closures at once, and the most trees
+/// and blobs that it looks up without exception. Each of them can take two reads.
+const SOUGHT_OBJECTS: usize = 256;
+/// Commits, links to parents, and trees to compare that the walk keeps in memory. One
+/// that needs more gives up.
+const LONGEST_WALK: usize = 16 * 1024;
 const WALK_PARENTS: usize = 64 * 1024;
 const WALK_TREES: usize = 128 * 1024;
 /// Parents that the content of a commit is compared with. A merge of more brings
@@ -56,8 +61,9 @@ type Oid = [u8; 20];
 
 /// What one fetch request asks for and has, within the refs that it may see.
 ///
-/// The client has the complete closure of every common have, so only a request
-/// without a shallow boundary can plan. [`Self::plan`] applies no filter.
+/// All of its wants are proven to be visible. Unless the client has a shallow
+/// boundary, it has the closure of every common have, apart from what a filter by
+/// object type left out.
 pub struct FetchNegotiation<'a> {
     /// A private copy. Its current refs are the visible ones.
     closures: CapturedVisibility,
@@ -202,14 +208,14 @@ impl<'a> FetchNegotiation<'a> {
     /// Look the open haves up in the refs that most likely reach them.
     ///
     /// A have that stays open does not count. Clients name commits of refs that are
-    /// gone, and it would take the whole checkpoint to rule one out. Without it the
+    /// gone, and it would take the closures of all refs to rule one out. Without it the
     /// client names older commits, or gets some objects twice.
     async fn decide_haves(&mut self) -> Result<()> {
         let open = self.haves.iter().filter(|have| have.is_common.is_none());
         let open = open.map(|have| have.oid).collect::<Vec<_>>();
         let mut found = Vec::with_capacity(open.len());
         for oids in open.chunks(QUESTION) {
-            let part = self.closures.find(oids, &self.likely, PAGED_CLOSURES);
+            let part = self.closures.find(oids, &self.likely, HAVE_CLOSURES);
             found.extend(stoppable(self.cancel, part).await?);
         }
         let mut found = found.into_iter();
@@ -222,20 +228,12 @@ impl<'a> FetchNegotiation<'a> {
     }
 
     /// Tell which objects a visible ref reaches.
-    async fn visible(&mut self, oids: &[Oid]) -> Result<Vec<bool>> {
+    async fn visible(&self, oids: &[Oid]) -> Result<Vec<bool>> {
         let mut visible = Vec::with_capacity(oids.len());
-        let mut closures = PAGED_CLOSURES;
         for oids in oids.chunks(QUESTION) {
-            loop {
-                let found = self.closures.find(oids, &self.likely, closures);
-                let found = stoppable(self.cancel, found).await?;
-                if let Some(found) = found.into_iter().collect::<Option<Vec<_>>>() {
-                    visible.extend(found);
-                    break;
-                }
-                stoppable(self.cancel, self.closures.load_checkpoint()).await?;
-                closures = usize::MAX;
-            }
+            let found = self.closures.find(oids, &self.likely, usize::MAX);
+            let found = stoppable(self.cancel, found).await?.into_iter();
+            visible.extend(found.map(|found| found == Some(true)));
         }
         Ok(visible)
     }
@@ -295,19 +293,28 @@ impl<'a> FetchNegotiation<'a> {
 
     /// Select what the client lacks of the wants' closures.
     ///
-    /// Returns `None` if no have is known to be common, or if only Git can find the
-    /// difference and the packs don't fit on this disk. [`crate::plan_upload_pack`]
-    /// then selects it from the complete closures.
+    /// `request` is the one that this negotiation was opened for. Returns `None` if a
+    /// client with a shallow boundary sent it, if its filter is sparse, or needs more
+    /// than object types from a client with history, or if only Git can find the
+    /// difference and the packs don't fit on this disk. [`crate::plan_upload_pack`] then
+    /// selects it from the complete closures.
     pub async fn plan(
         mut self,
         repository: &RemoteGitRepository,
-        include_tags: bool,
+        request: &UploadPackRequest,
     ) -> ReadResult<Option<FetchSelection>> {
+        let is_filtered = request.filter != UploadPackFilter::None;
+        if !request.is_ordinary() || (is_filtered && !repository.tells_object_kinds()) {
+            let names = self.refs.entries.iter();
+            let names = names.map(|reference| reference.name.clone());
+            let names = names.collect::<Vec<_>>();
+            return plan_fresh_clone(repository, &names, request, self.cancel).await;
+        }
         let started = Instant::now();
         let operation = repository
             .operation(OperationKind::UploadPack, self.cancel)
             .await?;
-        let selected = self.select(&operation, include_tags).await;
+        let selected = self.select(&operation, request).await;
         let mut selected = operation.finish(selected).await.map_err(read_error)?;
         match &mut selected {
             Some((FetchSelection::Native(_), _))
@@ -315,7 +322,11 @@ impl<'a> FetchNegotiation<'a> {
             {
                 return Ok(None);
             }
-            Some((FetchSelection::Planned(plan), _)) => {
+            // The client lacks whatever a filter leaves out, and a clone has no more
+            // than its response.
+            Some((FetchSelection::Planned(plan), _))
+                if !is_filtered && !plan.common_haves.is_empty() =>
+            {
                 let wants = self.wants.iter();
                 let wanted = wants.filter_map(|want| self.known.get(want).copied());
                 let completed = CompletedClosures::new(self.closures, wanted.collect());
@@ -342,7 +353,7 @@ impl<'a> FetchNegotiation<'a> {
     async fn select(
         &mut self,
         operation: &OperationContext,
-        include_tags: bool,
+        request: &UploadPackRequest,
     ) -> Result<Option<(FetchSelection, &'static str)>> {
         // A plan for the default branch leaves less for the branches that merge it.
         let main = self.refs.head.as_ref().map(|head| raw(&head.target));
@@ -351,40 +362,60 @@ impl<'a> FetchNegotiation<'a> {
 
         let mut selected = Selected::default();
         let mut planned = Vec::new();
-        let wants = self.wants.clone();
+        let wants = self.take_blobs(operation, &mut selected).await?;
+        let mut strategy = if wants.is_empty() {
+            "wanted_blobs"
+        } else {
+            "recorded_changes"
+        };
         let mut open = self.recorded(wants, &mut planned, &mut selected).await?;
-        let mut strategy = "recorded_changes";
         if !open.is_empty() {
             self.decide_haves().await?;
-            if self.common().next().is_none() {
-                return Ok(None);
+            if self.common().next().is_some() {
+                self.recall(&open).await?;
+                open = self.recorded(open, &mut planned, &mut selected).await?;
+            } else {
+                strategy = "complete_closures";
+                self.complete(operation, &open, &[], &mut selected).await?;
+                open.retain(|want| !selected.contains(want));
             }
-            self.recall(&open).await?;
-            open = self.recorded(open, &mut planned, &mut selected).await?;
         }
-        if self.shorten(operation, &mut selected).await? {
+        if self.refine(operation, &mut selected).await? {
             strategy = "shortened_changes";
         }
         if !open.is_empty() {
             strategy = "commit_walk";
-            let (held, others) = self.held(&[]).await?;
+            let (held, tips, others) = self.held(&[]).await?;
             let walk = Walk {
                 negotiation: &*self,
                 operation,
-                held: Held::Closures(&held),
-                commits: NATIVE_FETCH_COMMITS,
+                held: &held,
+                newest: self.newest(operation, tips).await?,
+                changes: None,
+                commits: LONGEST_WALK,
             };
+            let count = selected.objects.len();
             if !walk.run(&open, &others, &mut selected).await? {
                 if !others.is_empty() || !open.iter().all(|want| self.known.contains_key(want)) {
-                    let selection = FetchSelection::Native(self.native(include_tags));
+                    let selection = FetchSelection::Native(self.native(request));
                     return Ok(Some((selection, "native_git")));
                 }
+                // A walk that gives up has selected commits without their content.
+                selected.truncate(count);
                 strategy = "complete_closures";
-                self.complete(&open, &held, &mut selected).await?;
+                self.complete(operation, &open, &held, &mut selected)
+                    .await?;
             }
         }
-        if include_tags {
-            self.add_tags(operation, &mut selected).await?;
+        if request.filter != UploadPackFilter::None {
+            let Some(kept) = self.filtered(operation, request, selected).await? else {
+                return Ok(None);
+            };
+            selected = kept;
+        }
+        if request.include_tags {
+            let tags = self.tags_of(&selected)?;
+            self.add_tags(operation, tags, &mut selected).await?;
         }
         let objects = u64::try_from(selected.objects.len()).unwrap_or(u64::MAX);
         if objects > operation.max_logical_objects() {
@@ -394,17 +425,70 @@ impl<'a> FetchNegotiation<'a> {
                 maximum: operation.max_logical_objects(),
             });
         }
+        let object_ids = selected.objects.into_iter().map(ObjectId::from);
         let plan = PackPlan {
             wants: self.wants.iter().copied().map(ObjectId::from).collect(),
             common_haves: self.common().map(ObjectId::from).collect(),
-            filter: UploadPackFilter::None,
-            include_tags,
-            object_ids: selected.objects.into_iter().map(ObjectId::from).collect(),
+            filter: request.filter.clone(),
+            include_tags: request.include_tags,
+            object_ids: object_ids.collect(),
+            versions: selected.versions,
             completed: None,
             shallow: Vec::new(),
             unshallow: Vec::new(),
         };
         Ok(Some((FetchSelection::Planned(Box::new(plan)), strategy)))
+    }
+
+    /// Drop what the request's filter leaves out. Returns `None` if the packs don't tell
+    /// the type of an object.
+    ///
+    /// A client can lack an object of a closure that it otherwise has, because it left
+    /// that object out before. So a wanted object is sent in any case.
+    async fn filtered(
+        &self,
+        operation: &OperationContext,
+        request: &UploadPackRequest,
+        selected: Selected,
+    ) -> Result<Option<Selected>> {
+        let objects = selected.objects.into_iter().map(ObjectId::from);
+        let objects = objects.collect::<Vec<_>>();
+        let kinds = operation.pinned_object_kinds(&objects).await?;
+        let Some(kept) = keep_accepted(&self.refs.entries, request, objects, kinds) else {
+            return Ok(None);
+        };
+        let kept = kept.iter().map(|oid| raw(oid));
+        let mut selected = Selected {
+            versions: selected.versions,
+            ..Selected::default()
+        };
+        selected.extend(kept.collect::<Result<_>>()?);
+        selected.extend(self.wants.clone());
+        Ok(Some(selected))
+    }
+
+    /// Select the wanted blobs, and return the other wants.
+    ///
+    /// A client that left out content asks for it file by file later, and a walk
+    /// would read each of these files.
+    async fn take_blobs(
+        &self,
+        operation: &OperationContext,
+        selected: &mut Selected,
+    ) -> Result<Vec<Oid>> {
+        let unknown = self.wants.iter();
+        let unknown = unknown.filter(|want| !self.known.contains_key(*want));
+        let unknown = unknown.copied().collect::<Vec<_>>();
+        let ids = unknown.iter().copied().map(ObjectId::from);
+        let ids = ids.collect::<Vec<_>>();
+        let kinds = operation.pinned_object_kinds(&ids).await?;
+        for (want, kind) in unknown.into_iter().zip(kinds) {
+            if kind == Some(Kind::Blob) {
+                selected.insert(want);
+            }
+        }
+        let wants = self.wants.iter().filter(|want| !selected.contains(want));
+        Ok(wants.copied().collect())
     }
 
     /// Select what recorded changes put between each want and what the client has
@@ -442,7 +526,7 @@ impl<'a> FetchNegotiation<'a> {
                 }
             }
             selected.extend(if overlaps {
-                let (others, _) = self.held(&[have]).await?;
+                let (others, ..) = self.held(&[have]).await?;
                 self.without(&others, missing).await?
             } else {
                 missing
@@ -453,28 +537,44 @@ impl<'a> FetchNegotiation<'a> {
         Ok(open)
     }
 
-    /// Drop what the client has of the recorded changes, if few commits tell it.
+    /// Walk the recorded changes, if few commits tell more about them.
     ///
-    /// These changes start from an older tip that the client named. Its newer commits
-    /// lie inside of them unless someone pushed exactly those.
-    async fn shorten(&self, operation: &OperationContext, selected: &mut Selected) -> Result<bool> {
-        let haves = self.common().filter(|have| selected.contains(have));
+    /// These changes start from an older tip that the client named. Its newer commits lie
+    /// inside of them unless someone pushed exactly those. Returns true if the walk drops
+    /// what the client has of the changes. In a large response, it also learns which
+    /// objects are versions of each other.
+    async fn refine(&self, operation: &OperationContext, selected: &mut Selected) -> Result<bool> {
+        let mut common = self.common().peekable();
+        let has_versions = common.peek().is_some();
+        let has_versions = has_versions && RELATED_OBJECTS.contains(&selected.objects.len());
+        let haves = common.filter(|have| selected.contains(have));
         let haves = haves.collect::<Vec<_>>();
-        if haves.is_empty() {
+        let commits = if has_versions {
+            LONGEST_WALK
+        } else {
+            LONGEST_WALK.min(SHORTENING_COMMITS * haves.len())
+        };
+        if commits == 0 {
             return Ok(false);
         }
         let walk = Walk {
             negotiation: self,
             operation,
-            held: Held::AllBut(&*selected),
-            commits: NATIVE_FETCH_COMMITS.min(SHORTENING_COMMITS * haves.len()),
+            held: &[],
+            newest: i64::MIN,
+            changes: Some(&*selected),
+            commits,
         };
         let mut lacked = Selected::default();
-        let is_short = walk.run(&self.wants, &haves, &mut lacked).await?;
-        if is_short {
-            *selected = lacked;
+        if !walk.run(&self.wants, &haves, &mut lacked).await? {
+            return Ok(false);
         }
-        Ok(is_short)
+        if haves.is_empty() {
+            selected.versions = lacked.versions;
+            return Ok(false);
+        }
+        *selected = lacked;
+        Ok(true)
     }
 
     /// List the closures of those common haves that are known tips.
@@ -510,45 +610,97 @@ impl<'a> FetchNegotiation<'a> {
     }
 
     /// Find a few closures that together hold most of what the client has beyond
-    /// the closures `beyond`. Also returns the common haves that none of them holds.
-    async fn held(&self, beyond: &[Closure]) -> Result<(Vec<Closure>, Vec<Oid>)> {
-        let mut closures = Vec::new();
+    /// the closures `beyond`. Also returns their tips, and the common haves that none
+    /// of them holds.
+    async fn held(&self, beyond: &[Closure]) -> Result<(Vec<Closure>, Vec<Oid>, Vec<Oid>)> {
+        let (mut closures, mut tips) = (Vec::new(), Vec::new());
         let mut open = self.without(beyond, self.common().collect()).await?;
         while closures.len() < HELD_CLOSURES {
             // The client names its newest history first.
-            let Some(closure) = open.iter().find_map(|have| self.known.get(have)) else {
+            let known = open.iter().find_map(|have| self.known.get_key_value(have));
+            let Some((tip, closure)) = known else {
                 break;
             };
             closures.push(*closure);
+            tips.push(*tip);
             open = self.without(&[*closure], open).await?;
         }
-        Ok((closures, open))
+        Ok((closures, tips, open))
     }
 
-    /// Select from complete closures what none of the `held` ones holds.
+    /// Find the time of the newest commit among some tips and what their tags name.
+    async fn newest(&self, operation: &OperationContext, tips: Vec<Oid>) -> Result<i64> {
+        let mut newest = i64::MIN;
+        let mut open = tips;
+        while !open.is_empty() {
+            let mut nested = Vec::new();
+            let read = self.read(operation, &open, |_, object| {
+                match object.kind {
+                    Kind::Commit => newest = newest.max(Commit::parse(object)?.time),
+                    Kind::Tag => nested.push(raw(&tag(object)?.target())?),
+                    Kind::Tree | Kind::Blob => {}
+                }
+                Ok(())
+            });
+            read.await?;
+            open = nested;
+        }
+        Ok(newest)
+    }
+
+    /// Select from the known closures of `wants` what none of the `held` ones holds.
+    ///
+    /// Listing a closure takes time for each of its objects. Most refs lie in the
+    /// history of others, so the first want and the branches spare the rest.
     async fn complete(
-        &mut self,
+        &self,
+        operation: &OperationContext,
         wants: &[Oid],
         held: &[Closure],
         selected: &mut Selected,
     ) -> Result<()> {
-        stoppable(self.cancel, self.closures.load_checkpoint()).await?;
-        for closure in wants.iter().filter_map(|want| self.known.get(want)) {
-            let objects = self.closures.objects_in(*closure);
-            let objects = stoppable(self.cancel, objects).await?;
-            selected.extend(self.without(held, objects).await?);
-        }
+        let held = stoppable(self.cancel, self.closures.objects_in(held)).await?;
+        let branches = self.refs.entries.iter();
+        let branches = branches.filter(|reference| reference.name.starts_with("refs/heads/"));
+        let branches = branches.map(|reference| raw(&reference.target));
+        let branches = branches.collect::<Result<HashSet<_>>>()?;
+        let (first, others) = wants.split_at(wants.len().min(1));
+        let others = others.iter().copied();
+        let (branches, others) = others.partition::<HashSet<_>, _>(|want| branches.contains(want));
+        self.list(first, &held, selected).await?;
+        self.list(&branches, &held, selected).await?;
+        // Each tag has a closure of its own, but adds only itself to that of its commit.
+        let mut tags = self.tags_of(selected)?;
+        tags.retain(|tag| others.contains(tag));
+        self.add_tags(operation, tags, selected).await?;
+        self.list(&others, &held, selected).await
+    }
+
+    /// Select what the known closures of `wants` hold and the ascending list `held`
+    /// lacks. A want that is selected already brings nothing more.
+    async fn list(
+        &self,
+        wants: impl IntoIterator<Item = &Oid>,
+        held: &[Oid],
+        selected: &mut Selected,
+    ) -> Result<()> {
+        let open = wants.into_iter().filter(|want| !selected.contains(want));
+        let closures = open.filter_map(|want| self.known.get(want).copied());
+        let closures = closures.collect::<Vec<_>>();
+        let objects = stoppable(self.cancel, self.closures.objects_in(&closures)).await?;
+        selected.extend(beyond(objects, held));
         Ok(())
     }
 
-    fn native(&self, include_tags: bool) -> NativeFetch {
-        let tags = self.annotated_tags().filter(|_| include_tags);
+    fn native(&self, request: &UploadPackRequest) -> NativeFetch {
+        let tags = self.annotated_tags().filter(|_| request.include_tags);
         let included_tags = tags
             .map(|(target, peeled)| IncludedTag { target, peeled })
             .collect();
         NativeFetch {
             wants: self.wants.iter().copied().map(ObjectId::from).collect(),
             common_haves: self.common().map(ObjectId::from).collect(),
+            filter: native_filter(&request.filter).flatten(),
             included_tags,
             ..NativeFetch::default()
         }
@@ -561,14 +713,24 @@ impl<'a> FetchNegotiation<'a> {
         tags.filter_map(|reference| Some((reference.target, reference.peeled?)))
     }
 
-    /// Add the visible annotated tags whose final object is sent.
-    async fn add_tags(&self, operation: &OperationContext, selected: &mut Selected) -> Result<()> {
-        let mut open = Vec::new();
+    /// List the visible annotated tags whose final object is selected.
+    fn tags_of(&self, selected: &Selected) -> Result<Vec<Oid>> {
+        let mut tags = Vec::new();
         for (target, peeled) in self.annotated_tags() {
             if selected.contains(&raw(&peeled)?) {
-                open.push(raw(&target)?);
+                tags.push(raw(&target)?);
             }
         }
+        Ok(tags)
+    }
+
+    /// Select annotated tags with the tags that they name.
+    async fn add_tags(
+        &self,
+        operation: &OperationContext,
+        mut open: Vec<Oid>,
+        selected: &mut Selected,
+    ) -> Result<()> {
         while !open.is_empty() {
             open.retain(|tag| selected.insert(*tag));
             let mut nested = Vec::new();
@@ -639,6 +801,8 @@ impl<'a> FetchNegotiation<'a> {
 struct Selected {
     objects: Vec<Oid>,
     seen: HashSet<Oid>,
+    /// Versions that walks met, newest first.
+    versions: Vec<VersionPair>,
 }
 
 impl Selected {
@@ -655,18 +819,26 @@ impl Selected {
     }
 
     fn extend(&mut self, oids: Vec<Oid>) {
+        self.seen.reserve(oids.len());
         for oid in oids {
             self.insert(oid);
         }
     }
+
+    /// Drop all but the first `count` objects.
+    fn truncate(&mut self, count: usize) {
+        for oid in self.objects.drain(count..) {
+            self.seen.remove(&oid);
+        }
+    }
 }
 
-/// What the client has with all that it reaches.
-enum Held<'a> {
-    /// The objects of these closures.
-    Closures(&'a [Closure]),
-    /// All that the walk can reach but these objects, which recorded changes name.
-    AllBut(&'a Selected),
+/// What a walk finds below the commits that the client lacks.
+#[derive(Default)]
+struct Content {
+    /// Trees and blobs that the client may lack.
+    objects: BTreeSet<Oid>,
+    versions: Vec<VersionPair>,
 }
 
 /// A walk from wants back to what the client has.
@@ -675,7 +847,12 @@ enum Held<'a> {
 struct Walk<'a> {
     negotiation: &'a FetchNegotiation<'a>,
     operation: &'a OperationContext,
-    held: Held<'a>,
+    /// Closures that the client has.
+    held: &'a [Closure],
+    /// The time of their newest tip. Unless a clock was wrong, they hold no newer commit.
+    newest: i64,
+    /// All that this walk can meet and the client may lack, if recorded changes tell it.
+    changes: Option<&'a Selected>,
     /// Commits that this walk may read.
     commits: usize,
 }
@@ -684,11 +861,11 @@ impl Walk<'_> {
     /// Select what `wants` reach beyond the held objects and beyond `haves`,
     /// whose own closures are not known. Returns false if that is too much to walk.
     async fn run(&self, wants: &[Oid], haves: &[Oid], selected: &mut Selected) -> Result<bool> {
-        let (mut starts, mut trees, mut blobs) = (Vec::new(), Vec::new(), BTreeSet::new());
+        let (mut starts, mut trees, mut content) = (Vec::new(), Vec::new(), Content::default());
         let mut open = wants.to_vec();
         while !open.is_empty() {
-            open.retain(|oid| !selected.contains(oid));
-            open = self.lacked(open).await?;
+            open.retain(|oid| !self.is_known(oid, selected));
+            open = self.negotiation.without(self.held, open).await?;
             let mut nested = Vec::new();
             let read = self.read(&open, |oid, object| {
                 match object.kind {
@@ -698,7 +875,7 @@ impl Walk<'_> {
                         parents: Vec::new(),
                     }),
                     Kind::Blob => {
-                        blobs.insert(oid);
+                        content.objects.insert(oid);
                     }
                     Kind::Tag => {
                         nested.push(raw(&tag(object)?.target())?);
@@ -714,26 +891,31 @@ impl Walk<'_> {
             return Ok(false);
         };
         trees.extend(commits);
-        if !self.new_content(trees, &mut blobs, selected).await? {
+        if !self.new_content(trees, &mut content, selected).await? {
             return Ok(false);
         }
-        blobs.retain(|oid| !selected.contains(oid));
-        let blobs = blobs.into_iter().collect();
-        selected.extend(self.lacked(blobs).await?);
+        let mut objects = content.objects.into_iter().collect::<Vec<_>>();
+        objects.retain(|oid| !self.is_known(oid, selected));
+        if objects.len() > SOUGHT_OBJECTS {
+            // The client can have content without the commits that brought it, for example
+            // by a backport. Many objects are looked up only where they replace nothing.
+            // The others mostly go out as small differences.
+            let newer = content.versions.iter().map(|pair| pair.newer);
+            let newer = newer.collect::<HashSet<_>>();
+            let replaces = |oid: &Oid| newer.contains(&ObjectId::from(*oid));
+            let (replacing, others) = objects.into_iter().partition(replaces);
+            selected.extend(replacing);
+            objects = others;
+        }
+        selected.extend(self.negotiation.without(self.held, objects).await?);
+        selected.versions.extend(content.versions);
         Ok(true)
     }
 
-    /// Drop the objects that are held.
-    async fn lacked(&self, oids: Vec<Oid>) -> Result<Vec<Oid>> {
-        let held = self.holds(&oids).await?;
-        Ok(without(oids, held))
-    }
-
-    async fn holds(&self, oids: &[Oid]) -> Result<Vec<bool>> {
-        match self.held {
-            Held::Closures(closures) => self.negotiation.holds(closures, oids).await,
-            Held::AllBut(objects) => Ok(oids.iter().map(|oid| !objects.contains(oid)).collect()),
-        }
+    /// Whether memory tells that the client has an object or gets it by an earlier plan.
+    fn is_known(&self, oid: &Oid, selected: &Selected) -> bool {
+        let is_unchanged = self.changes.is_some_and(|changes| !changes.contains(oid));
+        is_unchanged || selected.contains(oid)
     }
 
     async fn read(
@@ -747,7 +929,9 @@ impl Walk<'_> {
     /// Select the commits that the client lacks, and return their trees.
     ///
     /// Commits pass newest first, as in Git, so that the walk from `haves` mostly
-    /// marks an ancestor before the walk from `starts` meets it.
+    /// marks an ancestor before the walk from `starts` meets it. A look into the held
+    /// closures takes longer than a step. So the walk goes on meanwhile, up to about
+    /// twice as far as it has to, and looks up several commits at once.
     async fn new_commits(
         &self,
         starts: Vec<Oid>,
@@ -763,13 +947,12 @@ impl Walk<'_> {
         let mut met = HashSet::new();
         open.retain(|oid| met.insert(*oid));
         let mut queue = BinaryHeap::new();
+        let (mut unsought, mut sought) = (Vec::new(), 0);
         let mut past = 0;
         loop {
             // The walk ends at these commits, so it need not read them.
-            let found = self.holds(&open).await?;
-            let mut found = found.into_iter();
             open.retain(|oid| {
-                let is_held = found.next().unwrap_or_default() || selected.contains(oid);
+                let is_held = self.is_known(oid, selected);
                 if is_held {
                     held.insert(*oid);
                 }
@@ -784,6 +967,9 @@ impl Walk<'_> {
                     let commit = Commit::parse(object)?;
                     links += commit.parents.len();
                     queue.push((commit.time, oid));
+                    if commit.time <= self.newest && !held.contains(&oid) {
+                        unsought.push(oid);
+                    }
                     commits.insert(oid, commit);
                 }
                 Ok(())
@@ -793,7 +979,22 @@ impl Walk<'_> {
                 return Ok(None);
             }
             open.clear();
-            if queue.iter().all(|(_, oid)| held.contains(oid)) {
+            let is_past = |held: &HashSet<_>, queue: &BinaryHeap<(i64, Oid)>| {
+                queue.iter().all(|(_, oid)| held.contains(oid))
+            };
+            if unsought.len() > SOUGHT_OBJECTS.min(sought) || is_past(&held, &queue) {
+                sought += unsought.len();
+                let found = self.negotiation.holds(self.held, &unsought).await?;
+                let found = unsought.drain(..).zip(found);
+                let found = found.filter_map(|(oid, is_held)| is_held.then_some(oid));
+                // The closures tell all that these commits lead to. So the walk ends here,
+                // and need not mark that for other commits, as it does from `haves`.
+                let mut ends = HashSet::new();
+                hold(&mut ends, found.collect(), &commits);
+                queue.retain(|(_, oid)| !ends.contains(oid));
+                held.extend(ends);
+            }
+            if is_past(&held, &queue) {
                 // Some clocks are wrong. So a commit that the client has can still lead
                 // to one that counts as new, unless it is older.
                 let new = commits.iter().filter(|(oid, _)| !held.contains(*oid));
@@ -820,16 +1021,8 @@ impl Walk<'_> {
                     continue;
                 };
                 open.extend(commit.parents.iter().filter(|parent| met.insert(**parent)));
-                if !held.contains(&oid) {
-                    continue;
-                }
-                let mut ancestors = commit.parents.clone();
-                while let Some(oid) = ancestors.pop() {
-                    if held.insert(oid)
-                        && let Some(commit) = commits.get(&oid)
-                    {
-                        ancestors.extend(&commit.parents);
-                    }
+                if held.contains(&oid) {
+                    hold(&mut held, commit.parents.clone(), &commits);
                 }
             }
         }
@@ -859,7 +1052,7 @@ impl Walk<'_> {
         Ok(Some(candidates.collect()))
     }
 
-    /// Select the trees that the client lacks, and add the blobs that it may lack.
+    /// Select the trees that the client lacks, and find the blobs that it may lack.
     ///
     /// An entry that a parent has at the same path lies in the closure of that
     /// parent. The client has that closure or gets it with this response. This
@@ -872,22 +1065,30 @@ impl Walk<'_> {
     async fn new_content(
         &self,
         mut level: Vec<Candidate>,
-        blobs: &mut BTreeSet<Oid>,
+        content: &mut Content,
         selected: &mut Selected,
     ) -> Result<bool> {
         let mut compared = HashSet::new();
         level.retain(|candidate| {
             !candidate.parents.contains(&candidate.tree) && compared.insert(candidate.clone())
         });
-        let mut new = Vec::new();
         let mut size = READ_OBJECTS;
         while !level.is_empty() {
-            level.retain(|candidate| !selected.contains(&candidate.tree));
-            let trees = level.iter().map(|candidate| candidate.tree).collect();
-            let trees = self.lacked(trees).await?;
-            new.extend(&trees);
-            let trees = trees.into_iter().collect::<HashSet<_>>();
-            level.retain(|candidate| trees.contains(&candidate.tree));
+            level.retain(|candidate| !self.is_known(&candidate.tree, selected));
+            // A tree that replaces another one is mostly new, and comparing the two takes
+            // less time than a look into the closures. Only they tell that a directory
+            // just moved, or else all of its files would be read as new ones.
+            let placed = level
+                .iter()
+                .filter(|candidate| candidate.parents.is_empty());
+            let placed = placed.map(|candidate| candidate.tree).collect::<Vec<_>>();
+            let moved = self.negotiation.holds(self.held, &placed).await?;
+            let mut moved = moved.into_iter();
+            level.retain(|candidate| {
+                !candidate.parents.is_empty() || !moved.next().unwrap_or_default()
+            });
+            let trees = level.iter().map(|candidate| candidate.tree);
+            content.objects.extend(trees);
 
             let mut next = Vec::new();
             let mut open = level.as_slice();
@@ -914,7 +1115,7 @@ impl Walk<'_> {
                 let trees = trees.iter().zip(&read).collect::<HashMap<_, _>>();
                 for candidate in now {
                     tokio::task::consume_budget().await;
-                    let nested = candidate.compare(&trees, blobs)?;
+                    let nested = candidate.compare(&trees, content)?;
                     next.extend(
                         nested
                             .into_iter()
@@ -929,8 +1130,18 @@ impl Walk<'_> {
             }
             level = next;
         }
-        selected.extend(new);
         Ok(true)
+    }
+}
+
+/// Add commits to `held`, with all that they lead to among those in `commits`.
+fn hold(held: &mut HashSet<Oid>, mut open: Vec<Oid>, commits: &HashMap<Oid, Commit>) {
+    while let Some(oid) = open.pop() {
+        if held.insert(oid)
+            && let Some(commit) = commits.get(&oid)
+        {
+            open.extend(&commit.parents);
+        }
     }
 }
 
@@ -984,12 +1195,20 @@ impl Candidate {
     }
 
     /// Add the blobs that the tree has and none of its parents in `trees` has, and
-    /// return such directories.
+    /// return such directories. Also add what the tree and these blobs replace.
     fn compare(
         &self,
         trees: &HashMap<&Oid, &RemoteGitObject>,
-        blobs: &mut BTreeSet<Oid>,
+        content: &mut Content,
     ) -> Result<Vec<Self>> {
+        let pair = |newer: Oid, older: Oid| VersionPair {
+            newer: newer.into(),
+            older: older.into(),
+        };
+        let older = self.parents.iter().copied();
+        content
+            .versions
+            .extend(older.map(|older| pair(self.tree, older)));
         let mut parents = Vec::with_capacity(self.parents.len());
         for parent in self.parents.iter().filter_map(|parent| trees.get(parent)) {
             parents.push(entries(parent)?.peekable());
@@ -1009,7 +1228,9 @@ impl Candidate {
                 continue;
             }
             if !entry.mode.is_tree() {
-                blobs.insert(oid);
+                content.objects.insert(oid);
+                let older = found.iter().copied();
+                content.versions.extend(older.map(|older| pair(oid, older)));
                 continue;
             }
             nested.push(Self::new(oid, found.iter().copied()));
@@ -1069,6 +1290,16 @@ fn without(mut oids: Vec<Oid>, held: Vec<bool>) -> Vec<Oid> {
     oids
 }
 
+/// Drop the objects that `held` lists too. Both lists are in ascending order.
+fn beyond(mut oids: Vec<Oid>, held: &[Oid]) -> Vec<Oid> {
+    let mut held = held.iter().peekable();
+    oids.retain(|oid| {
+        while held.next_if(|other| *other < oid).is_some() {}
+        held.peek() != Some(&oid)
+    });
+    oids
+}
+
 fn raw(oid: &gix_hash::oid) -> Result<Oid> {
     let oid = oid.as_bytes().try_into();
     oid.map_err(|_| corrupt(CorruptionStage::Locator))
@@ -1106,6 +1337,7 @@ mod tests {
             oid: ObjectId::null(gix_hash::Kind::Sha1),
             kind,
             data: data.into(),
+            chain: None,
         }
     }
 
@@ -1139,10 +1371,51 @@ mod tests {
         let candidate = Candidate::new([10; 20], [[12; 20], [11; 20], [12; 20]]);
         let trees = [&new, &parent, &other];
         let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
-        let mut blobs = BTreeSet::new();
-        let nested = candidate.compare(&trees, &mut blobs).unwrap();
-        assert_eq!(blobs, BTreeSet::from([[2; 20], [3; 20]]));
+        let mut content = Content::default();
+        let nested = candidate.compare(&trees, &mut content).unwrap();
+        assert_eq!(content.objects, BTreeSet::from([[2; 20], [3; 20]]));
         assert_eq!(nested, [Candidate::new([7; 20], [[5; 20]])]);
+    }
+
+    #[test]
+    fn a_tree_names_what_it_and_its_new_files_replace() {
+        let parent = tree(&[("40000", "both", 1), ("100644", "file", 2)]);
+        let other = tree(&[("100644", "file", 3), ("40000", "kind", 4)]);
+        let new = tree(&[
+            ("40000", "both", 5),
+            ("100755", "file", 6),
+            // A file does not replace a directory.
+            ("100644", "kind", 7),
+        ]);
+        let candidate = Candidate::new([10; 20], [[11; 20], [12; 20]]);
+        let trees = [&new, &parent, &other];
+        let trees = candidate.trees().zip(trees).collect::<HashMap<_, _>>();
+        let mut content = Content::default();
+        candidate.compare(&trees, &mut content).unwrap();
+        let versions = content.versions.iter();
+        let versions = versions.map(|pair| [pair.newer, pair.older].map(|oid| oid.as_bytes()[0]));
+        assert_eq!(
+            versions.collect::<Vec<_>>(),
+            [[10, 11], [10, 12], [6, 2], [6, 3]]
+        );
+    }
+
+    #[test]
+    fn objects_beyond_an_ascending_list_are_those_that_it_lacks() {
+        let list = |digits: &[u8]| digits.iter().map(|digit| [*digit; 20]).collect::<Vec<_>>();
+        let left = beyond(list(&[1, 3, 4, 6, 8]), &list(&[0, 1, 2, 4, 5, 9]));
+        assert_eq!(left, list(&[3, 6, 8]));
+        assert_eq!(beyond(list(&[1, 2]), &[]), list(&[1, 2]));
+    }
+
+    #[test]
+    fn a_dropped_object_can_be_selected_again() {
+        let mut selected = Selected::default();
+        selected.extend(vec![[1; 20], [2; 20], [1; 20], [3; 20]]);
+        selected.truncate(1);
+        assert_eq!(selected.objects, [[1; 20]]);
+        assert!(selected.insert([3; 20]));
+        assert!(!selected.insert([1; 20]));
     }
 
     #[test]

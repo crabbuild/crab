@@ -26,7 +26,7 @@ impl Read for ListMergedPullsForRelease {
         let upper = before.map_or(MAX_NUMBER, |number| number.saturating_sub(1));
         let rows = context.query(
             "SELECT number, title, author_issuer, author_subject, author_name, completed_merge, label_ids \
-             FROM repository_pulls WHERE state = ? AND number <= ? ORDER BY number DESC LIMIT ?",
+             FROM repository_pulls WHERE state = ? AND completed_merge IS NOT NULL AND number <= ? ORDER BY number DESC LIMIT ?",
             &[
                 SqlValue::Integer(i64::from(PullState::Merged.code())),
                 integer(upper)?,

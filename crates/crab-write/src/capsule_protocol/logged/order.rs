@@ -14,11 +14,12 @@ const RUN_BYTES: usize = 896 * 1024;
 
 /// One accepted publication with its leaf, and the refs whose tips it needs.
 ///
-/// A publication can need an earlier one of its batch in three ways:
+/// A publication can need an earlier one of its batch in four ways:
 ///
 /// - the evidence of a ref builds on the closure of another ref's tip,
 /// - a commit reaches objects that only the leaf of another push packs, for example
 ///   when a merge brings in a branch,
+/// - its pack holds a delta of an object that only the leaf of another push packs,
 /// - a ref takes a name that another push had to delete first, such as `a/b` after `a`.
 pub(super) struct Entry<'a> {
     pub(super) accepted: &'a AcceptedPublication,
@@ -93,7 +94,8 @@ fn conflicts<'a>(name: &str, moved: &BTreeSet<&'a str>) -> Vec<&'a str> {
     parents.chain(children).copied().collect()
 }
 
-/// For each leaf, the earlier ones that hold objects which it shows but does not pack.
+/// For each leaf, the earlier ones that hold objects which it does not pack, but shows
+/// or needs to decode its own.
 fn suppliers(leaves: &[Option<CapsuleRun>]) -> Result<Vec<BTreeSet<usize>>> {
     let mut holders = HashMap::new();
     // Leaves that can hold any object, because nothing here lists theirs.
@@ -109,19 +111,29 @@ fn suppliers(leaves: &[Option<CapsuleRun>]) -> Result<Vec<BTreeSet<usize>>> {
         let packed = leaf.admission();
         let mut needed = BTreeSet::new();
         let mut is_unknown = false;
+        let mut need = |oid: &str| -> Result<()> {
+            let oid = object_id(oid)?;
+            if packed.is_some_and(|packed| packed.object_members(&oid).is_some()) {
+                return Ok(());
+            }
+            match holders.get(&oid) {
+                Some(holder) => _ = needed.insert(*holder),
+                None => is_unknown = true,
+            }
+            Ok(())
+        };
         for capsule in leaf.capsules() {
             let Some(evidence) = capsule.visibility_delta()? else {
                 continue;
             };
             for oid in evidence.edits().values().flat_map(|edit| &edit.added) {
-                let oid = object_id(oid)?;
-                if packed.is_some_and(|packed| packed.object_members(&oid).is_some()) {
-                    continue;
-                }
-                match holders.get(&oid) {
-                    Some(holder) => _ = needed.insert(*holder),
-                    None => is_unknown = true,
-                }
+                need(oid)?;
+            }
+        }
+        // A delta can build on an older version, which no evidence has to add.
+        for pack in leaf.git_packs() {
+            for base in pack.external_delta_bases() {
+                need(base)?;
             }
         }
         if is_unknown {

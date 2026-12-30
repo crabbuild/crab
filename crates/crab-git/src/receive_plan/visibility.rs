@@ -14,12 +14,6 @@ pub trait VisibilitySource: GraphSource {
     /// Tips that end a walk. None may lie in the closure of another.
     fn prior_tips(&self) -> Vec<ObjectId>;
 
-    /// Whether a prior closure can hold objects without a trusted kind, because an
-    /// earlier plan for the same push described it.
-    fn priors_hold_received(&self) -> bool {
-        false
-    }
-
     /// Whether any prior tip reaches each object, in order.
     fn in_prior_closures(
         &mut self,
@@ -36,11 +30,10 @@ pub enum RefVisibility {
     Replacement { objects: Vec<ObjectId> },
 }
 
-/// What `to` reaches and `from`, an older commit of the same branch, does not.
+/// What one commit of a branch reaches beyond the commit of the step before.
 #[derive(Debug, PartialEq, Eq)]
 pub struct HistoryStep {
-    pub from: ObjectId,
-    pub to: ObjectId,
+    pub commit: ObjectId,
     /// In ascending order.
     pub added: Vec<ObjectId>,
 }
@@ -133,11 +126,10 @@ pub fn beyond_priors<R: Received, S: VisibilitySource, C: Fn() -> bool>(
     }
 }
 
-/// Splits what `tip` reaches at commits of its first-parent history.
+/// Splits what the commit `tip` reaches along its first-parent history, oldest first.
 ///
-/// Each step starts where the one before ends, and the last one ends at `tip`. So
-/// they turn the complete closure of `tip` into the closures of all these commits.
-/// Newer steps are shorter. The oldest are left out if all of them would list more
+/// The steps up to a commit make up its complete closure. So the first one lists all
+/// that its commit reaches, and it takes in the next one while the others list more
 /// than `max_objects`.
 pub fn history_steps<R: Received, S: VisibilitySource, C: Fn() -> bool>(
     graph: &mut ReceivedGraph<'_, R>,
@@ -149,40 +141,35 @@ pub fn history_steps<R: Received, S: VisibilitySource, C: Fn() -> bool>(
 ) -> Result<Vec<HistoryStep>> {
     let mut validator = Validator::new(graph, source, limits, cancelled);
     let mut reached = Reached::default();
-    let mut steps = VecDeque::new();
+    let mut steps = VecDeque::<HistoryStep>::new();
     let mut listed = 0;
-    let mut from = None;
-    for to in validator.milestones(tip)? {
+    for commit in validator.first_parents(tip)? {
         // No later commit may add its links before this walk ends. A cover would
-        // otherwise rely on a tree that `to` does not reach.
-        let content = validator.history(&mut reached, to, &[], None)?;
+        // otherwise rely on a tree that `commit` does not reach.
+        let content = validator.history(&mut reached, commit, &[], None)?;
         validator.content(&mut reached, content, &[])?;
         let added = sorted(std::mem::take(&mut reached.order));
-        if let Some(from) = from.replace(to) {
+        if !steps.is_empty() {
             listed += added.len();
-            steps.push_back(HistoryStep { from, to, added });
         }
+        steps.push_back(HistoryStep { commit, added });
         while listed > max_objects
-            && let Some(step) = steps.pop_front()
+            && let Some(first) = steps.pop_front()
+            && let Some(next) = steps.front_mut()
         {
-            listed -= step.added.len();
+            listed -= next.added.len();
+            let later = std::mem::replace(&mut next.added, first.added);
+            next.added.extend(later);
         }
+    }
+    if let Some(first) = steps.front_mut() {
+        first.added.sort_unstable();
     }
     Ok(steps.into())
 }
 
 /// Links that a walk looks ahead for objects to read together.
 const LOOK_AHEAD: usize = 1024;
-
-/// Fewest first parents that a [`HistoryStep`] covers.
-///
-/// A new branch from a commit between two steps costs a walk down to the older one.
-const LEAST_STEP: usize = 32;
-
-/// How many times its own length a longer step lies away from the tip.
-///
-/// People start branches at recent commits more often than at old ones.
-const STEP_DISTANCE: usize = 64;
 
 fn sorted(mut oids: Vec<ObjectId>) -> Vec<ObjectId> {
     oids.sort_unstable();
@@ -256,33 +243,18 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         })
     }
 
-    /// Commits on the first-parent history of `tip`, from the oldest to `tip` itself.
-    fn milestones(&mut self, tip: ObjectId) -> Result<Vec<ObjectId>> {
-        let mut milestones = vec![tip];
-        let mut commit = tip;
-        while self.kind(commit)? == Kind::Tag {
+    /// Commits on the first-parent history of the commit `tip`, from the oldest on.
+    fn first_parents(&mut self, tip: ObjectId) -> Result<Vec<ObjectId>> {
+        let mut commits = Vec::new();
+        let mut next = Some(tip);
+        while let Some(oid) = next {
             self.step()?;
-            commit = self.target(commit)?;
+            commits.push(oid);
+            let commit = self.commit(oid)?;
+            next = parents(&commit).next();
         }
-        if self.kind(commit)? == Kind::Commit {
-            let mut distance = 0;
-            let mut next = LEAST_STEP;
-            loop {
-                let node = self.load(commit)?;
-                let Some(parent) = parents(&node).next() else {
-                    break;
-                };
-                self.step()?;
-                commit = parent;
-                distance += 1;
-                if distance == next {
-                    milestones.push(commit);
-                    next += LEAST_STEP.max(distance / STEP_DISTANCE);
-                }
-            }
-        }
-        milestones.reverse();
-        Ok(milestones)
+        commits.reverse();
+        Ok(commits)
     }
 
     /// Find the commits and tags that `new` reaches, and list what else they link to.
@@ -337,7 +309,11 @@ impl<R: Received, S: VisibilitySource, C: Fn() -> bool> Validator<'_, '_, R, S, 
         let unproven = links.iter().filter(|link| !link.proven);
         self.ask_unreceived(unproven.map(|link| link.oid))?;
         if !priors.is_empty() {
-            let asks_all = self.source.priors_hold_received();
+            // The closure of a received tip can hold received objects, of which the
+            // source has no proof.
+            let incoming = self.graph.incoming;
+            let is_received = |oid| incoming.get(oid).is_some_and(|object| !object.base);
+            let asks_all = priors.iter().any(is_received);
             let asked = links
                 .iter()
                 .filter(|link| asks_all || link.proven || !self.graph.is_ruled_out(&link.oid))

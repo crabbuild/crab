@@ -222,6 +222,9 @@ async fn pull_view<'a>(
         .head_repository
         .filter(|_| !public_reader)
         .and_then(|id| git::fork_repository(server, repo, id).ok());
+    // GitHub merges have a historical comparison but no local publication.
+    // A branch reused after import cannot describe that comparison.
+    let current = current.filter(|_| pull.state != PullState::Merged);
     let base_oid = pull.merge.as_ref().map_or_else(
         || current.map_or(pull.comparison_snapshot().0, |value| value.0.as_str()),
         |merge| merge.base_oid.as_str(),
@@ -1432,7 +1435,9 @@ async fn edit(
     if assignee_change && !can_triage {
         return Err(Error::AssigneePermission);
     }
-    if input.state == Some(PullState::Merged) || (pull.merge.is_some() && input.state.is_some()) {
+    if input.state == Some(PullState::Merged)
+        || (pull.state == PullState::Merged && input.state.is_some())
+    {
         return Err(Error::Invalid("Merged pull requests cannot change state"));
     }
     if input.version != pull.version {

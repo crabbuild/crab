@@ -4,7 +4,7 @@ import { lazy, Suspense, useState } from "react";
 import { Result } from "@/components/request/result";
 import { type Diff, type Repository } from "@/lib/api";
 import type { IcebergTableView } from "@/lib/contracts";
-import { useTableCatalog } from "../table-read";
+import { tablePointer, useTableCatalog } from "../table-read";
 
 import { repoHref } from "@/lib/repository-route";
 const SemanticDiff = lazy(() => import("../table-review"));
@@ -18,12 +18,9 @@ export function TableFileDiff({
   access?: DiffReviewState["tableAccess"];
 }) {
   const [open, setOpen] = useState(false);
-  const match = /^\.iceberg\/((?:[a-z0-9_]+\/)+)([a-z0-9_]+)\.json$/.exec(
-    file.path,
-  );
+  const match = tablePointer(file.path);
   if (!match) return null;
-  const [, folder, table] = match;
-  const namespace = folder.slice(0, -1).replaceAll("/", ".");
+  const { namespace, table } = match;
   return (
     <Disclosure
       className="border-b px-4 py-3 text-sm"

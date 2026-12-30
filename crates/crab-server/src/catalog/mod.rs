@@ -2312,7 +2312,7 @@ impl CatalogStore {
     }
 
     #[cfg(test)]
-    async fn write_fixture(
+    pub(crate) async fn write_fixture(
         &self,
         document: &CatalogDocument,
         etag: Option<ETag>,

@@ -103,7 +103,7 @@ impl PlacedPack<'_> {
             layered_range_bytes(bytes, 0, self.member.pack())?,
             layered_range_bytes(bytes, 0, self.index)?,
             layered_range_bytes(bytes, 0, self.member.reverse_index())?,
-            None,
+            Some(layered_range_bytes(bytes, 0, self.member.locator())?),
         )?)
     }
 
@@ -114,6 +114,7 @@ impl PlacedPack<'_> {
             length: range.length(),
             blake3: range.blake3().to_owned(),
         };
+        let lacks_bases = !self.member.external_delta_bases().is_empty();
         Ok(RemoteGitPackSource::embedded_lazy_index(
             self.path(layout),
             self.member.pack().offset(),
@@ -122,7 +123,7 @@ impl PlacedPack<'_> {
             sidecar(self.index),
             sidecar(self.member.reverse_index()),
         )?
-        .with_lazy_kinds(sidecar(self.member.locator()))?)
+        .with_lazy_kinds(sidecar(self.member.locator()), lacks_bases)?)
     }
 
     fn path(&self, layout: &StoreLayout<Store>) -> ObjectPath {

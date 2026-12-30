@@ -29,6 +29,27 @@ integration surfaces should be recorded here before release.
   files that another branch already has. Each one used to read what every branch
   of the repository reaches. Fetches by clients that still have a deleted branch
   did the same.
+- Pushes to Crab Server keep the deltas that their clients send. A small edit writes
+  about a quarter of the bytes to object storage, and waits for no read of a
+  checkpoint that the node has read before.
+- New branches and tags at older commits no longer make Crab Server list the whole
+  history, and up to 1,024 refs can go through the push log at once.
+- Clones start while Crab Server still writes their pack. The first clone after a push
+  no longer compresses the repository again, and one of an old branch is as small as
+  the stored packs.
+- A client that is more than 1,024 commits behind no longer waits for native Git on
+  Crab Server.
+- Each node of Crab Server keeps copies of checkpoints and packs on its local disk. They
+  take up to an eighth of the staging volume. Give that volume at least
+  [four times the packed size](crates/crab-server/docs/limits.md#disk-and-shutdown) of
+  your largest repository.
+- The push log of Crab Server has a new format that earlier versions cannot read.
+  [Upgrade all nodes at once](crates/crab-server/DESIGN.md#upgrade-all-nodes-at-once).
+- Blame, file history and the last commit of each file open much faster on Crab
+  Server the first time. They used to read the browse index and the versions of a
+  file from object storage one after the other. A server now keeps a bounded copy
+  of the index on its disk and reads many versions together. The copies are only a
+  cache, and a restart begins without them.
 - A reader who knows the ID of a removed commit can no longer get it from Crab
   Server while an Actions run retains it. A fetch with local history, a Crab file
   download or an Iceberg query used to return it.

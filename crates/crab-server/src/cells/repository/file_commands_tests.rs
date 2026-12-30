@@ -314,10 +314,69 @@ fn maximum_qualified_identity_keeps_the_command_below_native_limits_without_cont
             plan_id: binding.plan().unwrap(),
         }),
         iceberg_artifact: None,
+        replay_bucket: None,
         iceberg_rejection: None,
     };
     assert!(
         serde_json::to_vec(&record).unwrap().len() < crate::cells::application::MAX_DOCUMENT_BYTES
     );
     assert!(serde_json::to_vec(&reservation).unwrap().len() < 32 * 1024);
+}
+
+pub(in crate::cells::repository) struct ReclaimLater;
+
+impl Mutation for ReclaimLater {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 65_495;
+    type Input = iceberg_maintenance::Scope;
+    type Output = ();
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        scope: Self::Input,
+    ) -> crate::cells::Result<MutationResult<()>> {
+        let sweep = iceberg_replay::oldest(cx, scope)?.unwrap();
+        assert!(matches!(
+            iceberg_replay::Reclaim::execute(cx, (scope, sweep))?,
+            MutationResult::Rejected(())
+        ));
+        cx.wait(42 * 60 * 1000);
+        iceberg_replay::Reclaim::execute(cx, (scope, sweep))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn expired_browser_ids_never_reserve_a_second_publication_after_reclamation() {
+    let directory = tempfile::tempdir().unwrap();
+    let node = runtime::test_node(directory.path(), "127.0.0.1:8788".parse().unwrap()).await;
+    let repository = Uuid::new_v4();
+    node.client.initialize(repository).await.unwrap();
+    let mut binding = binding(repository);
+    binding.kind = Kind::Iceberg;
+    let scope = iceberg_maintenance::Scope {
+        ownership: 1,
+        placement: 1,
+    };
+    let request = || {
+        (
+            Reservation {
+                binding: binding.clone(),
+                author: author("Alice"),
+            },
+            iceberg_replay::Source::Browser,
+        )
+    };
+    for _ in 0..2 {
+        let result = write::<iceberg_replay::Reserve>(&node.client, repository, request())
+            .await
+            .unwrap();
+        assert!(saved(result).replay_bucket.is_some());
+    }
+    write::<ReclaimLater>(&node.client, repository, scope).await;
+    assert!(
+        write::<iceberg_replay::Reserve>(&node.client, repository, request())
+            .await
+            .is_none()
+    );
+    close(node).await;
 }

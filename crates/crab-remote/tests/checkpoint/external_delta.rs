@@ -249,7 +249,8 @@ async fn native_capsule_install_repairs_uncheckpointed_delta_chains_and_reuses_c
                 .iter()
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>();
-            assert_eq!(paths.len(), 3);
+            // The complete pack, and one with the deltas of both others.
+            assert_eq!(paths.len(), 2);
             if let Some(prior) = prior.replace(paths.clone()) {
                 assert_eq!(paths, prior);
             }
@@ -718,4 +719,48 @@ async fn split_merges_keep_deltas_of_each_branch_readable() {
         .collect::<Vec<_>>();
     assert_eq!(outside_bases, [0, 1, 1, 1]);
     verify_git_blobs(&layout, &after, &blobs).await;
+}
+
+/// Pending commits are listed by the names of their tags, so one can come before the
+/// commit that brought the base of its delta.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_merges_keep_deltas_between_branches_readable() {
+    let (layout, _) = empty_fixture().await;
+    publish_blob(&layout, "checkpointed").await;
+    checkpoint(&layout).await;
+    let older = noise(0, 700 * 1024);
+    let mut newer = older.clone();
+    newer[0] ^= 0xa5;
+    let large = noise(1, 990 * 1024);
+    for (name, pack) in [
+        ("b-older", blob_pack(&older)),
+        ("d-newer", dependent_blob_pack(&older, &newer)),
+        ("e-newer", blob_pack(&newer)),
+        ("a-older", dependent_blob_pack(&newer, &older)),
+        // It fills a merge, so those listed before and after it merge apart.
+        ("c-large", blob_pack(&large)),
+    ] {
+        advance_tag(&layout, name, None, pack).await;
+    }
+    for ordinal in 0..60 {
+        publish_blob(&layout, &format!("f-{ordinal:02}")).await;
+    }
+    let before = view(&layout).await;
+    assert_eq!(before.capsule_run_sources().len(), 65);
+    let first = &before.capsule_run_sources()[0].members()[0];
+    assert_eq!(first.external_delta_bases().len(), 1);
+
+    let outcome = crab_remote::checkpoint::publish_capsule_checkpoint_from_view(
+        &layout,
+        &before,
+        0,
+        LIMIT / 4,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(outcome.published);
+    let blobs = [("a-older", older.as_slice()), ("e-newer", newer.as_slice())];
+    verify_git_blobs(&layout, &view(&layout).await, &blobs).await;
 }

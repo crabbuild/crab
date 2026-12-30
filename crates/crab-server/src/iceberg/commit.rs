@@ -73,6 +73,10 @@ pub(super) enum Change {
         target: Option<Target>,
         as_of_ms: i64,
     },
+    Evolve {
+        table: TableName,
+        patches: Vec<metadata::evolution::Patch>,
+    },
     Restore {
         table: TableName,
         snapshot: i64,
@@ -323,6 +327,7 @@ impl Catalog {
         let operation = match change {
             Change::Maintain { .. } => "maintenance",
             Change::Restore { .. } => "restore_snapshot",
+            Change::Evolve { .. } => "evolve_schema",
             Change::Transaction(_) => "transaction",
             _ => "catalog_change",
         };
@@ -402,6 +407,43 @@ impl Catalog {
                 Err(error) => return Err(publication_failure(&error)),
             }
         }
+    }
+
+    pub(super) async fn preview_edit(
+        &self,
+        change: &Change,
+        expected: ObjectId,
+    ) -> Result<i32, CatalogError> {
+        let (Change::Evolve { table, .. } | Change::Restore { table, .. }) = change else {
+            return Err(CatalogError::BadRequest(
+                "Choose a schema edit or snapshot to preview".into(),
+            ));
+        };
+        self.branch()?;
+        self.current_writer().await?;
+        let reader = self.read().await?;
+        let result = async {
+            if reader.snapshot.commit_oid() != expected {
+                return Err(CatalogError::CommitFailed(
+                    "The branch changed. Refresh Tables and review again.".into(),
+                )
+                .into());
+            }
+            let now = crate::cells::unix_now_ms()
+                .map_err(|error| super::app_failure(crate::app::Error::Cell(error)))?;
+            let mut prepared = Prepared::default();
+            // These edits only build metadata in memory. Upload and Git
+            // publication belong to build(), after a fresh expected-head check.
+            self.edit(&reader, change, &mut prepared, now).await?;
+            let edit = prepared
+                .get(table)
+                .ok_or_else(|| CatalogError::BadRequest("No changes to publish".into()))?;
+            Ok(edit.loaded.metadata.current_schema_id)
+        }
+        .await;
+        let schema = reader.finish(result).await?;
+        self.current_writer().await?;
+        Ok(schema)
     }
 
     /// Builds the change on the branch's current head.
@@ -725,6 +767,26 @@ impl Catalog {
                 };
                 Ok((edit, outcome, message.into()))
             }
+            Change::Evolve { table, patches } => {
+                let pointer = reader.table(table).await?;
+                let base = self.metadata(&pointer).await?;
+                let request = TableCommit {
+                    table: table.clone(),
+                    requirements: Vec::new(),
+                    updates: metadata::evolution::updates(&base, patches)?,
+                };
+                let builder = Builder::new(base.clone(), self.repository.id, now_ms);
+                let previous = Loaded {
+                    location: pointer.metadata_location,
+                    metadata: base,
+                };
+                self.prepare_table(builder, Some(previous), &request, prepared, &mut edit)?;
+                Ok((
+                    edit,
+                    Outcome::Done,
+                    format!("Evolve Iceberg schema for {table}"),
+                ))
+            }
             Change::Restore { table, snapshot } => {
                 let pointer = reader.table(table).await?;
                 let base = self.metadata(&pointer).await?;
@@ -748,8 +810,12 @@ impl Catalog {
                         max_ref_age_ms: policy.and_then(|v| v.max_ref_age_ms),
                     }],
                 };
-                self.commit_table(reader, &request, prepared, now_ms, &mut edit)
-                    .await?;
+                let builder = Builder::new(base.clone(), self.repository.id, now_ms);
+                let previous = Loaded {
+                    location: pointer.metadata_location,
+                    metadata: base,
+                };
+                self.prepare_table(builder, Some(previous), &request, prepared, &mut edit)?;
                 Ok((
                     edit,
                     Outcome::Done,
@@ -799,7 +865,6 @@ impl Catalog {
     ) -> Result<(Loaded, Action), Failure> {
         let repository = self.repository.id;
         let table = &commit.table;
-        let path = tree::pointer_path(table);
         let (builder, previous) = match reader.pointer(table).await? {
             Some(pointer) => {
                 let base = self.metadata(&pointer).await?;
@@ -846,6 +911,20 @@ impl Catalog {
                 )
             }
         };
+        self.prepare_table(builder, previous, commit, prepared, edit)
+    }
+
+    fn prepare_table(
+        &self,
+        builder: Builder,
+        previous: Option<Loaded>,
+        commit: &TableCommit,
+        prepared: &mut Prepared,
+        edit: &mut Edit,
+    ) -> Result<(Loaded, Action), Failure> {
+        let repository = self.repository.id;
+        let table = &commit.table;
+        let path = tree::pointer_path(table);
         let base = previous.as_ref().map(|current| current.location.clone());
         if let Some(saved) = prepared.get(table).filter(|saved| saved.previous == base) {
             let (loaded, action) = (saved.loaded.clone(), saved.action.clone());

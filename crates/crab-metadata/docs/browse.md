@@ -301,10 +301,15 @@ contract](../../../crab/docs/architecture/indexed-remote-reads.md#paged-path-sta
 
 Path-state nodes retain deletion/type-reset ordinals and historical descendants.
 A reset masks older visible values; it does not mutate prior commit roots.
-`last_change` locates candidate changes for absent paths as well as visible
-ones. A covering reset may nominate a never-existing descendant; raw tree
-comparison must decide whether that candidate actually changed the requested
-path.
+`PathStateReader::changes` follows the candidate changes of one path, newest first,
+for absent paths as well as visible ones. A covering reset may nominate a
+never-existing descendant; raw tree comparison must decide whether that candidate
+actually changed the requested path.
+
+Uploads of a commit graph, path state or object index keep a [local
+copy](../../crab-storage/docs/transport.md#keep-copies-on-the-local-disk) if the store
+has room for them. A process that did not write them can load what `files` and
+`body_path` name. Pages are verified in the same way, wherever they come from.
 
 Full loads, resumable construction, compaction and maintenance scans retain
 markers. Unsupported experimental descriptors have no alternate codec.

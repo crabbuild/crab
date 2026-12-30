@@ -55,7 +55,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `server/http/owner.rs` | Proves which node owns a repository and forwards its requests there. Has the owner install accepted pushes when another node must read them. Every node answers `git-upload-pack` discovery itself after admission, because the answer names only what the server can do. Sends a Git request to the last known owner before this node checks it (`relay`), if this node admitted the same credential to that repository in the last ten minutes. |
 | `src/repository/mod.rs` | Pinned reads and maintenance. |
 | `repository/views.rs` | The last opened Git view of each repository, for its next request or push log session. |
-| `repository/history.rs` | Older tips of a repository that its first push told, until a checkpoint has them. |
+| `repository/history.rs` | What each commit of a repository's long branch added, for later branches and tags at older commits. |
 | `src/app.rs` | HTTP authorization and Cell error mapping. Composes current native team and catalog grants for every request. |
 | `peer/` | Private peer transport. TLS lives in `peer/tls/`. |
 | `server/` | Composes the owners above and manages ordered startup/shutdown. |
@@ -98,6 +98,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `git/receive/recent_pushes.rs` | Records recent-push candidates before Git publication. |
 | `api/fork_sync.rs`, `git/receive/fork_sync.rs` | Copy a missing upstream branch or fast-forward an existing one. |
 | `git_import/authority.rs` | Applies current creation visibility policy to the acting member of an organization Git import. |
+| `git_import/github/` | Optional GitHub history after Git publication. The Repository Cell command in `cells/repository/github_import/` imports bounded batches and records source identities atomically. Historical reviews never authorize a merge. |
 | `git_import/jobs/` | Actor-scoped durable import status and worker heartbeats. |
 | `git_import/workflow.rs` | Publishes the selected visibility at catalog readiness, after snapshot verification. |
 | `repository/commit_closures.rs` | Reconciles live and interrupted commit-closure writes. |

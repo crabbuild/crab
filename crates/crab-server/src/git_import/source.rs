@@ -28,6 +28,8 @@ pub(super) struct GitImportRequest {
     /// Keep following the source as a read-only pull mirror.
     #[serde(default)]
     mirror: bool,
+    #[serde(default)]
+    include_issues_and_pulls: bool,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,7 @@ pub(super) struct ValidatedImport {
     pub(super) fork_head: Option<super::ForkHead>,
     pub(super) default_branch_only: bool,
     pub(super) mirror: bool,
+    pub(super) include_issues_and_pulls: bool,
     pub(super) owner: String,
     pub(super) name: String,
     pub(super) description: String,
@@ -51,6 +54,9 @@ pub(super) fn validate_request(
     allowed_hosts: &[String],
 ) -> Result<ValidatedImport, ImportError> {
     let source = normalize_source(&request.source, allowed_hosts)?;
+    if request.include_issues_and_pulls {
+        github_repository(&source)?;
+    }
     if organization.is_none() && !request.properties.is_empty() {
         return Err(ImportError::Invalid(
             "Repository properties are available for organization imports",
@@ -75,6 +81,7 @@ pub(super) fn validate_request(
         fork_head: None,
         default_branch_only: false,
         mirror: request.mirror,
+        include_issues_and_pulls: request.include_issues_and_pulls,
         owner,
         name,
         description,
@@ -82,6 +89,19 @@ pub(super) fn validate_request(
         properties: request.properties,
         token,
     })
+}
+
+pub(super) fn github_repository(source: &str) -> Result<&str, ImportError> {
+    source
+        .strip_prefix("https://github.com/")
+        .and_then(|path| path.strip_suffix(".git"))
+        .filter(|path| {
+            path.split_once('/')
+                .is_some_and(|(owner, name)| valid_identifier(owner) && valid_identifier(name))
+        })
+        .ok_or(ImportError::Invalid(
+            "Issue and pull request import requires a GitHub.com repository",
+        ))
 }
 
 /// A source token for `source`, trimmed; blank means none.
@@ -117,26 +137,23 @@ pub(super) fn description(value: &str) -> Result<String, ImportError> {
 }
 
 pub(super) fn stored_request(
-    source: String,
-    owner: String,
-    name: String,
+    status: &super::jobs::Status,
     description: String,
-    visibility: Visibility,
     token: Option<String>,
-    mirror: bool,
     allowed_hosts: &[String],
 ) -> Result<ValidatedImport, ImportError> {
     validate_request(
         GitImportRequest {
             request_id: None,
-            source,
-            owner: Some(owner),
-            name,
+            source: status.source.clone(),
+            owner: Some(status.owner.clone()),
+            name: status.name.clone(),
             description: Some(description),
-            visibility,
+            visibility: status.visibility,
             properties: BTreeMap::new(),
             token,
-            mirror,
+            mirror: status.mirror,
+            include_issues_and_pulls: status.github.is_some(),
         },
         None,
         allowed_hosts,
@@ -408,6 +425,24 @@ mod tests {
                 "https://github.com/denoland/celld.git"
             );
         }
+    }
+
+    #[test]
+    fn github_history_requires_a_canonical_github_com_repository() {
+        for source in [
+            "https://github.com.example/team/project.git",
+            "https://github.com:8443/team/project.git",
+            "https://github.com/team/nested/project.git",
+            "https://github.com/team/project%2fother.git",
+        ] {
+            assert!(github_repository(source).is_err(), "{source}");
+        }
+        let request = serde_json::from_value(serde_json::json!({
+            "owner": "team", "name": "project", "source": "https://git.example/team/project",
+            "include_issues_and_pulls": true,
+        }))
+        .unwrap();
+        assert!(validate_request(request, None, &["git.example".into()]).is_err());
     }
 
     #[test]

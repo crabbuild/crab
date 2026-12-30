@@ -470,6 +470,7 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   const config = "default",
     split = "articles";
   let calls = 0;
+  let mismatch: Record<string, unknown> = {};
   let rows = 0;
   const snapshot = (commit: string, keys: string[]) => ({
     commit,
@@ -541,8 +542,12 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
     calls++;
     return route.fulfill({
       json: {
+        repository: fixture.lifecycle.repositoryId,
+        config,
+        split,
         base: snapshot(base_oid, ["A17", "B09"]),
-        head: snapshot(calls === 1 ? head_oid : base_oid, ["B09", "C31"]),
+        head: snapshot(head_oid, ["B09", "C31"]),
+        ...mismatch,
       },
     });
   });
@@ -566,14 +571,16 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   await expect(results).toContainText("Up 1");
   await expect(results).toContainText("Left top 2");
   await expect(results).toContainText("New to top 2");
-  await expect(results.getByRole("link", { name: /Open A17/ })).toHaveAttribute(
-    "href",
-    new RegExp(base_oid + ".*row=2"),
-  );
-  await expect(results.getByRole("link", { name: /Open C31/ })).toHaveAttribute(
-    "href",
-    new RegExp(head_oid + ".*row=3"),
-  );
+  for (const [key, commit, row] of [
+    ["A17", base_oid, "2"],
+    ["C31", head_oid, "3"],
+  ]) {
+    const link = results.getByRole("link", { name: "Open " + key });
+    await expect(link).toHaveAttribute(
+      "href",
+      `/team/project/datasets/${commit}?repository_id=${fixture.lifecycle.repositoryId}&config=default&split=articles&row=${row}`,
+    );
+  }
   await page.setViewportSize({ width: 390, height: 830 });
   await results.scrollIntoViewIfNeeded();
   await expect(results).toBeInViewport();
@@ -589,9 +596,22 @@ test("replays one vector on the pinned PR revisions and shows a lost required ke
   await expect(page.getByText(/Enter a JSON array/)).toBeVisible();
   expect(calls).toBe(1);
   await vector.fill("[-9,1]");
-  await run.click();
-  await expect(
-    page.getByText(/does not match the selected revisions/),
-  ).toBeVisible();
-  await expect(results).toHaveCount(0);
+  for (const invalid of [
+    { repository: "00000000-0000-4000-8000-000000000123" },
+    { config: "other" },
+    { split: "train" },
+    { head: snapshot(base_oid, ["B09", "C31"]) },
+    { base: snapshot(head_oid, ["A17", "B09"]) },
+  ]) {
+    mismatch = invalid;
+    const previous = calls;
+    await run.click();
+    await expect(
+      page.getByText(
+        /does not match the selected repository, split, or revisions/,
+      ),
+    ).toBeVisible();
+    expect(calls).toBe(previous + 1);
+    await expect(results).toHaveCount(0);
+  }
 });

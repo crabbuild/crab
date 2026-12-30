@@ -5,10 +5,10 @@ import {
   ServerIcon,
   DownloadIcon,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { endpoint, type Repository } from "@/lib/api";
-import { useRequestLifetime } from "@/lib/request-lifetime";
+import { RequestIdentity, useRequestLifetime } from "@/lib/request-lifetime";
 import { DataTable } from "./files/previews/data/explorer";
 import type { Execution } from "./table-query";
 
@@ -49,15 +49,31 @@ export function dataInput({
 }
 
 export function TableRows(props: TableSource & { canCompute: boolean }) {
+  const identity = useContext(RequestIdentity);
+  const scope = identity
+    ? JSON.stringify([
+        identity,
+        props.repo.id,
+        props.commit,
+        props.namespace,
+        props.table,
+        props.snapshot,
+      ])
+    : undefined;
   return (
     <div className="space-y-4">
-      {props.canCompute && <ServerPreview {...props} />}
-      <LocalRows {...props} />
+      {props.canCompute && (
+        <ServerPreview
+          {...props}
+          layoutKey={scope && "crab:grid:preview:" + scope}
+        />
+      )}
+      <LocalRows {...props} layoutKey={scope && "crab:grid:local:" + scope} />
     </div>
   );
 }
 
-function ServerPreview(props: TableSource) {
+function ServerPreview(props: TableSource & { layoutKey?: string }) {
   const [result, setResult] = useState<Execution>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
@@ -144,14 +160,26 @@ function ServerPreview(props: TableSource) {
       )}
       {result && (
         <div className="border-t">
-          <DataTable tableTools data={result.data} name="Sample rows" />
+          <DataTable
+            tableTools
+            layoutKey={props.layoutKey}
+            data={result.data}
+            name="Sample rows"
+          />
         </div>
       )}
     </section>
   );
 }
 
-function LocalRows({ repo, commit, namespace, table, snapshot }: Props) {
+function LocalRows({
+  repo,
+  commit,
+  namespace,
+  table,
+  snapshot,
+  layoutKey,
+}: Props & { layoutKey?: string }) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<State>();
   const url = endpoint(repo, "tables/rows", {
@@ -250,6 +278,7 @@ function LocalRows({ repo, commit, namespace, table, snapshot }: Props) {
           }
         >
           <Workbench
+            layoutKey={layoutKey}
             bytes={result.bytes}
             format="iceberg"
             name={`${namespace}.${table}`}

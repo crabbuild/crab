@@ -32,56 +32,31 @@ const MAX_IMPORT_MIRROR_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 const IMPORT_MIRROR_RESERVE_MARGIN: u64 = 64 * 1024 * 1024;
 
 pub(super) async fn run_import(
-    server: Arc<Server>,
-    context: ImportContext,
-    job: Arc<jobs::Writer>,
-    request: ValidatedImport,
-    account: ImportAccount,
+    server: &Arc<Server>,
+    context: &ImportContext,
+    job: &Arc<jobs::Writer>,
+    request: &ValidatedImport,
+    account: &ImportAccount,
     id: Uuid,
-    cancellation: CancellationToken,
+    cancellation: &CancellationToken,
 ) {
-    let finished = CancellationToken::new();
     let run = async {
-        let result = async {
-            job.update(jobs::State::Running, "Checking import progress")
-                .await?;
-            let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
-            let repository_id = account.jobs(&catalog).repository_id(id)?;
-            Box::pin(import_repository(
-                &server,
-                &context,
-                &job,
-                &request,
-                &account,
-                repository_id,
-                &cancellation,
-            ))
-            .await
-        }
-        .await;
-        finished.cancel();
-        result
+        job.update(jobs::State::Running, "Checking import progress")
+            .await?;
+        let catalog = server.catalog().ok_or(ImportError::Unavailable)?;
+        let repository_id = account.jobs(&catalog).repository_id(id)?;
+        Box::pin(import_repository(
+            server,
+            context,
+            job,
+            request,
+            account,
+            repository_id,
+            cancellation,
+        ))
+        .await
     };
-    let heartbeat = async {
-        let mut interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + jobs::HEARTBEAT,
-            jobs::HEARTBEAT,
-        );
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                () = finished.cancelled() => break,
-                _ = interval.tick() => {
-                    if let Err(error) = job.heartbeat().await {
-                        tracing::warn!(error = ?error, "Git import status heartbeat failed");
-                        cancellation.cancel();
-                        break;
-                    }
-                }
-            }
-        }
-    };
-    let (result, ()) = tokio::join!(run, heartbeat);
+    let result = job.with_heartbeat(cancellation, run).await;
     let (state, message) = match result {
         Ok(()) => (
             jobs::State::Succeeded,
@@ -493,7 +468,14 @@ async fn import_source(
     let catalog = server.catalog.as_ref().ok_or(ImportError::Unavailable)?;
     let organization = account.organization;
     job.update(jobs::State::Running, "Reading Git refs").await?;
-    let remote = Remote::new(&request.source, request.token.as_deref())?;
+    let url = request.source.as_str();
+    #[cfg(test)]
+    let url = server
+        .git_import
+        .as_ref()
+        .and_then(|context| context.github_fixture.get())
+        .map_or(url, |(git, _)| git.as_str());
+    let remote = Remote::new(url, request.token.as_deref())?;
     let resuming = saved.is_some();
     let (snapshot, discovered) = match saved {
         Some(snapshot) => {

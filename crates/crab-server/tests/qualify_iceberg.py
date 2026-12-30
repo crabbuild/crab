@@ -2055,8 +2055,148 @@ def writer_gate(tables, *, coordinated=False, independent_catalog=None):
         append_recovery_gate(tables)
 
 
+def data_review_gate():
+    """Review two branch appends through the browser API and read the result with PyIceberg."""
+    name = "qualification.events"
+    tables = catalog("dev")
+    tables.create_namespace("qualification")
+    table = tables.create_table(name, schema=SCHEMA, properties={"format-version": "2"})
+    table.append(rows(0))
+    original = str(table.current_snapshot().snapshot_id)
+    repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+    root = f"{SERVER}/api/repos/team/private"
+    with requests.Session() as session:
+        session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
+        session.headers.update({
+            "origin": SERVER, "x-crab-repository-id": str(repo),
+            "x-csrf-token": session.get(f"{SERVER}/api/session", timeout=60).json()["csrf"],
+        })
+
+        def read(path):
+            response = session.get(root + path, timeout=60)
+            response.raise_for_status()
+            return response.json()
+
+        def post(path, body, expected=None):
+            response = session.post(root + path, json=body, timeout=90)
+            if expected is not None:
+                assert response.status_code == expected, (response.status_code, response.text[:300])
+                return
+            assert response.ok, (path, response.status_code, response.text[:300])
+            return response.json()
+
+        common = read("/tables?rev=dev")["commit"]
+        post("/branches", {"name": "review", "source_oid": common})
+        other = catalog("review")
+        other.load_table(name).append(rows(1, 2))
+        table.append(rows(3))
+        post("/pulls", {"request_id": str(new_request_id()), "title": "Review independent appends",
+                        "body": "", "base_ref": "refs/heads/dev", "head_ref": "refs/heads/review"})
+        update = "/pulls/1/update-branch"
+        preview = read(update + "?conflicts=true")
+        assert len(preview["conflicts"]) == 1
+        conflict = preview["conflicts"][0]
+        assert conflict["path"] == ".iceberg/qualification/events.json"
+        request = preview["update"]
+        check = {field: request[field] for field in ("version", "head_oid", "base_oid")}
+        check.update(path_hex=conflict["path_hex"], stage=False)
+        plan = post(update + "/appends", check)
+        assert plan == dict(head_records="2", base_records="1", total_records="4", files=3, resolution=None), plan
+        post(update + "/appends", dict(check, head_oid=common, stage=True), 409)
+        staged = post(update + "/appends", dict(check, stage=True))
+        assert read("/tables?rev=review")["commit"] == request["head_oid"]
+        request["resolutions"] = [dict(path_hex=conflict["path_hex"], text=staged["resolution"])]
+        merged = post(update, request)
+        assert post(update, request) == merged
+        assert_ids(other.load_table(name), range(4))
+        assert_ids(tables.load_table(name), [0, 3])
+        assert_ids(catalog(common).load_table(name), [0])
+
+        def command(head, kind, **change):
+            return dict(reference="refs/heads/review", expected_head=head, request_id=str(new_request_id()),
+                        change=dict(kind=kind, namespace="qualification", name="events", **change))
+
+        evolve = command(merged["commit"], "evolve_schema", patches=[
+            dict(op="add", name="region", data_type="string", required=False)])
+        checked = post("/tables", dict(evolve, preview=True))
+        assert not checked["committed"] and checked["schema_id"] == 1
+        assert read("/tables?rev=review")["commit"] == merged["commit"]
+        assert post("/tables", evolve)["committed"]
+        assert post("/tables", evolve)["committed"]
+        assert other.load_table(name).schema().find_field("region").field_id == 2
+        post("/tables", dict(evolve, preview=True), 409)
+        head = read("/tables?rev=review")["commit"]
+        rollback = command(head, "restore_snapshot", snapshot=original)
+        assert not post("/tables", dict(rollback, preview=True))["committed"]
+        assert_ids(other.load_table(name), range(4))
+        assert post("/tables", rollback)["committed"]
+        restored = other.load_table(name)
+        assert_ids(restored, [0])
+        assert restored.schema().find_field("region").field_id == 2
+        assert_ids(catalog(head).load_table(name), range(4))
+        assert read("/tables/maintenance")["cleanup_due_ms"] is not None
+        # A different conflict includes a replacement. Check both endpoints
+        # against the actual merge base, even when a caller skips preview.
+        post("/branches", {"name": "overwrite", "source_oid": common})
+        catalog("overwrite").load_table(name).overwrite(rows(4))
+        post("/pulls", {"request_id": str(new_request_id()), "title": "Review replacement",
+                        "body": "", "base_ref": "refs/heads/dev", "head_ref": "refs/heads/overwrite"})
+        update = "/pulls/2/update-branch"
+        request = read(update + "?conflicts=true")["update"]
+        for stage in (False, True):
+            post(update + "/appends", dict(check, head_oid=request["head_oid"], stage=stage,
+                                           version=request["version"], base_oid=request["base_oid"]), 422)
+        assert read("/tables?rev=overwrite")["commit"] == request["head_oid"]
+        print("Verified pull append resolution, replay, schema edits, rollback and historical reads", flush=True)
+
+
+def multipart_handoff(location):
+    """Recover staged parts and a lost completion reply on both surviving endpoints."""
+    address = urlsplit(location)
+    uploads = []
+    etags = {}
+    with closing(s3_client(S3)) as writer:
+        for suffix in ("staged", "completed"):
+            target = dict(Bucket=address.netloc, Key=f"{address.path.strip('/')}/qualification/{suffix}")
+            body = suffix.encode() * 1024
+            upload = writer.create_multipart_upload(**target)["UploadId"]
+            part = writer.upload_part(**target, UploadId=upload, PartNumber=1, Body=body)
+            parts = [{"PartNumber": 1, "ETag": part["ETag"]}]
+            payload = dict(**target, UploadId=upload, MultipartUpload={"Parts": parts})
+            uploads.append((target, body, payload))
+
+        # Let the gateway persist the second receipt but prevent the caller
+        # from observing success. Leave the first upload unfinished.
+        def lose_reply(http_response, parsed, **_):
+            assert http_response.status_code == 200
+            etags[uploads[1][2]["UploadId"]] = parsed["ETag"]
+            raise ConnectionResetError("Dropped completion reply")
+
+        writer.meta.events.register_first("after-call.s3.CompleteMultipartUpload", lose_reply)
+        try:
+            writer.complete_multipart_upload(**uploads[1][2])
+        except ConnectionResetError:
+            pass
+        else:
+            raise AssertionError("Expected a lost multipart reply")
+
+    def finish(endpoint):
+        with closing(s3_client(endpoint)) as client:
+            for target, expected, payload in uploads:
+                receipt = client.complete_multipart_upload(**payload)["ETag"]
+                assert receipt == etags.setdefault(payload["UploadId"], receipt)
+                result = client.get_object(**target)
+                with result["Body"] as stream:
+                    assert result["ETag"] == receipt
+                    assert stream.read() == expected
+
+    return finish
+
+
 def mixed_compaction_gate():
     """Keep independent producers and current and tagged scans active across both owner kills."""
+    from collections import Counter
+
     from pyiceberg.exceptions import ServerError
     from pyiceberg.table.snapshots import Operation
 
@@ -2064,11 +2204,30 @@ def mixed_compaction_gate():
     peer = (os.environ["CRAB_ICEBERG_PEER_SERVER"], os.environ["CRAB_ICEBERG_PEER_S3"])
     name = "qualification.compaction"
     tag = "refs/tags/maintenance-before"
-    endurance = os.environ.get("CRAB_ICEBERG_MIXED_ENDURANCE") == "1"
+    mode = os.environ.get("CRAB_ICEBERG_MIXED_ENDURANCE", "0")
+    endurance = {"0": 0, "1": 23 * 60, "1h": 3600, "24h": 24 * 3600}[mode]
     transient = (OSError, CommitFailedException, CommitStateUnknownException, ServiceUnavailableError, ServerError)
+
+    # Count the original and replay responses on each signed session.
+    # A recovered receipt can otherwise hide failed HTTP attempts.
+    responses = Counter()
+    response_lock = threading.Lock()
+
+    def observe(response, **_):
+        if response.request.method != "POST" or "Idempotency-Key" not in response.request.headers:
+            return
+        status = response.status_code
+        with response_lock:
+            responses[status] += 1
+        if status >= 500:
+            request_id = response.headers.get("X-Request-Id", "")
+            if not re.fullmatch(r"[0-9a-f-]{36}", request_id):
+                request_id = "unavailable"
+            print(f"Mixed commit status={status} request_id={request_id}", flush=True)
 
     def load(endpoint, ref="maintenance"):
         tables = catalog(ref, *endpoint)
+        tables._session.hooks["response"].append(observe)
         tables.properties["s3.request-timeout"] = "60"
         return tables.load_table(name)
 
@@ -2121,8 +2280,11 @@ def mixed_compaction_gate():
         # coordinator would otherwise inflate the first append measurement.
         return operation(*args), time.time_ns()
 
+    finish_uploads = multipart_handoff(load(original).location())
     began = time.monotonic()
     acknowledged = {}
+    last_progress = began
+    next_report = began + 600
     seen = set(range(4))
     phases = ("initial", "peer", "return", "rewrite-2", "rewrite-3")
     if endurance:
@@ -2130,15 +2292,17 @@ def mixed_compaction_gate():
     completed = [[] for _ in phases]
     attempts = [0] * len(phases)
     value = 4
+    first_receipts = set()
     with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         while True:
             stage = 2 if Path("mixed-return").exists() else int(Path("mixed-peer").exists())
-            if Path("mixed-round-2").exists():
+            # Maintenance can finish before both writers have completed three
+            # waves after failback. The server waits for mixed-loaded-2, so
+            # finish sampling the returning owner before starting that batch.
+            if len(completed[2]) >= 3 and Path("mixed-round-2").exists():
                 stage = 4 if Path("mixed-round-3").exists() else 3
             if Path("mixed-finished").exists():
-                # Keep both producers active past the normal ten-minute
-                # scheduling delay, within the harness's 25-minute deadline.
-                if not endurance or time.monotonic() - began >= 23 * 60:
+                if time.monotonic() - began >= endurance:
                     break
                 stage = 5
             endpoint = peer if stage == 1 else original
@@ -2161,8 +2325,26 @@ def mixed_compaction_gate():
                     acknowledged[value] = receipt
                     committed.append(finished)
                 value += 1
+            # A writer already in flight at the kill can recover a receipt
+            # before the next full wave begins. Measure both boundaries.
+            for phase in ("peer", "return"):
+                marker = Path("mixed-" + phase)
+                if phase in first_receipts or not marker.exists():
+                    continue
+                killed = marker.stat().st_mtime_ns
+                after = [t for t in committed if t >= killed]
+                if after:
+                    first_receipts.add(phase)
+                    print(f"Mixed {phase} first acknowledged write after kill ms={(min(after) - killed) / 1e6:.1f}",
+                          flush=True)
             if current is not None and len(committed) == 2:
-                completed[stage].append((time.monotonic() - started) * 1000)
+                now = time.monotonic()
+                assert now - last_progress < 300, "No complete mixed wave for five minutes"
+                last_progress = now
+                if now >= next_report:
+                    print(f"Mixed elapsed={now - began:.1f}s acknowledged={len(acknowledged)}", flush=True)
+                    next_report = now + 600
+                completed[stage].append((now - started) * 1000)
                 if stage in (1, 2) and len(completed[stage]) == 1:
                     marker = Path("mixed-" + phases[stage])
                     killed = marker.stat().st_mtime_ns
@@ -2170,15 +2352,24 @@ def mixed_compaction_gate():
                     print(f"Mixed {phases[stage]} first complete wave after kill ms={elapsed:.1f} "
                           f"scan_ms={(scanned - killed) / 1e6:.1f} first_append_ms={(min(committed) - killed) / 1e6:.1f}",
                           flush=True)
+                    finish_uploads(endpoint[1])
+                    print(f"Verified multipart receipts and bytes on {phases[stage]}", flush=True)
                 if stage == 0:
                     Path("mixed-ready").touch()
                 elif stage in (3, 4) and len(completed[stage]) == 3:
                     Path(f"mixed-loaded-{stage - 1}").touch()
-            time.sleep(3)
+            # Sample each handoff immediately. A scheduled pause here can
+            # consume most of a short interval between ownership changes.
+            if stage not in (1, 2) or len(completed[stage]) >= 3:
+                time.sleep(3)
 
     # A passing run needs repeated successful reads and writes on each
     # survivor, not just connection attempts during the recovery windows.
     waves = [len(times) for times in completed]
+    print(f"Mixed commit responses={dict(sorted(responses.items()))}", flush=True)
+    # A committed batch can also be confirmed from ancestry after losing
+    # the response entirely. Only snapshot receipts prove the row set.
+    assert responses, "No keyed commit responses observed"
     for label, total, times in zip(phases, attempts, completed):
         print(f"Mixed {label}: {len(times)}/{total} complete waves", flush=True)
         if len(times) >= 2:
@@ -2186,10 +2377,29 @@ def mixed_compaction_gate():
             print(f"Complete wave ms p50={percentiles[49]:.1f} p95={percentiles[94]:.1f} "
                   f"p99={percentiles[98]:.1f}", flush=True)
     assert waves[0] and min(waves[1:]) >= 3, waves
+    assert first_receipts == {"peer", "return"}
     table = load(original)
     history = table.snapshots()
     replacements = sum(s.summary.operation == Operation.REPLACE for s in history)
-    assert replacements == (4 if endurance else 3), replacements
+    if endurance >= 3600:
+        rewrites = [s.timestamp_ms for s in history if s.summary.operation == Operation.REPLACE]
+        checkpoints = [*rewrites, int(time.time() * 1000)]
+        with requests.Session() as session:
+            session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
+            repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+            response = session.get(f"{SERVER}/api/repos/team/private/tables/maintenance",
+                                   headers={"x-crab-repository-id": str(repo)}, timeout=60)
+            response.raise_for_status()
+            status = response.json()
+            assert status["last_cleanup_ms"] is not None
+            assert status["cleanup_due_ms"] > checkpoints[-1] - 300_000, status
+            print("Verified replay reclamation under mixed traffic", flush=True)
+        assert replacements >= 3 + endurance // 1800, replacements
+        assert all(b - a < 1_800_000 for a, b in zip(checkpoints, checkpoints[1:])), checkpoints
+    else:
+        assert replacements == (4 if endurance else 3), replacements
+    assert time.monotonic() - last_progress < 300
+    assert len(acknowledged) == value - 4, "Missing writer receipts"
     by_id = {s.snapshot_id: s.summary.get("crab.append-id") for s in history}
     # A duplicated receipt could otherwise mask another writer's unacknowledged
     # publication even when the final row set and snapshot count look right.
@@ -2383,6 +2593,8 @@ def main():
         return catalog_contract()
     if phase == "compatibility":
         return compatibility_kit()
+    if phase == "data-review":
+        return data_review_gate()
     if phase == "mixed":
         mixed_compaction_gate()
         return

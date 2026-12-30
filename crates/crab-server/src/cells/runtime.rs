@@ -24,7 +24,9 @@ use super::{
 };
 use crate::{CellDurabilityMode, Config};
 
-pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(10);
+// Cellar renews on the dedicated core every third of a lease. Keep the
+// node fence within the same takeover budget as replayable publications.
+pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_secs(6);
 const INGRESS_CAPACITY: usize = 128;
 
 pub(crate) struct RunningCells {

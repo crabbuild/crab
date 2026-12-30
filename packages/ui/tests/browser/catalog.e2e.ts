@@ -1297,3 +1297,102 @@ test("standalone personal import status query switches the captured job without 
   expect(reads).toContain(a);
   expect(reads).toContain(b);
 });
+
+test("GitHub history can resume while the imported repository stays available", async ({
+  page,
+}) => {
+  await session(page);
+  await page.route("**/api/organizations", (route) =>
+    route.fulfill({ json: { items: [], next: null } }),
+  );
+  await page.route("**/api/repos/creation", (route) =>
+    route.fulfill({
+      json: { owner, default_branch: "main", visibilities: ["private"] },
+    }),
+  );
+  const status = {
+    id: "",
+    source: "https://github.com/org/project.git",
+    owner,
+    name: "project",
+    visibility: "private",
+    state: "succeeded",
+    message: "Repository imported",
+    repository: { owner, name: "project" },
+    resumable: false,
+    github: {
+      state: "running",
+      issues: 2,
+      pulls: 0,
+      labels: 3,
+      assignments: 2,
+      comments: 0,
+      reviews: 0,
+      skipped: 0,
+      stage: "pulls",
+      reviewed_pulls: 0,
+      message: null,
+    },
+  };
+  await page.route("**/api/imports/git", (route) => {
+    const body = route.request().postDataJSON();
+    expect(body.include_issues_and_pulls).toBe(true);
+    status.id = body.request_id;
+    return route.fulfill({ status: 202, json: status });
+  });
+  await page.route("**/api/imports/git/*", (route) =>
+    route.fulfill({
+      json: {
+        ...status,
+        resumable: true,
+        github: {
+          ...status.github,
+          state: "failed",
+          message: "Check token access",
+        },
+      },
+    }),
+  );
+  await page.route("**/api/imports/git/*/resume", (route) =>
+    route.fulfill({
+      status: 202,
+      json: {
+        ...status,
+        github: {
+          ...status.github,
+          state: "succeeded",
+          pulls: 1,
+          comments: 5,
+          reviews: 2,
+          stage: "reviews",
+          reviewed_pulls: 1,
+        },
+      },
+    }),
+  );
+  await page.goto("/-/repositories/import");
+  const github = page.getByRole("checkbox", {
+    name: "Import GitHub issues and pull requests",
+  });
+  await page
+    .getByLabel("Git source")
+    .fill("https://git.example/team/project.git");
+  await expect(github).toHaveCount(0);
+  await page.getByLabel("Git source").fill("org/project");
+  await expect(github).not.toBeChecked();
+  await github.click();
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
+  const open = page.getByRole("link", { name: "Open repository" });
+  await expect(open).toHaveAttribute("href", "/alice/project");
+  await expect(page.getByText(/Importing GitHub history/)).toBeVisible();
+  await expect(page.getByText(/Check token access/)).toBeVisible({
+    timeout: 12_000,
+  });
+  await expect(open).toBeVisible();
+  await page.getByRole("button", { name: "Resume GitHub history" }).click();
+  await expect(page.getByText(/GitHub import complete/)).toBeVisible();
+  await expect(
+    page.getByText(/3 labels, 2 assignments, 5 comments, 2 reviews/),
+  ).toBeVisible();
+  await expect(open).toBeVisible();
+});

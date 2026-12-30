@@ -3950,7 +3950,7 @@ named. Once root CAS succeeds, all named objects were already verified and
 durable. Lock and GC-fence release rules remain unchanged.
 
 The external-base path in `crates/crab-remote/src/checkpoint/mod.rs` creates a
-private `RemoteGitRuntime` in `read_layered_delta_bases`. Its owner now retains
+private `RemoteGitRuntime` in `read_delta_bases`. Its owner now retains
 the read result, finishes or drops the operation context, and awaits runtime
 shutdown before returning that result, including open/read failures and
 cooperative cancellation.

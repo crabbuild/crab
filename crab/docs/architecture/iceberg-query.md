@@ -656,12 +656,12 @@ per-phase percentiles would mix unrelated requests.
 
 The [pressure monitor](../../../crates/crab-server/src/iceberg/pressure.rs)
 times retained Git view capture and query ledger commands on each node.
-If an operation is pending after a quarter of the 10-second serving lease,
+If an operation is pending after a quarter of the six-second serving lease,
 fresh plans stay local for one lease interval. After half a lease, the
 node also declines peer work and defers recovery admission. Public SQL
 requests with an account queue ticket wait through brief stalls without
 holding a worker or Git read permit. Foreground execution can proceed
-3.5 seconds after the last stall observation. A background submission waits
+2.5 seconds after the last stall observation. A background submission waits
 for distributed execution to reopen so it does not lose its scan allowance
 to local fallback. The monitor refreshes these windows every quarter lease
 while the operation is outstanding. No timer runs when the node is idle.
@@ -915,8 +915,17 @@ Within each input it assigns largest files first to the least loaded slot,
 carrying load across join inputs. Prefer a slot with enough remaining
 rows before comparing loads. File order breaks ties. A split file runs
 first, followed by the remaining files in their original order.
-On takeover a successful peer can take another missing slot immediately,
-without waiting for a slower peer. Durable slot numbers stay unchanged.
+On dispatch or takeover, a successful peer can take another pending
+slot immediately. The private task endpoint returns HTTP 429 only when
+capacity is unavailable before execution. The coordinator retires that
+peer for this stage and queues the unstarted slot once for another peer.
+Each peer runs at most one task at a time for this dispatch. Slot numbers
+and the plan digest stay fixed.
+
+Timeouts, transport errors and failures after execution starts can hide
+a committed result. The coordinator checks the ledger at the stage
+barrier before replaying missing work locally. A second capacity refusal
+also goes to that check. Public SQL quota responses are unchanged.
 
 Starting at one slot, a wider layout must
 lower the busiest slot's estimated cost by at least one eighth to justify
@@ -985,21 +994,29 @@ bucket in its private Cell receipt. No key samples leave the worker.
 The [scheduler](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
 uses the product of the totals as an upper bound on candidate pairs.
 Different keys can share a bucket, so this estimate can overstate work.
-The largest bucket qualifies when its product reaches 65,536 and is at
-least twice the sum for the other buckets. The entire uncompressed map
-stage must also fit 32 MiB to bound the extra read.
+Rank buckets by this estimate, breaking ties by slot. Pair the largest
+with the smallest, then the next largest with the next smallest. Leave
+an unpaired middle bucket alone. Each pair qualifies independently when
+the larger bucket has at least 65,536 candidate pairs and splitting it
+cuts the estimated peak by at least a quarter. Include the helper's own
+work in the estimate and round the larger half up. The entire uncompressed
+map stage must fit 32 MiB.
 
-The least loaded reducer keeps its own bucket and reads the hot bucket
-too. Both workers traverse the committed maps in slot order. One keeps
-even row positions on the larger side and the other keeps odd positions.
+For example, two buckets with 90,000 candidate pairs each can use two
+helpers with 16 pairs each. The estimated peak falls to 45,016. Each
+helper keeps its own bucket and reads its partner's hot bucket too.
+Both workers traverse the committed maps in slot order. One keeps even
+row positions on the larger side and the other keeps odd positions.
 Both retain the smaller side in full. Equal keys in the helper's own
 bucket cannot match keys in the hot bucket. Every matching pair therefore
 appears once, including duplicates. Recovery repeats the decision from
 the same sealed counts. Grouped joins keep each key on one reducer.
 
-Sharing adds one Cell read and at most one range GET per external mapper.
-Inline maps need no object requests. No extra PUT, HEAD, LIST or DELETE
-is required. Only one bucket per query can use one helper.
+Each helper adds one Cell read and at most one range GET per external
+mapper. No bucket is shared twice. Extra reads cover at most one copy of
+the map payload before retries. Inline maps need no object requests.
+Sharing adds no map PUT, HEAD, LIST or DELETE. Measure reducer output
+chunks separately because the distribution of rows changes.
 
 #### Distributed external sorting
 
@@ -1016,10 +1033,13 @@ reserves the total checkpoint bytes on local disk, validates each block,
 checks matching IPC schemas and writes one Arrow stream per run. The
 [final worker](../../../crates/crab-server/src/sql_worker/ordered.rs)
 merges up to four streams at a time in the requested key order with
-the same null placement. With five to sixteen runs it first merges
-groups of up to four into anonymous local Arrow files, carrying any
-lone run forward. The final pass returns pages under the usual
-single-credit protocol. Intermediate files never enter object storage.
+the same null placement. For five through sixteen runs, the coordinator
+orders the inputs by checkpoint size. The worker merges just enough
+small inputs to leave four final streams. For five runs it rewrites
+only the smallest two. For eight it merges four, then two, and carries
+the largest two straight to the final pass. The final pass returns pages
+under the usual single-credit protocol. Intermediate files never enter
+object storage.
 The coordinator checks the total row count before publishing the result.
 Tied rows have no guaranteed relative order. Add a unique final sort key
 when consumers need a repeatable sequence.
@@ -1027,7 +1047,7 @@ when consumers need a repeatable sequence.
 | Resource | Per attempt before retries |
 | --- | --- |
 | Scan output for N slots | Up to floor(128 / N) chunks per run, including framing. Two slots allow 512 MiB each and sixteen allow 64 MiB each |
-| Final staging | Reserve the total checkpoint size, up to 1 GiB. Above four slots reserve the same amount again for intermediate files. Release both with the worker |
+| Final staging | Reserve the total checkpoint size, up to 1 GiB. Above four slots add the selected inputs plus up to 4 MiB for IPC padding, capped at the total checkpoint size. Release both with the worker |
 | External run storage | For K chunks, K PUTs, up to K verification GETs, K merge GETs and K DELETEs on release. No additional LIST or HEAD |
 | Private result | Normal page, byte, expiry and tenant limits still apply |
 
@@ -1116,8 +1136,8 @@ each key still belongs to one reducer. CPU,
 scratch capacity, output skew or the mapper allowance can stop the job.
 
 For N partitions and M external mappers budget M PUTs, up to M readback
-GETs, M × N range GETs and M DELETEs on fenced release. Add M range
-GETs if a helper shares a hot join bucket. There are no
+GETs, M × N range GETs and M DELETEs on fenced release. Add up to M × H range
+GETs for H helpers sharing distinct hot join buckets. There are no
 extra per-query HEADs or LISTs. Inline maps add none of these operations.
 At 16 slots the external payload is bounded by 512 MiB plus 1,024 bytes
 of headers per attempt before retries. A failed write acknowledgement,
@@ -1414,6 +1434,16 @@ Each first retry reused two scan partitions at the original commit and
 returned either the count of six or all six groups. The two gates matter
 because killing an HTTP forwarder disconnects the request while leaving
 the actual coordinator alive.
+
+The expanded four-failure test remains unqualified on the shared Mac.
+Three debug runs against local RustFS hit the 90-second wait for a
+background result before the first crash. In the instrumented run,
+the small query completed and the larger query produced intermediate
+shuffle objects. Its final export never became available within the
+deadline. A separate two-host grouping check using local storage was
+stopped after six minutes without a verdict. Repeat both on an idle
+host and record time spent reading partitions, reducing and publishing
+the export before assessing failover.
 
 Run the fixture on an idle volume. Concurrent builds and storage tests
 on the same disk caused node lease expiry during setup.

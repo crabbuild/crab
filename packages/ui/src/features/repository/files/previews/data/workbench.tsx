@@ -59,6 +59,7 @@ import {
 import { SqlEditor, type SqlEditorHandle } from "./editor";
 
 type Props = QuerySource & {
+  layoutKey?: string;
   historyId?: string;
   initialSql?: string;
   onQueryResult?: (sql: string, data: TableData) => void;
@@ -279,6 +280,7 @@ function queryError(reason: unknown, summary: string): WorkbenchError {
 }
 
 export function DataWorkbench({
+  layoutKey,
   initialSql,
   initialChart,
   completedQuery,
@@ -321,6 +323,7 @@ export function DataWorkbench({
     result?.data,
     view === "chart" && result?.mode === "query",
     result?.shared,
+    layoutKey,
   );
   function setView(next: "chart" | "table") {
     setOverride(undefined);

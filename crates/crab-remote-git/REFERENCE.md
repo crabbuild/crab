@@ -225,48 +225,107 @@ cancellation also drains the work before release without cancelling the parent
 token or replacing a real producer failure. Request-bound producer closures
 must use the supplied token, not a separately captured caller token.
 
-Catalog-exact dense filters (`blob:none` and `object:type`) can assemble a
-large selected response directly from verified packed entries, preserving
-delta payloads and materializing only bases omitted from the selection. The
-assembler resolves locators once and orders proven selections by pack identity
-and offset before bounded read batches. This prevents OID-ordered batches from
-repeatedly fetching overlapping coalesced ranges. OID-based REF_DELTA links
-preserve bases across batch boundaries; per-entry CRCs and aggregate byte limits
-remain mandatory. Negotiated thin selections share this ordering; conservative
-responses without a proven selected-base set retain dependency ordering. Every
-batch is read in parts of at most one eighth of the resident envelope in packed
-source bytes, so a part's range buffers are released before the next part reads.
-A small delta can expand to a large object, so each part is then written in
-slices whose materialized objects and their immediate delta bases, sized from
-the delta headers, fit the same share; each slice is written before the next is
-materialized. Conservative batches are sorted by pack position before
-splitting, which keeps same-pack bases in the same or an earlier part. Shallow,
-path-context, and other filters retain the conservative selected-repack path
-until their reachability proofs can bound the same optimization. Repository
-GC treats these objects as a soft acceleration cache: recent descriptors
-retain their referenced artifacts through the configured grace period, after
-which stale descriptor/artifact pairs become collectible.
+A selection that equals one stored pack is served as that pack, if it holds all
+bases of its deltas. Every other response copies the stored entries of its objects,
+in the order of their packs, so that neighbors share a range read. No object is compressed again unless it must
+become whole, or [a large fetch](#new-deltas-in-a-large-fetch) relates it to another
+one. A clone is therefore as compact as the packs that it comes from.
+
+An entry stays a delta if the response holds its base or, in a thin pack, the
+client does. The copied link names the base by its object ID, so the base may
+follow later in the response. Git accepts that with one exception, which needs
+[an order](#order-of-a-thin-response). The writer sends an object whole in three
+cases:
+
+- Its base is neither in the response nor provably with the client.
+- Copies from different packs build on each other, and this link would close the
+  circle.
+- Its chain leaves a thin pack, and an earlier part has a delta of it already.
+
+Per-entry CRCs and aggregate byte limits stay mandatory. A response is read and
+written in parts of at most 50,000 objects and 8 MiB of packed source bytes. Up to
+four parts wait for the writer. Each takes its memory after the one before it, so the
+part that is written next never waits for what a later one holds.
+
+A small delta can expand to a large object, so each part is written in slices. The
+whole objects of a slice and their immediate delta bases, sized from the delta
+headers, fit one eighth of the resident envelope. A part is never larger than that
+either.
+
+#### Order of a thin response
+
+A fetch may send objects that its client has already. Suppose that a delta stands
+before such a base, and the chain of that base leaves the pack:
+
+```text
+sent:    newest -> middle -> oldest
+client:            middle    oldest
+```
+
+`git index-pack` can't read `middle` from the pack yet, so it resolves `newest` with
+the client's copy. Versions before 2.50 then fail when they reach `middle` and find
+`newest` resolved. So `DeltaOrder` puts each base whose chain leaves the pack before
+everything that builds on it. Newer versions of Git hide a wrong order. Tests have to
+read it from the response.
+
+#### Send a large pack while it is written
+
+A caller can pass a `PackFollower`. It gets a response of more than 8 MiB as a
+`GrowingPack` once the first part is written, or before the download of a stored pack
+starts. Any failure until then is an ordinary error, and a small pack goes out only
+when it is finished.
+
+| Rule | Reason |
+| --- | --- |
+| A response takes the disk space of all its parts first | It cannot run out of space halfway |
+| Bytes in its file never change | The client may have them. The header names the final object count from the start |
+| A reply may end as complete only after the generation succeeded | Nobody has checked the pack as a whole before |
+
+If the generation fails, the stream ends between two packets, and the caller tells the
+client why. Git refuses a pack without its checksum.
+
+#### New deltas in a large fetch
+
+A Git client that gets 100 objects or more keeps their pack. For each delta base that
+the pack lacks, it appends a compressed copy, so a smaller thin pack can take the client
+longer. Small pushes also store some versions of a file or directory whole.
+
+A fetch plan names the versions that it meets at one path. The response sends such a
+version as a delta of a newer one that it holds too. That needs all its objects in
+memory, so it happens only up to 50,000 objects and one eighth of the resident
+envelope. The first fetch after a push encodes these deltas. They stay in the pack byte
+cache.
+
+| Rule | Reason |
+| --- | --- |
+| A version builds on newer ones only | Clients at different distances share most of these deltas |
+| The chain of a base has at most 50 objects | A client reads all of them for one version |
+| A stored delta stays if the response holds its base | A new one would save little |
+| One response expands at most 64 MiB for new deltas | The rest goes out as it is stored, and the next such fetch finds these done |
+| The work ends when memory runs short | Without it, the response is larger but right |
+
+Repository GC treats persisted response packs as a soft acceleration cache: recent
+descriptors retain their referenced artifacts through the configured grace period,
+after which stale descriptor/artifact pairs become collectible.
 
 GC resolves recent descriptors with bounded list-concurrency and streams
 validated pairs, keeping response-cache cleanup from turning into an
 unbounded read or memory wave as request history grows.
 
-### Source pack reuse
+### Native fetches
 
-Large response producers download committed source `.pack`, `.idx`, and `.rev`
+Git itself selects the objects of a fetch with a depth, or with a filter that needs
+a walk. Such a fetch downloads the committed source `.pack`, `.idx`, and `.rev`
 artifacts. The pack body and both sidecars are validated against the pinned
 inventory, then staged with hard links when the workspace permits it, avoiding
-the CPU and I/O cost of rebuilding a source index. Shallow selection also keeps
-the source installation bounded by skipping an OID enumeration that the
-selection planner does not consume; exact response-set validation remains in
-place.
+the CPU and I/O cost of rebuilding a source index. The installation skips an OID
+enumeration that Git's own walk does not need; exact response-set validation
+remains in place.
 
-Complete-inventory response generation compares the unique source OID union
-with the authorized selection. Small overlap between self-contained packs
-uses the shared structural assembler instead of native delta recompression;
-unproven closure or a different selected set retains exact selected-object
-generation. Duplicate removal does not authorize extra objects or bypass pack,
-index, entry-CRC, response-size, or receiver integrity checks.
+Git reads no delta whose base is in another pack. Small pushes store such deltas, so
+their packs are joined, without what the complete packs hold. One `git index-pack
+--fix-thin` then adds copies of the bases that the joined pack lacks. The cost
+follows the size of these pushes, not the size of the repository.
 
 ### Trees and history
 
@@ -370,6 +429,31 @@ request/byte budgets, the operation deadline, caller cancellation and runtime
 shutdown. This reader contract does not publish or discover capsule browse
 indexes; the maintenance owner must first bind them to the captured v2 state.
 
+First-parent history and blame of a path go from one change to the next. With path state
+they [read ahead](src/snapshot/path_changes.rs): they look up the next 8 changes, then 64,
+then up to 256, and fetch the commits, trees and versions of all of them together. Each
+such wave waits for storage once for the commits, once per directory level and once for
+the versions, plus any delta bases that lie apart.
+
+- A wave aims at a sixteenth of the object cache and of the remaining budget. A history
+  page looks up no more changes than it can show. If the changes of a wave took many
+  requests, the next wave is shorter, so that it takes about 256 of them.
+- A wave can need more than it aims at, because older versions can be far larger than the
+  current one. It ends before it takes more than a quarter of the remaining requests and
+  bytes, or inflates more than a sixteenth of the memory that all reads share.
+- Four waves of a process fetch at once, and others wait for their turn. A fetch fails if
+  it does not find its memory, so all pages together leave most of it alone.
+- Reads ahead count as requests and bytes. The walk still verifies and charges each object
+  that it uses, so logical limits and blame results are the same as without them.
+- A failed read ahead does not fail the walk, but nothing more is read ahead in it. The
+  walk meets the error itself if it gets to that object. What a failed wave took stays
+  charged, so a walk that needs over three quarters of its budget can run out of it.
+- Without an object cache, nothing is read ahead.
+
+When a server attaches [local copies](../crab-storage/docs/transport.md#keep-copies-on-the-local-disk)
+to its store, the first use of path state loads its files, the object index and the packs
+of a small repository there in the background.
+
 `walk_root_entry_commits` attributes listed root entries without path state. It
 reads first-parent waves of up to 256 graph-selected commits, confirms every raw
 parent link, and batch-reads each wave's root trees. Only pending entries are
@@ -401,9 +485,9 @@ latency; cold/warm request counts, bytes, CPU, memory, and tail latency still
 need measurement against a representative large repository.
 
 Point reads and bulk traversal have different cost shapes. A deep path has one
-dependent tree lookup per component on a cold runtime. History and blame can
-perform many small random reads, while an uncached archive may read every tree
-and blob. Services should reserve separate admission for these expensive
+dependent tree lookup per component on a cold runtime. Without path state, history
+and blame can perform many small random reads, while an uncached archive may read
+every tree and blob. Services should reserve separate admission for these expensive
 operations and should not infer archive or blame latency from root-listing
 latency.
 

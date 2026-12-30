@@ -254,7 +254,7 @@ async fn check_paged_replacement_reads(shared: bool) {
         let layer = captured.refs[&format!("refs/heads/developer-{reference}")];
         assert_eq!(
             captured
-                .contains(Some(layer), &[common, object(reference), object(255)])
+                .contains_in(Closure(layer), &[common, object(reference), object(255)])
                 .await
                 .unwrap(),
             [true, true, false]
@@ -305,7 +305,7 @@ async fn many_ref_replacements_preserve_captured_membership() {
         let name = format!("refs/heads/developer-{reference}");
         let layer = lazy.refs[&name];
         assert_eq!(
-            lazy.contains(Some(layer), &[common, object(reference), object(255)])
+            lazy.contains_in(Closure(layer), &[common, object(reference), object(255)])
                 .await
                 .unwrap(),
             vec![true, true, false],
@@ -363,7 +363,7 @@ async fn layered_closures_match_complete_edits_and_preserve_captured_bases() {
     for (name, index) in &lazy.refs {
         actual.insert(
             name.clone(),
-            lazy.contains(Some(*index), &requested).await.unwrap(),
+            lazy.contains_in(Closure(*index), &requested).await.unwrap(),
         );
     }
     let expected = lazy
@@ -569,13 +569,13 @@ async fn shared_captures_preserve_exact_ref_memberships() {
     lazy.apply(&both).await.unwrap();
     let wants = (1..=5).map(object).collect::<Vec<_>>();
     assert_eq!(
-        lazy.contains(Some(lazy.refs["refs/heads/main"]), &wants)
+        lazy.contains_in(Closure(lazy.refs["refs/heads/main"]), &wants)
             .await
             .unwrap(),
         vec![true, false, true, false, false]
     );
     assert_eq!(
-        lazy.contains(Some(lazy.refs["refs/heads/feature"]), &wants)
+        lazy.contains_in(Closure(lazy.refs["refs/heads/feature"]), &wants)
             .await
             .unwrap(),
         vec![false, true, false, true, false]
@@ -590,9 +590,12 @@ async fn shared_captures_preserve_exact_ref_memberships() {
     .await;
     lazy.apply(&update).await.unwrap();
     assert_eq!(
-        lazy.contains(Some(lazy.refs["refs/heads/main"]), &[object(3), object(5)])
-            .await
-            .unwrap(),
+        lazy.contains_in(
+            Closure(lazy.refs["refs/heads/main"]),
+            &[object(3), object(5)]
+        )
+        .await
+        .unwrap(),
         vec![false, true]
     );
     let borrow_removed = control(
@@ -655,8 +658,8 @@ async fn shared_captures_preserve_exact_ref_memberships() {
     assert!(lazy.ready(&deleted_base, &BTreeMap::new()).await.unwrap());
     lazy.apply(&deleted_base).await.unwrap();
     assert_eq!(
-        lazy.contains(
-            Some(lazy.refs["refs/heads/deleted-base"]),
+        lazy.contains_in(
+            Closure(lazy.refs["refs/heads/deleted-base"]),
             &[object(2), object(4), object(5), object(8)]
         )
         .await
@@ -720,8 +723,8 @@ async fn shared_removal_cannot_borrow_another_refs_dictionary_entries() {
             .contains("outside the prior closure")
     );
     assert_eq!(
-        lazy.contains(
-            Some(lazy.refs["refs/heads/main"]),
+        lazy.contains_in(
+            Closure(lazy.refs["refs/heads/main"]),
             &[object(1), object(2), object(9)]
         )
         .await
@@ -765,8 +768,8 @@ async fn appended_initial_objects_preserve_captured_membership() {
     .await;
     lazy.apply(&branch).await.unwrap();
     assert_eq!(
-        lazy.contains(
-            Some(lazy.refs["refs/heads/new"]),
+        lazy.contains_in(
+            Closure(lazy.refs["refs/heads/new"]),
             &(1..=4).map(object).collect::<Vec<_>>()
         )
         .await
@@ -837,8 +840,8 @@ async fn shared_checkpoint_captures_wait_for_their_visible_parent() {
     captured.apply(&second).await.unwrap();
     assert_eq!(
         captured
-            .contains(
-                Some(captured.refs["refs/heads/new"]),
+            .contains_in(
+                Closure(captured.refs["refs/heads/new"]),
                 &(1..=6).map(object).collect::<Vec<_>>()
             )
             .await
@@ -876,8 +879,8 @@ async fn many_ref_controls_read_tips_concurrently_with_exact_closures() {
     for reference in 1_u8..=8 {
         let layer = lazy.refs[&format!("refs/heads/developer-{reference}")];
         assert_eq!(
-            lazy.contains(
-                Some(layer),
+            lazy.contains_in(
+                Closure(layer),
                 &[object(reference), member(reference), object(255)]
             )
             .await
@@ -930,7 +933,7 @@ async fn dense_shared_tip_scan_reads_one_body_and_keeps_ref_membership_separate(
         let layer = captured.refs[&format!("refs/heads/ref-{tip}")];
         assert_eq!(
             captured
-                .contains(Some(layer), &[object(0), object(tip), object(65 - tip)])
+                .contains_in(Closure(layer), &[object(0), object(tip), object(65 - tip)])
                 .await
                 .unwrap(),
             [true, true, false]
@@ -1129,17 +1132,24 @@ async fn assert_closures(proof: &VisibilityReconciliation, closures: &Closures, 
             assert!(recollected.is_none_or(|held| held == closure.contains(object)));
         }
         assert_eq!(
-            captured.objects_in(known).await.unwrap(),
+            captured.objects_in(&[known]).await.unwrap(),
             self::oids(closure.iter().copied()),
         );
     }
-    assert_eq!(
-        proof.contains_any(&oids).await.unwrap(),
-        asked
-            .iter()
-            .map(|object| closures.values().any(|(_, held)| held.contains(object)))
-            .collect::<Vec<_>>(),
-    );
+    let is_held = |object| closures.values().any(|(_, held)| held.contains(object));
+    let held = asked.iter().map(is_held).collect::<Vec<_>>();
+    assert_eq!(proof.contains_any(&oids).await.unwrap(), held);
+    // Whatever refs a question asks first and wherever it stops, its answers are right.
+    let likely = closures.keys().step_by(2).map(String::as_str);
+    let likely = likely.collect::<Vec<_>>();
+    for limit in [0, 1, usize::MAX] {
+        let found = captured.find(&oids, &likely, limit).await.unwrap();
+        let is_right = |(found, held): (&Option<bool>, &bool)| match found {
+            Some(found) => found == held,
+            None => limit < usize::MAX,
+        };
+        assert!(found.iter().zip(&held).all(is_right));
+    }
     let absent = "refs/heads/never-existed";
     assert!(!proof.contains_ref(absent));
     assert_eq!(captured.closure(absent), None);
@@ -1338,6 +1348,43 @@ async fn assert_missing(
 }
 
 #[tokio::test]
+async fn closures_answer_together_as_well_as_one_by_one() {
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        let VisibilityReconciliation::Paged(mut captured) = history.paged().await else {
+            unreachable!()
+        };
+        let captured = Arc::make_mut(&mut captured);
+        for (step, (control, _)) in history.changes.iter().enumerate() {
+            // Some changes stay on their pages.
+            captured.loaded = if step % 3 == 1 { LOADED_OBJECTS } else { 0 };
+            captured.apply(control).await.unwrap();
+        }
+        let known = tips(captured);
+        let asked = oids(0..history.objects);
+        let mut random = Random(seed);
+        for _ in 0..2 {
+            for _ in 0..100 {
+                let picked = (0..1 + random.below(6)).map(|_| known[random.below(known.len())]);
+                let (tips, closures): (Vec<_>, Vec<_>) = picked.unzip();
+                let held = tips.iter().flat_map(|tip| {
+                    let tip = u32::from_be_bytes(tip[16..].try_into().unwrap());
+                    &history.tips[&tip]
+                });
+                let held = held.copied().collect::<BTreeSet<_>>();
+                let listed = captured.objects_in(&closures).await.unwrap();
+                assert_eq!(listed, oids(held.iter().copied()));
+                let found = captured.contains_in_any(&closures, &asked).await.unwrap();
+                let expected = (0..history.objects).map(|object| held.contains(&object));
+                assert!(found.into_iter().eq(expected));
+            }
+            // The complete checkpoint gives the same answers.
+            captured.load_checkpoint().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn recorded_changes_tell_what_one_closure_lacks() {
     let mut connected = 0;
     for seed in 1..=8_u64 {
@@ -1351,7 +1398,7 @@ async fn recorded_changes_tell_what_one_closure_lacks() {
         let known = tips(&captured);
         assert!(known.len() > history.initial.len());
         for want in &known {
-            let objects = captured.objects_in(want.1).await.unwrap();
+            let objects = captured.objects_in(&[want.1]).await.unwrap();
             let tip = u32::from_be_bytes(want.0[16..].try_into().unwrap());
             assert_eq!(objects, oids(history.tips[&tip].iter().copied()));
             assert_eq!(
@@ -1580,7 +1627,7 @@ async fn check_recalled_tips(refs: u32) {
         let closure = &closures[step as usize];
         let known = find(&captured, tip(step)).unwrap();
         assert_eq!(
-            captured.objects_in(known).await.unwrap(),
+            captured.objects_in(&[known]).await.unwrap(),
             oids(closure.iter().copied())
         );
         let gained = closures[STEPS as usize].difference(closure);
@@ -1613,7 +1660,7 @@ async fn check_recalled_tips(refs: u32) {
     assert!(loaded.recall(main).await.unwrap());
     let known = find(&loaded, tip(STEPS - 5)).unwrap();
     assert_eq!(
-        loaded.objects_in(known).await.unwrap(),
+        loaded.objects_in(&[known]).await.unwrap(),
         oids(closures[(STEPS - 5) as usize].iter().copied())
     );
 }
@@ -1739,7 +1786,7 @@ async fn paged_and_complete_evidence_choose_one_order() {
 }
 
 #[tokio::test]
-async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
+async fn questions_ask_likely_refs_first_and_all_others_together() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
     const REFS: u32 = 200;
@@ -1749,7 +1796,6 @@ async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
         Store::new(Arc::new(InMemory::new())).with_read_request_observer(Arc::new(move |_| {
             observed.fetch_add(1, Relaxed);
         }));
-    let layout = StoreLayout::new(store.clone(), "repositories/many-refs".into());
     let name = |reference: u32| format!("refs/heads/r{reference:03}");
     let index = GitVisibilityIndex::new(
         0,
@@ -1760,20 +1806,24 @@ async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
             .collect(),
     )
     .unwrap();
-    let reader = checkpoint(&layout, &index).await;
     let tips = (0..REFS)
         .map(|reference| (name(reference), number(reference)))
         .collect::<BTreeMap<_, _>>();
-    let open = || async {
-        let captured = CapturedVisibility::from_checkpoint(store.clone(), reader.clone(), &tips);
-        let captured = captured.await.unwrap();
-        requests.store(0, Relaxed);
-        captured
+    let open = |repository: &str| {
+        let layout = StoreLayout::new(store.clone(), repository.to_owned());
+        let (index, tips, requests) = (&index, &tips, &requests);
+        async move {
+            let reader = checkpoint(&layout, index).await;
+            let store = layout.store().clone();
+            let captured = CapturedVisibility::from_checkpoint(store, reader, tips).await;
+            requests.store(0, Relaxed);
+            captured.unwrap()
+        }
     };
     let oid = |object: u32| decode_oid(&number(object)).unwrap();
 
     // The dictionary alone rules a new object out of every checkpoint closure.
-    let mut proof = open().await;
+    let proof = open("repositories/many-refs").await;
     let new = proof.find(&[oid(REFS)], &[], 0).await.unwrap();
     assert_eq!(new, [Some(false)]);
     let far = name(REFS - 1);
@@ -1783,11 +1833,13 @@ async fn questions_ask_likely_refs_first_and_stop_before_they_ask_them_all() {
     let asked = [oid(REFS), oid(REFS - 1), oid(7)];
     let found = proof.find(&asked, &[&far], 8).await.unwrap();
     assert_eq!(found, [Some(false), Some(true), None]);
-    proof.load_checkpoint().await.unwrap();
-    requests.store(0, Relaxed);
-    let found = proof.find(&asked, &[], usize::MAX).await.unwrap();
+
+    // Without a limit, all others answer together.
+    let proof = open("repositories/many-refs-again").await;
+    let found = proof.find(&asked, &[&far], usize::MAX).await.unwrap();
     assert_eq!(found, [Some(false), Some(true), Some(true)]);
-    assert_eq!(requests.load(Relaxed), 0);
+    let requests = requests.load(Relaxed);
+    assert!(requests < 10, "{requests} requests for {REFS} refs");
 }
 
 #[tokio::test]
@@ -1884,6 +1936,6 @@ async fn ordinary_updates_answer_from_memory_after_they_apply() {
     };
     let main = captured.closure("refs/heads/main").unwrap();
     assert_eq!(captured.contains_in(main, &asked).await.unwrap(), answer);
-    assert_eq!(captured.objects_in(main).await.unwrap().len(), 40);
+    assert_eq!(captured.objects_in(&[main]).await.unwrap().len(), 40);
     assert_eq!(requests.load(Relaxed), 0);
 }

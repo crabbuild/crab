@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { gitOwnerSuggestion, parseGitRepository } from "./source";
+import {
+  gitOwnerSuggestion,
+  isGitHubRepository,
+  parseGitRepository,
+} from "./source";
 
 describe("Git import source parsing", () => {
   it("accepts clone locators from GitHub", () => {
@@ -10,6 +14,7 @@ describe("Git import source parsing", () => {
       "ssh://git@github.com/denoland/celld",
     ]) {
       expect(parseGitRepository(value)).toBe("celld");
+      expect(isGitHubRepository(value)).toBe(true);
     }
   });
 
@@ -33,6 +38,16 @@ describe("Git import source parsing", () => {
     expect(
       parseGitRepository("https://user:secret@git.example.com/team/repo"),
     ).toBeUndefined();
+  });
+
+  it.each([
+    "https://github.com.example.com/team/repo",
+    "https://github.com:8443/team/repo",
+    "https://github.com/team/sub/repo",
+    "git@git.example.com:team/repo",
+    "https://github.com/team/repo?token=test",
+  ])("does not offer GitHub history for %s", (source) => {
+    expect(isGitHubRepository(source)).toBe(false);
   });
 
   it("suggests a URL-safe Crab owner", () => {

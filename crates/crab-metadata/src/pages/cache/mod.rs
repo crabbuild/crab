@@ -1,11 +1,11 @@
 //! Each cache belongs to one captured immutable layer directory.
 use super::*;
 use crab_storage::Store;
-use futures_util::{StreamExt, TryStreamExt};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod lookup;
+mod scan;
 
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 const CACHE_PAGES: usize = 256;
@@ -276,51 +276,6 @@ impl PageCache {
         Ok(())
     }
 
-    pub(crate) async fn scan(
-        &self,
-        store: &Store,
-        path: &object_store::path::Path,
-        layer: usize,
-        source: std::ops::Range<u64>,
-        root: &PageRef,
-        kind: Kind,
-        work: &mut PageWork,
-    ) -> Result<Rows> {
-        let source_bytes = source
-            .end
-            .checked_sub(source.start)
-            .ok_or_else(|| corruption("invalid page source range"))?;
-        let mut pending = vec![root.clone()];
-        let mut rows = Vec::new();
-        while !pending.is_empty() {
-            for reference in &pending {
-                reference.validate(kind, source_bytes)?;
-                self.admit(work, layer, source.start + reference.offset, reference)?;
-            }
-            let pages = futures_util::stream::iter(std::mem::take(&mut pending))
-                .map(|reference| {
-                    let source = source.clone();
-                    async move {
-                        self.fetch(store, path, layer, source, &reference, kind)
-                            .await
-                    }
-                })
-                .buffered(4)
-                .try_collect::<Vec<_>>()
-                .await?;
-            for page in pages {
-                match page.as_ref() {
-                    Page::Leaf(leaf) => rows.extend(leaf.to_rows()),
-                    Page::Branch(children) => pending.extend(children.iter().cloned()),
-                }
-            }
-        }
-        if rows.len() != root.count as usize || rows.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(corruption("scanned tree coverage is invalid"));
-        }
-        Ok(rows)
-    }
-
     #[cfg(feature = "remote-index")]
     #[expect(
         clippy::too_many_arguments,
@@ -402,6 +357,7 @@ impl PageCache {
         Ok(Some(page))
     }
 
+    #[cfg(any(test, feature = "remote-index"))]
     pub(crate) async fn fetch(
         &self,
         store: &Store,
@@ -587,7 +543,7 @@ impl PageCache {
                 }
                 let body = scan
                     .bytes
-                    .get_or_try_init(|| store.range_get(path, region.clone()))
+                    .get_or_try_init(|| store.range_get_immutable(path, region.clone()))
                     .await?;
                 if body.len() as u64 != size {
                     return Err(corruption("metadata scan region is truncated"));
@@ -608,7 +564,7 @@ impl PageCache {
                 .is_some_and(|region| region.start <= range.start && range.end <= region.end)
                 || expanded > maximum
             {
-                return Ok(store.range_get(path, range).await?);
+                return Ok(store.range_get_immutable(path, range).await?);
             }
             // Cold bulk scans use one transfer without evicting point proofs.
             // Pin complete warm spans so concurrent eviction cannot manufacture I/O.
@@ -622,7 +578,7 @@ impl PageCache {
                 None
             };
             if length > READ_AHEAD_BYTES && warm.is_none() {
-                return Ok(store.range_get(path, range).await?);
+                return Ok(store.range_get_immutable(path, range).await?);
             }
             let capacity = usize::try_from(length)
                 .map_err(|_| corruption("metadata range length cannot be represented"))?;
@@ -659,7 +615,7 @@ impl PageCache {
         if let Some(body) = self.state()?.block(block.start) {
             return Ok(body);
         }
-        let body = store.range_get(path, block.clone()).await?;
+        let body = store.range_get_immutable(path, block.clone()).await?;
         if body.len() as u64 != block.end - block.start {
             return Err(corruption("metadata read-ahead block is truncated"));
         }

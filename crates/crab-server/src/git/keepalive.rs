@@ -15,7 +15,7 @@ use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
 /// Quiet time before an empty packet, as in stock Git.
-const INTERVAL: Duration = Duration::from_secs(5);
+pub(super) const INTERVAL: Duration = Duration::from_secs(5);
 /// Limit of a failure message carried inside a started reply.
 const MAX_MESSAGE: usize = 1024;
 

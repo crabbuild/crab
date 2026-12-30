@@ -430,7 +430,11 @@ async fn merge_blob(
         {
             return Err(Error::Conflict);
         }
-        merged = objects.conflicts.resolve(path, merged)?;
+        merged = objects.conflicts.resolve(
+            path,
+            merged,
+            [ancestor_bytes, current_bytes, other_bytes],
+        )?;
     }
     let oid = objects.add(Kind::Blob, merged)?;
     Ok(tree::Entry {

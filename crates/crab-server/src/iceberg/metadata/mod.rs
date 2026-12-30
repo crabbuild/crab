@@ -8,6 +8,7 @@
 //! the catalog validates field identity, evolution and default values.
 
 mod builder;
+pub(super) mod evolution;
 mod schema;
 
 use std::collections::BTreeMap;
@@ -50,7 +51,7 @@ fn requirement_failed(message: impl std::fmt::Display) -> CatalogError {
 }
 
 /// Managed table metadata.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct TableMetadata {
     pub(super) format_version: u8,
@@ -139,7 +140,7 @@ mod current_snapshot {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) struct Snapshot {
     pub(super) snapshot_id: i64,
@@ -206,7 +207,7 @@ pub(super) struct MetadataLogEntry {
     pub(super) metadata_file: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(PartialEq, Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(in crate::iceberg) struct EncryptedKey {
     key_id: String,

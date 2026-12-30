@@ -3,7 +3,7 @@
 use super::*;
 use crate::cells::repository::iceberg_outputs::{Chunk, Index, Manifest, OVERHEAD, PART_BYTES};
 use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES};
-use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, MERGE_FAN_IN, PAGE, PAGE_ROWS};
+use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS, intermediate_runs};
 use axum::body::Body;
 use bytes::Bytes;
 use futures_util::TryStreamExt;
@@ -369,7 +369,7 @@ impl Frames {
 pub(in crate::iceberg) async fn merge_sorted(
     catalog: &Catalog,
     attempt: Attempt,
-    parts: Vec<Part>,
+    mut parts: Vec<Part>,
     statement: &[u8],
     schemas: &[Vec<u8>],
 ) -> Result<Payload, CatalogError> {
@@ -378,7 +378,16 @@ pub(in crate::iceberg) async fn merge_sorted(
     let bytes = parts.iter().map(|part| part.bytes).sum::<usize>();
     // Keep the original verified files through child exit. An intermediate
     // pass has a separate, enforced byte budget and never writes to storage.
-    let intermediate_bytes = if partitions > MERGE_FAN_IN { bytes } else { 0 };
+    let rewrite = intermediate_runs(partitions);
+    let intermediate_bytes = if rewrite > 0 {
+        parts.sort_by_key(|part| part.bytes);
+        let selected: usize = parts[..rewrite].iter().map(|part| part.bytes).sum();
+        // Rebatching can add IPC padding. Allow one frame of slack within
+        // the existing stage limit and enforce it on every scratch write.
+        (selected + FRAME_BYTES).min(bytes)
+    } else {
+        0
+    };
     let reservation = (bytes + intermediate_bytes) as u64;
     let scratch = catalog
         .server

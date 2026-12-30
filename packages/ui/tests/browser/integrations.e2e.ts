@@ -767,3 +767,76 @@ test("repository deployment lookup retries token errors and keeps IDs as strings
   ).toHaveCount(0);
   await expect(page.getByLabel("CI token")).toHaveCount(0);
 });
+
+test("a repository retrieval policy requires the trusted runner pin", async ({
+  page,
+}) => {
+  await repositoryAdmin(page);
+  const path = "/api/repos/team/project/settings/integrations";
+  await page.route(
+    (url) => url.pathname === path,
+    (route) =>
+      route.fulfill({
+        json: {
+          available: true,
+          items: [],
+          shared: [],
+          pipelines: [],
+          reviewers: [],
+          policies: [
+            { id: "retrieval", name: "Retrieval quality", category: "Data" },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === path + "/configure",
+    (route) =>
+      route.fulfill({
+        status: 409,
+        json: { error: { message: "Stop after recording the request." } },
+      }),
+  );
+  await page.goto("/team/project/settings/integrations");
+  await page.getByRole("button", { name: "Add integration" }).click();
+  const form = page.getByRole("form", { name: "Add integration" });
+  await chooseSelectOption(
+    form.getByLabel("Provider", { exact: true }),
+    "external",
+  );
+  for (const [name, value] of Object.entries({
+    "Check name": "Quality",
+    "Connector name": "Trusted CI",
+    "Connector HTTPS endpoint": "https://ci.example.org",
+    Job: "verify",
+    "Pinned revision": "v1",
+    "Connector bearer token": "fixture-token",
+  }))
+    await form.getByLabel(name, { exact: true }).fill(value);
+  await form.getByText("Required policy results", { exact: false }).click();
+  await form.getByLabel("Retrieval quality").check();
+  const pin = form.getByLabel("Retrieval policy pin");
+  await pin.fill("{");
+  const save = form.getByRole("button", { name: "Save integration" });
+  await save.click();
+  await expect(pin).toHaveJSProperty(
+    "validationMessage",
+    "Paste the JSON output from --print-pin.",
+  );
+  const policy = {
+    policy_sha256: "a".repeat(64),
+    runner_sha256: "b".repeat(64),
+    roster_sha256: "c".repeat(64),
+    min_score_ppm: 900000,
+    max_drop_ppm: 20000,
+  };
+  await pin.fill(JSON.stringify(policy));
+  const request = page.waitForRequest(
+    (req) => new URL(req.url()).pathname === path + "/configure",
+  );
+  await save.click();
+  expect((await request).postDataJSON()).toMatchObject({
+    retrieval: policy,
+    configuration: { policies: ["retrieval"] },
+  });
+});

@@ -41,7 +41,7 @@ async fn compressible_native_pack_cannot_exceed_shared_staging_capacity() {
                 max_delta_depth: 8,
             },
             || false,
-            |_| Ok(None),
+            |_, _| Ok(None),
         )
         .err()
         .unwrap();
@@ -396,4 +396,17 @@ async fn actual_free_space_preserves_the_configured_node_reserve() {
     ));
     assert_eq!(staging.available_bytes(), MIB);
     assert_eq!(std::fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn staging_leaves_the_room_that_the_block_cache_still_needs() {
+    let owner = tempfile::TempDir::new().unwrap();
+    let file = tempfile::tempfile_in(owner.path()).unwrap();
+    let staging = LocalStaging::new(owner.path().join("staging"), DiskBudget::new(MIB), 0)
+        .unwrap()
+        .with_blocks(&LocalBlocks::new(file, 1 << 60));
+    assert!(matches!(
+        staging.create(1, &CancellationToken::new()).await,
+        Err(Error::Busy(None))
+    ));
 }

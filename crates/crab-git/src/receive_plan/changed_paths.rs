@@ -189,6 +189,26 @@ impl<R: Received, S: GraphSource, C: Fn() -> bool> Validator<'_, '_, R, S, C> {
         self.target(oid)
     }
 
+    /// The trees of `commits`, each loaded.
+    ///
+    /// A push can create a thousand branches at old commits, so this reads together
+    /// what the source has.
+    pub(super) fn root_trees(&mut self, commits: BTreeSet<ObjectId>) -> Result<Vec<ObjectId>> {
+        let is_proven = |oid: &&ObjectId| self.proven_kind(oid).is_some();
+        let proven = commits.iter().filter(is_proven).copied();
+        let proven = proven.collect::<Vec<_>>();
+        self.read_together(&proven)?;
+        let trees = proven.into_iter().map(|commit| self.commit_tree(commit));
+        let trees = trees.collect::<Result<Vec<_>>>()?;
+        self.read_together(&trees)?;
+        for tree in trees {
+            // A proven commit proves its tree as well.
+            self.load_linked(tree, true)?;
+        }
+        let trees = commits.into_iter().map(|commit| self.commit_tree(commit));
+        trees.collect()
+    }
+
     fn tree(&mut self, oid: ObjectId, proven: bool) -> Result<Arc<Node>> {
         let node = self.load_linked(oid, proven || self.proven_kind(&oid).is_some())?;
         same_kind(oid, Kind::Tree, node.kind)?;

@@ -133,3 +133,20 @@ fn changed_default_branch_discards_old_work_without_expiring_snapshots_early() {
     assert!(state.claim(claim(), COMPACT_DELAY_MS).is_none());
     assert_eq!(state.due(), Some(DAY_MS));
 }
+
+#[test]
+fn replacement_owner_prioritizes_writers_then_resumes_the_same_run_once() {
+    let mut state = enabled();
+    let mut run = state.claim(claim(), DAY_MS).unwrap();
+    run.epoch = Some(4);
+    run.observe_owner(4);
+    assert_eq!(run.until_ms, DAY_MS + LEASE_MS);
+    run.observe_owner(5);
+    run.observe_owner(6);
+    let id = run.id;
+    state.run = Some(run);
+    assert!(state.claim(claim(), DAY_MS + 59_999).is_none());
+    let resumed = state.claim(claim(), DAY_MS + 60_000).unwrap();
+    assert_eq!(resumed.id, id);
+    assert_eq!(resumed.until_ms, DAY_MS + 60_000 + LEASE_MS);
+}

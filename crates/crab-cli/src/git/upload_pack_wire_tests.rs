@@ -273,28 +273,6 @@ fn only_fresh_depth_and_filtered_clones_share_a_request_plan() {
 }
 
 #[test]
-fn dense_selected_response_requires_a_catalog_filter_without_shallow_state() {
-    let mut request = FetchRequest {
-        filter: UploadPackFilter::BlobNone,
-        ..FetchRequest::default()
-    };
-    assert!(dense_selected_response(&request));
-
-    request.filter = UploadPackFilter::ObjectType(crab_read::UploadPackObjectType::Tree);
-    assert!(dense_selected_response(&request));
-
-    request.filter = UploadPackFilter::TreeDepth(1);
-    assert!(!dense_selected_response(&request));
-
-    request.filter = UploadPackFilter::BlobNone;
-    request.deepen = Some(100);
-    assert!(!dense_selected_response(&request));
-
-    request.filter = UploadPackFilter::None;
-    assert!(!dense_selected_response(&request));
-}
-
-#[test]
 fn tip_bound_fetch_is_limited_to_ordinary_advertised_ref_updates() {
     let policy = FetchAdmissionPolicy::default();
     let request = FetchRequest {

@@ -42,7 +42,7 @@ pub(in crate::api::datasets) fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> 
     })
 }
 
-pub(super) fn ordered_float(value: f64) -> u64 {
+pub(in crate::api::datasets) fn ordered_float(value: f64) -> u64 {
     let sign = 1 << 63;
     let bits = if value == 0.0 { 0 } else { value.to_bits() };
     if bits & sign == 0 { bits ^ sign } else { !bits }

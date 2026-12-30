@@ -24,8 +24,28 @@ stored every one of them. One core of the owner stayed busy for about two
 minutes after the import.
 
 The index in object storage already answers the question. Its pages are
-immutable, so the server keeps verified ones in memory. Once a page is there, a
-directory takes a few milliseconds with or without a copy.
+immutable, so a server can keep them outside of the Cell. Once a page is there, a
+directory takes a few milliseconds with or without a copy in the Cell.
+
+## What does a server keep of the index?
+
+Each page names the next one, so a page that comes from object storage adds a round trip
+to the answer. A server keeps verified pages in memory and copies of whole index files in
+the [bounded file on its disk](limits.md#disk-and-shutdown).
+
+| Server | How it gets the copies |
+| --- | --- |
+| Builds the index | Keeps what it uploads |
+| Any other, also after a restart | Loads the files in the background once the first request needs the index, 8 MiB with each request |
+
+- The files of a small repository's packs come along, if they are at most eight with
+  32 MiB together. Of others, blame and file history load the versions of the file that
+  somebody opens.
+- The copies are only a cache. A lost or damaged one is read from object storage again.
+- Requests don't wait until the background load is complete. A page that is still missing
+  comes with the part of the load that brings it, or is read on its own.
+- One repository can load up to a quarter of the space at once. Index files beyond that
+  are read page by page.
 
 ## How does `tree-attribution` find the last commit?
 

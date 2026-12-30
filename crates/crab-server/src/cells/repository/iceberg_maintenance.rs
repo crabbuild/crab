@@ -26,7 +26,11 @@ impl Scope {
     }
 
     fn state(self, cx: &Transaction<'_>) -> Result<State> {
-        Ok(cx.document(&self.key())?.unwrap_or_default())
+        let mut state: State = cx.document(&self.key())?.unwrap_or_default();
+        if let Some(run) = &mut state.run {
+            run.observe_owner(cx.owner_epoch()?);
+        }
+        Ok(state)
     }
 }
 
@@ -57,6 +61,10 @@ struct Settings {
 pub(crate) struct Run {
     pub id: Uuid,
     pub lease: Uuid,
+    #[serde(default)]
+    epoch: Option<u64>,
+    #[serde(default)]
+    claimed_ms: i64,
     pub started_ms: i64,
     #[serde(default)]
     pub compact_turn: u32,
@@ -68,6 +76,16 @@ pub(crate) struct Run {
     pub retention: Option<IcebergRetention>,
     #[serde(default)]
     pub compact: bool,
+}
+
+impl Run {
+    fn observe_owner(&mut self, epoch: u64) {
+        if self.epoch.is_some_and(|prior| prior < epoch) {
+            // Give foreground writers one append turn before rebuilding a
+            // compaction. Only a proven ownership change can shorten the lease.
+            self.until_ms = self.until_ms.min(self.claimed_ms.saturating_add(60_000));
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -92,6 +110,9 @@ pub(crate) struct IcebergMaintenanceView {
     reference: Option<String>,
     pub due_ms: Option<i64>,
     running_since_ms: Option<i64>,
+    recovering: bool,
+    cleanup_due_ms: Option<i64>,
+    last_cleanup_ms: Option<i64>,
     history: Vec<IcebergMaintenanceResult>,
 }
 
@@ -185,6 +206,7 @@ impl State {
         }
         if let Some(mut run) = self.run.clone() {
             run.lease = input.lease;
+            run.claimed_ms = now;
             run.until_ms = now.saturating_add(LEASE_MS);
             return Some(run);
         }
@@ -202,6 +224,8 @@ impl State {
         Some(Run {
             id: input.lease,
             lease: input.lease,
+            epoch: None,
+            claimed_ms: now,
             started_ms: now,
             compact_turn: self.compact_turn,
             until_ms: now.saturating_add(LEASE_MS),
@@ -269,9 +293,14 @@ impl State {
         Ok(true)
     }
 
-    fn view(self) -> IcebergMaintenanceView {
+    fn view(
+        self,
+        cx: &Transaction<'_>,
+        scope: Scope,
+        cleanup: Option<super::iceberg_replay::Sweep>,
+    ) -> Result<IcebergMaintenanceView> {
         let due_ms = self.due();
-        IcebergMaintenanceView {
+        Ok(IcebergMaintenanceView {
             retention: self
                 .settings
                 .as_ref()
@@ -282,10 +311,24 @@ impl State {
                 .is_some_and(|settings| settings.compact),
             reference: self.settings.and_then(|settings| settings.reference),
             due_ms,
+            recovering: self.run.as_ref().is_some_and(|run| {
+                run.lease != run.id
+                    || run.until_ms <= cx.now_ms()
+                    || run.until_ms < run.claimed_ms.saturating_add(LEASE_MS)
+            }),
+            cleanup_due_ms: cleanup.map(|sweep| sweep.due_ms),
+            last_cleanup_ms: cx.document(&super::iceberg_replay::last_key(scope))?,
             running_since_ms: self.run.map(|run| run.started_ms),
             history: self.history,
-        }
+        })
     }
+}
+
+pub(super) fn active(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Uuid>> {
+    Ok(scope
+        .state(cx)?
+        .run
+        .map(|run| super::iceberg_replay::job_id(run.id).0))
 }
 
 pub(crate) struct Status;
@@ -294,13 +337,20 @@ impl Read for Status {
     const CLASS: &'static str = CLASS;
     const ID: u32 = 520;
     type Input = Scope;
-    type Output = (IcebergMaintenanceView, Option<Uuid>, Option<Uuid>);
+    type Output = (
+        IcebergMaintenanceView,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<super::iceberg_replay::Sweep>,
+    );
 
     fn execute(cx: &mut Transaction<'_>, scope: Scope) -> Result<Self::Output> {
+        let cleanup = super::iceberg_replay::oldest(cx, scope)?;
         Ok((
-            scope.state(cx)?.view(),
+            scope.state(cx)?.view(cx, scope, cleanup)?,
             super::iceberg_query::due(cx)?,
             super::iceberg_controls::due(cx, scope)?,
+            cleanup.filter(|sweep| sweep.due_ms <= cx.now_ms()),
         ))
     }
 }
@@ -338,7 +388,11 @@ impl Mutation for Configure {
             reference: input.reference,
         });
         if state.settings == settings {
-            return Ok(MutationResult::Rejected(state.view()));
+            return Ok(MutationResult::Rejected(state.view(
+                cx,
+                input.scope,
+                super::iceberg_replay::oldest(cx, input.scope)?,
+            )?));
         }
         state.settings = settings;
         state.pending.clear();
@@ -347,7 +401,11 @@ impl Mutation for Configure {
             state.next_ms = cx.now_ms();
         }
         cx.put_document(&input.scope.key(), &state)?;
-        Ok(MutationResult::Success(state.view()))
+        Ok(MutationResult::Success(state.view(
+            cx,
+            input.scope,
+            super::iceberg_replay::oldest(cx, input.scope)?,
+        )?))
     }
 }
 
@@ -401,7 +459,10 @@ impl Mutation for Claim {
         let mut state = input.scope.state(cx)?;
         let scope = input.scope;
         let pending = state.pending.len();
-        let run = state.claim(input, now);
+        let mut run = state.claim(input, now);
+        if let Some(run) = &mut run {
+            run.epoch = Some(cx.owner_epoch()?);
+        }
         if run.is_none() && state.pending.len() == pending {
             return Ok(MutationResult::Rejected(None));
         }
@@ -440,9 +501,14 @@ impl Mutation for Finish {
     ) -> Result<MutationResult<Self::Output>> {
         let mut state = input.scope.state(cx)?;
         let scope = input.scope;
+        let Some(run) = state.run.as_ref() else {
+            return Ok(MutationResult::Rejected(()));
+        };
+        let id = super::iceberg_replay::job_id(run.id).0;
         if !state.finish(input, cx.now_ms())? {
             return Ok(MutationResult::Rejected(()));
         }
+        super::iceberg_replay::finish(cx, scope, id)?;
         cx.put_document(&scope.key(), &state)?;
         Ok(MutationResult::Success(()))
     }

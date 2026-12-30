@@ -23,6 +23,16 @@ pub struct PathStateReader {
     max_bytes: u64,
 }
 
+/// One step along the history of a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathChange {
+    /// The commit that the change was looked up for.
+    pub start: [u8; 20],
+    /// The last commit up to `start` that changed the path. A deletion counts, and so does
+    /// a new type of a directory above it.
+    pub commit: Option<[u8; 20]>,
+}
+
 /// Page reads from the layers of one verified descriptor.
 #[derive(Debug)]
 pub(super) struct LayerPages {
@@ -79,56 +89,89 @@ impl PathStateReader {
         start: &[u8; 20],
         paths: &[&[u8]],
     ) -> Result<Vec<PathStateSummary>> {
-        self.summaries(store, graph, start, paths, true)
-            .await?
+        self.check_query(graph, paths)?;
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let start = start_ordinal(store, graph, start).await?;
+        let (_, records) = self.records_at(store, graph, start, paths, true).await?;
+        records
             .into_iter()
-            .map(|summary| summary.ok_or_else(|| corruption("visible path has no attribution")))
+            .map(|record| {
+                let record = record.ok_or_else(|| corruption("visible path has no attribution"))?;
+                Ok(PathStateSummary {
+                    oid: record.oid,
+                    author: record.author,
+                    author_seconds: record.author_seconds,
+                    message: record.message,
+                })
+            })
             .collect()
     }
 
-    /// Locate last path changes, including deletion and covering type resets.
-    pub async fn last_change(
+    /// Follow the changes of one path from `start` on, newest first.
+    ///
+    /// Every change after the first is looked up for the first parent of the one before
+    /// it. Ends after `limit` of them, with the one that has no `commit`, or before a later
+    /// one that cannot be read. The caller gets that error if it asks from there on.
+    pub async fn changes(
         &self,
         store: &Store,
         graph: CommitGraphView<'_>,
         start: &[u8; 20],
-        paths: &[&[u8]],
-    ) -> Result<Vec<Option<[u8; 20]>>> {
-        Ok(self
-            .summaries(store, graph, start, paths, false)
-            .await?
-            .into_iter()
-            .map(|summary| summary.map(|summary| summary.oid))
-            .collect())
+        path: &[u8],
+        limit: usize,
+    ) -> Result<Vec<PathChange>> {
+        let paths = [path];
+        self.check_query(graph, &paths)?;
+        let mut next = Some(start_ordinal(store, graph, start).await?);
+        let mut changes = Vec::new();
+        while let Some(ordinal) = next
+            && changes.len() < limit
+        {
+            let step = self.records_at(store, graph, ordinal, &paths, false);
+            let (start, mut records) = match step.await {
+                Err(_) if !changes.is_empty() => break,
+                step => step?,
+            };
+            let record = records.pop().flatten();
+            next = record.as_ref().and_then(|record| record.first_parent);
+            changes.push(PathChange {
+                start: start.oid,
+                commit: record.map(|record| record.oid),
+            });
+        }
+        Ok(changes)
     }
 
-    async fn summaries(
-        &self,
-        store: &Store,
-        graph: CommitGraphView<'_>,
-        start: &[u8; 20],
-        paths: &[&[u8]],
-        visible: bool,
-    ) -> Result<Vec<Option<PathStateSummary>>> {
+    /// Every file that a query can read pages of, with its length.
+    pub fn files(&self) -> impl Iterator<Item = (&object_store::path::Path, u64)> {
         let layers = &self.layers;
+        let lengths = layers.descriptor.layers.iter().map(|layer| layer.bytes);
+        layers.paths.iter().zip(lengths)
+    }
+
+    fn check_query(&self, graph: CommitGraphView<'_>, paths: &[&[u8]]) -> Result<()> {
         // Scalars can match two rebuilt graphs with different ordinals. The
         // immutable layer identities pin the ordering verified during load.
-        if !matches_graph(&layers.descriptor, graph)
+        if !matches_graph(&self.layers.descriptor, graph)
             || self.graph_layers != graph.descriptor().layers
         {
             return corrupt("path-state query graph identity changed");
         }
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        for path in paths {
-            validate_path(path, false)?;
-        }
-        let start_ordinal = graph
-            .ordinals(store, &[*start])
-            .await?
-            .remove(0)
-            .ok_or_else(|| corruption("start commit is absent from graph"))?;
+        paths.iter().try_for_each(|path| validate_path(path, false))
+    }
+
+    /// The record of a commit, and those of the commits that last changed `paths` there.
+    async fn records_at(
+        &self,
+        store: &Store,
+        graph: CommitGraphView<'_>,
+        start_ordinal: u32,
+        paths: &[&[u8]],
+        visible: bool,
+    ) -> Result<(PathStateRecord, Vec<Option<PathStateRecord>>)> {
+        let layers = &self.layers;
         let work = PageWork::new(self.max_bytes, self.descriptor_bytes);
         let start = layers
             .records(store, graph, &[start_ordinal], &work)
@@ -274,25 +317,26 @@ impl PathStateReader {
             .records(store, graph, &requested, &work)
             .await?
             .into_iter();
-        ordinals
+        let mut record = || {
+            records
+                .next()
+                .ok_or_else(|| corruption("path summary is missing"))
+        };
+        let records = ordinals
             .into_iter()
-            .map(|ordinal| {
-                ordinal
-                    .map(|_| {
-                        let record = records
-                            .next()
-                            .ok_or_else(|| corruption("path summary is missing"))?;
-                        Ok(PathStateSummary {
-                            oid: record.oid,
-                            author: record.author,
-                            author_seconds: record.author_seconds,
-                            message: record.message,
-                        })
-                    })
-                    .transpose()
-            })
-            .collect()
+            .map(|ordinal| ordinal.map(|_| record()).transpose())
+            .collect::<Result<Vec<_>>>()?;
+        Ok((start, records))
     }
+}
+
+async fn start_ordinal(store: &Store, graph: CommitGraphView<'_>, start: &[u8; 20]) -> Result<u32> {
+    let ordinals = graph.ordinals(store, &[*start]).await?;
+    ordinals
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| corruption("start commit is absent from graph"))
 }
 
 impl LayerPages {

@@ -150,7 +150,9 @@ fn detail(
             "review dismissal does not match its source",
         ));
     }
-    let dismissible = !settings::archived(context)?
+    // Imported reviews are historical and have no live Crab decision to dismiss.
+    let dismissible = review.author.issuer != github_import::ISSUER
+        && !settings::archived(context)?
         && pull.merge_pending.is_none()
         && review.state != ReviewState::Commented
         && dismissal.is_none();

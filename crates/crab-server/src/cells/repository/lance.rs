@@ -86,6 +86,8 @@ pub(crate) enum State {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Entry {
     pub plan: Plan,
+    // The original plan and digest still identify both the command and its parts.
+    pub scope: Scope,
     pub digest: String,
     pub actor: IdentityKey,
     pub readers: Vec<IdentityKey>,
@@ -110,6 +112,23 @@ impl Entry {
     pub(crate) fn reclaimable(&self, now: i64) -> bool {
         matches!(self.state, State::Aborted | State::Expired)
             && now >= self.expires.saturating_add(DAY)
+    }
+
+    pub(crate) fn binding(&self, prefix: String) -> super::file_commands::Binding {
+        use super::file_commands::{Binding, Kind, Target};
+        Binding {
+            id: self.plan.request_id,
+            repository: self.plan.scope.repository,
+            reference: self.plan.branch.clone(),
+            actor: self.actor.clone(),
+            digest: *blake3::hash(self.digest.as_bytes()).as_bytes(),
+            kind: Kind::Lance,
+            target: Target {
+                ownership_epoch: self.plan.scope.ownership_epoch,
+                placement_generation: self.plan.scope.placement_generation,
+                prefix,
+            },
+        }
     }
 
     fn expire(&mut self, now: i64) {
@@ -177,6 +196,183 @@ pub(crate) enum Action {
     Reclaim,
 }
 
+// Resolve a private chain in one bounded ledger read. Only a receipt can
+// name a parent. A copied Git marker never adds files to an overlay.
+fn ancestors(entries: &[Entry], plan: &Plan, required: Option<Scope>) -> Option<Vec<Entry>> {
+    let mut chain = Vec::new();
+    let mut current = plan;
+    while let Some(parent) = entries.iter().find(|e| {
+        e.state == State::Published
+            && e.plan.table == plan.table
+            && e.commit.as_deref() == Some(&current.parent)
+    }) {
+        let version = current.version;
+        if required.is_some_and(|scope| parent.scope != scope)
+            || parent.plan.branch != plan.branch
+            || parent.plan.config != plan.config
+            || parent.plan.split != plan.split
+            || parent.plan.version.checked_add(1) != Some(version)
+            || plan.files.is_empty()
+            || chain.len() >= entries.len()
+            || parent
+                .plan
+                .files
+                .keys()
+                .any(|path| plan.files.contains_key(path))
+        {
+            return None;
+        }
+        let manifest = parent
+            .plan
+            .files
+            .get(&format!("_versions/{version}.manifest"))
+            .or_else(|| {
+                parent
+                    .plan
+                    .files
+                    .get(&format!("_versions/{:020}.manifest", u64::MAX - version))
+            })?;
+        if !matches!(manifest.as_slice(), [part] if part.sha256 == current.manifest_sha256 && part.bytes <= 1 << 20)
+        {
+            return None;
+        }
+        chain.push(parent.clone());
+        current = &parent.plan;
+    }
+    Some(chain)
+}
+
+pub(crate) struct Ancestors;
+
+impl Read for Ancestors {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 542;
+    type Input = (Scope, Plan);
+    type Output = Option<Vec<Entry>>;
+
+    fn execute(cx: &mut Transaction<'_>, (scope, plan): Self::Input) -> Result<Self::Output> {
+        scope.validate(cx)?;
+        plan.scope.validate(cx)?;
+        let entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
+        Ok(ancestors(&entries, &plan, Some(scope)))
+    }
+}
+
+impl Entry {
+    fn recoverable(&self, scope: Scope) -> bool {
+        self.scope.repository == scope.repository
+            && self.scope.ownership_epoch <= scope.ownership_epoch
+            && self.scope.placement_generation <= scope.placement_generation
+            && matches!(self.state, State::Publishing | State::Published)
+            && self.complete()
+    }
+
+    fn reconcile(&mut self, scope: Scope, oid: String, now: i64) -> bool {
+        if !self.recoverable(scope) || !self.change(Action::Receipt(oid), now) {
+            return false;
+        }
+        if self.scope != scope {
+            // A concurrent replay in the destination must preserve fresh grants.
+            self.readers.clear();
+            self.scope = scope;
+        }
+        true
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Publication {
+    pub entry: Entry,
+    pub binding: super::file_commands::Binding,
+    pub intended: super::file_commands::Intended,
+}
+
+pub(crate) struct Pending;
+
+impl Read for Pending {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 540;
+    type Input = (Scope, Option<Uuid>);
+    type Output = Vec<Publication>;
+
+    fn execute(cx: &mut Transaction<'_>, (scope, id): Self::Input) -> Result<Self::Output> {
+        scope.validate(cx)?;
+        let entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
+        // Reservations are appended in parent order. A targeted retry need
+        // only recheck the requested intent and its still-unverified parents.
+        let entries = if let Some(id) = id {
+            let Some(entry) = entries
+                .iter()
+                .find(|e| e.plan.request_id == id && e.recoverable(scope))
+            else {
+                return Ok(Vec::new());
+            };
+            let Some(mut chain) = ancestors(&entries, &entry.plan, None) else {
+                return Ok(Vec::new());
+            };
+            chain.reverse();
+            chain.push(entry.clone());
+            chain
+        } else {
+            entries
+        };
+        let mut pending = Vec::new();
+        for entry in entries {
+            if !entry.recoverable(scope)
+                || (entry.scope == scope
+                    && entry.state == State::Published
+                    && id != Some(entry.plan.request_id))
+            {
+                continue;
+            }
+            let Some((binding, intended)) = super::file_commands::lance_command(cx, &entry)? else {
+                return Err(crate::cells::Error::Invalid("Missing frozen Lance command"));
+            };
+            pending.push(Publication {
+                entry,
+                binding,
+                intended,
+            });
+        }
+        Ok(pending)
+    }
+}
+
+// Internal only. The receiver has checked the destination capsule and parts.
+// Re-read the frozen command so a late worker cannot change the published OID.
+pub(crate) struct Reconcile;
+
+impl Mutation for Reconcile {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 540;
+    type Input = (Scope, Uuid, String);
+    type Output = Option<Entry>;
+
+    fn execute(
+        cx: &mut Transaction<'_>,
+        (scope, id, oid): Self::Input,
+    ) -> Result<MutationResult<Self::Output>> {
+        scope.validate(cx)?;
+        let mut entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
+        let Some(i) = entries.iter().position(|e| e.plan.request_id == id) else {
+            return Ok(MutationResult::Rejected(None));
+        };
+        if ancestors(&entries, &entries[i].plan, Some(scope)).is_none() {
+            return Ok(MutationResult::Rejected(None));
+        }
+        let entry = &mut entries[i];
+        if !super::file_commands::lance_command(cx, entry)?
+            .is_some_and(|(_, intent)| intent.new == oid)
+            || !entry.reconcile(scope, oid, cx.now_ms())
+        {
+            return Ok(MutationResult::Rejected(None));
+        }
+        let saved = entry.clone();
+        cx.put_document(LEDGER, &entries)?;
+        Ok(MutationResult::Success(Some(saved)))
+    }
+}
+
 pub(crate) struct Inspect;
 
 impl Read for Inspect {
@@ -217,8 +413,27 @@ impl Mutation for Change {
         let mut entries = cx.document::<Vec<Entry>>(LEDGER)?.unwrap_or_default();
         let now = cx.now_ms();
         let reject = || Ok(MutationResult::Rejected(None));
-        let output = if let Some(entry) = entries.iter_mut().find(|e| e.plan.request_id == id) {
-            if entry.plan.scope != scope || entry.actor != actor || !entry.change(action, now) {
+        let output = if let Some(index) = entries.iter().position(|e| e.plan.request_id == id) {
+            let intent = &entries[index];
+            // Serialize contenders before receive. A losing writer must still be
+            // able to abort, even if both writers have already frozen commands.
+            if matches!(action, Action::Publish)
+                && entries.iter().any(|other| {
+                    other.plan.request_id != id
+                        && other.plan.branch == intent.plan.branch
+                        && other.plan.parent == intent.plan.parent
+                        && matches!(other.state, State::Publishing | State::Published)
+                })
+            {
+                return reject();
+            }
+            let entry = &mut entries[index];
+            let allowed = entry.scope == scope
+                && match &action {
+                    Action::Readers(_) => entry.actor == actor || entry.scope != entry.plan.scope,
+                    _ => entry.plan.scope == scope && entry.actor == actor,
+                };
+            if !allowed || !entry.change(action, now) {
                 return reject();
             }
             entry.clone()
@@ -253,6 +468,7 @@ impl Mutation for Change {
                 .to_string();
             let attached = plan.files.is_empty();
             let entry = Entry {
+                scope,
                 digest,
                 actor,
                 readers: vec![],

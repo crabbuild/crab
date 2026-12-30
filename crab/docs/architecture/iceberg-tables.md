@@ -54,9 +54,9 @@ What runs:
   head, up to four times. With an `Idempotency-Key`, a Repository Cell records
   the exact attempt and the native publication receipt settles its outcome
   across replica restarts. Keyed catalog publication leases expire after
-  15 seconds without renewal. A live publisher renews every five seconds.
-  Long publications can therefore require up to 12 renewals per minute
-  per continuously held lease, up from six. A short publication that
+  six seconds without renewal. A live publisher renews every two seconds.
+  A continuously held lease can require 30 renewals per minute, up from
+  12 with a 15-second lease. A short publication that
   finishes before the first renewal incurs no renewal requests.
 - **Publication validation.** Git pushes, pull request merges, and catalog
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
@@ -318,7 +318,7 @@ Non-goals for the first release:
 | Table location | Generated per table, for example `s3://<id>--table-s3` | The repository's storage namespace | `s3://<repository-id>--tables/<table-uuid>` |
 | File I/O | S3 API against the table location | Vended STS credentials, S3 only | Crab's S3 listener, with the account's S3 key |
 | Object deletes | The documented data permissions cover reads, writes, and multipart uploads. None covers deletes. | Engine expiration and orphan removal must stay disabled | Refused |
-| Merging | Not applicable | Whole-table conflict. Tagged compaction commits can resolve automatically. | Whole-table conflict through Git merge. Append-only replay comes later. |
+| Merging | Not applicable | Whole-table conflict. Tagged compaction commits can resolve automatically. | Git conflicts with explicit combination of compatible appends in a pull request. |
 | Maintenance | Managed compaction, snapshot management, and unreferenced file removal | Tables Cleanup Spark job | Crab-owned expiration and file removal. Scheduled v2 Parquet compaction within one unpartitioned table. |
 | Authentication | SigV4 with the signing name `s3tables` | OAuth2 with lakeFS access keys | SigV4 with Crab S3 access keys. OAuth2 sign-in with the same keys comes in Milestone 5. |
 
@@ -1233,30 +1233,56 @@ A client that sends no idempotency key gets standard Iceberg behavior. A lost
 response surfaces as an unknown commit state, and a second attempt fails its
 requirements if the first one landed.
 
-A key is honored for the advertised 30 minutes. The publication receipt is
-the durable proof. Reservations and replay artifacts currently stay in
-storage. Expiry and bounded cleanup remain production operations work.
-Idempotency reservations are a new Repository Cell feature. Existing
-repositories need explicit preparation before serving them, as other Cell
-features do.
+The replay window lasts 30 minutes from reservation. For a new REST
+request, issue a UUIDv7 no more than 30 minutes old or five minutes ahead
+of the server clock. If the server reports an expired window or invalid
+clock, inspect the branch and publication history before issuing another
+write. The native publication receipt remains durable.
+
+### Reclaim replay results
+
+The Repository Cell indexes a new reservation in the same transaction.
+Ordinary candidates share a prefix for one repository placement and minute.
+Every candidate goes there, even when the uploader crashes before freezing
+its digest. A maintenance job keeps its own prefix until it finishes,
+including across owner changes.
+
+| Step | Bound per repository |
+| --- | --- |
+| Save | One verified immutable artifact PUT, up to 64 MiB per candidate. No additional object request to index expiry. |
+| Wait | Read the oldest due key in the regular maintenance status check. No idle object requests. |
+| Drain | Start 40 minutes after the minute closes or the job finishes. List one prefix, take up to 101 results and delete up to 100 objects with four concurrent requests. Repeat incomplete work on a later poll. |
+| Retire | After the last object page, remove up to 50 reservations per transaction. Keep a rejection marker for each opaque browser ID so a stale retry cannot publish. |
+
+At one successful write per minute, budget one LIST and one DELETE per
+minute after warmup. A minute with 1,000 distinct artifacts needs ten
+listing passes and 1,000 deletes, plus the remaining Cell pages. Retries
+and overlapping polls can repeat I/O. A failed list or delete leaves the
+prefix queued. Pre-index shared digests cannot be deleted by this process.
+The queue is placement-scoped. Drain old placements before retirement.
+Existing repositories need file-command preparation before keyed writes.
 
 ## Branches, pull requests, tags, and forks
 
 - **Branching** copies nothing. A new branch inherits every pointer, and its
   first commit to a table writes new metadata that keeps the inherited
   snapshots.
-- **Merging** uses Git. If only one side changed a table, its pointer merges
-  cleanly. If both sides changed the same table, the pointer conflicts. This
-  is a whole-table conflict, as in lakeFS. Changes to different tables merge
-  cleanly, and each table stays self-consistent. A later milestone can replay
-  append-only snapshots from the source onto the target instead of reporting
-  a conflict.
-- **Review.** From Milestone 3, a pull request shows each changed table:
-  schema and partition spec changes, the old and new snapshot IDs, and the
-  files and records added and deleted, taken from the Iceberg snapshot
-  summaries. The summaries are in the metadata file, so the diff reads no
-  manifests. Until then a pull request shows the pointer change and the commit
-  messages.
+- **Review.** Choose **Data pull request** on a branch to prepare a PR with
+  a pinned comparison. The pull includes every changed path. **Tables only**
+  filters the review. It does not restrict the merge.
+- **Merging.** A pointer changed on both sides can conflict. In the same
+  repository, choose **Resolve conflicts**. Preview and
+  staging each recheck the pull version, both tips and the three Git blobs.
+  Only independent append chains with unchanged schema, settings and shared
+  files on an unsorted, unpartitioned v2 Parquet table qualify. Each input
+  permits up to 128 manifests. The combined inventory permits 4,096 files.
+  Check for duplicate business records separately.
+- **Staging.** A cold check reads three metadata files and up to three
+  manifest lists and 384 manifests, without reading Parquet rows. Staging
+  repeats the check and writes a manifest, manifest list and metadata file
+  under a GC fence. **Commit merge** sends the staged pointer through
+  ordinary branch update validation and publication. Abandoned files remain
+  subject to normal orphan protection and cleanup.
 - **Rollback.** An Iceberg rollback commits `set-snapshot-ref` to a retained
   snapshot. A Git revert restores an earlier metadata file.
 - **Reproduction.** A tag or commit warehouse loads every table exactly as it

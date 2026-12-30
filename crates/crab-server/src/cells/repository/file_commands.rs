@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 const STATE: &str = "file-commands/v1/state";
 
-fn key(id: Uuid) -> String {
+pub(super) fn key(id: Uuid) -> String {
     format!("file-commands/v1/requests/{id}")
 }
 
@@ -42,6 +42,7 @@ pub(crate) enum Kind {
     Delete,
     Upload,
     Iceberg,
+    Lance,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -150,6 +151,8 @@ pub(crate) struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iceberg_artifact: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay_bucket: Option<iceberg_replay::Bucket>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iceberg_rejection: Option<String>,
 }
 
@@ -244,6 +247,29 @@ impl Mutation for Prepare {
     }
 }
 
+// The original prefix is part of the plan hash. It is evidence only,
+// never a storage address for the new placement.
+pub(super) fn lance_command(
+    context: &Transaction<'_>,
+    entry: &lance::Entry,
+) -> crate::cells::Result<Option<(Binding, Intended)>> {
+    let Some(record) = context.document::<Record>(&key(entry.plan.request_id))? else {
+        return Ok(None);
+    };
+    record.validate(context)?;
+    let Some(intent) = record.intended else {
+        return Ok(None);
+    };
+    let binding = record.binding;
+    if binding != entry.binding(binding.target.prefix.clone())
+        || intent.old.as_ref() != Some(&entry.plan.parent)
+        || entry.commit.as_ref().is_some_and(|oid| oid != &intent.new)
+    {
+        return Ok(None);
+    }
+    Ok(Some((binding, intent)))
+}
+
 pub(crate) struct Get;
 
 impl Read for Get {
@@ -281,47 +307,56 @@ impl Mutation for Reserve {
         context: &mut Transaction<'_>,
         input: Reservation,
     ) -> crate::cells::Result<MutationResult<Outcome>> {
-        input.binding.validate(context)?;
-        if !ready(context)? {
-            return Ok(MutationResult::Rejected(Outcome::PreparationRequired));
-        }
-        if context
-            .document::<Record>(&key(input.binding.id))?
-            .is_some()
-        {
-            return Ok(MutationResult::Rejected(Get::execute(
-                context,
-                input.binding,
-            )?));
-        }
-        let record = Record {
-            format: 1,
-            binding: input.binding,
-            author: input.author,
-            seconds: u64::try_from(context.now_ms())
-                .map_err(|_| crate::cells::Error::Invalid("Invalid file-command clock"))?
-                / 1000,
-            intended: None,
-            iceberg_artifact: None,
-            iceberg_rejection: None,
-        };
-        record.validate(context)?;
-        let mut maximum = record.clone();
-        maximum.intended = Some(Intended {
-            reference: record.binding.reference.clone(),
-            old: Some("f".repeat(40)),
-            new: "e".repeat(40),
-            plan_id: record.binding.plan()?,
-        });
-        maximum.validate(context)?;
-        if serde_json::to_vec(&maximum)?.len() > crate::cells::application::MAX_DOCUMENT_BYTES {
-            return Err(crate::cells::Error::Invalid(
-                "File command exceeds its metadata byte limit",
-            ));
-        }
-        context.put_document(&key(record.binding.id), &record)?;
-        Ok(MutationResult::Success(Outcome::Saved(Box::new(record))))
+        reserve(context, input, None)
     }
+}
+
+pub(super) fn reserve(
+    context: &mut Transaction<'_>,
+    input: Reservation,
+    replay_bucket: Option<iceberg_replay::Bucket>,
+) -> crate::cells::Result<MutationResult<Outcome>> {
+    input.binding.validate(context)?;
+    if !ready(context)? {
+        return Ok(MutationResult::Rejected(Outcome::PreparationRequired));
+    }
+    if context
+        .document::<Record>(&key(input.binding.id))?
+        .is_some()
+    {
+        return Ok(MutationResult::Rejected(Get::execute(
+            context,
+            input.binding,
+        )?));
+    }
+    let record = Record {
+        format: 1,
+        binding: input.binding,
+        author: input.author,
+        seconds: u64::try_from(context.now_ms())
+            .map_err(|_| crate::cells::Error::Invalid("Invalid file-command clock"))?
+            / 1000,
+        intended: None,
+        iceberg_artifact: None,
+        replay_bucket,
+        iceberg_rejection: None,
+    };
+    record.validate(context)?;
+    let mut maximum = record.clone();
+    maximum.intended = Some(Intended {
+        reference: record.binding.reference.clone(),
+        old: Some("f".repeat(40)),
+        new: "e".repeat(40),
+        plan_id: record.binding.plan()?,
+    });
+    maximum.validate(context)?;
+    if serde_json::to_vec(&maximum)?.len() > crate::cells::application::MAX_DOCUMENT_BYTES {
+        return Err(crate::cells::Error::Invalid(
+            "File command exceeds its metadata byte limit",
+        ));
+    }
+    context.put_document(&key(record.binding.id), &record)?;
+    Ok(MutationResult::Success(Outcome::Saved(Box::new(record))))
 }
 
 pub(crate) struct Freeze;
@@ -409,4 +444,4 @@ impl Mutation for FreezeIceberg {
 mod tests;
 
 #[cfg(test)]
-pub(in crate::cells::repository) use tests::Unprepare;
+pub(in crate::cells::repository) use tests::{ReclaimLater, Unprepare};

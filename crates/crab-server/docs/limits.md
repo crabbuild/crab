@@ -45,9 +45,17 @@ directory. Native cache usage is managed by Cellar; use a filesystem quota for a
 hard cache-volume bound. Staging still checks physical free space. A server that
 starts deletes the staging files of processes that have ended.
 
-Clones share three quarters of that envelope. A clone of a repository with
-several packs needs twice their size while Git joins them. Give the volume at
-least 3.5 times the packed size of the largest repository.
+Up to an eighth of the envelope holds copies of checkpoints, packs and
+[browse indexes](browse-projection.md#what-does-a-server-keep-of-the-index). Pushes,
+fetches and pages with file history read many small parts of those, one after the other,
+and find them there instead of asking object storage. All repositories share this
+space, and what nobody used for long makes room for new copies. The copies take at most
+four times the memory of the process, and a new process starts without any.
+
+Clones share three quarters of the rest, and each takes the size of its response.
+A clone that leaves out part of a long history by depth or by file size takes twice the
+size of all packs, because Git then selects the objects from copies of them. Give the
+volume at least four times the packed size of the largest repository.
 
 Normal termination drains HTTP and Git work, then stops the native node with
 `Preserve`. The private scale-down endpoint requests `Handoff`, which requires a

@@ -961,7 +961,7 @@ impl Logical {
         let mut hash = blake3::Hasher::new();
         // Page-bound mappers and reducers also need the bucket protocol
         // version. They do not reconstruct the coordinator's physical plan.
-        hash.update(b"split-join-merge-v6");
+        hash.update(b"paired-join-merge-v7");
         hash.update(&self.statement);
         hash.update(&super::tree::canonical(&self.plans)?);
         for schema in &self.schemas {

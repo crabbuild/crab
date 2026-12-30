@@ -95,7 +95,96 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
     assert!(action(Action::Seal).await.unwrap().output.unwrap().state == State::Sealed);
     assert!(action(Action::Publish).await.unwrap().output.unwrap().state == State::Publishing);
     assert!(action(Action::Abort).await.unwrap().output.is_none());
+    let mut other = plan.clone();
+    other.request_id = Uuid::now_v7();
+    let attempt = |a| {
+        node.client.command::<Change>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (scope, other.request_id, actor(), a),
+        )
+    };
+    attempt(Action::Reserve(Box::new(other.clone())))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    for part in 0..18 {
+        attempt(Action::Uploaded(part))
+            .await
+            .unwrap()
+            .output
+            .unwrap();
+    }
+    attempt(Action::Seal).await.unwrap().output.unwrap();
+    assert!(attempt(Action::Publish).await.unwrap().output.is_none());
+    assert!(attempt(Action::Abort).await.unwrap().output.unwrap().state == State::Aborted);
     let oid = "f".repeat(40);
+    let replacement = IdentityKey {
+        subject: "successor".into(),
+        ..actor()
+    };
+    assert!(
+        change(moved, replacement.clone(), Action::Receipt(oid.clone()))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    assert!(
+        node.client
+            .command::<Reconcile>(
+                repository,
+                app::mutation_identity().unwrap(),
+                (moved, id, oid.clone())
+            )
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    use crate::cells::repository::file_commands as commands;
+    let binding = entry.binding("original".into());
+    let intended = commands::Intended {
+        reference: plan.branch.clone(),
+        old: Some(plan.parent.clone()),
+        new: oid.clone(),
+        plan_id: binding.plan().unwrap(),
+    };
+    let reservation = commands::Reservation {
+        binding: binding.clone(),
+        author: commands::Author {
+            name: "Writer".into(),
+            email: "writer@example.test".into(),
+        },
+    };
+    node.client
+        .command::<commands::Reserve>(repository, app::mutation_identity().unwrap(), reservation)
+        .await
+        .unwrap();
+    node.client
+        .command::<commands::Freeze>(
+            repository,
+            app::mutation_identity().unwrap(),
+            commands::FreezeInput {
+                binding: binding.clone(),
+                intended,
+            },
+        )
+        .await
+        .unwrap();
+    let destination = Scope {
+        placement_generation: 2,
+        ..moved
+    };
+    let pending = node
+        .client
+        .query::<Pending>(repository, None, (destination, None))
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].binding, binding);
     for _ in 0..2 {
         let receipt = action(Action::Receipt(oid.clone()))
             .await
@@ -118,7 +207,42 @@ async fn managed_receipt_survives_replay_and_rejects_changed_intent_and_epoch() 
         .unwrap()
         .output
         .unwrap();
-    assert!(!ready && recovered.commit == Some(oid) && recovered.digest == entry.digest);
+    assert!(!ready && recovered.commit.as_ref() == Some(&oid) && recovered.digest == entry.digest);
+    action(Action::Readers(vec![actor()]))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let recover = |target, hash| {
+        node.client.command::<Reconcile>(
+            repository,
+            app::mutation_identity().unwrap(),
+            (target, id, hash),
+        )
+    };
+    assert!(
+        recover(destination, "e".repeat(40))
+            .await
+            .unwrap()
+            .output
+            .is_none()
+    );
+    let saved = recover(destination, oid.clone())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(saved.scope == destination && saved.readers.is_empty() && saved.digest == entry.digest);
+    assert!(recover(scope, oid.clone()).await.unwrap().output.is_none());
+    assert!(action(Action::Receipt(oid)).await.unwrap().output.is_none());
+    assert!(
+        node.client
+            .query::<Pending>(repository, None, (destination, None))
+            .await
+            .unwrap()
+            .output
+            .is_empty()
+    );
     runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap()).unwrap();
 }
 
@@ -137,6 +261,7 @@ fn only_unpublished_parts_can_expire_after_grace() {
         State::Attached,
     ] {
         let mut entry = Entry {
+            scope,
             plan: plan(scope),
             actor: actor(),
             readers: vec![],
@@ -153,4 +278,108 @@ fn only_unpublished_parts_can_expire_after_grace() {
         );
         assert!(!entry.change(Action::Reclaim, 3 * DAY));
     }
+}
+
+#[test]
+fn only_published_parents_with_matching_manifests_supply_overlay_data() {
+    let scope = Scope {
+        repository: Uuid::now_v7(),
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let mut parent = plan(scope);
+    parent.files.get_mut("_versions/2.manifest").unwrap()[0].bytes = 128;
+    let mut next = plan(scope);
+    next.table = parent.table;
+    next.version = 2;
+    next.manifest_sha256 = "a".repeat(64);
+    next.parent = "f".repeat(40);
+    next.files = next
+        .files
+        .into_iter()
+        .map(|(name, parts)| {
+            (
+                name.replace("1-abc", "2-def")
+                    .replace("2.manifest", "3.manifest")
+                    .replace("a.lance", "b.lance"),
+                parts,
+            )
+        })
+        .collect();
+    let mut published = Entry {
+        scope,
+        plan: parent,
+        state: State::Published,
+        commit: Some(next.parent.clone()),
+        digest: "c".repeat(64),
+        actor: actor(),
+        readers: vec![],
+        expires: 0,
+        uploaded: 0,
+    };
+    let lineage =
+        |entry: &Entry, plan: &Plan| ancestors(std::slice::from_ref(entry), plan, Some(plan.scope));
+    assert_eq!(lineage(&published, &next).unwrap().len(), 1);
+    let mut collision = next.clone();
+    collision
+        .files
+        .insert("data/a.lance".into(), next.files["data/b.lance"].clone());
+    assert!(lineage(&published, &collision).is_none());
+    let mut stale = next.clone();
+    stale.scope.ownership_epoch += 1;
+    assert!(lineage(&published, &stale).is_none());
+    stale = next.clone();
+    stale.manifest_sha256 = "0".repeat(64);
+    assert!(lineage(&published, &stale).is_none());
+    published.state = State::Publishing;
+    assert!(lineage(&published, &next).unwrap().is_empty());
+}
+
+#[test]
+fn moving_a_receipt_preserves_intent_and_fences_old_writers_and_grants() {
+    let source = Scope {
+        repository: Uuid::now_v7(),
+        ownership_epoch: 1,
+        placement_generation: 1,
+    };
+    let destination = Scope {
+        placement_generation: 2,
+        ..source
+    };
+    let mut entry = Entry {
+        scope: source,
+        plan: plan(source),
+        digest: "b".repeat(64),
+        actor: actor(),
+        readers: vec![actor()],
+        state: State::Publishing,
+        commit: None,
+        expires: DAY,
+        uploaded: (1 << 18) - 1,
+    };
+    let key = entry.object(0);
+    let oid = "c".repeat(40);
+    assert!(entry.reconcile(destination, oid.clone(), DAY));
+    assert!(entry.scope == destination && entry.plan.scope == source && entry.readers.is_empty());
+    assert_eq!(entry.object(0), key);
+    entry.readers.push(actor());
+    assert!(entry.reconcile(destination, oid.clone(), DAY));
+    assert!(!entry.readers.is_empty());
+    assert!(!entry.reconcile(source, oid.clone(), DAY));
+    assert!(!entry.reconcile(destination, "d".repeat(40), DAY));
+    assert!(!entry.reconcile(
+        Scope {
+            repository: Uuid::now_v7(),
+            ..destination
+        },
+        oid.clone(),
+        DAY
+    ));
+    let transfer = Scope {
+        ownership_epoch: 2,
+        ..destination
+    };
+    assert!(entry.reconcile(transfer, oid.clone(), DAY));
+    assert!(entry.readers.is_empty());
+    assert!(!entry.reconcile(destination, oid, DAY));
 }

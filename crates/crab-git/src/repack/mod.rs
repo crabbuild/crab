@@ -4,9 +4,10 @@ mod deduplicate;
 mod join;
 mod workplace;
 
-pub use join::{JoinSource, JoinedPack, PackJoin};
+pub use join::{JoinSource, JoinedPack, join_packs};
 pub use workplace::Workplace;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
@@ -22,7 +23,7 @@ use crate::pack_locator::{
     PackIndexEntry, PackLocationIter, PackLocatorError, write_pack_index_v2,
     write_pack_reverse_index,
 };
-use deduplicate::LaterSources;
+use deduplicate::{SplitSources, Suppliers, UnionSource};
 use sha1::{Digest, Sha1};
 use workplace::Watch;
 
@@ -51,7 +52,25 @@ pub struct RepackSource {
     pub verified_identity: Option<VerifiedPackIdentity>,
 }
 
-impl RepackSource {
+impl UnionSource for RepackSource {
+    type Index = gix_pack::MMap;
+
+    fn id(&self) -> &str {
+        &self.canonical_id
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn object_count(&self) -> u64 {
+        self.object_count
+    }
+
+    fn body(&self) -> Result<impl Read + Seek, RepackError> {
+        open_pack(&self.path)
+    }
+
     fn locations(&self) -> Result<PackLocationIter, RepackError> {
         let locations =
             PackLocationIter::open(&self.index_path, &self.reverse_index_path, self.size)?;
@@ -165,31 +184,6 @@ impl GeometricRepackedPack {
 pub struct GeometricRepackedRepository {
     _workspace: tempfile::TempDir,
     packs: Vec<GeometricRepackedPack>,
-}
-
-/// One response pack assembled from a complete, already-verified pack inventory.
-#[derive(Debug)]
-pub struct ConcatenatedPack {
-    _workspace: tempfile::TempDir,
-    pack_path: PathBuf,
-    /// Blake3 content identifier of the pack.
-    pub pack_id: String,
-    /// Raw Blake3 digest used by response-cache integrity verification.
-    pub pack_hash: [u8; 32],
-    /// Pack size.
-    pub pack_size: u64,
-    /// Number of objects in the pack.
-    pub object_count: u64,
-    /// Git-native SHA-1 checksum of the pack.
-    pub git_sha1: String,
-}
-
-impl ConcatenatedPack {
-    /// Returns the verified pack path.
-    #[must_use]
-    pub fn pack_path(&self) -> &Path {
-        &self.pack_path
-    }
 }
 
 impl GeometricRepackedRepository {
@@ -510,36 +504,7 @@ pub fn consolidate_pack_suffix(
         .map_or(DEFAULT_REPACK_INDEX_CONCURRENCY, |parallelism| {
             parallelism.get().min(DEFAULT_REPACK_INDEX_CONCURRENCY)
         });
-    consolidate_pack_suffix_with_options(
-        sources,
-        &[],
-        concurrency,
-        ConsolidationValidation::Full,
-        Workplace::unlimited(&std::env::temp_dir()),
-    )
-}
-
-/// Consolidate immutable source packs for a generated response pack.
-///
-/// Source packs must already have passed the publication-time object check,
-/// and callers must compare the generated pack with their exact response
-/// selection. This path retains pack/index integrity validation while avoiding
-/// a second full object-graph scan that the response exact-set check supersedes.
-pub fn consolidate_pack_suffix_for_response(
-    sources: &[RepackSource],
-    workplace: Workplace<'_>,
-) -> Result<GeometricRepackedRepository, RepackError> {
-    let concurrency = std::thread::available_parallelism()
-        .map_or(DEFAULT_REPACK_INDEX_CONCURRENCY, |parallelism| {
-            parallelism.get().min(DEFAULT_REPACK_INDEX_CONCURRENCY)
-        });
-    consolidate_pack_suffix_with_options(
-        sources,
-        &[],
-        concurrency,
-        ConsolidationValidation::Response,
-        workplace,
-    )
+    consolidate_pack_suffix_with_options(sources, &[], concurrency, ConsolidationValidation::Full)
 }
 
 /// Consolidate selected packs with bounded local index parallelism.
@@ -556,7 +521,6 @@ pub fn consolidate_pack_suffix_with_concurrency(
         &[],
         index_concurrency,
         ConsolidationValidation::Full,
-        Workplace::unlimited(&std::env::temp_dir()),
     )
 }
 
@@ -587,7 +551,6 @@ pub fn consolidate_committed_pack_suffix_with_delta_bases(
         delta_bases,
         index_concurrency,
         ConsolidationValidation::Committed,
-        Workplace::unlimited(&std::env::temp_dir()),
     )
 }
 
@@ -595,7 +558,6 @@ pub fn consolidate_committed_pack_suffix_with_delta_bases(
 enum ConsolidationValidation {
     Full,
     Committed,
-    Response,
 }
 
 fn consolidate_pack_suffix_with_options(
@@ -603,7 +565,6 @@ fn consolidate_pack_suffix_with_options(
     delta_bases: &[RepackDeltaBase],
     index_concurrency: usize,
     validation: ConsolidationValidation,
-    Workplace { directory, admit }: Workplace<'_>,
 ) -> Result<GeometricRepackedRepository, RepackError> {
     // Several physical sources can deduplicate to one canonical pack. Keep
     // that pack on the same verified construction path as a larger union.
@@ -629,39 +590,23 @@ fn consolidate_pack_suffix_with_options(
         let mut object_ids = Vec::new();
         let requirements = deduplicate::requirements(sources, Some(&mut object_ids))?;
         if !requirements.rewrite {
-            for source in sources {
-                let verification = source.verified_identity.map_or(
-                    crate::pack::PackInstallVerification::Unverified,
-                    crate::pack::PackInstallVerification::Body,
-                );
-                crate::pack::verify_pack_file_artifacts(
-                    &source.path,
-                    &source.index_path,
-                    &source.reverse_index_path,
-                    &source.canonical_id,
-                    source.size,
-                    source.object_count,
-                    verification,
-                )?;
-            }
             // Object admission is already committed. Revalidate the same body
             // and sidecar contracts without installing another scratch Git DB.
+            verify_committed_sources(sources)?;
             object_ids.sort_unstable();
             object_ids.dedup();
-            let later_sources = &requirements.later_sources;
-            return concatenate_verified_sources(sources, &object_ids, later_sources, directory);
+            return concatenate_verified_sources(sources, &object_ids, &requirements.suppliers);
         }
     }
 
-    let workspace = tempfile::tempdir_in(directory)
-        .map_err(|source| io_error("create repack workspace", source))?;
+    let workspace =
+        tempfile::tempdir().map_err(|source| io_error("create repack workspace", source))?;
     let source_git = workspace.path().join("source.git");
     initialize_bare_repository(&source_git)?;
     let pack_dir = source_git.join("objects/pack");
     let install_started = Instant::now();
     let (mut source_oids, source_indexes) =
         install_source_packs(&pack_dir, sources, index_concurrency, true)?;
-    let watch = Watch::new(workspace.path(), admit)?;
     tracing::debug!(
         source_pack_count = sources.len(),
         index_concurrency = index_concurrency.max(1).min(sources.len()),
@@ -689,12 +634,9 @@ fn consolidate_pack_suffix_with_options(
         );
     }
     source_oids.sort_unstable();
-    // Response callers already attempted structural concatenation before
-    // choosing this path; do not repeat that failed strategy.
     // Even disjoint OID sets can refer cyclically to older representations
     // outside this suffix. Such aliases need verified anchors and a rewrite.
-    let source_objects_are_disjoint = !matches!(validation, ConsolidationValidation::Response)
-        && !source_oids.windows(2).any(|pair| pair[0] == pair[1])
+    let source_objects_are_disjoint = !source_oids.windows(2).any(|pair| pair[0] == pair[1])
         && !deduplicate::requirements(sources, None)?.rewrite;
     source_oids.dedup();
     let expected_oids = source_oids
@@ -708,8 +650,7 @@ fn consolidate_pack_suffix_with_options(
     // verification above plus the rebuilt index and exact OID comparison prove
     // the replacement object universe without reinflating every growing tree.
     if source_objects_are_disjoint {
-        let first_wins = LaterSources::new();
-        return concatenate_verified_sources(sources, &expected_oids, &first_wins, directory);
+        return concatenate_verified_sources(sources, &expected_oids, &Suppliers::new());
     }
 
     let pack_generation_started = Instant::now();
@@ -734,9 +675,8 @@ fn consolidate_pack_suffix_with_options(
     drop(input);
     let generated_pack_dir = generated_git.join("objects/pack");
     let output_prefix = generated_pack_dir.join("pack-crab-rollup");
-    let for_response = matches!(validation, ConsolidationValidation::Response);
-    watch.run(
-        &mut pack_objects(&generated_git, &object_list, &output_prefix, for_response)?,
+    run_git(
+        &mut pack_objects(&generated_git, &object_list, &output_prefix, false)?,
         "consolidate selected Git objects",
     )?;
     tracing::debug!(
@@ -761,9 +701,7 @@ fn consolidate_pack_suffix_with_options(
         })?;
     let generated_validation = match validation {
         ConsolidationValidation::Full => GeneratedPackValidation::Full,
-        ConsolidationValidation::Committed | ConsolidationValidation::Response => {
-            GeneratedPackValidation::Structural
-        }
+        ConsolidationValidation::Committed => GeneratedPackValidation::Structural,
     };
     let mut generated =
         verified_generated_pack(pack_path, generated_validation, Some(&expected_oids), None)?;
@@ -781,33 +719,38 @@ fn consolidate_pack_suffix_with_options(
     })
 }
 
+/// Check the bodies and indexes of packs whose objects were verified before.
+fn verify_committed_sources(sources: &[RepackSource]) -> Result<(), RepackError> {
+    for source in sources {
+        let verification = source.verified_identity.map_or(
+            crate::pack::PackInstallVerification::Unverified,
+            crate::pack::PackInstallVerification::Body,
+        );
+        crate::pack::verify_pack_file_artifacts(
+            &source.path,
+            &source.index_path,
+            &source.reverse_index_path,
+            &source.canonical_id,
+            source.size,
+            source.object_count,
+            verification,
+        )?;
+    }
+    Ok(())
+}
+
 fn concatenate_verified_sources(
     sources: &[RepackSource],
     expected_oids: &[gix_hash::ObjectId],
-    later_sources: &LaterSources,
-    directory: &Path,
+    suppliers: &Suppliers,
 ) -> Result<GeometricRepackedRepository, RepackError> {
-    let (concatenated, index) =
-        concatenate_complete_pack_inventory_inner(sources, false, later_sources, directory)?;
-    let checksum =
-        gix_hash::ObjectId::from_hex(concatenated.git_sha1.as_bytes()).map_err(|error| {
-            RepackError::SourceIntegrity {
-                pack_id: concatenated.pack_id.clone(),
-                reason: format!("concatenated pack has an invalid SHA-1 checksum: {error}"),
-            }
-        })?;
-    let identity = VerifiedPackIdentity {
-        git_sha1: checksum
-            .as_bytes()
-            .try_into()
-            .map_err(|_| RepackError::SourceIntegrity {
-                pack_id: concatenated.pack_id.clone(),
-                reason: "concatenated pack checksum is not SHA-1".to_owned(),
-            })?,
-        content_hash: concatenated.pack_hash,
-    };
-    let index_path = concatenated.pack_path.with_extension("idx");
-    if let Some(mut index) = index {
+    let workspace =
+        tempfile::tempdir().map_err(|source| io_error("create concatenation workspace", source))?;
+    let path = workspace.path().join("complete-pack-concatenated.pack");
+    let joined = concatenate_sources(sources, suppliers, &path)?;
+    let checksum = gix_hash::ObjectId::from(joined.identity.git_sha1);
+    let index_path = path.with_extension("idx");
+    if let Some(mut index) = joined.index {
         write_pack_index_v2(&mut index, &index_path, checksum)?;
     } else {
         write_concatenated_pack_index(sources, &index_path, checksum)?;
@@ -815,10 +758,10 @@ fn concatenate_verified_sources(
     // The writer just hashed and flushed this private output. Transfer its
     // workspace directly instead of copying and rehashing the complete body.
     let mut generated = verified_generated_pack(
-        concatenated.pack_path,
+        path,
         GeneratedPackValidation::Structural,
         Some(expected_oids),
-        Some(identity),
+        Some(joined.identity),
     )?;
     // A thin union can retain dependencies on the stable prefix even when
     // callers correctly avoid inflating unused base bodies. Derive the exact
@@ -830,33 +773,51 @@ fn concatenate_verified_sources(
         generated.pack_size,
     )?;
     Ok(GeometricRepackedRepository {
-        _workspace: concatenated._workspace,
+        _workspace: workspace,
         packs: vec![generated],
     })
 }
 
-/// Join a complete pack inventory without inflating or recompressing entries.
+/// Join packs with deltas whose bases can be in other packs, as one at `output_path`.
 ///
-/// Disjoint bodies retain their relative OFS_DELTA offsets. Overlapping,
-/// self-contained sources retain each OID once; bodies that lose entries convert
-/// OFS_DELTA links to REF_DELTA links without recompression. The caller must prove
-/// that the source OID union equals its authorized selection; the receiver
-/// validates the pack. Its files go to a new workspace in `directory`.
-pub fn concatenate_complete_pack_inventory(
-    sources: &[RepackSource],
-    directory: &Path,
-) -> Result<ConcatenatedPack, RepackError> {
-    let first_wins = LaterSources::new();
-    concatenate_complete_pack_inventory_inner(sources, true, &first_wins, directory)
-        .map(|(pack, _)| pack)
+/// Git looks for the base of a delta only in the pack of that delta. Beside the packs
+/// with the indexes `complete`, which lack no base, Git can add copies of the bases that
+/// the new pack needs. Returns the objects that it has then, or `None` if the `complete`
+/// packs hold all objects already.
+///
+/// # Errors
+///
+/// Fails if a source is damaged, if a base is in no pack, or if some objects are only
+/// deltas of each other.
+pub fn join_thin_packs(
+    complete: &[impl Borrow<PackLocationIter>],
+    thin: &[RepackSource],
+    output_path: &Path,
+) -> Result<Option<BTreeSet<gix_hash::ObjectId>>, RepackError> {
+    let Some(union) = deduplicate::thin_union(complete, thin)? else {
+        return Ok(None);
+    };
+    verify_committed_sources(thin)?;
+    concatenate_sources(thin, &union.suppliers, output_path)?;
+    Ok(Some(union.objects))
 }
 
-fn concatenate_complete_pack_inventory_inner(
+struct Concatenated {
+    identity: VerifiedPackIdentity,
+    /// Where the entries are, unless each source keeps its own order of them.
+    index: Option<Vec<PackIndexEntry>>,
+}
+
+/// Join verified packs in a new file without inflating or recompressing their entries.
+///
+/// Disjoint bodies retain their relative OFS_DELTA offsets. Overlapping sources
+/// retain each OID once; bodies that lose entries convert OFS_DELTA links to
+/// REF_DELTA links.
+fn concatenate_sources(
     sources: &[RepackSource],
-    validate_sources: bool,
-    later_sources: &LaterSources,
-    directory: &Path,
-) -> Result<(ConcatenatedPack, Option<Vec<PackIndexEntry>>), RepackError> {
+    suppliers: &Suppliers,
+    output_path: &Path,
+) -> Result<Concatenated, RepackError> {
     if sources.is_empty() {
         return Err(RepackError::SourceIntegrity {
             pack_id: "complete-pack-concatenation".to_owned(),
@@ -864,11 +825,8 @@ fn concatenate_complete_pack_inventory_inner(
         });
     }
 
-    let workspace = tempfile::TempDir::new_in(directory)
-        .map_err(|source| io_error("create concatenation workspace", source))?;
-    let output_path = workspace.path().join("complete-pack-concatenated.pack");
-    let output = File::create(&output_path)
-        .map_err(|source| io_error("create concatenated pack", source))?;
+    let output =
+        File::create(output_path).map_err(|source| io_error("create concatenated pack", source))?;
     let mut output = std::io::BufWriter::with_capacity(1024 * 1024, output);
     let mut source_ids = BTreeSet::new();
     let mut total_objects = 0_u64;
@@ -878,9 +836,6 @@ fn concatenate_complete_pack_inventory_inner(
                 pack_id: source.canonical_id.clone(),
                 reason: "duplicate source pack id".to_owned(),
             });
-        }
-        if validate_sources {
-            validate_source(source)?;
         }
         let mut input = File::open(&source.path)
             .map_err(|error| io_error(format!("open {}", source.path.display()), error))?;
@@ -935,7 +890,8 @@ fn concatenate_complete_pack_inventory_inner(
         });
     }
     object_ids.dedup();
-    let has_duplicates = object_ids.len() as u64 != total_objects;
+    object_ids.retain(|oid| suppliers.get(oid) != Some(&None));
+    let is_complete = object_ids.len() as u64 == total_objects;
     total_objects = object_ids.len() as u64;
     drop(object_ids);
     let total_objects_u32 =
@@ -956,16 +912,16 @@ fn concatenate_complete_pack_inventory_inner(
     let mut content_hasher = blake3::Hasher::new();
     content_hasher.update(&pack_header);
     let mut index = None;
-    if has_duplicates {
-        let (written, entries) = deduplicate::write_body(
+    if !is_complete {
+        let entries = deduplicate::write_body(
             sources,
             &mut output,
             &mut pack_sha1,
             &mut content_hasher,
-            !validate_sources,
-            later_sources,
+            suppliers,
         )?;
-        index = entries;
+        let written = entries.len() as u64;
+        index = Some(entries);
         if written != total_objects {
             return Err(RepackError::SourceIntegrity {
                 pack_id: "complete-pack-concatenation".to_owned(),
@@ -1012,22 +968,13 @@ fn concatenate_complete_pack_inventory_inner(
         .map_err(|source| io_error("finish concatenated pack", source))?;
     drop(output);
 
-    let pack_hash = *content_hasher.finalize().as_bytes();
-    let pack_size = std::fs::metadata(&output_path)
-        .map_err(|source| io_error(format!("stat {}", output_path.display()), source))?
-        .len();
-    Ok((
-        ConcatenatedPack {
-            _workspace: workspace,
-            pack_path: output_path,
-            pack_id: blake3::Hash::from_bytes(pack_hash).to_hex().to_string(),
-            pack_hash,
-            pack_size,
-            object_count: total_objects,
-            git_sha1: checksum.iter().map(|byte| format!("{byte:02x}")).collect(),
+    Ok(Concatenated {
+        identity: VerifiedPackIdentity {
+            git_sha1: checksum,
+            content_hash: *content_hasher.finalize().as_bytes(),
         },
         index,
-    ))
+    })
 }
 
 fn write_concatenated_pack_index(
@@ -1180,80 +1127,10 @@ fn install_source_pack(
     })
 }
 
-/// Generates one self-contained pack for an exact set of selected objects.
-///
-/// The source packs are validated before Git repacks them. The generated
-/// index is compared with the requested set so Git cannot silently add a
-/// filtered-out object as a delta base.
-pub fn repack_selected_objects(
-    sources: &[RepackSource],
-    selected_oids: &[gix_hash::ObjectId],
-    workplace: Workplace<'_>,
-) -> Result<GeometricRepackedRepository, RepackError> {
-    if sources.is_empty() {
-        return Err(RepackError::SelectedObjectSet {
-            pack_id: "selected-pack".to_owned(),
-            reason: "no source packs were supplied".to_owned(),
-        });
-    }
-    let selected = normalize_selected_oids(selected_oids, "selected-pack")?;
-
-    let workspace = tempfile::TempDir::new_in(workplace.directory)
-        .map_err(|source| io_error("create selected-pack workspace", source))?;
-    let source_git = workspace.path().join("source.git");
-    initialize_bare_repository(&source_git)?;
-    let pack_dir = source_git.join("objects/pack");
-    let concurrency = std::thread::available_parallelism()
-        .map_or(DEFAULT_REPACK_INDEX_CONCURRENCY, |parallelism| {
-            parallelism.get().min(DEFAULT_REPACK_INDEX_CONCURRENCY)
-        });
-    let _ = install_source_packs(&pack_dir, sources, concurrency, false)?;
-    let watch = Watch::new(workspace.path(), workplace.admit)?;
-
-    let object_list = workspace.path().join("selected-objects.txt");
-    let mut input = File::create(&object_list)
-        .map_err(|source| io_error(format!("create {}", object_list.display()), source))?;
-    for oid in &selected {
-        writeln!(input, "{oid}")
-            .map_err(|source| io_error(format!("write {}", object_list.display()), source))?;
-    }
-    drop(input);
-    let generated = pack_selected_objects(
-        &watch,
-        &source_git,
-        &pack_dir,
-        &object_list,
-        &selected,
-        "pack-crab-selected",
-        // Committed source packs were object-validated at publication. The
-        // response still checks pack/index identity and the exact object set;
-        // the receiving Git client validates object bodies with index-pack.
-        GeneratedPackValidation::Structural,
-    )?;
-    Ok(GeometricRepackedRepository {
-        _workspace: workspace,
-        packs: vec![generated],
-    })
-}
-
-/// Check whether source pack indexes contain each requested object exactly once.
-///
-/// Source body integrity remains the caller's responsibility because this
-/// check reads only verified index sidecars, not packed entries.
-pub fn source_pack_inventory_matches_object_ids(
-    sources: &[RepackSource],
-    selected_oids: &[gix_hash::ObjectId],
-) -> Result<bool, RepackError> {
-    let selected = normalize_selected_oids(selected_oids, "selected-pack")?;
-    let source_oids = source_pack_inventory_object_ids(sources)?;
-    Ok(source_oids == selected)
-}
-
 /// Check whether source pack indexes cover exactly the requested object set.
 ///
 /// Repeated OIDs are allowed because separate packs may contain the same object.
-/// Response writers must deduplicate those entries; callers copying unmodified
-/// bodies require [`source_pack_inventory_matches_object_ids`] instead.
+/// Response writers must deduplicate those entries.
 pub fn source_pack_inventory_covers_object_ids(
     sources: &[RepackSource],
     selected_oids: &[gix_hash::ObjectId],
@@ -1302,33 +1179,53 @@ pub fn selected_pack_ref_delta_base_ids(
     Ok(requirements.external_bases.into_iter().collect())
 }
 
-/// Repair selected packs against verified bases in a private Git repository.
+/// Install each source in `source_git` with copies of the verified `bases` that it lacks.
 ///
 /// The caller owns the initialized, empty scratch repository and discards it on
 /// error. Source bodies must already match their committed identities. Temporary
 /// base objects are not authority to extend a later repack's selected object set.
-pub fn resolve_pack_delta_bases(
+fn resolve_pack_delta_bases(
     source_git: &Path,
     sources: &[RepackSource],
     bases: &[RepackDeltaBase],
 ) -> Result<(), RepackError> {
-    install_delta_bases(source_git, bases)?;
     for source in sources {
-        let stdin = File::open(&source.path)
-            .map_err(|error| io_error(format!("open {}", source.path.display()), error))?;
+        let mut lacking = BTreeSet::new();
+        deduplicate::visit_entries(source, |object| {
+            lacking.extend(object.outside_base);
+            Ok(())
+        })?;
+        // A merged pack can hold a delta before a base whose own chain leaves the pack.
+        // Git before 2.50 fails on it if another source brought the repository that base.
+        let alone = tempfile::tempdir_in(source_git)
+            .map_err(|source| io_error("create delta base workspace", source))?;
+        initialize_bare_repository(alone.path())?;
+        let bases = bases.iter().filter(|base| lacking.contains(&base.oid));
+        install_delta_bases(alone.path(), bases)?;
+        let installed = format!("objects/pack/pack-{}.pack", source.canonical_id);
         run_git(
-            Command::new("git")
-                .arg(format!("--git-dir={}", source_git.display()))
-                .args(["index-pack", "--fix-thin", "--stdin"])
-                .stdin(Stdio::from(stdin))
-                .stdout(Stdio::null()),
+            complete_thin_pack(alone.path(), &source.path)?.arg(source_git.join(installed)),
             "resolve selected Git pack delta bases",
         )?;
     }
     Ok(())
 }
 
-fn install_delta_bases(source_git: &Path, bases: &[RepackDeltaBase]) -> Result<(), RepackError> {
+/// Git's command that installs `pack` with a copy of each delta base that it lacks.
+fn complete_thin_pack(git_dir: &Path, pack: &Path) -> Result<Command, RepackError> {
+    let stdin =
+        File::open(pack).map_err(|error| io_error(format!("open {}", pack.display()), error))?;
+    let mut command = Command::new("git");
+    command.arg(format!("--git-dir={}", git_dir.display()));
+    command.args(["index-pack", "--fix-thin", "--stdin"]);
+    command.stdin(Stdio::from(stdin)).stdout(Stdio::null());
+    Ok(command)
+}
+
+fn install_delta_bases<'a>(
+    source_git: &Path,
+    bases: impl IntoIterator<Item = &'a RepackDeltaBase>,
+) -> Result<(), RepackError> {
     let mut verified = BTreeMap::new();
     for base in bases {
         if crate::incoming_pack::object_id(base.kind, &base.data) != base.oid {
@@ -1402,13 +1299,7 @@ pub fn repack_native_fetch(
         .map_err(|source| io_error("create native-fetch workspace", source))?;
     let source_git = workspace.path().join("source.git");
     initialize_bare_repository(&source_git)?;
-    let pack_dir = source_git.join("objects/pack");
-    let concurrency = std::thread::available_parallelism()
-        .map_or(DEFAULT_REPACK_INDEX_CONCURRENCY, |parallelism| {
-            parallelism.get().min(DEFAULT_REPACK_INDEX_CONCURRENCY)
-        });
-    let _ = install_source_packs(&pack_dir, sources, concurrency, false)?;
-    let watch = Watch::new(workspace.path(), workplace.admit)?;
+    let watch = install_readable_packs(&source_git, workspace.path(), sources, workplace.admit)?;
 
     let depth_boundary = match fetch.deepen {
         Some(depth) => deepen_boundary(&watch, &source_git, workspace.path(), &fetch.wants, depth)?,
@@ -1475,15 +1366,7 @@ pub fn repack_native_fetch(
         &fetch.included_tags,
         maximum_objects,
     )?;
-    let generated = pack_selected_objects(
-        &watch,
-        &source_git,
-        &pack_dir,
-        &object_list,
-        &selected,
-        "pack-crab-native",
-        GeneratedPackValidation::Structural,
-    )?;
+    let generated = pack_selected_objects(&watch, &source_git, &object_list, &selected)?;
     Ok((
         GeometricRepackedRepository {
             _workspace: workspace,
@@ -1491,6 +1374,45 @@ pub fn repack_native_fetch(
         },
         depth_boundary,
     ))
+}
+
+/// Install `sources` so that Git can read all their objects, and watch what follows.
+///
+/// Git reads no delta whose base is in another pack, but small pushes are stored that way.
+/// All packs with such deltas become one that also has copies of these bases, which takes
+/// work for what was pushed lately. Links are enough for the packs of a whole repository.
+fn install_readable_packs<'a>(
+    source_git: &Path,
+    workspace: &'a Path,
+    sources: &[RepackSource],
+    admit: &'a dyn Fn(u64) -> bool,
+) -> Result<Watch<'a>, RepackError> {
+    let concurrency = std::thread::available_parallelism()
+        .map_or(DEFAULT_REPACK_INDEX_CONCURRENCY, |parallelism| {
+            parallelism.get().min(DEFAULT_REPACK_INDEX_CONCURRENCY)
+        });
+    let SplitSources {
+        complete,
+        indexes,
+        thin,
+    } = deduplicate::split_thin(sources)?;
+    let pack_dir = source_git.join("objects/pack");
+    let _ = install_source_packs(&pack_dir, &complete, concurrency, false)?;
+    let watch = Watch::new(workspace, admit)?;
+    let bytes = thin.iter().map(|source| source.size).sum();
+    watch.ask_for(bytes, "join thin source packs")?;
+    let joined = workspace.join("thin-sources.pack");
+    if join_thin_packs(&indexes, &thin, &joined)?.is_none() {
+        return Ok(watch);
+    }
+    let mut complete_pack = complete_thin_pack(source_git, &joined)?;
+    watch.run(
+        complete_pack.arg("--threads=2"),
+        "complete thin source packs",
+    )?;
+    std::fs::remove_file(&joined)
+        .map_err(|source| io_error(format!("remove {}", joined.display()), source))?;
+    Ok(watch)
 }
 
 /// The commits Git's upload-pack marks shallow for a fresh clone at `depth`.
@@ -1759,19 +1681,18 @@ fn pack_objects(
 fn pack_selected_objects(
     watch: &Watch<'_>,
     source_git: &Path,
-    pack_dir: &Path,
     object_list: &Path,
     selected: &[gix_hash::ObjectId],
-    output_name: &str,
-    validation: GeneratedPackValidation,
 ) -> Result<GeometricRepackedPack, RepackError> {
+    let pack_dir = source_git.join("objects/pack");
+    let output_name = "pack-crab-native";
     let output_prefix = pack_dir.join(output_name);
     watch.run(
         &mut pack_objects(source_git, object_list, &output_prefix, true)?,
         "pack selected Git objects",
     )?;
     let output_prefix_name = format!("{output_name}-");
-    let pack_path = std::fs::read_dir(pack_dir)
+    let pack_path = std::fs::read_dir(&pack_dir)
         .map_err(|source| io_error(format!("read {}", pack_dir.display()), source))?
         .filter_map(std::result::Result::ok)
         .map(|entry| entry.path())
@@ -1786,6 +1707,10 @@ fn pack_selected_objects(
             pack_id: "selected-pack".to_owned(),
             reason: "selected-object packing produced no pack".to_owned(),
         })?;
+    // Committed source packs were object-validated at publication. The
+    // response still checks pack/index identity and the exact object set;
+    // the receiving Git client validates object bodies with index-pack.
+    let validation = GeneratedPackValidation::Structural;
     verified_generated_pack(pack_path, validation, Some(selected), None)
 }
 
@@ -1883,6 +1808,12 @@ fn verified_generated_pack(
     })
 }
 
+fn open_pack(path: &Path) -> Result<BufReader<File>, RepackError> {
+    let file =
+        File::open(path).map_err(|error| io_error(format!("open {}", path.display()), error))?;
+    Ok(BufReader::with_capacity(1024 * 1024, file))
+}
+
 fn generated_external_delta_bases(
     pack_path: &Path,
     index_path: &Path,
@@ -1897,7 +1828,7 @@ fn generated_external_delta_bases(
         .collect::<BTreeSet<_>>();
     let pack_id = pack_path.display().to_string();
     let mut external = BTreeMap::new();
-    for entry in deduplicate::entry_headers(&pack_id, pack_path, &locations)? {
+    for entry in deduplicate::entry_headers(&pack_id, open_pack(pack_path)?, &locations) {
         let (location, header) = entry?;
         let gix_pack::data::entry::Header::RefDelta { base_id } = header else {
             continue;
@@ -1920,33 +1851,6 @@ fn generated_external_delta_bases(
         }
     }
     Ok(external)
-}
-
-fn validate_source(source: &RepackSource) -> Result<(), RepackError> {
-    let size = std::fs::metadata(&source.path)
-        .map_err(|error| io_error(format!("metadata {}", source.path.display()), error))?
-        .len();
-    let hash = match source.verified_identity {
-        Some(identity) => identity.content_hash,
-        None => verify_and_hash_pack_file(&source.path)?.1,
-    };
-    if size != source.size {
-        return Err(RepackError::SourceIntegrity {
-            pack_id: source.canonical_id.clone(),
-            reason: format!(
-                "download has {size} bytes but manifest records {}",
-                source.size
-            ),
-        });
-    }
-    let actual = blake3::Hash::from_bytes(hash).to_hex().to_string();
-    if actual != source.canonical_id {
-        return Err(RepackError::SourceIntegrity {
-            pack_id: source.canonical_id.clone(),
-            reason: format!("Blake3 identifier is {actual}"),
-        });
-    }
-    Ok(())
 }
 
 fn validate_replacement_packs(

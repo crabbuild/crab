@@ -31,7 +31,7 @@ mod convert;
 pub(super) use columnar::{SCAN_FILES, sql};
 pub(super) use convert::{export_csv, export_parquet};
 mod db;
-pub(super) use db::scalar;
+pub(super) use db::{ordered_float, scalar};
 #[cfg_attr(
     not(test),
     expect(
@@ -136,6 +136,8 @@ pub(crate) enum Error {
     Invalid,
     #[error("Dataset build was cancelled")]
     Cancelled,
+    #[error("Unable to verify the Git publication")]
+    Publication(#[source] Box<crate::git::receive::ReceiveError>),
     #[error("Dataset storage operation failed")]
     Storage(#[from] StorageError),
     #[error("Dataset LFS range is unavailable")]

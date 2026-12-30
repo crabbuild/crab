@@ -11,7 +11,12 @@ use index::Error;
 mod catalog;
 mod commit;
 mod managed;
+pub(super) use managed::current_placement;
+#[cfg(test)]
+pub(super) use managed::reconcile;
+pub(crate) use managed::recover_lance_publications;
 mod nearest;
+mod releases;
 pub(super) mod worker;
 
 pub(crate) use catalog::catalog_read;
@@ -21,6 +26,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
         .merge(commit::routes())
         .merge(managed::routes())
         .merge(nearest::routes())
+        .merge(releases::routes())
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -28,7 +34,7 @@ pub(super) fn routes() -> Router<Arc<Server>> {
 pub(super) struct Declaration {
     format: Format,
     pub(super) path: String,
-    table_version: String,
+    pub(super) table_version: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -57,8 +63,8 @@ pub(super) enum Scan<'a> {
     Nearest(&'a [u8]),
     Edit(&'a [u8]),
     Validate(&'a commit::Files),
-    Append(&'a crate::cells::repository::lance::Entry),
-    Snapshot(&'a crate::cells::repository::lance::Entry, u64, usize),
+    Append(&'a [crate::cells::repository::lance::Entry]),
+    Snapshot(&'a [crate::cells::repository::lance::Entry], u64, usize),
     Seal(&'a [u8]),
     Unseal(&'a [u8]),
     Parquet(&'a [u8], &'a [u8]),

@@ -418,7 +418,7 @@ pub(in crate::cells::repository) fn label_from_row(
     Ok(record)
 }
 
-fn validate_label_fields(
+pub(super) fn validate_label_fields(
     name: &str,
     color: &str,
     description: Option<&str>,

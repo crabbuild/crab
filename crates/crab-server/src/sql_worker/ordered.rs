@@ -54,9 +54,9 @@ pub(super) async fn merge(
     let mut files: Vec<_> = (0..partitions).map(Run::Checkpoint).collect();
     let remaining = Cell::new(intermediate_bytes);
     while files.len() > MERGE_FAN_IN {
-        let mut pass = Vec::new();
+        let mut pass = files.split_off(scan_plan::intermediate_runs(files.len()));
         let mut inputs = files.into_iter();
-        while inputs.len() > 1 {
+        while !inputs.as_slice().is_empty() {
             let group = inputs.by_ref().take(MERGE_FAN_IN);
             let mut stream = merge_group(query, &ordering, directory, group)?;
             let output = Budgeted {
@@ -71,8 +71,6 @@ pub(super) async fn merge(
             file.rewind()?;
             pass.push(Run::Intermediate(file));
         }
-        // An unmatched input is already sorted. Carry it to the next pass.
-        pass.extend(inputs);
         files = pass;
     }
     merge_group(query, &ordering, directory, files)

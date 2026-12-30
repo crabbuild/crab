@@ -1,7 +1,6 @@
+use std::borrow::Borrow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::Entry};
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use gix_hash::ObjectId;
 use gix_pack::data::entry::Header;
@@ -10,18 +9,63 @@ use sha1::{Digest, Sha1};
 use super::{RepackError, RepackSource, io_error};
 use crate::pack_locator::{PackIndexEntry, PackLocationIter, PackObjectLocation};
 
+/// A pack that a union reads. Its owner verified the body and the index.
+pub(super) trait UnionSource {
+    type Index: gix_pack::FileData + Sync;
+
+    /// Names the pack in errors.
+    fn id(&self) -> &str;
+
+    /// The length of the complete pack.
+    fn size(&self) -> u64;
+
+    fn object_count(&self) -> u64;
+
+    fn locations(&self) -> Result<PackLocationIter<Self::Index>, RepackError>;
+
+    fn body(&self) -> Result<impl Read + Seek, RepackError>;
+}
+
+/// What a pack stores for one of its objects.
+pub(super) struct StoredObject {
+    pub(super) oid: ObjectId,
+    /// The kind of an object that is no delta.
+    pub(super) kind: Option<gix_object::Kind>,
+    /// What a delta builds on.
+    pub(super) base: Option<ObjectId>,
+    /// The same base, if the pack lacks it.
+    pub(super) outside_base: Option<ObjectId>,
+}
+
 /// How many deltas of different sources a union chains to each other. When every
 /// push changes a file, its newest version ends the chain that a reader follows
 /// step by step. A source can bring a longer chain of its own.
 pub(super) const UNION_DEPTH: u32 = 8;
 
-/// Sources that supply an object in place of the first source that holds it.
-pub(super) type LaterSources = HashMap<ObjectId, usize>;
+/// The sources that supply the objects which their first source does not. The union
+/// leaves out an object that has none here.
+pub(super) type Suppliers = HashMap<ObjectId, Option<usize>>;
 
 pub(super) struct Requirements {
     pub(super) rewrite: bool,
     pub(super) external_bases: BTreeSet<ObjectId>,
-    pub(super) later_sources: LaterSources,
+    pub(super) suppliers: Suppliers,
+}
+
+/// The packs of one repository, as Git can use them.
+pub(super) struct SplitSources {
+    /// Packs that Git reads as they are.
+    pub(super) complete: Vec<RepackSource>,
+    pub(super) indexes: Vec<PackLocationIter>,
+    /// Packs with deltas whose bases only other packs hold.
+    pub(super) thin: Vec<RepackSource>,
+}
+
+/// How a union of thin packs holds, once each, the objects that no complete pack has.
+pub(super) struct ThinUnion {
+    pub(super) suppliers: Suppliers,
+    /// These objects, and the bases in complete packs that their deltas need.
+    pub(super) objects: BTreeSet<ObjectId>,
 }
 
 /// What one source stores for an object.
@@ -37,62 +81,136 @@ pub(super) fn requirements(
 ) -> Result<Requirements, RepackError> {
     let mut union = Union::default();
     let mut external_bases = BTreeSet::new();
-    for (index, source) in sources.iter().enumerate() {
-        let locations = source.locations()?;
-        let source_objects = locations.sorted_object_ids().collect::<Vec<_>>();
-        if let Some(ids) = &mut inventory {
-            ids.extend_from_slice(&source_objects);
-        }
-        let locations = locations.collect::<Result<Vec<_>, _>>()?;
-        for entry in entry_headers(&source.canonical_id, &source.path, &locations)? {
-            let (location, header) = entry?;
-            let base = match header {
-                Header::OfsDelta { base_distance } => {
-                    let offset =
-                        Header::verified_base_pack_offset(location.pack_offset, base_distance)
-                            .ok_or_else(|| invalid(source, "OFS_DELTA base distance is invalid"))?;
-                    let position = locations
-                        .binary_search_by_key(&offset, |entry| entry.pack_offset)
-                        .map_err(|_| invalid(source, "OFS_DELTA base is not an indexed entry"))?;
-                    Some(locations[position].oid)
-                }
-                Header::RefDelta { base_id } => {
-                    // Native index-pack resolves local REF bases itself. Fetching
-                    // their historical bodies would defeat compressed maintenance.
-                    if source_objects.binary_search(&base_id).is_err() {
-                        external_bases.insert(base_id);
-                    }
-                    Some(base_id)
-                }
-                _ => None,
-            };
-            union.add(
-                location.oid,
-                Encoding {
-                    source: index,
-                    base,
-                },
-            );
+    for (position, source) in sources.iter().enumerate() {
+        visit_entries(source, |object| {
+            if let Some(ids) = &mut inventory {
+                ids.push(object.oid);
+            }
+            // Native index-pack resolves local REF bases itself. Fetching
+            // their historical bodies would defeat compressed maintenance.
+            external_bases.extend(object.outside_base);
+            union.add(object.oid, position, object.base);
+            Ok(())
+        })?;
+    }
+    let suppliers = union.suppliers();
+    Ok(Requirements {
+        rewrite: suppliers.is_none(),
+        external_bases,
+        suppliers: suppliers.unwrap_or_default(),
+    })
+}
+
+/// Tell apart the packs that name bases which they lack. Git looks for the base of a
+/// delta only in the pack of that delta.
+pub(super) fn split_thin(sources: &[RepackSource]) -> Result<SplitSources, RepackError> {
+    let mut split = SplitSources {
+        complete: Vec::with_capacity(sources.len()),
+        indexes: Vec::with_capacity(sources.len()),
+        thin: Vec::new(),
+    };
+    for source in sources {
+        let mut is_thin = false;
+        let index = visit_entries(source, |object| {
+            is_thin |= object.outside_base.is_some();
+            Ok(())
+        })?;
+        if is_thin {
+            split.thin.push(source.clone());
+        } else {
+            split.indexes.push(index);
+            split.complete.push(source.clone());
         }
     }
-    let later_sources = union.later_sources();
-    Ok(Requirements {
-        rewrite: later_sources.is_none(),
-        external_bases,
-        later_sources: later_sources.unwrap_or_default(),
-    })
+    Ok(split)
+}
+
+/// Choose how to join `thin` packs beside others with the indexes `complete`, or return
+/// nothing if those hold all their objects.
+pub(super) fn thin_union(
+    complete: &[impl Borrow<PackLocationIter>],
+    thin: &[RepackSource],
+) -> Result<Option<ThinUnion>, RepackError> {
+    let is_complete = |oid: &ObjectId| {
+        let mut indexes = complete.iter().map(Borrow::<PackLocationIter>::borrow);
+        indexes.any(|index| index.holds(oid))
+    };
+    let mut union = Union::default();
+    for (position, source) in thin.iter().enumerate() {
+        visit_entries(source, |object| {
+            union.add(object.oid, position, object.base);
+            Ok(())
+        })?;
+    }
+    // Git has these already. Without them, the deltas that need them build on complete
+    // packs, and two thin packs whose objects build on each other form no circle.
+    let mut suppliers = Suppliers::new();
+    union.first.retain(|oid, _| {
+        let is_known = is_complete(oid);
+        if is_known {
+            suppliers.insert(*oid, None);
+        }
+        !is_known
+    });
+    union
+        .repeated
+        .retain(|oid, _| union.first.contains_key(oid));
+    if union.first.is_empty() {
+        return Ok(None);
+    }
+    let invalid = |reason: &str| RepackError::SourceIntegrity {
+        pack_id: "thin-packs".to_owned(),
+        reason: reason.to_owned(),
+    };
+    let chosen = union
+        .suppliers()
+        .ok_or_else(|| invalid("some objects are only deltas of each other"))?;
+    let mut objects = union.outside_bases(&chosen).collect::<BTreeSet<_>>();
+    if !objects.iter().all(is_complete) {
+        return Err(invalid("the base of a delta is in no pack"));
+    }
+    objects.extend(union.first.keys());
+    suppliers.extend(chosen);
+    Ok(Some(ThinUnion { suppliers, objects }))
+}
+
+/// Visit what `source` stores, in the order of its entries.
+pub(super) fn visit_entries<S: UnionSource>(
+    source: &S,
+    mut visit: impl FnMut(StoredObject) -> Result<(), RepackError>,
+) -> Result<PackLocationIter<S::Index>, RepackError> {
+    let mut index = source.locations()?;
+    let locations = index.by_ref().collect::<Result<Vec<_>, _>>()?;
+    for entry in entry_headers(source.id(), source.body()?, &locations) {
+        let (location, header) = entry?;
+        let base = match header {
+            Header::OfsDelta { base_distance } => {
+                Some(offset_base(source, &locations, location, base_distance)?)
+            }
+            Header::RefDelta { base_id } => Some(base_id),
+            _ => None,
+        };
+        visit(StoredObject {
+            oid: location.oid,
+            kind: header.as_kind(),
+            base,
+            outside_base: base.filter(|base| !index.holds(base)),
+        })?;
+    }
+    Ok(index)
 }
 
 /// The objects of all sources, before one encoding is chosen for each of them.
 #[derive(Default)]
-struct Union {
+pub(super) struct Union {
     first: HashMap<ObjectId, Encoding>,
     /// Further encodings of the objects that several sources hold, in their order.
     repeated: HashMap<ObjectId, Vec<Encoding>>,
 }
 
 impl Union {
-    fn add(&mut self, oid: ObjectId, encoding: Encoding) {
+    pub(super) fn add(&mut self, oid: ObjectId, source: usize, base: Option<ObjectId>) {
+        let encoding = Encoding { source, base };
         match self.first.entry(oid) {
             Entry::Vacant(slot) => {
                 slot.insert(encoding);
@@ -106,12 +224,24 @@ impl Union {
         encoding.base.filter(|base| self.first.contains_key(base))
     }
 
-    /// Choose where the first encoding of an object would make a chain too long.
-    /// Returns `None` if the first encodings form a cycle.
+    /// The bases that the chosen encodings need from outside of the union.
+    fn outside_bases(&self, suppliers: &Suppliers) -> impl Iterator<Item = ObjectId> {
+        self.first.iter().filter_map(move |(oid, first)| {
+            let supplier = suppliers.get(oid).copied().flatten();
+            let mut repeated = self.repeated.get(oid).into_iter().flatten();
+            let encoding = repeated.find(|encoding| Some(encoding.source) == supplier);
+            let base = encoding.unwrap_or(first).base;
+            base.filter(|base| !self.first.contains_key(base))
+        })
+    }
+
+    /// Choose where the first encoding of an object would close a circle of deltas or
+    /// make a chain too long. Returns `None` if some objects have no other encodings
+    /// than such a circle.
     ///
     /// The first source of an object wins otherwise. A push can bring the version that
     /// it changed in full, so that rule alone chains such pushes to the first.
-    fn later_sources(&self) -> Option<LaterSources> {
+    pub(super) fn suppliers(&self) -> Option<Suppliers> {
         let mut children = HashMap::<_, Vec<_>>::new();
         let mut pending = VecDeque::new();
         for (oid, encoding) in &self.first {
@@ -125,13 +255,11 @@ impl Union {
         let mut shortest = None;
         // Objects whose whole chain is the shortest one, with its length.
         let mut shortened = HashMap::new();
-        let mut later = LaterSources::new();
-        let mut resolved = 0;
+        let mut suppliers = Suppliers::new();
         while let Some((oid, mut depth)) = pending.pop_front() {
-            resolved += 1;
             if depth > UNION_DEPTH && !self.repeated.is_empty() {
                 let shortest = shortest.get_or_insert_with(|| self.shortest_chains());
-                self.shorten(oid, shortest, &mut shortened, &mut later);
+                self.shorten(oid, shortest, &mut shortened, &mut suppliers);
             }
             if let Some(shortened) = shortened.get(&oid) {
                 depth = *shortened;
@@ -140,7 +268,17 @@ impl Union {
             children.sort_unstable();
             pending.extend(children.into_iter().map(|child| (child, depth + 1)));
         }
-        (resolved == self.first.len()).then_some(later)
+        // What is left builds on a circle, or is part of one.
+        let mut left = children.into_values().flatten().collect::<Vec<_>>();
+        if !left.is_empty() {
+            left.sort_unstable();
+            let shortest = shortest.unwrap_or_else(|| self.shortest_chains());
+            for oid in left {
+                shortest.get(&oid)?;
+                self.shorten(oid, &shortest, &mut shortened, &mut suppliers);
+            }
+        }
+        Some(suppliers)
     }
 
     /// Count the deltas between each object and a full one, if every encoding is
@@ -180,7 +318,7 @@ impl Union {
         oid: ObjectId,
         shortest: &HashMap<ObjectId, u32>,
         shortened: &mut HashMap<ObjectId, u32>,
-        later: &mut LaterSources,
+        suppliers: &mut Suppliers,
     ) {
         let mut next = Some(oid);
         while let Some(oid) = next.take() {
@@ -197,7 +335,7 @@ impl Union {
                 let length = base.map_or(Some(0), |base| shortest.get(&base).map(|base| base + 1));
                 if length == Some(*depth) {
                     if position > 0 {
-                        later.insert(oid, encoding.source);
+                        suppliers.insert(oid, Some(encoding.source));
                     }
                     next = base;
                     break;
@@ -211,21 +349,16 @@ impl Union {
 // Dependency discovery must not inflate every historical object's zlib stream.
 pub(super) fn entry_headers<'a>(
     pack_id: &'a str,
-    path: &'a Path,
+    mut input: impl Read + Seek + 'a,
     locations: &'a [PackObjectLocation],
-) -> Result<
-    impl Iterator<Item = Result<(&'a PackObjectLocation, Header), RepackError>> + 'a,
-    RepackError,
-> {
-    let file = File::open(path).map_err(|error| io_error("open dependency source", error))?;
-    let mut input = BufReader::with_capacity(1024 * 1024, file);
+) -> impl Iterator<Item = Result<(&'a PackObjectLocation, Header), RepackError>> + 'a {
     let mut current = 0_u64;
     let mut prefix = [0_u8; 64];
     let invalid = move |reason| RepackError::SourceIntegrity {
         pack_id: pack_id.to_owned(),
         reason,
     };
-    Ok(locations.iter().map(move |location| {
+    locations.iter().map(move |location| {
         let skip = location
             .pack_offset
             .checked_sub(current)
@@ -247,35 +380,33 @@ pub(super) fn entry_headers<'a>(
             ));
         }
         Ok((location, entry.header))
-    }))
+    })
 }
 
 pub(super) fn write_body(
-    sources: &[RepackSource],
+    sources: &[impl UnionSource],
     output: &mut impl Write,
     sha1: &mut Sha1,
     content: &mut blake3::Hasher,
-    committed: bool,
-    later_sources: &LaterSources,
-) -> Result<(u64, Option<Vec<PackIndexEntry>>), RepackError> {
+    suppliers: &Suppliers,
+) -> Result<Vec<PackIndexEntry>, RepackError> {
     let mut output = HashedWriter {
         output,
         sha1,
         content,
         written: 12,
     };
-    let mut index = committed.then(Vec::new);
+    let mut index = Vec::new();
     let mut emitted = HashSet::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     for (position, source) in sources.iter().enumerate() {
         let is_supplied = |oid: &ObjectId, emitted: &HashSet<ObjectId>| {
-            later_sources
+            suppliers
                 .get(oid)
-                .map_or(!emitted.contains(oid), |later| *later == position)
+                .map_or(!emitted.contains(oid), |source| *source == Some(position))
         };
-        let locations =
-            PackLocationIter::open(&source.index_path, &source.reverse_index_path, source.size)?;
-        if locations.object_count() != source.object_count {
+        let locations = source.locations()?;
+        if locations.object_count() != source.object_count() {
             return Err(invalid(
                 source,
                 "index object count differs from pack header",
@@ -299,11 +430,9 @@ pub(super) fn write_body(
         {
             return Err(invalid(source, "source index omits the first packed entry"));
         }
-        let file =
-            File::open(&source.path).map_err(|error| io_error("open pack union source", error))?;
-        let mut input = BufReader::with_capacity(1024 * 1024, file);
+        let mut input = source.body()?;
         input
-            .seek(SeekFrom::Start(source.size - 20))
+            .seek(SeekFrom::Start(source.size() - 20))
             .map_err(|error| io_error("seek pack union checksum", error))?;
         let mut trailer = [0_u8; 20];
         input
@@ -327,14 +456,9 @@ pub(super) fn write_body(
             if header_len >= location.entry_len || header_len > prefix_len as u64 {
                 return Err(invalid(source, "entry header exceeds its committed range"));
             }
-            // Ordinary response unions require locally closed sources. The
-            // committed owner additionally proves the chosen dependency graph
-            // acyclic and authenticates bases outside the selected inventory.
-            let header = if committed {
-                relocated_header(source, &locations, location, entry.header)?
-            } else {
-                closed_header(source, &locations, &source_objects, location, entry.header)?
-            };
+            // The owner proves the chosen dependency graph acyclic and
+            // authenticates bases outside the selected inventory.
+            let header = relocated_header(source, &locations, location, entry.header)?;
             let emit = is_supplied(&location.oid, &emitted) && emitted.insert(location.oid);
             let mut crc = crc32fast::Hasher::new();
             let mut output_crc = crc32fast::Hasher::new();
@@ -383,7 +507,7 @@ pub(super) fn write_body(
                     "entry CRC does not match its committed index",
                 ));
             }
-            if emit && let Some(index) = &mut index {
+            if emit {
                 index.push(PackIndexEntry {
                     oid: location.oid,
                     offset,
@@ -392,7 +516,7 @@ pub(super) fn write_body(
             }
         }
     }
-    Ok((emitted.len() as u64, index))
+    Ok(index)
 }
 
 fn write_entry(
@@ -405,43 +529,33 @@ fn write_entry(
     Ok(())
 }
 
-fn closed_header(
-    source: &RepackSource,
-    locations: &[PackObjectLocation],
-    source_objects: &[gix_hash::ObjectId],
-    location: &PackObjectLocation,
-    header: Header,
-) -> Result<Header, RepackError> {
-    if let Header::RefDelta { base_id } = header
-        && source_objects.binary_search(&base_id).is_err()
-    {
-        return Err(invalid(
-            source,
-            "overlapping structural union requires self-contained sources",
-        ));
-    }
-    relocated_header(source, locations, location, header)
-}
-
 fn relocated_header(
-    source: &RepackSource,
+    source: &impl UnionSource,
     locations: &[PackObjectLocation],
     location: &PackObjectLocation,
     header: Header,
 ) -> Result<Header, RepackError> {
     match header {
-        Header::OfsDelta { base_distance } => {
-            let offset = Header::verified_base_pack_offset(location.pack_offset, base_distance)
-                .ok_or_else(|| invalid(source, "OFS_DELTA base distance is invalid"))?;
-            let position = locations
-                .binary_search_by_key(&offset, |entry| entry.pack_offset)
-                .map_err(|_| invalid(source, "OFS_DELTA base is not an indexed entry"))?;
-            Ok(Header::RefDelta {
-                base_id: locations[position].oid,
-            })
-        }
+        Header::OfsDelta { base_distance } => Ok(Header::RefDelta {
+            base_id: offset_base(source, locations, location, base_distance)?,
+        }),
         _ => Ok(header),
     }
+}
+
+/// The object that an OFS_DELTA entry builds on.
+fn offset_base(
+    source: &impl UnionSource,
+    locations: &[PackObjectLocation],
+    location: &PackObjectLocation,
+    distance: u64,
+) -> Result<ObjectId, RepackError> {
+    let offset = Header::verified_base_pack_offset(location.pack_offset, distance)
+        .ok_or_else(|| invalid(source, "OFS_DELTA base distance is invalid"))?;
+    let position = locations
+        .binary_search_by_key(&offset, |entry| entry.pack_offset)
+        .map_err(|_| invalid(source, "OFS_DELTA base is not an indexed entry"))?;
+    Ok(locations[position].oid)
 }
 
 struct HashedWriter<'a, W> {
@@ -468,9 +582,9 @@ impl<W: Write> Write for HashedWriter<'_, W> {
     }
 }
 
-fn invalid(source: &RepackSource, reason: impl Into<String>) -> RepackError {
+pub(super) fn invalid(source: &impl UnionSource, reason: impl Into<String>) -> RepackError {
     RepackError::SourceIntegrity {
-        pack_id: source.canonical_id.clone(),
+        pack_id: source.id().to_owned(),
         reason: reason.into(),
     }
 }

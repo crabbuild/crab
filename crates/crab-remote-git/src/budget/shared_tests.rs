@@ -218,6 +218,64 @@ async fn rejecting_one_participant_does_not_reject_other_budgets() {
     );
 }
 
+fn versions_ahead(operation: &OperationBudget, maximum: u64) -> OperationBudget {
+    operation.for_versions_ahead(OperationLimits {
+        max_inflated_bytes: maximum,
+        ..OperationLimits::default()
+    })
+}
+
+#[tokio::test]
+async fn refused_versions_ahead_leave_the_callers_of_their_operation_alone() {
+    let shared = SharedBudget::new(CancellationToken::new(), 256);
+    let (rejection, _lease) = shared
+        .register(&budget(100), &CancellationToken::new())
+        .await
+        .unwrap()
+        .unwrap();
+    let operation = OperationBudget::shared(shared, Arc::new(RemoteGitRuntime::default()));
+    let ahead = versions_ahead(&operation, 25);
+    let refused = ahead.charge(BudgetDimension::InflatedBytes, 26).await;
+    let rest = operation.charge(BudgetDimension::InflatedBytes, 100).await;
+    assert!(refused.is_err() && rest.is_ok() && rejection.borrow().is_none());
+}
+
+#[tokio::test]
+async fn a_read_that_refused_versions_ahead_still_admits_their_operation() {
+    let shared = SharedBudget::new(CancellationToken::new(), 256);
+    let cancellation = CancellationToken::new();
+    let operation = budget(100);
+    let ahead = versions_ahead(&operation, 1);
+    let mut leases = Vec::new();
+    // The other caller keeps the read going.
+    for budget in [&ahead, &budget(100)] {
+        leases.push(shared.register(budget, &cancellation).await.unwrap());
+    }
+    shared
+        .charge(BudgetDimension::InflatedBytes, 2)
+        .await
+        .unwrap();
+    leases.push(shared.register(&operation, &cancellation).await.unwrap());
+    let refused = leases.iter().flatten();
+    let refused = refused.map(|(rejection, _)| rejection.borrow().is_some());
+    assert_eq!(refused.collect::<Vec<_>>(), [true, false, false]);
+}
+
+#[tokio::test]
+async fn versions_ahead_go_by_the_caller_that_has_the_least_left() {
+    let shared = SharedBudget::new(CancellationToken::new(), 256);
+    let cancellation = CancellationToken::new();
+    let mut leases = Vec::new();
+    for maximum in [10, 100] {
+        let budget = budget(maximum);
+        leases.push(shared.register(&budget, &cancellation).await.unwrap());
+    }
+    let dimension = BudgetDimension::InflatedBytes;
+    let left = shared.remaining(dimension).await;
+    let left_for_all = shared.remaining_for_all(dimension).await;
+    assert_eq!((left, left_for_all), (100, 10));
+}
+
 #[tokio::test]
 async fn late_participants_reserve_prior_work_once_per_operation() {
     let shared = SharedBudget::new(CancellationToken::new(), 256);

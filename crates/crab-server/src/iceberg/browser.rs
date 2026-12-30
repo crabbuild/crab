@@ -88,6 +88,8 @@ struct TableCommand {
     reference: String,
     expected_head: String,
     change: TableChange,
+    #[serde(default)]
+    preview: bool,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +107,11 @@ enum TableChange {
         namespace: String,
         name: String,
         destination: String,
+    },
+    EvolveSchema {
+        namespace: String,
+        name: String,
+        patches: Vec<super::metadata::evolution::Patch>,
     },
     RestoreSnapshot {
         namespace: String,
@@ -155,6 +162,14 @@ impl TableChange {
                     destination: TableName::new(folder, &destination)?,
                 })
             }
+            Self::EvolveSchema {
+                namespace: folder,
+                name,
+                patches,
+            } => Ok(Change::Evolve {
+                table: TableName::new(namespace(&folder)?, &name)?,
+                patches,
+            }),
             Self::RestoreSnapshot {
                 namespace: folder,
                 name,
@@ -228,12 +243,15 @@ async fn apply(
         principal,
         reference,
     };
+    let change = request.change.into_change()?;
+    if request.preview {
+        let schema_id = catalog.preview_edit(&change, expected).await?;
+        return Ok(Json(
+            serde_json::json!({"committed":false, "schema_id":schema_id}),
+        ));
+    }
     catalog
-        .publish_at(
-            request.change.into_change()?,
-            Key::browser(request.request_id, &body),
-            expected,
-        )
+        .publish_at(change, Key::browser(request.request_id, &body), expected)
         .await?;
     Ok(Json(serde_json::json!({"committed": true})))
 }

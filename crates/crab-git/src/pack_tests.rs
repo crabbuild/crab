@@ -688,31 +688,28 @@ fn install_thin_pack_repairs_only_with_a_present_external_base() {
     let pack_dir = destination_git.join("objects/pack");
     let before = std::fs::read_dir(&pack_dir).unwrap().count();
     let expected = std::collections::BTreeSet::from([base, target]);
-    assert!(
-        install_thin_pack_with_content_identity(
-            &pack_dir,
-            &thin_path,
-            0,
-            &std::collections::BTreeSet::from([target]),
-        )
-        .is_err()
-    );
+    let complete = [installed.pack_path];
+    let install = |complete: &[PathBuf], expected: &std::collections::BTreeSet<_>| {
+        install_thin_pack_with_content_identity(&pack_dir, &thin_path, complete, 0, expected)
+    };
+    let incomplete = std::collections::BTreeSet::from([target]);
+    assert!(install(&complete, &incomplete).is_err());
+    // The destination holds the base, but not in one of these packs.
+    assert!(install(&[], &expected).is_err());
     assert_eq!(std::fs::read_dir(&pack_dir).unwrap().count(), before);
-    let repaired = install_thin_pack_with_content_identity(&pack_dir, &thin_path, 0, &expected)
-        .expect("install using repaired content identity");
+    let repaired = install(&complete, &expected).expect("install using repaired content identity");
     let hash = verify_and_hash_pack_file(&repaired.pack_path).unwrap().1;
     assert_eq!(
         repaired.pack_path.file_name().unwrap().to_str().unwrap(),
         format!("pack-{}.pack", blake3::Hash::from_bytes(hash).to_hex())
     );
-    let repeated = install_thin_pack_with_content_identity(&pack_dir, &thin_path, 0, &expected)
-        .expect("verified repeat installation");
+    let repeated = install(&complete, &expected).expect("verified repeat installation");
     assert_eq!(repeated.pack_path, repaired.pack_path);
     let mut corrupt = std::fs::read(&repaired.idx_path).unwrap();
     corrupt[0] ^= 1;
     std::fs::remove_file(&repaired.idx_path).unwrap();
     std::fs::write(&repaired.idx_path, corrupt).unwrap();
-    assert!(install_thin_pack_with_content_identity(&pack_dir, &thin_path, 0, &expected).is_err());
+    assert!(install(&complete, &expected).is_err());
 }
 
 #[test]

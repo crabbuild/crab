@@ -23,6 +23,7 @@ async fn durable_import_jobs_replay_across_instances_and_expire_without_a_worker
         fork_head: None,
         default_branch_only: false,
         mirror: false,
+        include_issues_and_pulls: false,
         source: "https://example.com/repo.git".into(),
         owner: "example".into(),
         name: "repo".into(),
@@ -138,6 +139,7 @@ async fn ready_publication_waits_for_active_worker_and_recovers_expired_outcome_
                 fork_head: None,
                 default_branch_only: false,
                 mirror: false,
+                include_issues_and_pulls: false,
                 source: "https://example.com/repo.git".into(),
                 owner: "example".into(),
                 name: "repo".into(),
@@ -266,6 +268,7 @@ pub(crate) async fn assert_retired_attempt_is_fenced_after_admission(
         fork_head: document.status.fork_head.clone(),
         default_branch_only: document.status.default_branch_only,
         mirror: document.status.mirror,
+        include_issues_and_pulls: document.status.github.is_some(),
         token: None,
     };
     let writer = Writer::new(
@@ -336,4 +339,53 @@ pub(crate) async fn assert_retired_attempt_is_fenced_after_admission(
             .0,
         original
     );
+}
+
+#[tokio::test]
+async fn github_lease_expiry_preserves_git_success_and_the_next_page() {
+    let catalog = CatalogStore::new(StorageRoot::memory(
+        Store::new(Arc::new(object_store::memory::InMemory::new())),
+        "github-expiry",
+    ));
+    let jobs = Jobs::new(
+        &catalog,
+        &Identity {
+            issuer: "issuer".into(),
+            subject: "actor".into(),
+            name: "actor".into(),
+        },
+    );
+    let hosts = ["github.com".into()];
+    let request = source::validate_request(
+        serde_json::from_value(json!({
+            "owner": "team", "name": "repo", "source": "team/project",
+            "include_issues_and_pulls": true,
+        }))
+        .unwrap(),
+        None,
+        &hosts,
+    )
+    .unwrap();
+    let id = Uuid::now_v7();
+    let writer = jobs.create(id, &request, None).await.unwrap().unwrap();
+    writer.update(State::Succeeded, "Ready").await.unwrap();
+    assert!(matches!(writer.verify().await, Err(ImportError::LeaseLost)));
+    writer.verify_github().await.unwrap();
+    let mut progress = writer.status().await.github.unwrap();
+    progress.page = 2;
+    progress.counts.issues = 97;
+    writer.github_progress(&progress).await.unwrap();
+    jobs.expire(id).await;
+    let (interrupted, request) = jobs.resume_request(id, None, &hosts).await.unwrap();
+    assert!(interrupted.state == State::Succeeded && interrupted.resumable);
+    assert!(interrupted.github.unwrap().state == State::Interrupted);
+    let replacement = jobs.claim(id, &request.unwrap()).await.unwrap().unwrap();
+    assert!(matches!(
+        writer.verify_github().await,
+        Err(ImportError::LeaseLost)
+    ));
+    let resumed = replacement.status().await;
+    assert!(resumed.state == State::Succeeded && resumed.repository.is_some());
+    let github = resumed.github.unwrap();
+    assert_eq!((github.page, github.counts.issues), (2, 97));
 }

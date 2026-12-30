@@ -314,9 +314,21 @@ export function ConfigureIntegration({
     if (authorizing || pending || (guided && !choice)) return;
     const data = new FormData(event.currentTarget);
     const policies = !results && selected.length ? { policies: selected } : {};
+    const pin = event.currentTarget.elements.namedItem("retrieval");
+    let retrieval: unknown;
+    if (pin instanceof HTMLTextAreaElement) {
+      try {
+        retrieval = JSON.parse(pin.value);
+      } catch {
+        pin.setCustomValidity("Paste the JSON output from --print-pin.");
+        pin.reportValidity();
+        return;
+      }
+    }
     const body = {
       name: String(data.get("name")).trim(),
       reviewer: data.get("reviewer") || null,
+      ...(retrieval !== undefined ? { retrieval } : {}),
       ...(guided && choice
         ? { setup_grant: choice.grant, ...policies }
         : {
@@ -714,9 +726,7 @@ export function ConfigureIntegration({
             Required policy results ({selected.length})
           </summary>
           <p className="my-2 text-muted-foreground">
-            Every selected policy must pass in the trusted job. Report decisions
-            for this exact checkout with{" "}
-            <code>python3 crab_ci.py confirm --results results.json</code>.
+            Every selected policy must pass for this exact checkout.
           </p>
           <div className="grid max-h-56 gap-2 overflow-auto sm:grid-cols-2">
             {policies.map((policy) => (
@@ -737,26 +747,51 @@ export function ConfigureIntegration({
               </label>
             ))}
           </div>
-          {selected.length > 0 && (
-            <>
-              <p className="my-2">
-                Generate this file in trusted CI. Replace each placeholder with
-                success, failure, skipped or error.
+          {selected.includes("retrieval") ||
+          selected.includes("retrieval_release") ? (
+            <Field className="mt-3">
+              <FieldLabel htmlFor="retrieval-pin">
+                Retrieval policy pin
+              </FieldLabel>
+              <p id="pin-help" className="text-muted-foreground">
+                Paste the output of{" "}
+                <code>python3 retrieval_checks.py --print-pin policy.json</code>{" "}
+                from your trusted checkout. Use a dedicated job with{" "}
+                <code>--confirm</code> to submit scores.
               </p>
-              <pre className="overflow-auto rounded-md bg-muted p-2 text-xs">
-                {JSON.stringify(
-                  {
-                    sha: "<CRAB_HEAD_SHA>",
-                    results: selected.map((provider) => ({
-                      provider,
-                      state: "<decision>",
-                    })),
-                  },
-                  null,
-                  2,
-                )}
-              </pre>
-            </>
+              <Textarea
+                id="retrieval-pin"
+                name="retrieval"
+                required
+                aria-describedby="pin-help"
+                onInput={(event) => event.currentTarget.setCustomValidity("")}
+                className="font-mono text-xs"
+              />
+            </Field>
+          ) : (
+            selected.length > 0 && (
+              <>
+                <p className="my-2">
+                  Submit this file with{" "}
+                  <code>python3 crab_ci.py confirm --results results.json</code>{" "}
+                  in trusted CI. Replace each placeholder with success, failure,
+                  skipped or error.
+                </p>
+                <pre className="overflow-auto rounded-md bg-muted p-2 text-xs">
+                  {JSON.stringify(
+                    {
+                      sha: "<CRAB_HEAD_SHA>",
+                      results: selected.map((provider) => ({
+                        provider,
+                        state: "<decision>",
+                      })),
+                    },
+                    null,
+                    2,
+                  )}
+                </pre>
+              </>
+            )
           )}
         </details>
       )}

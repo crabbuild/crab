@@ -164,8 +164,9 @@ export function useResultControls(
   data: TableData | undefined,
   showChart: boolean,
   initial?: SqlChart,
+  layoutKey?: string,
 ) {
-  const state = useTableRows(data, initial);
+  const state = useTableRows(data, initial, layoutKey);
   const [selection, setSelection] = useState<ChartSelection>(
     initial?.selection ?? {},
   );
@@ -195,6 +196,7 @@ export function resultChartParams(
 }
 
 type ResultProps = {
+  layoutKey?: string;
   tableTools?: boolean;
   server?: boolean;
   stale?: boolean;
@@ -210,6 +212,8 @@ export function QueryResults(props: ResultProps) {
   const controls = useResultControls(
     props.data,
     props.view === "chart" && !props.explain,
+    undefined,
+    props.layoutKey,
   );
   return <ResultPanel {...props} controls={controls} />;
 }

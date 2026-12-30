@@ -110,7 +110,7 @@ export type IcebergRetention = { min_snapshots: number, max_snapshot_age_hours: 
 export type IcebergMaintenanceResult = { id: string, started_ms: number, finished_ms: number, reference: string, expired_snapshots: number | null, compacted_files: number | null, error: string | null, };
 
 // prettier-ignore
-export type IcebergMaintenanceView = { retention: IcebergRetention | null, compact: boolean, reference: string | null, due_ms: number | null, running_since_ms: number | null, history: Array<IcebergMaintenanceResult>, };
+export type IcebergMaintenanceView = { retention: IcebergRetention | null, compact: boolean, reference: string | null, due_ms: number | null, running_since_ms: number | null, recovering: boolean, cleanup_due_ms: number | null, last_cleanup_ms: number | null, history: Array<IcebergMaintenanceResult>, };
 
 // prettier-ignore
 export type DatasetJobOperation = "prepare" | "prepare_search";

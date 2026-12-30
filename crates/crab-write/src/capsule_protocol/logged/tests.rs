@@ -142,6 +142,8 @@ struct Push<'a> {
     /// Objects of its pack, and others that its refs show. Without them the pack has an
     /// index that nobody can read.
     objects: Option<(&'a [u64], &'a [u64])>,
+    /// An object that the pack lacks and that a delta in it builds on.
+    base: Option<u64>,
     /// Too large for the log, so the origin has the leaf before the push commits.
     is_stored: bool,
 }
@@ -248,7 +250,7 @@ impl Owner {
             .map(|head| (head.ref_name().to_owned(), CapsuleRefHead::clone(head)))
             .collect();
         let content = match push.objects {
-            Some((packed, reused)) => content(&transaction, packed, reused),
+            Some((packed, reused)) => content(&transaction, packed, reused, push.base),
             None => capsule(&transaction),
         };
         let mut logged = prepare_logged(
@@ -349,17 +351,23 @@ fn object_id(sequence: u64) -> [u8; 20] {
 }
 
 /// A capsule that packs some objects, and whose refs also show others.
-fn content(transaction: &CapsuleTransaction, packed: &[u64], reused: &[u64]) -> Capsule {
+fn content(
+    transaction: &CapsuleTransaction,
+    packed: &[u64],
+    reused: &[u64],
+    base: Option<u64>,
+) -> Capsule {
     let pack = (!packed.is_empty()).then(|| {
         let part = Bytes::from_static;
         let count = packed.len() as u64;
-        CapsuleGitPack::new(
+        CapsuleGitPack::new_with_external_delta_bases(
             part(b"PACK"),
             part(b"index"),
             part(b"reverse"),
             part(b"locator"),
             "4".repeat(40),
             count,
+            base.map(oid).into_iter().collect(),
         )
         .unwrap()
     });
@@ -678,6 +686,28 @@ async fn a_ref_follows_another_one_only_if_it_needs_its_objects() {
 }
 
 #[tokio::test]
+async fn a_ref_follows_the_one_whose_push_packs_the_base_of_a_delta() {
+    let mut owner = Owner::new().await;
+    // No ref shows both objects.
+    for (name, object, base) in [(MAIN, 1, None), (OTHER, 2, Some(1))] {
+        let push = Push {
+            refs: &[(name, object)],
+            objects: Some((&[object], &[])),
+            base,
+            ..Push::default()
+        };
+        owner.accept_push(push).await;
+    }
+    // Two runs and two heads. Storage refuses one of them, and the others go on.
+    for writes in 0..4 {
+        let mut owner = owner.copy().await;
+        assert!(!owner.install_until(writes, Fault::Refusal).await);
+        let shown = tips(&owner.origin_heads().await);
+        assert!(shown.contains_key(MAIN) || shown.is_empty(), "{shown:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_publication_with_files_never_enters_the_log() {
     let owner = Owner::new().await;
     let transaction = owner.moves(&owner.base, &[(MAIN, 1)]);
@@ -717,7 +747,8 @@ fn conflict(one: &str, other: &str) -> bool {
 const SEEDS: u64 = 16;
 
 /// Accept random pushes, one commit each at most. They build on tips of other refs,
-/// show commits of earlier pushes, and replace refs whose names are in their way.
+/// show commits of earlier pushes or hold deltas of them, and replace refs whose names
+/// are in their way.
 async fn random_log(owner: &mut Owner, seed: u64) -> Vec<Logged> {
     const REFS: [&str; 5] = [MAIN, OTHER, TAG, "refs/heads/a", "refs/heads/a/b"];
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -765,7 +796,7 @@ async fn random_log(owner: &mut Owner, seed: u64) -> Vec<Logged> {
         let mut lenders = Vec::new();
         for name in refs.keys().filter(|name| refs[*name] != GONE) {
             let lender = REFS[below(REFS.len())];
-            if below(3) == 0 && !refs.contains_key(lender) && tips.contains_key(lender) {
+            if below(2) == 0 && !refs.contains_key(lender) && tips.contains_key(lender) {
                 lenders.push((*name, lender));
                 needs.extend(last(lender));
             }
@@ -777,13 +808,17 @@ async fn random_log(owner: &mut Owner, seed: u64) -> Vec<Logged> {
             shown.push(commits[below(commits.len())].0);
         }
         shown.retain(|object| *object != GONE && *object != commit);
-        let holders = commits.iter().filter(|(object, _)| shown.contains(object));
+        let base = (is_new && below(4) == 0 && !commits.is_empty())
+            .then(|| commits[below(commits.len())].0);
+        let holders = commits.iter();
+        let holders = holders.filter(|(object, _)| shown.contains(object) || base == Some(*object));
         needs.extend(holders.map(|(_, push)| *push));
         let moves = refs.iter().map(|(name, new)| (*name, *new));
         let push = Push {
             refs: &moves.collect::<Vec<_>>(),
             lenders: &lenders,
             objects: Some((&packed, &shown)),
+            base,
             is_stored: below(8) == 0,
         };
         owner.accept_push(push).await;

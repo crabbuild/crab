@@ -794,7 +794,7 @@ The job runs asynchronously.
 
 ```text
 Required    source, owner, name
-Optional    request_id, description, visibility, token, mirror
+Optional    request_id, description, visibility, token, mirror, include_issues_and_pulls
 ```
 
 - `visibility` defaults to `private`. Set it to `public` for a public repository.
@@ -810,7 +810,7 @@ Optional    request_id, description, visibility, token, mirror
 | --- | --- |
 | `POST /api/imports/git` | Start an import. Replaying the exact request UUID returns the existing job. |
 | `GET /api/imports/git/{id}` | Reads the caller's job from object storage on any serving replica. States are `queued`, `running`, `succeeded`, `failed`, `interrupted`, and terminal `abandoned`. A typed `recovery` reason can be `legacy_snapshot_unavailable` or `unpublished_proof_unsupported`; it never authorizes replacing the original request. The response includes the saved `visibility`, `mirror` when set, `resumable`, and the destination link after success. |
-| `POST /api/imports/git/{id}/resume` | Resumes a failed or interrupted job as the original account. Send the session CSRF token and a JSON body of `{}` or `{"token":"…"}` for a private HTTPS source. An active or completed job returns its existing status. |
+| `POST /api/imports/git/{id}/resume` | Resumes a failed or interrupted job as the original account. Send the session CSRF token and a JSON body of `{}` or `{"token":"…"}` for a private HTTPS source. An active or fully completed job returns its existing status. If only GitHub history needs recovery, resume continues that phase alone. |
 | `GET /api/repositories/{repository}/mirror` | Reads a pull mirror's upstream `source`, whether it holds a sealed token (`authenticated`), and its last sync `status`: `checked_at_ms`, `synced_at_ms`, `updated_refs`, and `error`. Requires read access. |
 | `POST /api/repositories/{repository}/mirror/sync` | Syncs the mirror now and returns the same shape. Requires write access. A failed sync returns `502` with code `mirror_sync_failed` and its reason, and leaves every ref unchanged. |
 | `PUT /api/repositories/{repository}/mirror/credential` | Replaces the mirror's upstream token with `{"token":"…"}`. Requires admin access and `auth.state_key_file`, and returns `204`. |
@@ -851,6 +851,74 @@ native import discovery selects branches and tags; a full Crab fork preserves al
 canonical `refs/` names accepted by Git receive, including notes. A default-branch-only
 fork selects one branch. Recovery preserves that exact selection without widening
 current source access or substituting today's refs.
+
+### GitHub issues and pull requests
+
+For a GitHub.com source, select **Import GitHub issues and pull requests**
+or send `include_issues_and_pulls: true` when starting a personal or
+organization import. The default is Git only. This choice is bound to the
+request ID. Check the destination visibility before copying private history.
+The server needs outbound HTTPS to `api.github.com` in addition to the
+allowlisted GitHub clone host. A fine-grained token needs read access to
+[Issues](https://docs.github.com/en/rest/issues/issues#list-repository-issues)
+and [Pull requests](https://docs.github.com/en/rest/pulls/pulls#list-pull-requests)
+in addition to Git access.
+
+Crab publishes Git first and releases the Git transfer slot. Open the
+repository as soon as the job returns `state: "succeeded"` and `repository`.
+The optional `github` object reports a separate `state`, current `stage`, a
+failure `message` and counts for `issues`, `pulls`, `labels`, `assignments`,
+`comments`, `reviews`, `reviewed_pulls` and `skipped`. Keep the status link to check
+progress later. If the worker stops or GitHub refuses a request, Git stays
+available. When `resumable` is true, choose **Resume GitHub history** or
+use the same resume endpoint with a fresh token if needed. Crab checkpoints
+each page and skips saved records on replay, preserving subsequent local edits.
+Each batch requires current destination admin access. Making a private
+destination public pauses further writes until it is private again.
+
+This is a one-time copy, including for mirrors. Crab imports titles, bodies,
+original timestamps, GitHub author names, open and closed states, draft and
+merged status, and branch and commit identifiers. It keeps source numbers
+when available and advances past numbers already allocated in Crab.
+Crab never fetches extra Git refs for this step. A GitHub merge has no local
+merge receipt. Fork-only and deleted branches can lack a comparison or merge
+action. Historical activity sends no notifications or webhooks.
+
+- Crab imports the repository label catalog and links labels to issues and
+  pulls. It reuses active labels with the same case-insensitive name, keeping
+  local colors and descriptions. Assignments use a stable GitHub user ID and
+  a display name snapshot. Matching logins never grant access or claim a Crab account.
+- [Conversation comments](https://docs.github.com/en/rest/issues/comments#list-issue-comments-for-a-repository)
+  appear under their original issue or pull request, even if Crab allocated
+  it a different number. [Inline comments](https://docs.github.com/en/rest/pulls/comments#list-review-comments-in-a-repository)
+  appear as PR comments with the file and available line number. They do not
+  create live threads, suggestions or merge blockers.
+- [Submitted reviews](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request)
+  retain the author, submission time, commit and decision. These records do
+  not authorize or block merges, or fulfill review requests. Dismissed reviews
+  appear as commented reviews marked dismissed. Pending drafts, milestones
+  and binary attachments stay on GitHub.
+- The skipped count includes unsupported labels, labels over the repository
+  limit of 500, missing or excess label links (20 per item), excess assignments
+  (10 per item), contributions without an imported parent and contributions
+  that exceed Crab's 64 KiB limit. Skipped records are not retried on replay.
+
+The worker reads up to 100 rows or 32 MiB per GitHub request. It lists labels,
+issues (including pull stubs), pulls, conversation comments and inline comments
+across the repository. Reviews run last and require at least one GET per pull.
+An exact multiple of 100 rows takes an extra GET for the empty final page.
+With fewer than 100 labels, fewer than 100 comments of each kind and fewer
+than 100 reviews per pull, 80 issues plus 20 pulls take 26 GETs. Under the same
+assumptions, 8,000 issues plus 2,000 pulls take 2,125 GETs. Use a token for
+large imports and resume after the GitHub rate limit resets if needed.
+
+Each batch of up to eight records uses one bounded job GET, current access
+checks and one Repository Cell command. Crab reads up to 50 imported pull
+numbers per Cell query. It saves progress per list page, per full review page,
+every 25 completed pulls and on failure or completion. A worker heartbeat
+costs one job PUT every 15 seconds. Status polling uses one job GET and a
+catalog read every five seconds while the import screen is open. There is no
+ongoing GitHub polling after completion.
 
 ### Legacy imports and offline unpublished retirement
 
@@ -1748,9 +1816,35 @@ The bounded implementation accepts one native Lance table or up to 32 inline
 Parquet files. A prepared conversion also needs a compatible physical vector
 column. Version 2 sharded schemas currently declare only scalar fields.
 Each Parquet input and sealed partition is limited to 8 MiB. The complete
-index admits 16,384 rows and 16 MiB of sealed data. Retrieval exhaustively
-scores the verified partitions. A changed model or revision requires a new
-build. Cross-commit reuse requires the same repository scope and source bytes.
+index admits 16,384 rows and 16 MiB of sealed data. Retrieval defaults to
+exact scoring. A changed model or revision requires a new build.
+Cross-commit reuse requires the same repository scope and source bytes.
+
+### Indexed retrieval
+
+Prepare a fresh index with the current server. The source object packs
+independently sealed Lance lists. A verified root of up to 2 MiB records
+representatives, original row positions, list lengths and digests. Small
+lists also carry up to eight scalar rows within 1 KiB for filter pruning.
+A changed source still needs two writes, one object and one reuse record.
+Each job publishes one root. Reordering retains local positions and
+recomputes split offsets without rewriting unchanged data.
+
+Send `nprobes` from 1 to 16 on `POST /retrieve`. The response reports
+`mode` as `ivf_flat`, total `indexed_rows`, `lists_read` and scored
+`candidates`. For 1–15 probes, a cold vector query needs one root GET
+and at most that many verified range GETs across the whole split. A row
+query can read one extra list for its query vector. A warm cache can
+serve repeated blocks. Even an empty Namespace result may need one
+block to recover the Arrow schema.
+
+Filtering removes impossible lists where summaries suffice. All predicates
+are checked again before scoring. A small probe budget can yield fewer
+than k hits, including zero, even when other lists match. Use 16 probes
+for full coverage or omit `nprobes` for exact search. Both read every
+list, up to 16 per source, sharing one whole-object GET per source on a
+cold cache. Quality checks using `unique_key` require
+exact search. Compare recall and request counts before choosing a budget.
 
 ### Native indexed vector retrieval
 
@@ -1805,8 +1899,9 @@ Use the [Lance REST catalog](https://lance.org/format/catalog/rest/) client
 from `pylance==11.0.0` and `lance-namespace==0.8.6`. The service root is
 `/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/{commit}`.
 Set the namespace client's `header.Authorization` to the same Basic
-authorization value used for the private dataset source API. Supply separate
-account S3 credentials and the Crab S3 endpoint in the client's storage options.
+authorization value used for the private dataset source API. Direct storage
+access through the catalog additionally needs account S3 credentials and the
+Crab S3 endpoint. Remote queries only need a repository read token.
 
 | Operation under the service root | Support |
 | --- | --- |
@@ -1815,13 +1910,56 @@ account S3 credentials and the Crab S3 endpoint in the client's storage options.
 | `POST /v1/table/{config}${split}/describe` | Commit-pinned S3 location and catalog-managed version resolution |
 | `POST /v1/table/{config}${split}/version/list` | The single declared version |
 | `POST /v1/table/{config}${split}/version/describe` | Exact declared version only |
-| Mutations and direct data APIs | Unsupported |
+| `POST /v1/table/{config}${split}/query` | Pinned single-vector retrieval as an Arrow IPC file |
+| Namespace mutations and other direct data APIs | Unsupported |
 
 Use the dollar delimiter and ASCII letters, digits, dots, hyphens and
 underscores in exposed names and path components. The client must honor
 managed versioning. Directly opening the S3 location can select a different
 manifest. The [private catalog test](../../../crab/scripts/e2e/qualify_lance_catalog.py)
 exercises both implicit and explicit lookup with the standard client.
+
+For remote queries, set `header.x-crab-search-spec` to the prepared job ID.
+Use `QueryTableRequest.from_dict` with `id`, `k` and `vector.single_vector`.
+Optional fields include `columns.column_names`, `version`, `vector_column`,
+`distance_type`, `offset`, `nprobes` and `bypass_vector_index`. The offset
+skips ranked hits before taking k at the same pin. The filter subset
+accepts one space-separated scalar comparison such as `id >= 2`. Decode
+the reply using `pyarrow.ipc.open_file`. The [private release fixture](../../../crab/scripts/e2e/qualify_lance_releases.py)
+shows the client and server requests.
+
+### Protected Lance releases
+
+Use `/api/repos/{owner}/{name}/datasets/lance/releases`. GET accepts a
+repository read token and returns the active release or null. POST needs
+a current repository administrator with browser session, CSRF and repository
+identity headers. The first generation is zero before any release exists.
+
+| POST field | Value |
+| --- | --- |
+| `request_id` | Fresh UUID for the change. Reuse only for an identical retry. |
+| `expected_generation` | Generation from GET, or zero for the initial promotion |
+| `action` for promotion | `kind` set to `promote` with `commit`, `config`, `split`, `spec` and `run`, the successful retrieval dispatch UUID |
+| `action` for rollback | `kind` set to `rollback` with `release`, the UUID of a retained activation |
+
+The repository Cell atomically records history and advances one pointer per
+repository scope. Every later promotion must compare to the current commit
+and specification on the same split. Only a confirmed, current, successful
+PR run with pinned retrieval evidence qualifies. Both prepared indexes
+must exist in this scope and contain the reported hit positions.
+Rollback rechecks the saved approval and both roots and advances the
+generation without rebuilding. Pinned reads repeat those checks before
+search and before delivery. A revoked approval blocks serving while the
+administrative pointer remains available for repair.
+Retain the release ID from each response. Check GET for current state after
+a retry. A replay returns its original receipt even after later changes.
+
+For a consistent read, use the returned commit and specification and set
+`header.x-crab-release` on QueryTable or `release` on `POST /retrieve`.
+If a concurrent change returns 409, reread the manifest and retry with
+all pins together. A release identifies the model by declared name and
+revision. It does not distribute model weights, change Git branch heads
+or replace repository read permissions.
 
 To open the example split above, use a repository read token and a separate
 [read-only S3 key](s3.md#create-an-s3-access-key). Set `catalog_url` to

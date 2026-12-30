@@ -1,0 +1,334 @@
+"""Private Crab Server, native client, trusted CI and release qualification."""
+
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import uuid
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+
+import lance
+import lance_namespace as namespace
+import pyarrow as pa
+import requests
+from qualify_dataset_lance_private import git, manifest
+
+CI = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
+RUNNER = CI / "retrieval_checks.py"
+POLICY = CI / "retrieval_policy.json"
+
+
+def step(command):
+    print(command, flush=True)
+    assert input() == "ok"
+
+
+def uid():
+    return str(uuid.uuid7())
+
+
+class TrustedJob(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        assert self.path == "/v1/runs"
+        job = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.confirm(job)
+        body = json.dumps(
+            {
+                **{k: job[k] for k in ("dispatch_id", "job", "revision")},
+                "run_id": job["dispatch_id"],
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def run(config, ci):
+    origin = config["origin"]
+    repo = config["repository"]
+    base = origin + "/api/repos/team/private"
+    browser = requests.Session()
+    browser.headers["Cookie"] = config["cookie"]
+    csrf = browser.get(origin + "/api/session", timeout=10).json()["csrf"]
+    browser.headers.update(
+        {"Origin": origin, "x-csrf-token": csrf, "x-crab-repository-id": repo}
+    )
+
+    def write(path, body, method="POST", expected=None):
+        url = origin + path if path.startswith("/api/") else base + path
+        result = browser.request(method, url, json=body, timeout=40)
+        if expected:
+            assert result.status_code == expected, (path, result.status_code)
+            return None
+        result.raise_for_status()
+        return result.json() if result.content else None
+
+    def issue(access):
+        token = write(
+            "/api/git-token",
+            {"owner": "team", "repository": "private", "access": access},
+        )["token"]
+        step("audit")
+        return token
+
+    writer, reader = issue("write"), issue("read")
+    builds, runs = {}, {}
+    remote = origin + "/git/team/private.git"
+    git("init", "-q", "-b", "main")
+    vectors = pa.array([[4, 1], [5, 1], [10, 1]], type=pa.list_(pa.float32(), 2))
+    table = lance.write_dataset(
+        pa.table({"id": [4, 5, 10], "vector": vectors}), "data.lance"
+    )
+    table.delete("id = 5")
+
+    def publish(branch, version, title):
+        manifest(
+            {
+                "name": "train",
+                "format": "lance",
+                "path": "data.lance",
+                "table_version": str(version),
+            },
+            3,
+        )
+        Path("README.md").write_text(title)
+        git("add", ".")
+        git("commit", "-qm", title)
+        git("push", "-q", remote, branch, token=writer)
+        rev = git("rev-parse", "HEAD")
+        search = {
+            "field": "vector",
+            "dimension": 2,
+            "metric": "l2",
+            "model": "survey",
+            "revision": "r1",
+            "columns": ["id"],
+        }
+        body = {
+            "request_id": uid(),
+            "rev": rev,
+            "config": "default",
+            "split": "train",
+            "operation": "prepare_search",
+            "search": search,
+        }
+        job = write("/datasets/jobs", body)["id"]
+        step("prepare")
+        status = browser.get(base + "/datasets/jobs/" + job, timeout=15).json()
+        assert status["state"] == "ready", status["state"]
+        builds[rev] = job
+        return rev
+
+    initial = publish("main", 2, "baseline")
+    git("checkout", "-qb", "feature")
+    failed = publish("feature", 1, "distractor")
+    pin = json.loads(
+        subprocess.check_output([sys.executable, "-B", RUNNER, "--print-pin", POLICY])
+    )
+    connection = uid()
+    setup = {
+        "id": connection,
+        "name": "Quality",
+        "retrieval": pin,
+        "configuration": {
+            "job": {
+                "provider": "external",
+                "label": "Trusted runner",
+                "endpoint": f"http://127.0.0.1:{ci.server_port}",
+                "job": "checks",
+                "revision": pin["policy_sha256"],
+            },
+            "secret": "fixture-token",
+            "policies": ["retrieval"],
+        },
+    }
+    token = write("/settings/integrations/configure", setup)["ci_token"]
+    write(
+        "/settings/branch-protections",
+        {
+            "expected_version": 0,
+            "rules": [
+                {
+                    "branch": "main",
+                    "required_approvals": 0,
+                    "require_merge_queue": False,
+                    "required_integrations": [connection],
+                }
+            ],
+        },
+        "PUT",
+    )
+
+    def confirm(job):
+        event = job["inputs"]
+        old, new = event["CRAB_BASE_SHA"], event["CRAB_HEAD_SHA"]
+        env = {
+            **os.environ,
+            "CRAB_READ_TOKEN": reader,
+            "CRAB_CI_TOKEN": token,
+            "CRAB_ORIGIN": origin,
+            "CRAB_RETRIEVAL_POLICY_SHA256": hashlib.sha256(
+                POLICY.read_bytes()
+            ).hexdigest(),
+            **{k: event[k] for k in ("CRAB_RUN_URL", "CRAB_HEAD_SHA", "CRAB_BASE_SHA")},
+        }
+        check = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                RUNNER,
+                "--confirm",
+                "--server",
+                origin,
+                "--repository",
+                "team/private",
+                "--base",
+                old,
+                "--base-spec",
+                builds[old],
+                "--candidate",
+                new,
+                "--candidate-spec",
+                builds[new],
+                POLICY,
+            ],
+            capture_output=True,
+            env=env,
+            timeout=80,
+            check=False,
+        )
+        assert check.returncode == (2 if new == failed else 0), check.returncode
+        runs[new] = job["dispatch_id"]
+
+    ci.confirm = confirm
+
+    def pull(target, head):
+        write(
+            "/pulls",
+            {
+                "request_id": uid(),
+                "title": "Rank",
+                "body": "",
+                "base_ref": "refs/heads/" + target,
+                "head_ref": "refs/heads/" + head,
+            },
+        )
+        step("sweep")
+
+    def merge(head, expected=None):
+        pr = browser.get(base + "/pulls/1", timeout=15).json()
+        assert pr["merge_requirements"]["checks"][0]["state"] == (
+            "failure" if head == failed else "success"
+        )
+        write(
+            "/pulls/1/merge",
+            {
+                "request_id": uid(),
+                "method": "merge_commit",
+                "version": pr["version"],
+                "base_oid": initial,
+                "head_oid": head,
+            },
+            expected=expected,
+        )
+
+    route = "/datasets/lance/releases"
+
+    def promote(head, generation, expected=None):
+        body = {
+            "request_id": uid(),
+            "expected_generation": generation,
+            "action": {
+                "kind": "promote",
+                "commit": head,
+                "config": "default",
+                "split": "train",
+                "spec": builds[head],
+                "run": runs[head],
+            },
+        }
+        result = write(route, body, expected=expected)
+        if result:
+            assert write(route, body) == result
+        return result
+
+    pull("main", "feature")
+    merge(failed, 409)
+    promote(failed, 0, 409)
+    fixed = publish("feature", 2, "restore ranking")
+    step("sweep")
+    first = promote(fixed, 0)
+    git("checkout", "-qb", "next")
+    second = publish("next", 2, "compatible release")
+    pull("feature", "next")
+    promote(second, 0, 409)
+    current = promote(second, 1)
+    assert current["previous"] == first["id"]
+    restored = write(
+        route,
+        {
+            "request_id": uid(),
+            "expected_generation": 2,
+            "action": {"kind": "rollback", "release": first["id"]},
+        },
+    )
+    assert restored["manifest"] == first["manifest"] and restored["generation"] == 3
+    auth = "Basic " + base64.b64encode(("crab:" + reader).encode()).decode()
+    assert (
+        requests.get(base + route, headers={"Authorization": auth}, timeout=15).json()
+        == restored
+    )
+    uri = base + f"/datasets/lance/{repo}/{fixed}"
+    client = namespace.connect(
+        "rest",
+        {
+            "uri": uri,
+            "header.Authorization": auth,
+            "header.x-crab-search-spec": builds[fixed],
+            "header.x-crab-release": restored["id"],
+        },
+    )
+    query = {
+        "id": ["default", "train"],
+        "vector": {"single_vector": [5, 1]},
+        "columns": {"column_names": ["id"]},
+        "k": 1,
+        "nprobes": 16,
+    }
+    result = client.query_table(namespace.QueryTableRequest.from_dict(query))
+    assert pa.ipc.open_file(pa.BufferReader(result)).read_all().to_pylist() == [
+        {"id": 4, "_distance": 1.0}
+    ]
+    stale = requests.post(
+        uri + "/v1/table/default%24train/query",
+        json=query,
+        headers={
+            "Authorization": auth,
+            "x-crab-search-spec": builds[fixed],
+            "x-crab-release": first["id"],
+        },
+        timeout=15,
+    )
+    assert stale.status_code == 409
+    merge(fixed)
+    assert browser.get(base + "/pulls/1", timeout=15).json()["state"] == "merged"
+
+
+if __name__ == "__main__":
+    with HTTPServer(("127.0.0.1", 0), TrustedJob) as server:
+        Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            run(json.loads(input()), server)
+        finally:
+            server.shutdown()

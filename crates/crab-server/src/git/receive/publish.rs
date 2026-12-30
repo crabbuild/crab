@@ -40,9 +40,9 @@ use crate::{
 
 pub(super) const TTL: Duration = Duration::from_secs(300);
 // Keyed Iceberg writes can resume the frozen plan on another owner. Renew
-// every five seconds so a dead publisher blocks the branch for at most
+// every two seconds so a dead publisher blocks the branch for at most
 // one short lease after its last renewal.
-const ICEBERG_LEASE_TTL: Duration = Duration::from_secs(15);
+const ICEBERG_LEASE_TTL: Duration = crate::cells::runtime::SERVING_LEASE;
 const MAX_ACTIVE_LFS_LOCKS: usize = 10_000;
 const MAX_IMPORT_REF_UPDATES: usize = 100_000;
 const MAX_IMPORT_COMMAND_BYTES: usize = 32 * 1024 * 1024;
@@ -2178,6 +2178,17 @@ pub(crate) async fn file_command_committed(
     intended: &crate::cells::repository::file_commands::Intended,
 ) -> Result<bool> {
     authorize_file_command(server, principal, entry, binding).await?;
+    frozen_file_committed(server, entry, binding, intended).await
+}
+
+// Recovery matches the historical command against the installed placement.
+// Checking a receipt must never grant the caller the actor's publication rights.
+pub(crate) async fn frozen_file_committed(
+    server: &Server,
+    entry: &Repository,
+    binding: &crate::cells::repository::file_commands::Binding,
+    intended: &crate::cells::repository::file_commands::Intended,
+) -> Result<bool> {
     if binding.plan().map_err(crate::app::Error::Cell)? != intended.plan_id {
         return Err(ReceiveError::Request(
             "File-command plan differs from its original binding",
@@ -2192,7 +2203,36 @@ pub(crate) async fn file_command_committed(
         old: intended.old.as_deref().map(parse).transpose()?,
         new: Some(parse(&intended.new)?),
     };
-    committed_plan(entry, &[update], &intended.plan_id).await
+    let generation = entry.identity.placement_generation();
+    if binding.target.placement_generation == generation {
+        return committed_plan(entry, &[update], &intended.plan_id).await;
+    }
+    if binding.repository != entry.id
+        || binding.kind != crate::cells::repository::file_commands::Kind::Lance
+        || binding.target.placement_generation > generation
+    {
+        return Err(ReceiveError::NotFound);
+    }
+    // A storage move copies immutable evidence verbatim. The frozen prefix
+    // identifies the receipt, but must never select the store or a repair key.
+    let original = server
+        .catalog()
+        .ok_or(ReceiveError::NotFound)?
+        .root()
+        .repository_prefix(&binding.target.prefix)
+        .map_err(|_| ReceiveError::Request("Invalid frozen repository prefix"))?;
+    let Some(receipt) = crab_metadata::capsule_protocol::read_copied_capsule_plan_receipt(
+        &entry.store,
+        &entry.layout,
+        &intended.plan_id,
+        &original,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let edits = super::requested_edits(entry.id, &intended.plan_id, receipt.transaction().edits());
+    matches_transaction(&[update], edits.into_iter())
 }
 
 pub(super) async fn committed_plan(
