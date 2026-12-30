@@ -510,6 +510,87 @@ async function fixture(page: Page, movedIssue = false) {
   };
 }
 
+/** The project lists of a repository that belongs to the organization. */
+async function repositoryProjects(page: Page) {
+  const state = await fixture(page);
+  const [repo] = repositories;
+  await page.route(
+    (url) => url.pathname === "/api/repos",
+    (route) =>
+      route.fulfill({
+        json: {
+          repositories: [
+            {
+              ...repo,
+              organization_id: organization,
+              access: "write",
+              archived: false,
+              can_admin: true,
+              description: "",
+              archive_version: 0,
+              protection_version: 0,
+            },
+          ],
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === root && url.searchParams.has("repository"),
+    async (route) => {
+      const { searchParams } = new URL(route.request().url());
+      const linked = state.submissions.some(
+        ({ command }) => command.kind === "link_repository",
+      );
+      const found =
+        (searchParams.has("linkable") || linked) &&
+        "Platform release".includes(searchParams.get("search") ?? "");
+      if (found && searchParams.get("archived") !== "true")
+        return route.fallback();
+      return route.fulfill({
+        json: { items: [], next: null, revision: 1, can_create: true },
+      });
+    },
+  );
+  return `/${repo.owner}/${repo.name}/projects?collection=linked`;
+}
+
+test("a project linked after a search without results is listed at once", async ({
+  page,
+}) => {
+  await page.goto(await repositoryProjects(page));
+  await page.getByRole("searchbox", { name: "Search projects" }).fill("other");
+  await expect(page.getByText("No matching projects")).toBeVisible();
+
+  await page.getByRole("button", { name: "Link a project" }).click();
+  const dialog = page.getByRole("dialog", { name: "Link a project" });
+  await dialog
+    .getByRole("searchbox", { name: "Find a project to link" })
+    .fill("Platform");
+  await dialog.getByRole("button", { name: "Search", exact: true }).click();
+  await chooseSelectOption(
+    dialog.getByRole("combobox", { name: "Project" }),
+    projectId,
+  );
+  await dialog.getByRole("button", { name: "Link project" }).click();
+  await expect(
+    page.getByRole("link", { name: "Platform release", exact: true }),
+  ).toBeVisible();
+});
+
+test("a repository links projects from its open list only", async ({
+  page,
+}) => {
+  await page.goto(await repositoryProjects(page));
+  const link = page.getByRole("button", { name: "Link a project" });
+  await expect(link).toBeVisible();
+  await page
+    .getByRole("navigation", { name: "Project state" })
+    .getByRole("link", { name: /Closed/ })
+    .click();
+  await expect(page.getByText("No closed projects")).toBeVisible();
+  await expect(link).toHaveCount(0);
+});
+
 test("an unavailable issue default requires a destination and a draft retains the explicit choice", async ({
   page,
 }) => {

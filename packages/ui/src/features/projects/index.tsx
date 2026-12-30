@@ -103,6 +103,7 @@ export default function Projects({
   project?: string;
 }) {
   const [linking, setLinking] = useState(false);
+  const [links, setLinks] = useState(0);
   if (project)
     return <ProjectDetail key={project} repo={repo} url={url} id={project} />;
   const organization = repo.organization_id;
@@ -110,6 +111,7 @@ export default function Projects({
     organization && url.searchParams.get("collection") === "linked",
   );
   const templatesOnly = !linked && url.searchParams.get("templates") === "true";
+  const closed = url.searchParams.get("archived") === "true";
 
   const collectionNav = (
     <div className="flex flex-wrap items-center gap-2">
@@ -143,7 +145,7 @@ export default function Projects({
           )}
         </ButtonGroup>
       </nav>
-      {organization && !repo.archived && (
+      {organization && !repo.archived && !closed && (
         <Button
           type="button"
           variant="outline"
@@ -166,6 +168,8 @@ export default function Projects({
             {collectionNav}
           </header>
           <OrganizationProjectLibrary
+            // Starts over after a link. The old search could hide the new project.
+            key={links}
             organization={organization}
             url={url}
             scope={{ target: { repository: repo.id }, canLink: true }}
@@ -187,6 +191,7 @@ export default function Projects({
           onClose={() => setLinking(false)}
           onLinked={() => {
             setLinking(false);
+            setLinks((count) => count + 1);
             navigate(`${projectHref(repo)}?collection=linked`);
           }}
         />

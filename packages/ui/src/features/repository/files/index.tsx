@@ -291,9 +291,12 @@ export function FileView({
         revealSourceLine(Number(match[1]));
       },
       unsafeCSS: `
-              [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
-              [data-code-symbol-target] { background: color-mix(in srgb, var(--info) 16%, transparent); }
-            `,
+        [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
+        [data-code-symbol-target] {
+          background: color-mix(in srgb, var(--info) 5%, transparent);
+          box-shadow: inset 3px 0 var(--info);
+        }
+      `,
       ...(symbolLanguage
         ? {
             onTokenEnter: (token: TokenEventBase, event: PointerEvent) => {

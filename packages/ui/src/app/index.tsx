@@ -333,8 +333,12 @@ export function App() {
     handleActor.data?.handle ??
     (unclaimedHandleMatch ? organizationHandle : undefined);
   useLayoutEffect(() => {
+    // At the top of the page the content already starts in view. Scrolling to
+    // more of it would hide the header, always so on a phone.
     if (document.activeElement === document.body)
-      document.getElementById("main")?.focus();
+      document
+        .getElementById("main")
+        ?.focus({ preventScroll: window.scrollY === 0 });
   }, [location, authenticated]);
   const importAccount = teamAccount ?? "local";
   const teamCommands = useTeamCommands(

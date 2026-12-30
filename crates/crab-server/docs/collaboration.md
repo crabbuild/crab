@@ -844,11 +844,11 @@ the caller can administer. Submit `link_team` to the standard Project command
 endpoint with `project`, `version`, and `team`. Current team and Project roles
 are checked in the same native transaction as the grant and its receipt.
 
-In an organization-owned repository, open **Projects** → **Linked projects**
-to search active and archived shared Projects owned by that organization.
+In an organization-owned repository, open **Projects** → **Linked** to search
+open and closed shared Projects owned by that organization.
 The list requires current Read access to both the repository and the Project.
 
-On the **Active** tab, choose **Link a project** to list an active Project you
+In a list of open Projects, choose **Link a project** to list an open Project you
 can edit. The same link appears in the Project's **Repositories** panel and lets Project editors
 add issues and pull requests from the repository according to source access.
 Use that panel to remove the link.

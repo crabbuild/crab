@@ -2480,10 +2480,7 @@ test("open items restore dataset and table scroll offsets after refresh", async 
       }),
   );
   const grid = page.getByRole("region", { name: "Dataset table" });
-  const schema = page
-    .getByRole("table")
-    .filter({ hasText: "long_column" })
-    .locator("..");
+  const schema = page.locator("[data-tab-scroll=schema]");
   const position = (node: Element) => [
     window.scrollY,
     node.scrollTop,
@@ -7854,6 +7851,7 @@ test("Data Studio browses, charts, and filters a pinned index on mobile", async 
   await inspect.click();
   const detail = page.getByRole("dialog", { name: "Row 1" });
   await expect(detail.getByLabel("Row JSON")).toContainText('"source": "test"');
+  await expect(detail).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(inspect).toBeFocused();
 

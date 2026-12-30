@@ -1289,3 +1289,33 @@ test("Playground preserves older walkthroughs and scopes answers to a replay", a
     guide.getByRole("link", { name: "Inspect the chart" }),
   ).toHaveAttribute("href", "/crab-replay/gallery/blob/main/sightings.svg");
 });
+
+test("the dashboard opens with its header in view on a phone", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.route("**/api/**", (route) => {
+    const { pathname } = new URL(route.request().url());
+    return route.fulfill({
+      json:
+        pathname === "/api/session"
+          ? {
+              authenticated: true,
+              mode: "oidc",
+              csrf: "fixture-csrf",
+              can_sign_up: false,
+              user: {
+                issuer: "https://example.test",
+                subject: "alice",
+                name: "Alice",
+              },
+            }
+          : { profile: null, repositories: [], items: [], next: null },
+    });
+  });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { level: 1, name: /Alice/ }),
+  ).toBeVisible();
+  expect(await page.evaluate(() => window.scrollY)).toBe(0);
+});
