@@ -146,7 +146,12 @@ only, in groups that it drops again:
 - It stores some objects in full, so that
   [chains of deltas stay short](../../crab-git/docs/receive.md#keep-chains-of-deltas-short)
   and the footer has room to name the others.
-- It checks the outside bases that no checkpoint vouches for.
+- It checks the outside bases that no checkpoint vouches for, and those whose packs
+  would take more reads than the merge.
+
+It has 417 MiB of memory for that. If one object doesn't fit with everything that it is
+built from, the merge fails, and so does the next one. That can happen to a file of
+about 100 MiB that changes often, unless Git LFS or Crab stores it outside of Git.
 
 ## Verify replacement metadata
 

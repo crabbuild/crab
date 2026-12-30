@@ -198,8 +198,11 @@ So a merge also has to store some objects in full. `objects_to_store_whole` name
 
 The caller reads these objects and passes a pack from `pack_full_copies` as one more
 source. An object whose chain ends in some source then has such a chain in every later
-merge. Reading any object takes at most 7 + 64 deltas, however many pushes and merges
-follow each other. In practice it takes fewer than 20.
+merge. So every object keeps a chain of at most 7 + 64 deltas, however many pushes and
+merges follow each other.
+
+A reader starts from the newest copy, and searches for a shorter chain only beyond 128
+deltas. With ordinary pushes it follows fewer than 20.
 
 ### Receive validation and publication ownership
 
