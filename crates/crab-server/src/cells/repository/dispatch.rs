@@ -36,7 +36,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || id == iceberg_controls::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
-        || matches!(id, lance::ReplaceGrants::ID | lance::namespace::Commit::ID | lance::Change::ID | lance::Reconcile::ID)
+        || matches!(id, lance::ReplaceGrants::ID | lance::namespace::Commit::ID | lance::retention::Retire::ID | lance::Change::ID | lance::Reconcile::ID)
         || id == lance_releases::Activate::ID
         || id == dataset_sql::Change::ID || id == iceberg_query::Change::ID
         || id == iceberg_history::Cancel::ID
@@ -376,6 +376,7 @@ pub(in crate::cells) fn dispatch_mutation(
         lance::namespace::Commit::ID => invoke_mutation::<lance::namespace::Commit>(context, input),
         #[cfg(test)]
         lance::tests::SeedLedger::ID => invoke_mutation::<lance::tests::SeedLedger>(context, input),
+        lance::retention::Retire::ID => invoke_mutation::<lance::retention::Retire>(context, input),
         lance::Change::ID => invoke_mutation::<lance::Change>(context, input),
         lance::Reconcile::ID => invoke_mutation::<lance::Reconcile>(context, input),
         dataset_sql::Change::ID => invoke_mutation::<dataset_sql::Change>(context, input),

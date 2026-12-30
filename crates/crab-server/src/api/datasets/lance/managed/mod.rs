@@ -32,6 +32,10 @@ pub(crate) use recovery::recover_lance_publications;
 pub(super) fn routes() -> Router<Arc<Server>> {
     namespace::routes()
         .route(
+            "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/retention",
+            post(retention_plan).layer(DefaultBodyLimit::max(8192)),
+        )
+        .route(
             "/api/repos/{owner}/{name}/datasets/lance/managed/tables/{id}/grants",
             get(grants)
                 .put(replace_grants)
@@ -298,6 +302,30 @@ pub(super) async fn manifest_hash(
 struct Cursor {
     #[serde(default)]
     after: u64,
+}
+
+async fn retention_plan(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String, Uuid)>,
+    Json(request): Json<crate::cells::repository::lance::retention::Request>,
+) -> Result<Response, Problem> {
+    use crate::cells::repository::lance::retention::Retire;
+    let access = Access::new(server, principal, address)?;
+    let actor = access.actor(None).await?;
+    let cell = app::repository_cell(&access.server, &access.repo)?;
+    let receipt = cell
+        .client
+        .command::<Retire>(
+            cell.target,
+            app::mutation_identity()?,
+            (index::scope(&access.repo), access.id, actor, request),
+        )
+        .await
+        .map_err(app::Error::Cell)?
+        .output
+        .ok_or(Problem::LanceConflict)?;
+    Ok(no_store(Json(receipt)))
 }
 
 async fn grants(

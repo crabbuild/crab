@@ -10,6 +10,7 @@ use crate::cells::{Result, directory::IdentityKey};
 mod ledger;
 pub(crate) mod namespace;
 mod policy;
+pub(crate) mod retention;
 pub(crate) use ledger::{History, Unsettled};
 pub(crate) use policy::{Permissions, Policy, ReplaceGrants, Right};
 const DAY: i64 = 86_400_000;

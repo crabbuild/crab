@@ -121,7 +121,34 @@ fn edit(
     ))
 }
 
+fn encode(batch: &RecordBatch) -> Result<Vec<u8>, Error> {
+    let mut ipc = Vec::new();
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema())?;
+    writer.write(batch)?;
+    writer.finish()?;
+    drop(writer);
+    Ok(ipc)
+}
+
+pub(super) fn combine(files: Vec<Vec<u8>>) -> Result<Vec<u8>, Error> {
+    let batches = files
+        .iter()
+        .map(|ipc| decode(ipc, 16384))
+        .collect::<Result<Vec<_>, _>>()?;
+    let schema = batches.first().ok_or(Error::Invalid)?.schema();
+    if batches
+        .iter()
+        .map(|b| b.get_array_memory_size())
+        .sum::<usize>()
+        > 8 << 20
+    {
+        return Err(Error::Invalid);
+    }
+    encode(&concat_batches(&schema, &batches)?)
+}
+
 pub(super) fn apply(
+    delta: bool,
     prior: Option<Vec<u8>>,
     name: [String; 2],
     right: Right,
@@ -148,10 +175,14 @@ pub(super) fn apply(
                     "Append must match the current schema and contain rows",
                 ));
             }
-            (
-                concat_batches(&old.schema(), [&old, &added]).map_err(Error::from)?,
-                count,
-            )
+            if delta {
+                (added, count)
+            } else {
+                (
+                    concat_batches(&old.schema(), [&old, &added]).map_err(Error::from)?,
+                    count,
+                )
+            }
         } else {
             (added, count)
         }
@@ -161,12 +192,5 @@ pub(super) fn apply(
     if batch.num_rows() > 16384 || batch.get_array_memory_size() > 8 << 20 {
         return Err(Problem::Budget);
     }
-    let mut ipc = Vec::new();
-    {
-        let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema())
-            .map_err(Error::from)?;
-        writer.write(&batch).map_err(Error::from)?;
-        writer.finish().map_err(Error::from)?;
-    }
-    Ok((ipc, batch.num_rows(), affected))
+    Ok((encode(&batch)?, batch.num_rows(), affected))
 }

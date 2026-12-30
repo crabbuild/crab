@@ -99,6 +99,7 @@ pub(in crate::cells) fn ensure_ready(
             | (dataset_exports::Change::ID, true)
             | (lance::ReplaceGrants::ID, true)
             | (lance::namespace::Commit::ID, true)
+            | (lance::retention::Retire::ID, true)
             | (lance::Change::ID, true)
             | (lance::Reconcile::ID, true)
             | (lance_releases::Activate::ID, true)

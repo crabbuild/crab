@@ -104,7 +104,8 @@ def verify(browser, base, repo, writer, reader, actor):
     count = ns.CountTableRowsRequest(id=table)
     assert client(2, credential=reader).count_table_rows(count) == 3
     describe = ns.DescribeTableRequest(id=table)
-    assert client(2, credential=reader).describe_table(describe).version == 2
+    described = client(2, credential=reader).describe_table(describe)
+    assert described.version == 2 and described.properties["crab.segments"] == "2"
     denied = requests.post(
         path + "/delete",
         headers={
@@ -133,6 +134,13 @@ def verify(browser, base, repo, writer, reader, actor):
     assert client(4, credential=writer).delete_from_table(delete).version == 5
     assert rows(5) == []
     assert client(5, credential=reader).count_table_rows(count) == 0
+    assert client(5).describe_table(describe).properties["crab.segments"] == "1"
+    retention = grants.removesuffix("grants") + "retention"
+    dry = browser.post(retention, json={"keep": 1}, timeout=15).json()
+    assert dry["head"] == 5 and dry["bytes"] == 0 and not dry["files"]
+    assert browser.post(
+        retention, json={"keep": 1, "confirm": dry}, timeout=15
+    ).status_code == 409
     rights([])
     denied = requests.get(
         path + "/rows", headers={"Authorization": token(reader)}, timeout=15

@@ -154,7 +154,7 @@ async fn handle(
 fn receipt(request: Uuid, saved: Receipt) -> Response {
     no_store(Json(
         json!({"transaction_id":request,"version":saved.version,"updated_rows":saved.affected,
-        "properties":{"crab.table":saved.table.to_string()}}),
+        "properties":{"crab.table":saved.table.to_string(),"crab.segments":saved.segments.len().to_string()}}),
     ))
 }
 
@@ -173,6 +173,7 @@ async fn execute(
         .await
         .map_err(app::Error::Cell)?
         .output;
+    let mut delta = false;
     let prior = match loaded {
         Snapshot::Conflict => return Err(Problem::LanceConflict),
         Snapshot::Missing => return Err(app::Error::NotFound.into()),
@@ -181,21 +182,31 @@ async fn execute(
             return Ok(receipt(open.intent.ok_or(Error::Invalid)?.request, saved));
         }
         Snapshot::Vacant => None,
-        Snapshot::Current(saved, file) => {
-            let ipc = if op == "describe" || op == "count_rows" {
-                Vec::new()
-            } else {
-                let file = STANDARD.decode(file).map_err(|_| Error::Invalid)?;
-                // An empty table retains its schema as an empty IPC batch.
-                if saved.rows == 0 {
-                    file
-                } else {
-                    let (rows, ipc) = worker::partition(server, repo, Scan::Unseal(&file)).await?;
-                    if rows != saved.rows as u64 {
-                        return Err(Error::Invalid.into());
-                    }
-                    ipc
+        Snapshot::Current(saved, files) => {
+            delta = open.intent.as_ref().is_some_and(|i| saved.delta(i.right));
+            let mut batches = Vec::new();
+            if !matches!(op, "describe" | "count_rows") {
+                for (segment, file) in saved.segments.iter().zip(files) {
+                    let file = STANDARD.decode(file).map_err(|_| Error::Invalid)?;
+                    let ipc = if segment.rows == 0 {
+                        file
+                    } else {
+                        let (rows, ipc) =
+                            worker::partition(server, repo, Scan::Unseal(&file)).await?;
+                        if rows != segment.rows as u64 {
+                            return Err(Error::Invalid.into());
+                        }
+                        ipc
+                    };
+                    batches.push(ipc);
                 }
+            }
+            let ipc = if batches.len() > 1 {
+                tokio::task::spawn_blocking(move || mutation::combine(batches))
+                    .await
+                    .map_err(Error::from)??
+            } else {
+                batches.pop().unwrap_or_default()
             };
             if open.intent.is_none() {
                 let current = subject(access, false).await?;
@@ -210,7 +221,7 @@ async fn execute(
                 return Ok(match op {
                     "describe" => no_store(Json(
                         json!({"namespace":[open.name[0]],"table":open.name[1],
-                        "version":saved.version,"properties":{"crab.table":saved.table.to_string()}}),
+                        "version":saved.version,"properties":{"crab.table":saved.table.to_string(),"crab.segments":saved.segments.len().to_string()}}),
                     )),
                     "count_rows" => no_store(Json(saved.rows)),
                     _ => no_store((
@@ -235,7 +246,7 @@ async fn execute(
     };
     let name = open.name.clone();
     let (ipc, rows, affected) =
-        tokio::task::spawn_blocking(move || mutation::apply(prior, name, right, body))
+        tokio::task::spawn_blocking(move || mutation::apply(delta, prior, name, right, body))
             .await
             .map_err(Error::from)??;
     let file = if rows == 0 {

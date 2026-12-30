@@ -251,13 +251,24 @@ pub(super) fn canonical(batch: RecordBatch, spec: &SearchSpec) -> Result<Vec<Gro
     Ok(blocks)
 }
 
-// The checkpoint and reuse record still name one immutable object per source.
-// Rebuild its routing metadata from a verified copy after a lease handoff.
+// Large indexes checkpoint metadata independently of payload bytes. An owner
+// handoff or a shifted ordinal must never reread every unchanged vector file.
 async fn restore(
     reader: &sharded::Reader<'_>,
     file: Artifact,
     spec: &SearchSpec,
+    paged: bool,
 ) -> Result<ivf::Partition, Problem> {
+    if paged {
+        let part: ivf::Partition = reader
+            .server
+            .dataset_indexes
+            .sharded
+            .json(reader.repo, &file, MAX_ROOT)
+            .await?;
+        part.validate(spec)?;
+        return Ok(part);
+    }
     let body = reader
         .server
         .dataset_indexes
@@ -274,11 +285,20 @@ async fn partition(
     reader: &sharded::Reader<'_>,
     source: &Source<'_>,
     spec: &SearchSpec,
-) -> Result<ivf::Partition, Problem> {
+    paged: bool,
+) -> Result<(ivf::Partition, Artifact), Problem> {
     let cache = &reader.server.dataset_indexes.sharded;
     let identity = source.identity(reader, spec).await?;
+    let identity = if paged {
+        blake3::Hash::from_bytes(blake3::derive_key(
+            "Crab IVF external routing page v1",
+            identity.as_bytes(),
+        ))
+    } else {
+        identity
+    };
     if let Some(file) = store::lookup(cache, reader.repo, identity).await? {
-        return restore(reader, file, spec).await;
+        return Ok((restore(reader, file.clone(), spec, paged).await?, file));
     }
     let batch = source.batch(reader, spec).await?;
     let spec = spec.clone();
@@ -315,12 +335,18 @@ async fn partition(
     }
     ivf::finish(&mut packed, &lists)?;
     let file = store::publish(cache, reader.repo, Bytes::from(packed), MAX_FILE).await?;
-    store::record(cache, reader.repo, identity, &file).await?;
-    Ok(ivf::Partition {
+    let part = ivf::Partition {
         start: None,
         file,
         lists,
-    })
+    };
+    let checkpoint = if paged {
+        store::publish_json(cache, reader.repo, &part, MAX_ROOT).await?
+    } else {
+        part.file.clone()
+    };
+    store::record(cache, reader.repo, identity, &checkpoint).await?;
+    Ok((part, checkpoint))
 }
 
 async fn check_writer(reader: &sharded::Reader<'_>) -> Result<(), Problem> {
@@ -351,6 +377,7 @@ pub(in crate::api::datasets) async fn build(
     check_writer(&reader).await?;
     let sources = sources(&reader, spec, split).await?;
     let mut progress = Progress::new(sources.len() as u32).map_err(app::Error::Cell)?;
+    let paged = sources.len() > 4;
     let mut pages = Vec::new();
     if let Some(previous) = lease.progress() {
         while progress.pages < previous.pages {
@@ -359,19 +386,19 @@ pub(in crate::api::datasets) async fn build(
                 return Err(Error::Invalid.into());
             }
             for page in saved {
-                let part = restore(&reader, page.artifact.clone(), spec).await?;
+                let part = restore(&reader, page.artifact.clone(), spec, paged).await?;
                 if page.end != progress.rows + part.rows() as u64 {
                     return Err(Error::Invalid.into());
                 }
-                let pages_rows = part.rows() as u64;
+                let start = progress.rows as usize;
                 progress.append(&page).map_err(app::Error::Cell)?;
                 pages.push(
                     directory::Segment::seal(
                         &reader,
                         spec,
                         part,
-                        (page.end - pages_rows) as usize,
-                        sources.len(),
+                        start,
+                        paged.then_some(page.artifact),
                     )
                     .await?,
                 );
@@ -382,17 +409,20 @@ pub(in crate::api::datasets) async fn build(
         }
     }
     for source in &sources[progress.shards as usize..] {
-        let part = partition(&reader, source, spec).await?;
+        let (part, artifact) = partition(&reader, source, spec, paged).await?;
         let end = progress.rows + part.rows() as u64;
         let start = progress.rows as usize;
         let page = CheckpointPage {
-            artifact: part.file.clone(),
+            artifact,
             shards: 1,
             end,
         };
         lease.checkpoint(progress, page.clone()).await?;
         progress.append(&page).map_err(app::Error::Cell)?;
-        pages.push(directory::Segment::seal(&reader, spec, part, start, sources.len()).await?);
+        pages.push(
+            directory::Segment::seal(&reader, spec, part, start, paged.then_some(page.artifact))
+                .await?,
+        );
         if lease.should_yield(progress) {
             return Ok(Update::Yield(progress));
         }

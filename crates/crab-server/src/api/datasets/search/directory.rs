@@ -32,7 +32,7 @@ impl Segment {
         spec: &SearchSpec,
         part: ivf::Partition,
         start: usize,
-        count: usize,
+        stored: Option<Artifact>,
     ) -> Result<Self, Problem> {
         part.validate(spec)?;
         let rows = part.rows();
@@ -52,20 +52,21 @@ impl Segment {
         if !valid_vector(spec, &center) {
             center.clone_from(&part.lists[0].center);
         }
-        let page =
-            if count <= 4 && serde_json::to_vec(&part).map_err(Error::from)?.len() <= 384 << 10 {
-                Page::Inline(part)
-            } else {
-                Page::Stored(
-                    store::publish_json(
-                        &reader.server.dataset_indexes.sharded,
-                        reader.repo,
-                        &part,
-                        MAX_ROOT,
-                    )
-                    .await?,
+        let page = if let Some(page) = stored {
+            Page::Stored(page)
+        } else if serde_json::to_vec(&part).map_err(Error::from)?.len() <= 384 << 10 {
+            Page::Inline(part)
+        } else {
+            Page::Stored(
+                store::publish_json(
+                    &reader.server.dataset_indexes.sharded,
+                    reader.repo,
+                    &part,
+                    MAX_ROOT,
                 )
-            };
+                .await?,
+            )
+        };
         Ok(Self {
             start,
             rows,
