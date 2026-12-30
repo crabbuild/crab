@@ -1329,6 +1329,12 @@ async fn append_turns_require_write_access_and_isolate_branches_and_tables() {
     assert_eq!(status, StatusCode::OK, "{result}");
     let id = result["turn"].as_str().unwrap();
     let release = format!("{events}/{id}");
+    let operations = "/api/repos/team/private/tables/operations";
+    let activity = h.json(operations, &alice).await;
+    assert_eq!(activity["append_turns"], 1);
+    assert_eq!(activity["running_queries"], 0);
+    assert_eq!(activity["queued_queries"], 0);
+    assert_eq!(activity["awaiting_recovery"], 0);
     {
         use std::time::Duration;
         let blocked = call(&h, &key, Method::POST, &events, None);
@@ -1360,6 +1366,9 @@ async fn append_turns_require_write_access_and_isolate_branches_and_tables() {
             .unwrap();
         assert_eq!(status, StatusCode::OK);
         assert_ne!(next["turn"], id);
+        // Both unrelated grants survived the mismatched release. The
+        // released grant itself was replaced by one waiting producer.
+        assert_eq!(h.json(operations, &alice).await["append_turns"], 3);
     }
     drop(s3);
     h.close().await;

@@ -45,6 +45,10 @@ const MAX_NAMESPACES: usize = 256;
 pub(crate) fn routes() -> Router<Arc<Server>> {
     Router::new()
         .route(
+            "/api/repos/{owner}/{name}/tables/operations",
+            get(operations),
+        )
+        .route(
             "/api/repos/{owner}/{name}/tables/monitors",
             get(controls::monitors),
         )
@@ -69,12 +73,35 @@ pub(super) fn scope(repo: &Repository) -> Scope {
     }
 }
 
-fn no_store(view: IcebergMaintenanceView) -> Response {
+fn no_store(view: impl serde::Serialize) -> Response {
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(view),
     )
         .into_response()
+}
+
+async fn operations(
+    State(server): State<Arc<Server>>,
+    Extension(principal): Extension<Principal>,
+    Path(address): Path<(String, String)>,
+) -> Result<Response, CatalogError> {
+    let _permit = server.iceberg.admit()?;
+    let repository = app::repository(&server, &principal, &address).map_err(super::app_failure)?;
+    let require_admin = async || {
+        let current = super::admit(&server, &principal, &repository).await?;
+        if server.s3.is_none() || !current.can_admin(repository.id) {
+            return Err(CatalogError::Forbidden(
+                "Table operations require repository administration".into(),
+            ));
+        }
+        Ok(())
+    };
+    require_admin().await?;
+    let view =
+        super::query::read::<jobs::Operations>(&server, &repository, scope(&repository)).await?;
+    require_admin().await?;
+    Ok(no_store(view))
 }
 
 async fn status(
@@ -223,9 +250,13 @@ pub(super) async fn run_repository(
             .query::<jobs::Status>(&cell.target, None, scope)
             .await,
     )?;
-    if let Some(request) = recovery {
-        super::query::recover(server, repository, request).await;
-    }
+    // A query restart can take minutes. Never put replay reclamation and
+    // compaction takeover behind the worker's final result.
+    let resume = async {
+        if let Some(request) = recovery {
+            super::query::recover(server, repository, request).await;
+        }
+    };
     let checks = async {
         if let Some(id) = monitor {
             controls::run(server, repository, id).await?;
@@ -244,8 +275,8 @@ pub(super) async fn run_repository(
             }
         }
     };
-    let (checks, maintenance, ()) =
-        tokio::join!(checks, maintain(server, repository, state), cleanup);
+    let (checks, maintenance, (), ()) =
+        tokio::join!(checks, maintain(server, repository, state), cleanup, resume);
     checks.and(maintenance)
 }
 
@@ -337,6 +368,7 @@ async fn execute(
             expired_snapshots: Some(count),
             compacted_files: None,
             follow_up: None,
+            rewrite: None,
         }),
         Outcome::Maintained(counts) => Ok(counts),
         _ => Err(CatalogError::Internal(

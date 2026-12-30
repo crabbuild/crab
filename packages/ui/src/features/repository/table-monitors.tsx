@@ -25,6 +25,7 @@ import { endpoint, useRequest, type Repository } from "@/lib/api";
 import type { IcebergControls } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { readTableMetadata } from "./table-read";
+import { TableOperations } from "./table-operations";
 
 type Monitors = [string, IcebergControls][];
 const states = ["Alerts", "Pending", "Passed"] as const;
@@ -82,6 +83,9 @@ export function TableMonitors({ repo }: { repo: Repository }) {
   );
   return (
     <>
+      {repo.can_admin && (
+        <TableOperations repo={repo} showQuality={() => setOpen(true)} />
+      )}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogTrigger asChild>
           <Button

@@ -107,10 +107,16 @@ export type IcebergBrowserView = { can_compute: boolean, connection: IcebergConn
 export type IcebergRetention = { min_snapshots: number, max_snapshot_age_hours: number, };
 
 // prettier-ignore
-export type IcebergMaintenanceResult = { id: string, started_ms: number, finished_ms: number, reference: string, expired_snapshots: number | null, compacted_files: number | null, error: string | null, };
+export type IcebergRewrite = { snapshot: string, input_bytes: number, output_bytes: number, outputs: number, };
+
+// prettier-ignore
+export type IcebergMaintenanceResult = { id: string, started_ms: number, finished_ms: number, reference: string, expired_snapshots: number | null, compacted_files: number | null, rewrite: IcebergRewrite | null, error: string | null, };
 
 // prettier-ignore
 export type IcebergMaintenanceView = { retention: IcebergRetention | null, compact: boolean, reference: string | null, due_ms: number | null, running_since_ms: number | null, recovering: boolean, cleanup_due_ms: number | null, last_cleanup_ms: number | null, history: Array<IcebergMaintenanceResult>, };
+
+// prettier-ignore
+export type IcebergOperations = { observed_ms: number, maintenance: IcebergMaintenanceView, pending_compactions: number, append_turns: number, running_queries: number, queued_queries: number, awaiting_recovery: number, reserved_bytes: number, result_limit: number, retired_requests: number, monitors: number, unchecked: number, failing: number, };
 
 // prettier-ignore
 export type DatasetJobOperation = "prepare" | "prepare_search";

@@ -34,6 +34,7 @@ pub(in crate::cells) fn dispatch_mutation(
         || matches!(id, dataset_jobs::Admit::ID | dataset_jobs::Claim::ID | dataset_jobs::Advance::ID | dataset_jobs::Control::ID | dataset_jobs::FenceTicket::ID)
         || matches!(id, iceberg_maintenance::Configure::ID | iceberg_maintenance::Claim::ID | iceberg_maintenance::Finish::ID | iceberg_maintenance::Schedule::ID)
         || id == iceberg_controls::Change::ID
+        || id == iceberg_append::Change::ID
         || id == iceberg_compute::Set::ID
         || id == dataset_exports::Change::ID
         || matches!(id, lance::Change::ID | lance::Reconcile::ID)
@@ -380,6 +381,7 @@ pub(in crate::cells) fn dispatch_mutation(
         #[cfg(test)]
         iceberg_history::Age::ID => invoke_mutation::<iceberg_history::Age>(context, input),
         iceberg_history::Cancel::ID => invoke_mutation::<iceberg_history::Cancel>(context, input),
+        iceberg_append::Change::ID => invoke_mutation::<iceberg_append::Change>(context, input),
         iceberg_query::Change::ID => invoke_mutation::<iceberg_query::Change>(context, input),
         iceberg_maintenance::Configure::ID => {
             invoke_mutation::<iceberg_maintenance::Configure>(context, input)
@@ -854,9 +856,13 @@ pub(in crate::cells) fn dispatch_read(
             invoke_read::<iceberg_history::ResultBlocks>(context, input)
         }
         iceberg_results::Fetch::ID => invoke_read::<iceberg_results::Fetch>(context, input),
+        iceberg_append::Wait::ID => invoke_read::<iceberg_append::Wait>(context, input),
         iceberg_query::Admission::ID => invoke_read::<iceberg_query::Admission>(context, input),
         iceberg_query::Reader::ID => invoke_read::<iceberg_query::Reader>(context, input),
         iceberg_query::Inspect::ID => invoke_read::<iceberg_query::Inspect>(context, input),
+        iceberg_maintenance::Operations::ID => {
+            invoke_read::<iceberg_maintenance::Operations>(context, input)
+        }
         iceberg_maintenance::Status::ID => {
             invoke_read::<iceberg_maintenance::Status>(context, input)
         }

@@ -37,19 +37,23 @@ RECOVERY = (
     "three_replicas_exchange_rows_and_resume_a_stopped_coordinator",
 )
 GC = ("rustfs_repository_sweep_preserves_tagged_rows",)
+MIXED = ("rustfs_iceberg_mixed_compaction_failover",)
+# Include fixture startup and teardown outside the Rust mixed-phase deadline.
+MIXED_LIMITS = {"short": ("0", 2100), "1h": ("1h", 4800), "24h": ("24h", 87_600)}
 
 
-def run(binary, crate, group, env):
+def run(binary, crate, group, env, timeout=900):
     # Resolve exact names so a rename cannot quietly skip a drill.
     names = subprocess.check_output([binary, "--list", *group], env=env, text=True)
     cases = [line.removesuffix(": test") for line in names.splitlines() if line.endswith(": test")]
     if sorted(name.split("::")[-1] for name in cases) != sorted(group):
         raise RuntimeError(f"Expected {group}, found {cases}")
-    subprocess.run([binary, "--exact", "--include-ignored", "--test-threads=1", *cases],
-                   cwd=crate, env=env, check=True, timeout=900)
+    progress = ["--nocapture"] if group == MIXED else []
+    subprocess.run([binary, "--exact", "--include-ignored", "--test-threads=1", *progress, *cases],
+                   cwd=crate, env=env, check=True, timeout=timeout)
 
 
-def exercise(binary, cli, root, repeats, crash):
+def exercise(binary, cli, root, repeats, crash, mixed):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         address = "127.0.0.1:%d" % probe.getsockname()[1]
@@ -89,6 +93,13 @@ def exercise(binary, cli, root, repeats, crash):
             for i in range(repeats):
                 env["CRAB_HTTP_CELL_TEST_PREFIX"] = f"pass-{i + 1}"
                 print(f"Recovery drill {i + 1}/{repeats}", flush=True)
+                if mixed:
+                    mode, timeout = MIXED_LIMITS[mixed]
+                    print(f"Mixed compaction and owner loss ({mixed})", flush=True)
+                    run(binary, "crates/crab-server", MIXED,
+                        dict(env, CRAB_ICEBERG_MIXED_ENDURANCE=mode), timeout)
+                if cli is None:
+                    continue
                 run(binary, "crates/crab-server", PROVIDER, env)
                 run(cli, "crates/crab-cli", GC, env)
                 run(binary, "crates/crab-server", RECOVERY, env)
@@ -116,9 +127,15 @@ def exercise(binary, cli, root, repeats, crash):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="crab-server libtest executable")
-    parser.add_argument("cli", type=Path, help="crab-cli libtest executable")
+    parser.add_argument("cli", type=Path, nargs="?", help="crab-cli libtest executable for the full recovery suite")
+    parser.add_argument("--mixed", choices=MIXED_LIMITS,
+                        help="Include the two-replica compaction drill. Omit the CLI executable to run only that drill.")
     parser.add_argument("--crash", action="store_true", help="Also kill both real coordinators. Requires PyIceberg.")
     parser.add_argument("--repeats", type=int, choices=range(1, 11), default=2)
     args = parser.parse_args()
+    if not args.cli and (not args.mixed or args.crash):
+        parser.error("Provide the CLI executable for the recovery suite or choose --mixed alone")
+    cli = args.cli.resolve(strict=True) if args.cli else None
     with tempfile.TemporaryDirectory(prefix="iceberg-drill-") as directory:
-        exercise(args.binary.resolve(strict=True), args.cli.resolve(strict=True), Path(directory).resolve(), args.repeats, args.crash)
+        exercise(args.binary.resolve(strict=True), cli, Path(directory).resolve(),
+                 args.repeats, args.crash, args.mixed)

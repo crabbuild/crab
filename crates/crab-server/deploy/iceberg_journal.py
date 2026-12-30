@@ -39,6 +39,7 @@ class Proposal(NamedTuple):
 
 class AppendJournal:
     def __init__(self, path: Path, table: Table):
+        self.rejected_batch: str | None = None
         self.path = Path(path).absolute()
         _, self.binding = _target(table)
         if not self.path.exists():
@@ -91,7 +92,10 @@ class AppendJournal:
             # Only a definite rejection permits PyIceberg to rebuild a new
             # proposal with new manifest bytes and a different request key.
             with self._open() as db:
-                db.execute("DELETE FROM proposal WHERE batch = ? AND request = ?", (batch, key))
+                deleted = db.execute("DELETE FROM proposal WHERE batch = ? AND request = ?", (batch, key))
+                if deleted.rowcount != 1:
+                    raise RuntimeError("Append journal changed during rejection")
+            self.rejected_batch = batch
         return response
 
     def replay(self, table: Table, batch: str):
@@ -118,6 +122,9 @@ class AppendJournal:
             if target != url or not isinstance(data, bytes):
                 raise ValueError("Unexpected PyIceberg commit request")
             key = str(new_request_id())
+            # PyIceberg can submit a new proposal for the same batch. An earlier
+            # rejection says nothing about a lost reply to the replacement.
+            self.rejected_batch = None
             with self._open() as db:
                 db.execute("DELETE FROM proposal WHERE snapshot IS NOT NULL")
                 db.execute("INSERT INTO proposal VALUES (1, ?, ?, ?, ?, ?, ?, NULL)", (*self.binding, batch, key, data))

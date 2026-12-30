@@ -1688,6 +1688,17 @@ def append_recovery_gate(tables):
         raise AssertionError("stale append passed with retries disabled")
     writer.append(rows(4))
 
+    # Failure to refresh a rejected parent must not bypass zero retries.
+    exhausted = TableAppender(current)
+    with (patch.object(current, "refresh", side_effect=requests.ConnectionError("owner unavailable")),
+          patch.object(tables, "commit_table", wraps=commit) as send):
+        try:
+            exhausted.append(rows(3), reconnect=lambda: tables.load_table("qualification.recovery"))
+        except CommitFailedException:
+            assert send.call_count == 1 and exhausted.pending_id is None
+        else:
+            raise AssertionError("refresh failure bypassed the table's conflict retry limit")
+
     separate = tables.create_table("qualification.rollback", schema=SCHEMA)
     separate.append(rows(0))
     rollback_base = separate.current_snapshot().snapshot_id
@@ -1760,18 +1771,20 @@ def append_recovery_gate(tables):
             raise AssertionError("handoff accepted a different table")
 
     post = tables._session.post
-    attempts = 0
+    grants = []
 
-    def lose_turn(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise requests.ConnectionError("owner unavailable")
-        return post(*args, **kwargs)
+    def lose_turn(url, **kwargs):
+        response = post(url, **kwargs)
+        if url.endswith("/append-turns"):
+            response.raise_for_status()
+            grants.append((kwargs["headers"]["X-Crab-Append-Request"], response.json()["turn"]))
+            if len(grants) == 1:
+                raise requests.ConnectionError("lost successful turn acknowledgement")
+        return response
 
     with patch.object(tables._session, "post", side_effect=lose_turn), patch("iceberg_append.time.sleep"):
         coordinated.append(rows(10), reconnect=reload)
-    assert attempts >= 2
+    assert len(grants) == 2 and grants[0] == grants[1], grants
     handoff = reload()
     with (patch.object(tables, "commit_table", side_effect=lose_response) as send,
           patch.object(handoff, "refresh", side_effect=requests.ConnectionError),
@@ -1966,6 +1979,39 @@ def durable_append_gate(tables, path):
         committed = coordinated.append(rows(12))
     assert len(turns) == 1 and len(attempts) == 3 and len(set(attempts)) == 1
     assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+    # A failed refresh after a definite conflict must not cause a replay
+    # of a proposal the journal has already discarded.
+    parent = tables.load_table(name)
+    writer = TableAppender(parent, journal=path)
+    tables.load_table(name).append(rows(13))
+    with (patch.object(parent, "refresh", side_effect=requests.ConnectionError("owner lost after rejection")),
+          patch.object(tables._session, "post", wraps=send) as post,
+          patch("iceberg_append.time.sleep")):
+        committed = writer.append(rows(14), reconnect=lambda: tables.load_table(name))
+    assert post.call_count == 2 and writer.pending_id is None and reopen().last_confirmed == committed
+
+    # A transport failure on the next proposal, even for the same batch,
+    # must keep that exact key and body recoverable across a restart.
+    stale = reopen()
+    tables.load_table(name).append(rows(15))
+    replacements = []
+
+    def interrupt_replacement(url, **kwargs):
+        replacements.append((kwargs["headers"]["Idempotency-Key"], kwargs["data"]))
+        if len(replacements) == 2:
+            raise requests.Timeout("replacement interrupted")
+        return send(url, **kwargs)
+
+    with patch.object(tables._session, "post", side_effect=interrupt_replacement):
+        try:
+            stale.append(rows(16))
+        except requests.Timeout:
+            assert stale.pending_id and stale.pending_id == reopen().pending_id
+        else:
+            raise AssertionError("missing replacement reply was acknowledged")
+        committed = reopen().recover()
+    assert len(replacements) == 3 and replacements[0][0] != replacements[1][0]
+    assert replacements[1] == replacements[2] and reopen().last_confirmed == committed
     crash(reopen(), 10, True)
     tables.load_table(name).manage_snapshots().rollback_to_snapshot(committed).commit()
     try:
@@ -1974,7 +2020,7 @@ def durable_append_gate(tables, path):
         assert reopen().pending_id
     else:
         raise AssertionError("stored response confirmed a rolled-back row")
-    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12])
+    assert_ids(tables.load_table(name), [1, 2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16])
     print("Verified producer restart before and after commit, exact replay and durable rejection", flush=True)
 
 
@@ -2381,19 +2427,32 @@ def mixed_compaction_gate():
     table = load(original)
     history = table.snapshots()
     replacements = sum(s.summary.operation == Operation.REPLACE for s in history)
+    with requests.Session() as session:
+        session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
+        repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+        response = session.get(f"{SERVER}/api/repos/team/private/tables/operations",
+                               headers={"x-crab-repository-id": str(repo)}, timeout=60)
+        response.raise_for_status()
+        activity = response.json()
+    status = activity["maintenance"]
+    # Each recorded rewrite must come from the branch's published history.
+    # Compare IDs as strings, including values wider than a JS safe integer.
+    published_rewrites = {str(s.snapshot_id): s for s in history if s.summary.operation == Operation.REPLACE}
+    measured = [run["rewrite"] for run in status["history"] if run["rewrite"]]
+    assert measured, status
+    assert len({item["snapshot"] for item in measured}) == len(measured)
+    for rewrite in measured:
+        snapshot = published_rewrites[rewrite["snapshot"]]
+        assert rewrite["outputs"] == int(snapshot.summary["added-data-files"])
+        assert rewrite["input_bytes"] > 0 and rewrite["output_bytes"] > 0
+    print(f"Verified {len(measured)} operations dashboard rewrites against Iceberg snapshots", flush=True)
     if endurance >= 3600:
         rewrites = [s.timestamp_ms for s in history if s.summary.operation == Operation.REPLACE]
         checkpoints = [*rewrites, int(time.time() * 1000)]
-        with requests.Session() as session:
-            session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
-            repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
-            response = session.get(f"{SERVER}/api/repos/team/private/tables/maintenance",
-                                   headers={"x-crab-repository-id": str(repo)}, timeout=60)
-            response.raise_for_status()
-            status = response.json()
-            assert status["last_cleanup_ms"] is not None
-            assert status["cleanup_due_ms"] > checkpoints[-1] - 300_000, status
-            print("Verified replay reclamation under mixed traffic", flush=True)
+        assert activity["retired_requests"] > 0, activity
+        assert status["last_cleanup_ms"] is not None
+        assert status["cleanup_due_ms"] > checkpoints[-1] - 300_000, status
+        print("Verified replay reclamation under mixed traffic", flush=True)
         assert replacements >= 3 + endurance // 1800, replacements
         assert all(b - a < 1_800_000 for a, b in zip(checkpoints, checkpoints[1:])), checkpoints
     else:

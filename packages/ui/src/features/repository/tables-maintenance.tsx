@@ -33,7 +33,7 @@ import type {
   IcebergMaintenanceView,
   IcebergMaintenanceResult,
 } from "@/lib/contracts";
-import { formatCount } from "@/lib/format";
+import { formatBytes, formatCount } from "@/lib/format";
 
 type Props = { repo: Repository; csrf: string; refs: Refs };
 function branchName(reference: string | null) {
@@ -225,7 +225,7 @@ export function TableMaintenance(props: Props) {
   );
 }
 
-function RunHistory({ runs }: { runs: IcebergMaintenanceResult[] }) {
+export function RunHistory({ runs }: { runs: IcebergMaintenanceResult[] }) {
   const [failed, setFailed] = useState(false);
   const failures = runs.filter((run) => run.error !== null);
   const shown = failed ? failures : runs;
@@ -295,6 +295,16 @@ function RunHistory({ runs }: { runs: IcebergMaintenanceResult[] }) {
                         .filter(Boolean)
                         .join(" · ")}
                   </p>
+                  {run.rewrite && (
+                    <p className="m-0 text-xs text-muted-foreground">
+                      {formatBytes(run.rewrite.input_bytes)} →{" "}
+                      {formatBytes(run.rewrite.output_bytes)} in{" "}
+                      {formatCount(run.rewrite.outputs, "new file")}
+                      <span className="block break-all">
+                        Snapshot {run.rewrite.snapshot}
+                      </span>
+                    </p>
+                  )}
                 </div>
                 <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground sm:col-span-1">
                   <time dateTime={new Date(run.finished_ms).toISOString()}>

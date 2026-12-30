@@ -1110,7 +1110,12 @@ are ignored. Worker, background and read admission still apply.
 
 A transient capacity or storage failure can yield the lease immediately,
 retaining completed slots and fencing late writes. If the yield fails to
-commit, the 90-second crash lease still applies. After takeover the server
+commit, a crash on the same owner still costs up to 90 seconds of lease time.
+When the Repository Cell reports a higher owner epoch, the repair poll can
+recover checkpointed distributed work and registered local jobs early.
+The new attempt must atomically replace the lease before it can proceed.
+The original deadline stays fixed. Attempts without a recorded epoch
+or resumable state retain their normal lease. After takeover the server
 reauthorizes the actor, reopens the original commit, verifies the plan
 fingerprint and finishes missing slots. This requires an available commit
 and sufficient worker capacity inside the 15-minute retry window.

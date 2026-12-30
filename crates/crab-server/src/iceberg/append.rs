@@ -1,7 +1,5 @@
-//! Advisory turns before clients build manifests. Repository routing brings
-//! independent producers to the same owner. Publication still checks every
-//! Iceberg requirement, including after expiry or an owner change.
-
+//! Coordinate manifest preparation. Publication still checks every Iceberg
+//! requirement, including after expiry or an owner change.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
@@ -11,38 +9,40 @@ use std::{
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
 };
 use tokio::{
     sync::{Notify, Semaphore},
-    time::{Instant, timeout, timeout_at},
+    time::timeout,
 };
 use uuid::Uuid;
 
-use super::{Catalog, CatalogError, Namespace, TableName, writable};
-use crate::{auth::Principal, cells::directory::IdentityKey, server::Server};
+use super::{
+    Catalog, CatalogError, Namespace, TableName, app_failure, maintenance, tree, writable,
+};
+use crate::{
+    app,
+    auth::Principal,
+    cells::{
+        RepositoryCell,
+        repository::{
+            iceberg_append::{Action, CAPACITY, Change, LIFETIME_MS, Reply, Ticket, Wait},
+            iceberg_maintenance::Scope,
+        },
+    },
+    server::Server,
+};
 
-const CAPACITY: usize = 128;
-const LIFETIME: Duration = Duration::from_secs(60);
 const WAIT: Duration = Duration::from_secs(120);
-
-type Scope = (Uuid, String, TableName);
-
-struct Grant {
-    id: Uuid,
-    actor: IdentityKey,
-    expires: Instant,
-    released: Arc<Notify>,
-}
 
 #[derive(Default)]
 struct Lane {
-    queue: Arc<tokio::sync::Mutex<()>>,
-    grant: Option<Grant>,
+    head: tokio::sync::Mutex<()>,
+    released: Notify,
 }
 
 pub(super) struct Turns {
-    lanes: Mutex<HashMap<Scope, Lane>>,
+    lanes: Mutex<HashMap<[u8; 32], Arc<Lane>>>,
     waiters: Semaphore,
 }
 
@@ -59,59 +59,100 @@ fn busy() -> CatalogError {
     CatalogError::Unavailable("Append queue busy. Retry before preparing the batch".into())
 }
 
+struct Writer {
+    cell: RepositoryCell,
+    scope: Scope,
+    ticket: Ticket,
+}
+
+impl Writer {
+    async fn held(&self, request: Option<Uuid>) -> Result<Option<Reply>, CatalogError> {
+        let cell = &self.cell;
+        app::query_output(
+            cell.client
+                .query::<Wait>(&cell.target, None, (self.scope, self.ticket, request))
+                .await,
+        )
+        .map_err(app_failure)
+    }
+
+    async fn change(&self, action: Action) -> Result<Reply, CatalogError> {
+        let identity = app::mutation_identity().map_err(app_failure)?;
+        app::command_output(
+            self.cell
+                .client
+                .command::<Change>(&self.cell.target, identity, (self.scope, action))
+                .await,
+        )
+        .map_err(app_failure)
+    }
+}
+
 impl Turns {
-    async fn acquire(&self, scope: Scope, actor: IdentityKey) -> Result<Uuid, CatalogError> {
+    async fn acquire(
+        &self,
+        writer: &Writer,
+        request: Option<Uuid>,
+    ) -> Result<(Uuid, i64), CatalogError> {
         let _permit = self.waiters.try_acquire().map_err(|_| busy())?;
-        let queue = {
+        let key = writer.ticket.lane;
+        let lane = {
             let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            lanes.retain(|_, lane| {
-                Arc::strong_count(&lane.queue) > 1
-                    || lane.grant.as_ref().is_some_and(|grant| grant.expires > now)
-            });
-            if lanes.len() >= CAPACITY && !lanes.contains_key(&scope) {
-                return Err(busy());
-            }
-            Arc::clone(&lanes.entry(scope.clone()).or_default().queue)
+            lanes.retain(|_, lane| Arc::strong_count(lane) > 1);
+            Arc::clone(lanes.entry(key).or_default())
         };
-        // Only the FIFO head waits on a grant. Cancelling a waiter drops
-        // its position without consuming a turn or losing the next wakeup.
-        let _head = queue.lock_owned().await;
-        loop {
-            let (expires, released) = {
-                let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-                let lane = lanes.get_mut(&scope).ok_or_else(busy)?;
-                let now = Instant::now();
-                match &lane.grant {
-                    Some(grant) if grant.expires > now => {
-                        (grant.expires, Arc::clone(&grant.released))
-                    }
-                    _ => {
-                        let id = Uuid::now_v7();
-                        lane.grant = Some(Grant {
-                            id,
-                            actor,
-                            expires: now + LIFETIME,
-                            released: Arc::default(),
-                        });
-                        return Ok(id);
-                    }
+        // A producer missing the grant reply must not queue behind a waiter
+        // that needs that very producer to release. A read never extends it.
+        let _head = match lane.head.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                if request.is_some()
+                    && let Some(Reply::Resumed(id, ms)) = writer.held(request).await?
+                {
+                    return Ok((id, ms));
                 }
+                lane.head.lock().await
+            }
+        };
+        loop {
+            let mut remaining = match writer
+                .change(Action::Acquire(writer.ticket, request))
+                .await?
+            {
+                Reply::Granted => return Ok((writer.ticket.id, LIFETIME_MS)),
+                Reply::Resumed(id, ms) => return Ok((id, ms)),
+                Reply::Wait(ms) => ms,
+                _ => return Err(busy()),
             };
-            let _ = timeout_at(expires, released.notified()).await;
+            // A release on another replica cannot signal this Notify. Check
+            // with a read before attempting another durable mutation.
+            loop {
+                let delay = Duration::from_millis(remaining.min(2000) as u64);
+                if timeout(delay, lane.released.notified()).await.is_ok() {
+                    break;
+                }
+                match writer.held(request).await? {
+                    Some(Reply::Wait(ms)) => remaining = ms,
+                    Some(Reply::Resumed(id, ms)) => return Ok((id, ms)),
+                    _ => break,
+                }
+            }
         }
     }
 
-    fn release(&self, scope: &Scope, actor: &IdentityKey, id: Uuid) {
-        let mut lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(lane) = lanes.get_mut(scope)
-            && let Some(grant) = &lane.grant
-            && grant.id == id
-            && &grant.actor == actor
+    async fn release(&self, writer: &Writer) -> Result<(), CatalogError> {
+        if matches!(
+            writer.change(Action::Release(writer.ticket)).await?,
+            Reply::Released
+        ) && let Some(lane) = self
+            .lanes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&writer.ticket.lane)
         {
-            grant.released.notify_one();
-            lane.grant = None;
+            lane.released.notify_one();
         }
+        Ok(())
     }
 }
 
@@ -121,7 +162,8 @@ async fn writer(
     prefix: &str,
     namespace: &str,
     name: &str,
-) -> Result<(Scope, IdentityKey), CatalogError> {
+    id: Uuid,
+) -> Result<Writer, CatalogError> {
     let _permit = server.iceberg.admit()?;
     let table = TableName::new(Namespace::from_path(namespace)?, name)?;
     let catalog = Catalog::open(Arc::clone(server), principal, prefix).await?;
@@ -130,28 +172,53 @@ async fn writer(
     let actor = catalog.principal.identity().ok_or_else(|| {
         CatalogError::Forbidden("Use an account to reserve an append turn".into())
     })?;
-    Ok((
-        (catalog.repository.id, branch.to_owned(), table),
-        IdentityKey {
-            issuer: actor.issuer,
-            subject: actor.subject,
+    let repo = &catalog.repository;
+    let scope = maintenance::scope(repo);
+    let lane = tree::canonical(&(repo.id, scope, branch, table.to_string()))?;
+    let actor = tree::canonical(&(actor.issuer, actor.subject))?;
+    Ok(Writer {
+        cell: app::repository_cell(server, repo).map_err(app_failure)?,
+        scope,
+        ticket: Ticket {
+            lane: blake3::hash(&lane).into(),
+            actor: blake3::hash(&actor).into(),
+            id,
         },
-    ))
+    })
 }
 
 pub(super) async fn acquire(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((prefix, namespace, name)): Path<(String, String, String)>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, CatalogError> {
-    // Do not occupy a catalog slot while queued. The current producer
-    // needs those slots to refresh, commit and release its turn.
-    let (scope, actor) = writer(&server, &principal, &prefix, &namespace, &name).await?;
-    let id = timeout(WAIT, server.iceberg.append_turns.acquire(scope, actor))
+    // Leave catalog slots free for the current producer's refresh and commit.
+    let request = headers
+        .get("x-crab-append-request")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|s| Uuid::parse_str(s).ok())
+                .filter(|id| !id.is_nil())
+                .ok_or_else(|| CatalogError::BadRequest("Expected an append request UUID".into()))
+        })
+        .transpose()?;
+    let writer = writer(
+        &server,
+        &principal,
+        &prefix,
+        &namespace,
+        &name,
+        Uuid::now_v7(),
+    )
+    .await?;
+    let (id, remaining) = timeout(WAIT, server.iceberg.append_turns.acquire(&writer, request))
         .await
         .map_err(|_| busy())??;
     Ok(Json(
-        serde_json::json!({"turn": id, "lifetime-ms": LIFETIME.as_millis()}),
+        serde_json::json!({"turn": id, "lifetime-ms": remaining}),
     ))
 }
 
@@ -162,45 +229,7 @@ pub(super) async fn release(
 ) -> Result<StatusCode, CatalogError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| CatalogError::BadRequest("Invalid append turn ID".into()))?;
-    let (scope, actor) = writer(&server, &principal, &prefix, &namespace, &name).await?;
-    server.iceberg.append_turns.release(&scope, &actor, id);
+    let writer = writer(&server, &principal, &prefix, &namespace, &name, id).await?;
+    server.iceberg.append_turns.release(&writer).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test(start_paused = true)]
-    async fn abandoned_turn_expires_and_late_release_cannot_unlock_successor() {
-        let turns = Turns::default();
-        let scope = (
-            Uuid::now_v7(),
-            "refs/heads/main".into(),
-            TableName::new(Namespace::from_path("analytics").unwrap(), "events").unwrap(),
-        );
-        let actor = IdentityKey {
-            issuer: "local".into(),
-            subject: "first".into(),
-        };
-        let other = IdentityKey {
-            subject: "second".into(),
-            ..actor.clone()
-        };
-        let first = turns.acquire(scope.clone(), actor.clone()).await.unwrap();
-        turns.release(&scope, &other, first);
-        {
-            let mut cancelled = std::pin::pin!(turns.acquire(scope.clone(), other.clone()));
-            assert!(futures_util::poll!(&mut cancelled).is_pending());
-        }
-        let start = Instant::now();
-        let next = turns.acquire(scope.clone(), actor.clone()).await.unwrap();
-        assert_eq!(start.elapsed(), LIFETIME);
-        turns.release(&scope, &actor, first);
-        let mut waiting = std::pin::pin!(turns.acquire(scope.clone(), other));
-        assert!(futures_util::poll!(&mut waiting).is_pending());
-        turns.release(&scope, &actor, next);
-        assert_ne!(waiting.await.unwrap(), next);
-        assert_eq!(start.elapsed(), LIFETIME);
-    }
 }

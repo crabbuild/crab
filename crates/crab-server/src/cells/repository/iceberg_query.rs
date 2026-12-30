@@ -234,6 +234,8 @@ struct Local {
 #[derive(Default, Serialize, Deserialize)]
 struct Ledger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    coordinator_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     reader: Option<ReaderClaim>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local: Option<Local>,
@@ -263,6 +265,18 @@ impl Ledger {
         }
         self.sealed
             .map(|id| (id, self.binding.as_ref().map_or(0, |b| b.expires)))
+    }
+
+    // A higher Cell owner epoch permits takeover only for resumable work.
+    // The observation is tentative until Resume atomically installs a new
+    // attempt. A stale worker can never publish under its successor's lease.
+    fn observe_owner(&mut self, epoch: u64, now: i64) {
+        if self.coordinator_epoch.is_some_and(|old| old < epoch)
+            && (self.work.is_some() || self.local.is_some())
+            && let Some((_, until)) = &mut self.active
+        {
+            *until = (*until).min(now);
+        }
     }
 
     fn due(&self, now: i64) -> Option<Uuid> {
@@ -604,17 +618,31 @@ fn reclaimed(reader: Option<ReaderClaim>, spills: Vec<Uuid>) -> Outcome {
     }
 }
 
-pub(crate) fn due(cx: &Transaction<'_>) -> Result<Option<Uuid>> {
+#[derive(Default)]
+pub(super) struct Activity {
+    pub running: usize,
+    pub recovering: usize,
+    pub due: Option<Uuid>,
+}
+
+pub(super) fn activity(cx: &Transaction<'_>) -> Result<Activity> {
     let now = cx.now_ms();
-    Ok(cx
-        .documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)?
-        .into_iter()
-        .filter_map(|(_, ledger)| {
-            let id = ledger.due(now)?;
-            Some((ledger.active.map_or(0, |(_, until)| until), id))
-        })
-        .min()
-        .map(|(_, id)| id))
+    let mut result = Activity::default();
+    let mut oldest = None;
+    for (_, mut ledger) in cx.documents_after::<Ledger>(LIVE, None, MAX_ACTIVE)? {
+        ledger.observe_owner(cx.owner_epoch()?, now);
+        if let Some(id) = ledger.due(now) {
+            let due = (ledger.active.map_or(0, |(_, until)| until), id);
+            oldest = Some(oldest.map_or(due, |prior| due.min(prior)));
+            if ledger.active.is_some() && ledger.recoverable(id, now) {
+                result.recovering += 1;
+            }
+        } else if ledger.active.is_some_and(|(_, until)| until > now) {
+            result.running += 1;
+        }
+    }
+    result.due = oldest.map(|(_, id)| id);
+    Ok(result)
 }
 
 pub(crate) struct Admission;
@@ -928,6 +956,7 @@ fn claim(
         cx.put_document(&queue::key(request), &ledger)?;
         return Ok(MutationResult::Success(outcome));
     }
+    ledger.coordinator_epoch = Some(cx.owner_epoch()?);
     if let Some((request, at)) = ledger.wake() {
         iceberg_wakes::update(cx, request, Some(at))?;
     }
@@ -1092,6 +1121,11 @@ fn change(
         }
         other => other,
     };
+    if matches!(action, Action::Resume) {
+        let epoch = cx.owner_epoch()?;
+        ledger.observe_owner(epoch, now);
+        ledger.coordinator_epoch = Some(epoch);
+    }
     let cleanup = matches!(action, Action::Release)
         || matches!(action, Action::Defer) && ledger.work.is_none() && ledger.local.is_none()
         || matches!(action, Action::Resume) && !ledger.recoverable(attempt.request, now);
@@ -1359,6 +1393,50 @@ mod tests {
             ledger.apply(later + LEASE_MS, owner, Action::Renew),
             Outcome::Expired
         );
+    }
+
+    #[test]
+    fn only_a_newer_owner_can_resume_checkpoints_before_expiry() {
+        let old = Attempt {
+            request: Uuid::now_v7(),
+            lease: Uuid::now_v7(),
+        };
+        let next = Attempt {
+            lease: Uuid::now_v7(),
+            ..old
+        };
+        let now = (old.request.as_u128() >> 80) as i64;
+        let mut ledger = Ledger {
+            coordinator_epoch: Some(8),
+            ..Ledger::default()
+        };
+        let plan = job();
+        ledger.apply(
+            now,
+            old,
+            Action::Claim {
+                digest: "d".into(),
+                commit: Some(plan.commit.clone()),
+            },
+        );
+        ledger.observe_owner(9, now + 1);
+        assert_eq!(
+            ledger.apply(now + 1, old, Action::Start(plan.clone())),
+            Outcome::Accepted
+        );
+        let mut saved: Ledger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        for epoch in [7, 8] {
+            saved.observe_owner(epoch, now + 2);
+            assert_eq!(saved.apply(now + 2, next, Action::Resume), Outcome::Expired);
+        }
+        saved.observe_owner(9, now + 3);
+        assert_eq!(saved.due(now + 3), Some(old.request));
+        assert_eq!(
+            saved.apply(now + 3, next, Action::Resume),
+            Outcome::Resumed(plan)
+        );
+        assert_eq!(saved.apply(now + 4, old, Action::Release), Outcome::Expired);
     }
 
     #[test]

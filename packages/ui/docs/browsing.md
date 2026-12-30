@@ -290,6 +290,14 @@ configured, set your Crab S3 credentials in the client environment. Run the
 example to list namespaces or preview up to ten rows from the selected table.
 The row limit does not cap bytes scanned.
 
+As a repository administrator, open **Table operations** in the catalog.
+**Activity** shows append grants, query queues, recovery and quality checks
+across branches. **Storage** shows reserved query capacity, rewrite sizes
+and retention. Git history can keep older files even when a rewrite reduces
+their size. **Runs** shows recent maintenance outcomes. Refresh manually
+or leave automatic updates on for a check every 15 seconds while visible.
+Opening this view reads repository counters and history without scanning rows.
+
 Open **Table maintenance** from the catalog. Verify the target branch,
 next run and recent outcomes. Filter failed runs and copy a run ID for
 investigation. **Write recovery** shows interrupted jobs and the next and

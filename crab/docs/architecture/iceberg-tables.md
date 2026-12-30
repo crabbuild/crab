@@ -130,7 +130,8 @@ What runs:
 
 Not yet:
 
-- Branch turns hold within the owning server process only.
+- Repository-wide FIFO ordering for append waiters. Each server queues its
+  own waiters. The Repository Cell arbitrates the active turn per table and branch.
 - Scheduled native rewrites of partitioned, sorted, delete-bearing or v3
   tables. Use the [Spark operator job](#spark-operator-jobs) for these.
 - History retention windows, administrative purge and incremental GC indexing.
@@ -675,19 +676,26 @@ writer = TableAppender(catalog.load_table("analytics.events"), server_coordinate
 snapshot_id = writer.append(batch)
 ```
 
-The [repository owner](../../../crates/crab-server/src/iceberg/append.rs)
+The [server](../../../crates/crab-server/src/iceberg/append.rs)
 queues participating clients by repository, branch and table. The producer
 refreshes the table **after** acquiring a turn and releases it after the
 append. This adds two signed catalog requests and one table refresh per
-batch. No background polling is required. Use prepared batches small enough
-to finish within the 60-second turn.
+batch. Use prepared batches small enough to finish within the 60-second turn.
 
-Turns are advisory. Owner loss or expiry can let another producer proceed.
+The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_append.rs)
+persists grants across owner changes. If the reply is lost, retry with
+the same `X-Crab-Append-Request` UUID and account on that branch and table.
+The server returns the active grant with its remaining lifetime. A new
+batch needs a fresh UUID. This header cannot confirm a commit.
+
+Turns are advisory. After expiry another producer can proceed.
 Git pushes, maintenance and engines that skip the queue can still advance
 the table. Iceberg requirements and Git publication checks always apply.
-The server admits up to 128 waiting requests and tracks up to 128 table
-queues. A full queue or a wait over 120 seconds returns HTTP 503 before
-the client writes files. A failed release leaves the turn to expire.
+Each server admits up to 128 waiting requests. Each repository allows
+128 active grants. A local release wakes the first waiter. While waiting
+for a remote release, only the head of each local queue polls the Cell
+every two seconds or at expiry. Saturation or a wait over 120 seconds
+returns HTTP 503 before the client writes files. An abandoned grant expires.
 
 After PyIceberg exhausts its conflict retries or reports a validation
 rejection, the writer refreshes and returns the error. After a lost commit
@@ -728,6 +736,10 @@ subject to [normal cleanup](#maintenance-and-cleanup).
 Once catalog submission starts, recovery checks the current branch for
 the original receipt. With a journal, the client can also replay the
 exact request. It never stages a new transaction for an uncertain commit.
+If the owner disappears while PyIceberg refreshes after a confirmed
+conflict, the writer can reconnect without replaying the rejected request.
+Any replacement proposal has its own key and remains in the journal until
+confirmed or rejected. A failed refresh cannot override zero conflict retries.
 
 Use `during_handoff` only for repeatable operations. It makes at most eight
 attempts with up to 31.5 seconds of jittered waits plus request time. Each

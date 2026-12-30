@@ -340,8 +340,16 @@ impl Mutation for ReclaimLater {
             iceberg_replay::Reclaim::execute(cx, (scope, sweep))?,
             MutationResult::Rejected(())
         ));
+        assert_eq!(iceberg_replay::retired(cx, scope)?, 0);
         cx.wait(42 * 60 * 1000);
-        iceberg_replay::Reclaim::execute(cx, (scope, sweep))
+        let outcome = iceberg_replay::Reclaim::execute(cx, (scope, sweep))?;
+        assert_eq!(iceberg_replay::retired(cx, scope)?, 1);
+        assert!(matches!(
+            iceberg_replay::Reclaim::execute(cx, (scope, sweep))?,
+            MutationResult::Rejected(())
+        ));
+        assert_eq!(iceberg_replay::retired(cx, scope)?, 1);
+        Ok(outcome)
     }
 }
 

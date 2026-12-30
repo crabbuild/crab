@@ -3800,3 +3800,130 @@ test("changing accounts hides private table pins, search terms and SQL drafts", 
   await sidebar.getByRole("button", { name: "Clear table search" }).click();
   await expect(pin).toHaveAttribute("aria-pressed", "true");
 });
+
+test("table operations keeps live recovery, measured storage and run history together", async ({
+  page,
+}) => {
+  await mockTableAdmin(page);
+  const now = Date.now();
+  await page.clock.install({ time: now });
+  let reads = 0;
+  let offline = false;
+  let denied = false;
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/operations",
+    (route) => {
+      reads++;
+      if (offline)
+        return route.fulfill({ status: 500, json: { message: "Unavailable" } });
+      if (denied)
+        return route.fulfill({
+          status: 403,
+          json: { message: "Administrator access required" },
+        });
+      return route.fulfill({
+        json: {
+          observed_ms: now,
+          append_turns: 2,
+          running_queries: 3,
+          queued_queries: 2,
+          awaiting_recovery: 1,
+          pending_compactions: 4,
+          reserved_bytes: 384 << 20,
+          result_limit: 1 << 30,
+          monitors: 12,
+          failing: 2,
+          unchecked: 1,
+          retired_requests: 417,
+          maintenance: {
+            compact: true,
+            reference: "refs/heads/main",
+            retention: null,
+            recovering: true,
+            due_ms: now + 45_000,
+            running_since_ms: now - 20_000,
+            last_cleanup_ms: now - 40_000,
+            cleanup_due_ms: now + 90_000,
+            history: [
+              {
+                id: "run-2",
+                reference: "refs/heads/main",
+                started_ms: now - 360_000,
+                finished_ms: now - 300_000,
+                error: null,
+                compacted_files: 32,
+                expired_snapshots: 2,
+                rewrite: {
+                  snapshot: "9182828051645920096",
+                  input_bytes: 112 << 20,
+                  output_bytes: 96 << 20,
+                  outputs: 2,
+                },
+              },
+              {
+                id: "run-1",
+                reference: "refs/heads/analytics",
+                started_ms: now - 960_000,
+                finished_ms: now - 910_000,
+                error: "Branch changed during maintenance",
+                compacted_files: null,
+                expired_snapshots: null,
+                rewrite: null,
+              },
+            ],
+          },
+        },
+      });
+    },
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/tables/monitors",
+    (route) => route.fulfill({ json: [] }),
+  );
+  await page.goto("/team/project/tables/main");
+  const trigger = page.getByRole("button", { name: "Table operations" });
+  await expect(trigger).toBeVisible();
+  expect(reads).toBe(0);
+  await trigger.click();
+  const dialog = page.getByRole("dialog", { name: "Table operations" });
+  await expect(dialog).toContainText("1 query waiting to resume");
+  await expect(dialog).toContainText("9 passed");
+  await expect(dialog).toContainText("2 failing");
+  await expectNoAccessibilityViolations(page);
+  offline = true;
+  await page.clock.fastForward(15_001);
+  await expect(dialog).toContainText("Showing the last successful update");
+  await expect(dialog).toContainText("2 failing");
+  offline = false;
+  await page.clock.fastForward(15_001);
+  await expect(dialog).not.toContainText("Refresh failed");
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const tab of ["Activity", "Storage", "Runs"]) {
+    await dialog.getByRole("tab", { name: tab, exact: true }).click();
+    await expect(dialog.getByRole("tabpanel")).toBeVisible();
+    expect(
+      await dialog.evaluate((node) => node.scrollWidth <= node.clientWidth + 1),
+    ).toBeTruthy();
+    if (tab === "Storage") {
+      await expect(dialog).toContainText("384 MB of 1 GB reserved");
+      await expect(dialog).toContainText("16 MB");
+      await expect(dialog).toContainText("417");
+    }
+  }
+  await expect(dialog).toContainText("Snapshot 9182828051645920096");
+  await dialog.getByRole("button", { name: "Failed (1)" }).click();
+  await expect(dialog).not.toContainText("Snapshot 9182828051645920096");
+  await expect(dialog).toContainText("Branch changed during maintenance");
+  await dialog.getByRole("tab", { name: "Activity" }).click();
+  await dialog.getByRole("button", { name: "View checks" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Quality dashboard" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await trigger.click();
+  await expect(dialog).toContainText("2 failing");
+  denied = true;
+  await dialog.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(dialog).toContainText("Unable to load this view");
+  await expect(dialog).not.toContainText("2 failing");
+});

@@ -113,6 +113,10 @@ struct Due {
     lease: Uuid,
 }
 
+pub(super) fn usage(cx: &Transaction<'_>) -> Result<(usize, usize)> {
+    Ok((cx.document(USAGE)?.unwrap_or_default(), LIMIT))
+}
+
 fn key(lease: Uuid) -> String {
     format!("iceberg-output/charge/{lease}")
 }

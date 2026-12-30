@@ -580,6 +580,7 @@ async fn rewrite_group(
 pub(in crate::iceberg) struct Rewrite {
     pub updates: Vec<Update>,
     pub inputs: u64,
+    pub stats: crate::cells::repository::iceberg_maintenance::IcebergRewrite,
     pub backlog: bool,
 }
 
@@ -826,6 +827,12 @@ async fn write_snapshot(
             },
         ],
         inputs: plan.input_count() as u64,
+        stats: crate::cells::repository::iceberg_maintenance::IcebergRewrite {
+            snapshot: snapshot.snapshot_id.to_string(),
+            input_bytes: plan.groups.iter().flatten().map(|f| f.size as u64).sum(),
+            output_bytes: outputs.iter().map(|f| f.size as u64).sum(),
+            outputs: outputs.len(),
+        },
         backlog: plan.has_backlog(),
     })
 }
