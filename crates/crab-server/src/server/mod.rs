@@ -20,7 +20,7 @@ use crate::{
 };
 use axum::serve::ListenerExt as _;
 use capacity::CellCapacityReport;
-use cellar::sdk::NodeOutcome;
+use cellule::sdk::NodeOutcome;
 use crab_remote_git::{ObjectLimits, OperationLimits, RemoteGitRuntime, RepositoryOptions};
 use crab_write::capsule_protocol::OriginWrites;
 use futures_util::StreamExt as _;
@@ -74,9 +74,9 @@ trait NativeDomain: Send + Sync {
     fn can_delegate(&self) -> bool;
 }
 
-impl NativeDomain for cellar::sdk::HostServices {
+impl NativeDomain for cellule::sdk::HostServices {
     fn is_closed(&self) -> bool {
-        cellar::sdk::HostServices::is_closed(self)
+        cellule::sdk::HostServices::is_closed(self)
     }
 
     fn metrics(&self) -> String {
@@ -107,7 +107,7 @@ pub(crate) struct Server {
     graceful_shutdown: AtomicBool,
     #[cfg(test)]
     pub(crate) cell_test_runtime: Option<Arc<dyn crate::cells::runtime::TestShutdown>>,
-    pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellar::sdk::ShutdownMode>,
+    pub(crate) shutdown_mode: tokio::sync::watch::Sender<cellule::sdk::ShutdownMode>,
     pub(crate) options: RepositoryOptions,
     pub(crate) cursor_key: [u8; 32],
     pub(crate) download_url: Option<url::Url>,
@@ -206,7 +206,7 @@ impl Server {
             native_services: None,
             graceful_shutdown: AtomicBool::new(false),
             cell_test_runtime: None,
-            shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
+            shutdown_mode: tokio::sync::watch::channel(cellule::sdk::ShutdownMode::Preserve).0,
             options: RepositoryOptions::default(),
             cursor_key: [0; 32],
             code_indexes: Default::default(),
@@ -461,7 +461,7 @@ impl Server {
             && (!self.cancellation.is_cancelled() || self.graceful_shutdown.load(Ordering::Acquire))
     }
 
-    fn request_graceful_shutdown(&self, mode: cellar::sdk::ShutdownMode) -> Result<()> {
+    fn request_graceful_shutdown(&self, mode: cellule::sdk::ShutdownMode) -> Result<()> {
         if self.cancellation.is_cancelled() {
             return if self.graceful_shutdown.load(Ordering::Acquire) {
                 Ok(())
@@ -474,10 +474,10 @@ impl Server {
         // Preserve is the initial mode: a concurrent signal must not downgrade
         // an explicit handoff. Publish the mode before publishing graceful intent.
         match mode {
-            cellar::sdk::ShutdownMode::Handoff => {
+            cellule::sdk::ShutdownMode::Handoff => {
                 self.shutdown_mode.send_replace(mode);
             }
-            cellar::sdk::ShutdownMode::Preserve => (),
+            cellule::sdk::ShutdownMode::Preserve => (),
         }
         self.graceful_shutdown.store(true, Ordering::Release);
         self.cancellation.cancel();
@@ -878,7 +878,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
             }
             let stopped = started
                 .node
-                .shutdown(cellar::sdk::ShutdownMode::Preserve)
+                .shutdown(cellule::sdk::ShutdownMode::Preserve)
                 .await
                 .map_err(crate::cells::Error::sdk)
                 .map_err(crate::Error::Cell)
@@ -933,7 +933,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
         )),
         native_services: Some(node.services()),
         graceful_shutdown: AtomicBool::new(false),
-        shutdown_mode: tokio::sync::watch::channel(cellar::sdk::ShutdownMode::Preserve).0,
+        shutdown_mode: tokio::sync::watch::channel(cellule::sdk::ShutdownMode::Preserve).0,
         options,
         #[cfg(test)]
         cell_test_runtime: None,
@@ -1243,7 +1243,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
               },
               result = &mut shutdown => {
                   break result.map_err(crate::Error::from)
-                      .and_then(|()| server.request_graceful_shutdown(cellar::sdk::ShutdownMode::Preserve));
+                      .and_then(|()| server.request_graceful_shutdown(cellule::sdk::ShutdownMode::Preserve));
               },
               () = cancellation.cancelled() => {
                   break if server.graceful_shutdown.load(Ordering::Acquire) { Ok(()) }

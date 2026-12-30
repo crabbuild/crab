@@ -43,7 +43,7 @@ fn reply(status: StatusCode, marker: Option<&str>) -> IngressResponse {
     let mut response = Response::builder().status(status);
     if let Some(marker) = marker {
         response = response
-            .header("x-cellar-overload", marker)
+            .header("x-cellule-overload", marker)
             .header("retry-after", "1");
     }
     let body = Bytes::from_static(br#"{"revision":1,"rejected":false,"output":null}"#);
@@ -308,7 +308,7 @@ async fn snapshot_only_retries_one_unmarked_failure_of_its_cell() {
     for (status, header, attempts) in [
         (503, None, 2),
         (500, None, 2),
-        (503, Some("x-cellar-overload"), 1),
+        (503, Some("x-cellule-overload"), 1),
         (503, Some("retry-after"), 1),
         (502, None, 1),
         (403, None, 1),

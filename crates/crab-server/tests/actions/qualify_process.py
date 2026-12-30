@@ -134,7 +134,7 @@ def running_jobs(count):
     previous = {}
     while time.monotonic() < deadline:
         children = subprocess.check_output([
-            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
+            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellule.class=ActionSandbox",
         ], text=True, timeout=5).splitlines()
         assert len(children) <= count
         current = {}
@@ -161,7 +161,7 @@ def wait_stopped(children, *, deadline=None):
         deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         running = subprocess.check_output([
-            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellar.class=ActionSandbox",
+            *DOCKER, "ps", "--no-trunc", "-q", "--filter", "label=cellule.class=ActionSandbox",
         ], text=True, timeout=5)
         if set(children).isdisjoint(running.splitlines()) and time.monotonic() <= deadline:
             break
@@ -240,7 +240,7 @@ def sandbox_history(since):
     # and leave no start event. Request only lifecycle events and IDs.
     lines = subprocess.check_output([
         *DOCKER, "events", "--since", str(since), "--until", str(int(time.time()) + 1),
-        "--filter", "type=container", "--filter", "label=cellar.class=ActionSandbox",
+        "--filter", "type=container", "--filter", "label=cellule.class=ActionSandbox",
         "--filter", "event=create", "--filter", "event=start", "--format", "{{.Action}} {{.Actor.ID}}",
     ], text=True, timeout=10).splitlines()
     created, started = [], []

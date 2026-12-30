@@ -66,7 +66,7 @@ async fn node() -> (tempfile::TempDir, RunningCells) {
 async fn shutdown(node: RunningCells) {
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

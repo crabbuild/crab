@@ -133,7 +133,7 @@ fn cell_runtime_budget_enables_pressure_below_the_effective_memory_limit() {
         CellRuntimeBudget::from_resources(local_resources(10 * GIB, 100 * GIB, 10_000)).unwrap();
     assert_eq!(
         budget.pressure(),
-        cellar::sdk::PressureConfig {
+        cellule::sdk::PressureConfig {
             high_bytes: Some(8 * GIB),
             rss_hard_bytes: Some(10 * GIB / 100 * 95),
         }

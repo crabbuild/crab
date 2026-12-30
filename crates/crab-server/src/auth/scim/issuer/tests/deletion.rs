@@ -248,7 +248,7 @@ async fn committed_delete_with_lost_reply_survives_sink_outage_and_lost_ack() {
     assert_eq!(replay, first);
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

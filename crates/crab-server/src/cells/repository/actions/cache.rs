@@ -89,7 +89,7 @@ pub(in crate::cells) struct Entry {
 fn authorize(ctx: &mut Transaction<'_>, assignment: Assignment) -> Result<reports::Lease> {
     match Authority::execute(ctx, assignment)? {
         Some((Evidence::Catalog(child), lease))
-            if child.state == cellar::sdk::containers::SandboxAllocationState::Ready =>
+            if child.state == cellule::sdk::containers::SandboxAllocationState::Ready =>
         {
             Ok(lease)
         }

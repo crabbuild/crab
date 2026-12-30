@@ -11,7 +11,7 @@ use super::{
 use crate::server::Server;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::BytesMut;
-use cellar::sdk::{
+use cellule::sdk::{
     Context, HandlerFuture,
     containers::{SandboxExecutor, SandboxFailure, SandboxFailureKind},
 };
@@ -249,7 +249,7 @@ impl Watchdog {
     ) -> Result<Arc<Self>> {
         let digest = super::sandbox::configuration();
         let inner =
-            cellar_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
+            cellule_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
         let host = Arc::new(Self {
             inner: Arc::new(inner),
             approvals,
@@ -314,7 +314,7 @@ impl Watchdog {
 
     async fn containers(&self, scope: &str, all: bool) -> Result<Value> {
         let filters =
-            json!({"label":[format!("cellar.cell={scope}"),format!("cellar.class={CLASS}")]});
+            json!({"label":[format!("cellule.cell={scope}"),format!("cellule.class={CLASS}")]});
         let request = self
             .docker
             .get("http://localhost/containers/json")
@@ -369,7 +369,7 @@ impl Watchdog {
         let server = server.ok_or(Error::Unavailable)?;
         let rows = self.containers(scope, false).await?;
         let id = target(&rows, scope, &self.image)?;
-        let approval = rows[0]["Labels"]["cellar.user.approval"].as_str();
+        let approval = rows[0]["Labels"]["cellule.user.approval"].as_str();
         let approvals = self.approvals.current();
         let private = approval.and_then(|approval| approvals.actions(approval));
         let private = private.ok_or(Error::RequestConflict)?;
@@ -391,7 +391,7 @@ impl Watchdog {
         let deadline = now + Duration::from_millis(remaining as u64);
         let rows = self.containers(scope, false).await?;
         let id = target(&rows, scope, &self.image)?;
-        let approval = rows[0]["Labels"]["cellar.user.approval"].as_str();
+        let approval = rows[0]["Labels"]["cellule.user.approval"].as_str();
         let approvals = self.approvals.current();
         let endpoints = approval.and_then(|approval| approvals.network(approval));
         let endpoints: Arc<[Endpoint]> = endpoints.ok_or(Error::RequestConflict)?.into();
@@ -575,8 +575,8 @@ fn target(rows: &Value, scope: &str, image: &str) -> Result<String> {
     let Some([row]) = rows.as_array().map(Vec::as_slice) else {
         return Err(Error::RequestConflict);
     };
-    if row["Labels"]["cellar.cell"] != scope
-        || row["Labels"]["cellar.class"] != CLASS
+    if row["Labels"]["cellule.cell"] != scope
+        || row["Labels"]["cellule.class"] != CLASS
         || row["ImageID"] != image
         || row["State"] != "running"
     {

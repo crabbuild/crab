@@ -15,7 +15,7 @@ use crate::cells::{
     },
     runtime, unix_now_ms,
 };
-use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
 use ed25519_dalek::{Signer, SigningKey};
 use permits::{Assignment, Evidence, ExecutorPermit};
 use serde_json::json;
@@ -2283,7 +2283,7 @@ async fn exercise(case: Case) {
         .await;
     let stopped = cells
         .node
-        .shutdown(cellar::sdk::ShutdownMode::Preserve)
+        .shutdown(cellule::sdk::ShutdownMode::Preserve)
         .await;
     runtime::finish_shutdown(stopped.unwrap()).unwrap();
     result.unwrap();

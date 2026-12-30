@@ -31,7 +31,10 @@ fn main() -> crab_server::Result<std::process::ExitCode> {
         .enable_all()
         .build()?;
     match runtime.block_on(cli::run()) {
-        Err(crab_server::Error::CellStopped(cellar::sdk::NodeOutcome::Fenced { code, reason })) => {
+        Err(crab_server::Error::CellStopped(cellule::sdk::NodeOutcome::Fenced {
+            code,
+            reason,
+        })) => {
             tracing::error!(code, ?reason, "Cellar fenced the serving process");
             Ok(std::process::ExitCode::from(FENCED))
         }
@@ -66,9 +69,9 @@ mod tests {
             );
             return;
         };
-        let before = cellar::memory::allocator_stats().unwrap().allocated_bytes;
+        let before = cellule::memory::allocator_stats().unwrap().allocated_bytes;
         let buffer = std::hint::black_box(vec![0_u8; 2 * 1024 * 1024]);
-        let after = cellar::memory::allocator_stats().unwrap().allocated_bytes;
+        let after = cellule::memory::allocator_stats().unwrap().allocated_bytes;
         std::hint::black_box(&buffer);
         let allocated = after.saturating_sub(before);
         assert!(

@@ -52,7 +52,7 @@ pub(crate) fn init_test_tracing() {
     static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     INIT.get_or_init(|| {
         let _ = tracing_subscriber::fmt()
-            .with_env_filter("cellar=warn,crab_server=warn")
+            .with_env_filter("cellule=warn,crab_server=warn")
             .with_test_writer()
             .try_init();
     });

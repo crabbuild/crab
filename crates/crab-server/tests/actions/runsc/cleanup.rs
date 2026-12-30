@@ -25,7 +25,7 @@ pub(super) async fn finish_test_host(host: &str) {
 
 fn retire_bridges(host: &str) {
     assert!(host.len() == 64 && host.bytes().all(|c| c.is_ascii_hexdigit()));
-    let filter = format!("label=cellar.host={host}");
+    let filter = format!("label=cellule.host={host}");
     // A late helper may appear after the first empty list. Observe through
     // Cellar's ten-second cleanup budget without removing any containers.
     let until = std::time::Instant::now() + Duration::from_secs(10);
@@ -62,8 +62,8 @@ fn retire_bridges(host: &str) {
         let suffix = if internal { "-internal" } else { "" };
         assert_eq!(network["Id"], id);
         assert_eq!(network["Driver"], "bridge");
-        assert_eq!(network["Name"], format!("cellar-{}{suffix}", &host[..24]));
-        assert_eq!(network["Labels"]["cellar.host"], host);
+        assert_eq!(network["Name"], format!("cellule-{}{suffix}", &host[..24]));
+        assert_eq!(network["Labels"]["cellule.host"], host);
         assert_eq!(network["Containers"], json!({}));
         let index = usize::from(internal);
         assert!(!seen[index], "duplicate disposable Cellar bridge");

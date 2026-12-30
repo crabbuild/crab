@@ -682,7 +682,7 @@ async fn publication_replays_a_retired_issue_with_its_comments_and_moderation() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn issue_transfer_alarm_publishes_the_reserved_number_after_restart() {
     use crate::cells::runtime::test_node;
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     use publication::*;
 
     let directory = tempfile::tempdir().unwrap();

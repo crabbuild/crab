@@ -3,7 +3,7 @@ use crate::{
     app,
     cells::{Address, CellClient, directory::security_audit as sink, runtime},
 };
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 use serde_json::json;
 
 pub(crate) struct Seed;

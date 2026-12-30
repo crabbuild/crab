@@ -80,7 +80,7 @@ async fn snapshot_page_batches_commit_and_read_in_requested_order() {
     );
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -290,7 +290,7 @@ async fn partition_alarm_reclaims_old_pages_and_retains_prepared_bytes_and_audit
     assert!(read(audit, 1, audited).await.is_some());
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

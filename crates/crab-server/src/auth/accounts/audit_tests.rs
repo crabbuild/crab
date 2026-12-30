@@ -342,7 +342,7 @@ async fn lost_append_ack_reopens_once_and_stale_ack_cannot_clear_changed_digest(
     let (after, _) = restarted.state.read_record(&path).await.unwrap();
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -436,7 +436,7 @@ async fn exhaustive_discovery_advances_past_failed_objects_to_unregistered_subje
         .0;
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -737,7 +737,7 @@ async fn late_session_event_is_delivered_while_the_account_stream_is_unfinished(
     .await;
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

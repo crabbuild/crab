@@ -34,7 +34,7 @@ mod scim;
 mod scim_deletion;
 
 use crate::cells::{application::MutationIdentity, repository::*};
-use cellar::{
+use cellule::{
     bucket::Bucket,
     sdk::{NodeOutcome, ShutdownMode},
 };

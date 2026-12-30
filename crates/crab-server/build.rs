@@ -17,11 +17,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(toml::Value::as_array)
         .ok_or("missing locked packages")?
         .iter()
-        .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some("cellar-main"))
+        .filter(|p| p.get("name").and_then(toml::Value::as_str) == Some("cellule"))
         .filter_map(|p| Some((p.get("version")?.as_str()?, p.get("source"))));
-    let (version, source) = versions.next().ok_or("missing locked cellar-main")?;
+    let (version, source) = versions.next().ok_or("missing locked cellule")?;
     if versions.next().is_some() {
-        return Err("multiple locked cellar-main versions".into());
+        return Err("multiple locked cellule versions".into());
     }
     // A Git revision still carries the version of the release before it.
     let revision = source

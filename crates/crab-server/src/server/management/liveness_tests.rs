@@ -1,13 +1,13 @@
 use super::*;
 use axum::{body::Body, http::Request};
-use cellar::sdk::{ExecutionDomain, ShutdownMode};
+use cellule::sdk::{ExecutionDomain, ShutdownMode};
 use futures_util::FutureExt;
 use tower::ServiceExt;
 
 #[test]
 fn explicit_node_fence_survives_a_racing_failure_and_cleanup_timeout() {
     use crate::server::{serving_result, serving_shutdown};
-    use cellar::sdk::{FenceReason, NodeOutcome};
+    use cellule::sdk::{FenceReason, NodeOutcome};
 
     let fence = NodeOutcome::Fenced {
         code: 3,
@@ -28,7 +28,7 @@ fn explicit_node_fence_survives_a_racing_failure_and_cleanup_timeout() {
 #[test]
 fn a_failed_drain_without_a_fence_cannot_authorize_a_restart() {
     use crate::server::{serving_result, serving_shutdown};
-    use cellar::sdk::NodeOutcome;
+    use cellule::sdk::NodeOutcome;
 
     let cells = serving_shutdown(NodeOutcome::Cancelled);
     assert!(matches!(

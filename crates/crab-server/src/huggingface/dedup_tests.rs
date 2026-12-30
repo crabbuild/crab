@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test(flavor = "multi_thread")]
 async fn quota_rejection_preserves_acknowledged_placements_and_other_prefixes() {
     use crate::cells::{application, runtime};
-    use cellar::sdk::ShutdownMode;
+    use cellule::sdk::ShutdownMode;
     use crab_metadata::capsule_protocol::XorbChunkEntry;
 
     let local = tempfile::tempdir().unwrap();

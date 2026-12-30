@@ -301,7 +301,7 @@ async fn scale_down_requests_native_handoff_and_cancels_admission() {
         server.cancellation.is_cancelled(),
         matches!(
             *server.shutdown_mode.borrow(),
-            cellar::sdk::ShutdownMode::Handoff
+            cellule::sdk::ShutdownMode::Handoff
         ),
     );
     crate::tests::server::close(&server).await;

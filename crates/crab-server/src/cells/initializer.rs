@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 use tokio::net::TcpListener;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
@@ -82,13 +82,13 @@ pub(crate) async fn with_maintenance<T>(
 
 pub(crate) async fn wait_for_lease_expiry(config: &Config, node: &str) -> Result<()> {
     let bucket = super::runtime::bucket(config, "crab-server")?;
-    let ownership = cellar::ownership_store::BucketOwnership::new(
+    let ownership = cellule::ownership_store::BucketOwnership::new(
         bucket.clone(),
         bucket,
         node.to_owned(),
         String::new(),
     );
-    let domain = cellar::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
     // Never clear ownership to speed up a restart. A visible lease may
     // belong to a live replacement, even after a local process has exited.
     let settled = domain
@@ -99,7 +99,7 @@ pub(crate) async fn wait_for_lease_expiry(config: &Config, node: &str) -> Result
                         .read_node_lease(node)
                         .await
                         .map_err(super::Error::sdk)?;
-                    let now = cellar::ownership_store::now_ms();
+                    let now = cellule::ownership_store::now_ms();
                     let remaining = lease.map_or(0, |lease| lease.expires_ms.saturating_sub(now));
                     if remaining == 0 {
                         return Ok::<(), super::Error>(());

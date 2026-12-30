@@ -188,6 +188,7 @@ def server_events(lines):
             # several pushes and a peer can report a later, redundant ack.
             phases.setdefault("capture", []).append(number(rb"capture_ms", line))
             phases.setdefault("capture_fsync", []).append(number(rb"fsync_us", line) / 1000)
+            phases.setdefault("capture_write", []).append(number(rb"file_write_us", line) / 1000)
             phases.setdefault("ship", []).append(number(rb"ship_ms", line))
         elif b'event="log_append_serve"' in line:
             phases.setdefault("follower_fsync", []).append(number(rb"state_fsync_us", line) / 1000)
@@ -625,16 +626,22 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         if args.strategy in ("branch", "session"):
             browser.allow_rewrites(f"{owner}/perf", [f"load{n}/**" for n in args.writers])
         benchmark(args, "crab", home, client, url, token, traffic, lambda: restart(binary), log)
+        # Identify the runtime serving the recovered repository. The checkout's
+        # lockfile can differ from the release binary supplied with --bin.
+        command = [binary, "--config", root / "server.toml", "cells", "status", "--owner", owner, "--name", "perf"]
+        status = json.loads(subprocess.check_output(command, env=env, cwd=root, timeout=60))
+        print(json.dumps(dict(target="crab", runtime=status["runtime"], version=status["version"])), flush=True)
 
     if args.node_workers is not None:
         env["TOKIO_WORKER_THREADS"] = str(args.node_workers)
     # Only numeric summaries leave the temporary workspace.
-    env.update(NO_COLOR="1", RUST_LOG="cellar=warn,crab_server=warn,crab_server::git::receive=info,crab_server::git::receive::push_log=debug,"
+    env.update(NO_COLOR="1", RUST_LOG="cellule=warn,crab_server=warn,crab_server::git::receive=info,crab_server::git::receive::push_log=debug,"
                                       "crab_remote::prepare=info,"
-                                      "crab_server::server::http::owner=debug,cellar::actor=info")
+                                      "crab_server::server::http::owner=debug,cellule::actor=info")
     if args.append_requests is not None:
         env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
-        env["RUST_LOG"] += ",cellar::node_log=info,cellar::ltx_repl=info"
+    if args.trace_replication or args.append_requests is not None:
+        env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
     with counted_storage(root, env) as traffic, tempfile.TemporaryFile() as log:
         try:
             hosted_round_trip(root, env, binary, benchmark=exercise, observe=traffic.observe,
@@ -696,6 +703,8 @@ if __name__ == "__main__":
                         help="Servers of Crab and enroute-fleet behind the proxy. With one Crab server, object "
                              "storage proves each commit. With more, fsyncs on the nodes do")
     node_options(parser)
+    parser.add_argument("--trace-replication", action="store_true",
+                        help="Record Cellule replication timings on a separate diagnostic run")
     parser.add_argument("--append-requests", type=int, choices=(1, 2, 4, 8), help=argparse.SUPPRESS)
     parser.add_argument("--organization", action="store_true",
                         help="Crab only. An organization's repository checks membership and policy as well")

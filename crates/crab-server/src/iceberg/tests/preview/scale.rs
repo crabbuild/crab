@@ -21,7 +21,7 @@ fn setting(name: &str, default: usize) -> usize {
 // opt-in load runs. Cellar emits these phases on a separate tracing target.
 fn trace_load() {
     let _ = tracing_subscriber::fmt()
-        .with_env_filter("cellar=warn,crab_server=warn,store=debug")
+        .with_env_filter("cellule=warn,crab_server=warn,store=debug")
         .with_test_writer()
         .try_init();
 }

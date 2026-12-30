@@ -1,7 +1,7 @@
 //! Keeps Cells loaded while something on this server depends on them, and tells when
 //! the Cell of a repository is unloaded.
 use super::{Error, Result};
-use cellar::{
+use cellule::{
     engine_api::RequestBody,
     host_channels::{CallChains, CallOrder, DoCallReq, submit_do_call},
     http_streams::RequestBodyGuard,

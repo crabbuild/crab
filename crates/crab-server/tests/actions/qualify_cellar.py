@@ -13,7 +13,7 @@ import tomllib
 
 def pinned_revision(lock):
     packages = tomllib.loads(lock.read_text())["package"]
-    sources = {p["source"] for p in packages if p["name"] in ("cellar-main", "cellar-container")}
+    sources = {p["source"] for p in packages if p["name"] in ("cellule", "cellule-container")}
     if len(sources) != 1:
         raise SystemExit("Cellar SDK and adapter must come from the same source")
     kind, _, revision = sources.pop().partition("#")
@@ -38,7 +38,7 @@ def main():
         subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout",
                         args.cellar.resolve(strict=True), temporary], check=True)
         subprocess.run(["git", "-C", temporary, "checkout", "--quiet", "--detach", revision], check=True)
-        source = Path(temporary) / "crates/cellar-container"
+        source = Path(temporary) / "crates/cellule-container"
         if args.linux_target:
             # Register one additional integration test in the temporary test
             # harness. Keep the adapter sources, dependencies and lock unchanged.

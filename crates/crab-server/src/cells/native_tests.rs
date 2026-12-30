@@ -1,5 +1,5 @@
 use super::{application::MutationIdentity, repository::*, *};
-use cellar::sdk::{NodeOutcome, ShutdownMode};
+use cellule::sdk::{NodeOutcome, ShutdownMode};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_lookups_can_overlap_64_outstanding_repository_calls() {
-    use cellar::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Registry};
+    use cellule::sdk::{Cell, Context, HandlerFuture, Invocation, Output, Registry};
     use tokio::sync::Barrier;
 
     struct BusyRepository {
@@ -73,10 +73,10 @@ async fn owner_lookups_can_overlap_64_outstanding_repository_calls() {
     }
 }
 
-fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Application> {
+fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellule::sdk::Application> {
     let application = application::compiled(None).unwrap();
     let cells = application.clone();
-    let mut registry = cellar::sdk::Registry::new(move |context, invocation| {
+    let mut registry = cellule::sdk::Registry::new(move |context, invocation| {
         let application = application.clone();
         let remaining = remaining.clone();
         Box::pin(async move {
@@ -89,8 +89,8 @@ fn lose_responses(remaining: Arc<AtomicUsize>) -> Arc<dyn cellar::sdk::Applicati
                 })
                 .is_ok();
             if lose_response {
-                return Ok(cellar::sdk::Output::Http(
-                    cellar::sdk::http::Response::new(503, "response lost", vec![])
+                return Ok(cellule::sdk::Output::Http(
+                    cellule::sdk::http::Response::new(503, "response lost", vec![])
                         .into_http(&context)?,
                 ));
             }
@@ -187,7 +187,7 @@ fn issue() -> CreateIssueInput {
     }
 }
 
-async fn stop(node: cellar::sdk::Node) {
+async fn stop(node: cellule::sdk::Node) {
     let NodeOutcome::Stopped(report) = node.shutdown(ShutdownMode::Preserve).await.unwrap() else {
         panic!("Cellar did not stop");
     };
@@ -814,7 +814,7 @@ jobs:
     use crate::cells::repository::actions::permits::{
         Active, Assignment, Evidence, ExecutorPermit, Receipt,
     };
-    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+    use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
     let assignment = Assignment {
         run: matrix.run.clone(),
         job: 0,
@@ -1160,7 +1160,7 @@ async fn exercise_signed_executor(expire: bool) {
             reports::Report,
         },
     };
-    use cellar::sdk::containers::{SandboxAllocation, SandboxAllocationState};
+    use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
     use ed25519_dalek::{Signer, SigningKey};
     use std::time::Duration;
     let local = tempfile::tempdir().unwrap();
@@ -1402,13 +1402,13 @@ jobs:
 
 type OpenBatch = (
     Vec<String>,
-    Option<cellar::sdk::containers::SandboxParentState>,
+    Option<cellule::sdk::containers::SandboxParentState>,
 );
 
 fn watch_opens(
     executor: Arc<enrollment::Enrollment>,
     observed: tokio::sync::mpsc::Sender<OpenBatch>,
-) -> Arc<dyn cellar::sdk::Application> {
+) -> Arc<dyn cellule::sdk::Application> {
     let (source_work, _receiver) = tokio::sync::mpsc::channel(1);
     let host = application::RepositoryHost {
         sql_work: tokio::sync::mpsc::channel(1).0,
@@ -1424,7 +1424,7 @@ fn watch_opens(
     let cells = application::compiled(Some(Arc::new(host))).unwrap();
     let forward = cells.clone();
     let mut registry =
-        cellar::sdk::Registry::new(move |context, event| forward.clone().invoke(context, event));
+        cellule::sdk::Registry::new(move |context, event| forward.clone().invoke(context, event));
     for &(_, class) in runtime::CELL_BINDINGS {
         let cells = cells.clone();
         let observed = observed.clone();
@@ -1448,19 +1448,19 @@ fn watch_opens(
 // Observe the real ActionRun alarm after it returns. A Repository claim
 // alone cannot distinguish a crash before open from a lost reservation.
 struct WatchOpen {
-    cell: Arc<dyn cellar::sdk::Cell>,
+    cell: Arc<dyn cellule::sdk::Cell>,
     observed: tokio::sync::mpsc::Sender<OpenBatch>,
 }
 
-impl cellar::sdk::Cell for WatchOpen {
+impl cellule::sdk::Cell for WatchOpen {
     fn invoke(
         self: Arc<Self>,
-        context: cellar::sdk::Context,
-        event: cellar::sdk::Invocation,
-    ) -> cellar::sdk::HandlerFuture<cellar::sdk::Output> {
-        use cellar::sdk::containers::SandboxCatalog;
+        context: cellule::sdk::Context,
+        event: cellule::sdk::Invocation,
+    ) -> cellule::sdk::HandlerFuture<cellule::sdk::Output> {
+        use cellule::sdk::containers::SandboxCatalog;
         Box::pin(async move {
-            let alarm = matches!(event, cellar::sdk::Invocation::Alarm { .. });
+            let alarm = matches!(event, cellule::sdk::Invocation::Alarm { .. });
             let output = self.cell.clone().invoke(context.clone(), event).await?;
             if !alarm {
                 return Ok(output);
@@ -1721,7 +1721,7 @@ async fn signed_enrollment_drives_only_the_approved_plan_after_grant() {
     use super::repository::actions::permits::{Active, Authority, Evidence};
     use super::repository::actions::{CancelResult, CancelRun, Lookup};
     use crate::tests::actions::public;
-    use cellar::sdk::containers::SandboxParentState;
+    use cellule::sdk::containers::SandboxParentState;
     use ed25519_dalek::SigningKey;
     use std::time::Duration;
 

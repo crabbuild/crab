@@ -3,7 +3,7 @@ use crate::{
     app,
     cells::{repository::dataset_jobs::Split, runtime},
 };
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn export_ledger_is_private_and_fences_revoked_leases_after_restart() {

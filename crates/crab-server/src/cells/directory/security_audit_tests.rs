@@ -1,6 +1,6 @@
 use super::*;
 use crate::cells::{Address, application::MutationIdentity, runtime};
-use cellar::sdk::ShutdownMode;
+use cellule::sdk::ShutdownMode;
 
 fn event(subject: &str) -> Event {
     Event {

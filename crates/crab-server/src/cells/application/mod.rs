@@ -1,4 +1,4 @@
-use cellar::sdk::{
+use cellule::sdk::{
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry, Storage,
     clone::{self, Object, StructuredValue},
 };
@@ -30,7 +30,7 @@ mod dataset_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;
 
-pub(crate) use cellar::sdk::storage::SqlValue;
+pub(crate) use cellule::sdk::storage::SqlValue;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
@@ -144,7 +144,7 @@ impl<'a> Transaction<'a> {
     /// Deletes values without decoding them, so that a large one cannot stop
     /// the cleanup of the others. Returns their number.
     pub(in crate::cells) fn delete_first(&self, prefix: &str, limit: usize) -> Result<usize> {
-        let options = cellar::sdk::storage::ListOptions {
+        let options = cellule::sdk::storage::ListOptions {
             prefix: Some(prefix.to_owned()),
             limit: Some(limit),
             ..Default::default()
@@ -188,7 +188,7 @@ impl<'a> Transaction<'a> {
         &self,
         prefix: &str,
     ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
-        self.byte_rows(cellar::sdk::storage::ListOptions {
+        self.byte_rows(cellule::sdk::storage::ListOptions {
             prefix: Some(prefix.to_owned()),
             reverse: true,
             ..Default::default()
@@ -201,7 +201,7 @@ impl<'a> Transaction<'a> {
         prefix: &str,
         after: Option<String>,
     ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
-        self.byte_rows(cellar::sdk::storage::ListOptions {
+        self.byte_rows(cellule::sdk::storage::ListOptions {
             prefix: Some(prefix.to_owned()),
             start_after: after,
             ..Default::default()
@@ -211,7 +211,7 @@ impl<'a> Transaction<'a> {
     /// Every key with a prefix, whatever it holds.
     #[cfg(test)]
     pub(in crate::cells) fn keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let options = cellar::sdk::storage::ListOptions {
+        let options = cellule::sdk::storage::ListOptions {
             prefix: Some(prefix.to_owned()),
             ..Default::default()
         };
@@ -221,7 +221,7 @@ impl<'a> Transaction<'a> {
 
     fn byte_rows(
         &self,
-        options: cellar::sdk::storage::ListOptions,
+        options: cellule::sdk::storage::ListOptions,
     ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
         #[cfg(test)]
         READ_CALLS.set(READ_CALLS.get() + 1);
@@ -241,7 +241,7 @@ impl<'a> Transaction<'a> {
         // Descending pagination needs the exclusive upper bound.
         self.document_page(
             prefix,
-            cellar::sdk::storage::ListOptions {
+            cellule::sdk::storage::ListOptions {
                 end: before.map(str::to_owned),
                 reverse: true,
                 ..Default::default()
@@ -258,7 +258,7 @@ impl<'a> Transaction<'a> {
     ) -> Result<Vec<(String, T)>> {
         self.document_page(
             prefix,
-            cellar::sdk::storage::ListOptions {
+            cellule::sdk::storage::ListOptions {
                 end: Some(end),
                 ..Default::default()
             },
@@ -274,7 +274,7 @@ impl<'a> Transaction<'a> {
     ) -> Result<Vec<(String, T)>> {
         self.document_page(
             prefix,
-            cellar::sdk::storage::ListOptions {
+            cellule::sdk::storage::ListOptions {
                 start_after: after.map(str::to_owned),
                 ..Default::default()
             },
@@ -285,7 +285,7 @@ impl<'a> Transaction<'a> {
     fn document_page<T: DeserializeOwned>(
         &self,
         prefix: &str,
-        mut options: cellar::sdk::storage::ListOptions,
+        mut options: cellule::sdk::storage::ListOptions,
         limit: usize,
     ) -> Result<Vec<(String, T)>> {
         if !(1..=51).contains(&limit) {
@@ -301,7 +301,7 @@ impl<'a> Transaction<'a> {
             .map_err(Error::sdk)?
             .into_iter()
             .map(|(key, value)| {
-                if let cellar::storage::StoredValue::Json(json) = &value {
+                if let cellule::storage::StoredValue::Json(json) = &value {
                     bytes = bytes.saturating_add(json.len());
                 }
                 if bytes > MAX_RESULT_BYTES {
@@ -374,8 +374,8 @@ impl<'a> Transaction<'a> {
     }
 }
 
-fn decode_document<T: DeserializeOwned>(value: cellar::storage::StoredValue) -> Result<T> {
-    let cellar::storage::StoredValue::Json(json) = value else {
+fn decode_document<T: DeserializeOwned>(value: cellule::storage::StoredValue) -> Result<T> {
+    let cellule::storage::StoredValue::Json(json) = value else {
         return Err(Error::Invalid("Cell document is not JSON"));
     };
     if json.len() > MAX_DOCUMENT_BYTES {
@@ -384,8 +384,8 @@ fn decode_document<T: DeserializeOwned>(value: cellar::storage::StoredValue) -> 
     serde_json::from_str(&json).map_err(Error::sdk)
 }
 
-fn decode_bytes(value: cellar::storage::StoredValue) -> Result<Vec<u8>> {
-    let cellar::storage::StoredValue::Structured(value) = value else {
+fn decode_bytes(value: cellule::storage::StoredValue) -> Result<Vec<u8>> {
+    let cellule::storage::StoredValue::Structured(value) = value else {
         return Err(Error::Invalid("Cell value is a document"));
     };
     let mut value = clone::decode(&value).map_err(|_| Error::Invalid("Cell value is damaged"))?;
@@ -486,11 +486,11 @@ async fn fetch_cell(context: &Context, request: Request) -> Result<Reply> {
         .get_by_name(&target.name())
         .fetch(
             context,
-            cellar::sdk::Request {
+            cellule::sdk::Request {
                 url: format!("http://crab{}", target.path()),
                 method: "POST".into(),
                 headers: vec![("content-type".into(), "application/json".into())],
-                body: cellar::engine_api::RequestBody::Bytes(serde_json::to_vec(&request)?.into()),
+                body: cellule::engine_api::RequestBody::Bytes(serde_json::to_vec(&request)?.into()),
                 entrypoint: None,
             },
         )
@@ -521,7 +521,7 @@ async fn fetch_cell(context: &Context, request: Request) -> Result<Reply> {
 
 async fn request_bytes(
     context: &Context,
-    body: cellar::engine_api::RequestBody,
+    body: cellule::engine_api::RequestBody,
 ) -> Result<Vec<u8>> {
     let mut stream = context.take_body(body).map_err(Error::sdk)?;
     let mut bytes = Vec::new();
@@ -680,7 +680,7 @@ impl Cell for ApplicationCell {
             let body = request_bytes(&context, request.body).await?;
             if body.is_empty() {
                 // This call only kept the Cell loaded until now.
-                let response = cellar::sdk::http::Response::new(204, Vec::new(), Vec::new());
+                let response = cellule::sdk::http::Response::new(204, Vec::new(), Vec::new());
                 return Ok(Output::Http(response.into_http(&context)?));
             }
             let request: Request = serde_json::from_slice(&body)?;
@@ -720,7 +720,7 @@ impl Cell for ApplicationCell {
                     let _ = waiting.send(proof);
                 }
                 return Ok(Output::Http(
-                    cellar::sdk::http::Response::new(
+                    cellule::sdk::http::Response::new(
                         200,
                         serde_json::to_vec(&reply)?,
                         vec![("content-type".into(), "application/json".into())],
@@ -814,7 +814,7 @@ impl Cell for ApplicationCell {
                     if bytes.len() > MAX_RESULT_BYTES {
                         return Err(Error::Invalid("Cell result exceeds its byte limit").into());
                     }
-                    cellar::sdk::http::Response::new(
+                    cellule::sdk::http::Response::new(
                         200,
                         bytes,
                         vec![("content-type".into(), "application/json".into())],
@@ -836,7 +836,7 @@ impl Cell for ApplicationCell {
                         _ => 503,
                     };
                     tracing::warn!(error = %error, status, "Cell invocation failed");
-                    cellar::sdk::http::Response::new(
+                    cellule::sdk::http::Response::new(
                         status,
                         "{\"error\":\"repository Cell request failed\"}",
                         vec![("content-type".into(), "application/json".into())],
@@ -1120,7 +1120,7 @@ pub(crate) fn compiled_with_xet_limit(
             // command envelope must remain replayable when an owner route expires.
             let body = request_bytes(&context, request.body).await?;
             let target = Address::parse(url.path())?;
-            request.body = cellar::engine_api::RequestBody::Bytes(body.into());
+            request.body = cellule::engine_api::RequestBody::Bytes(body.into());
             let mut response = context
                 .namespace(target.namespace())?
                 .get_by_name(&target.name())

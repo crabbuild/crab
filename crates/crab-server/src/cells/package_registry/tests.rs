@@ -199,7 +199,7 @@ async fn starting_an_upload_reclaims_parts_of_expired_sessions() {
     assert_eq!(reclaimed, [vec!["abandoned-part".to_owned()], Vec::new()]);
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -329,7 +329,7 @@ async fn catalog_two_phase_reservation_retirement_and_reuse() {
 
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -748,7 +748,7 @@ async fn registry_cell_enforces_upload_offsets_dependencies_tokens_and_restore()
 
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -825,7 +825,7 @@ fn asset(package: &str, version: &str) -> PublishPackageAssetInput {
 async fn shutdown(node: runtime::RunningCells) {
     runtime::finish_shutdown(
         node.node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

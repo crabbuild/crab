@@ -101,7 +101,7 @@ pub enum Error {
     #[error("embedded Cell runtime initialization failed")]
     Cell(#[from] cells::Error),
     #[error("embedded Cell runtime stopped unexpectedly: {0:?}")]
-    CellStopped(cellar::sdk::NodeOutcome),
+    CellStopped(cellule::sdk::NodeOutcome),
     #[error("the node that owns this repository is unavailable")]
     RepositoryOwner(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(

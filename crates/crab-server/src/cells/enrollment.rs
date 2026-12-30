@@ -6,7 +6,7 @@ use super::{
     approvals::{Directory, Terms, hex},
 };
 use crate::{ActionsExecutorConfig, actions::plan::Plan};
-use cellar::sdk::{Application, DeploymentGraph, ExternalNodeServices};
+use cellule::sdk::{Application, DeploymentGraph, ExternalNodeServices};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey, pkcs8::DecodePrivateKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -21,7 +21,7 @@ pub(crate) fn executor_memory_bytes(slots: u8) -> u64 {
 pub(crate) fn has_executor_memory(memory: u64, slots: u8) -> bool {
     // Cellar accounts for the entire reservation. Keep at least 1 GiB
     // for the server below the high watermark on both host and cgroup.
-    cellar::sdk::PressureConfig::from_limits(Some(memory), None)
+    cellule::sdk::PressureConfig::from_limits(Some(memory), None)
         .high_bytes
         .is_some_and(|high| high >= executor_memory_bytes(slots) + (1 << 30))
 }
@@ -289,7 +289,7 @@ impl Enrollment {
 // to authorize placement. A controller never owns an engine, even for cleanup.
 struct Remote(String);
 
-impl cellar::sdk::containers::SandboxExecutor for Remote {
+impl cellule::sdk::containers::SandboxExecutor for Remote {
     fn configuration_digest(&self) -> &str {
         &self.0
     }
@@ -300,11 +300,11 @@ impl cellar::sdk::containers::SandboxExecutor for Remote {
 
     fn execute(
         self: Arc<Self>,
-        _: cellar::sdk::Context,
+        _: cellule::sdk::Context,
         _: String,
         _: serde_json::Value,
-    ) -> cellar::sdk::HandlerFuture<serde_json::Value> {
-        use cellar::sdk::containers::{SandboxFailure, SandboxFailureKind};
+    ) -> cellule::sdk::HandlerFuture<serde_json::Value> {
+        use cellule::sdk::containers::{SandboxFailure, SandboxFailureKind};
         Box::pin(async {
             Err(SandboxFailure {
                 kind: SandboxFailureKind::Refused,

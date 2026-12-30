@@ -15,7 +15,7 @@ const collector = strict("shell.cjs");
 // The host delivers files under this prefix, and nothing under another one.
 const inbox = "$TMPDIR/in-";
 const imageVariables = ["PATH=/usr/bin:/bin", "HOME=/nonexistent", "TOOLS=/opt/tools", "NOTE=a=b\nc", "EMPTY=",
-    "CELLAR_NODE_ID=node", "CLOUDFLARE_REGION=REGN", ""].join("\0");
+    "CELLAR_NODE_ID=node", "CELLULE_NODE_ID=node", "CLOUDFLARE_REGION=REGN", ""].join("\0");
 // The prelude replaces parts of Node before the runner uses them.
 function collect(step, ttl = 60000, following = [], source, file_scope, prelude = "", visible = { lines: ["approved"] }, proxy) {
     const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
@@ -508,7 +508,7 @@ test("a skipped step observes an empty workspace", () => {
 test("steps start with the variables of the runner image", () => {
     const result = collect({ run: [
         `test "$TOOLS:$NOTE:\${EMPTY-unset}" = "/opt/tools:a=b`, 'c:"',
-        `test "\${CELLAR_NODE_ID-unset}:\${CLOUDFLARE_REGION-unset}" = unset:unset`,
+        `test "\${CELLAR_NODE_ID-unset}:\${CELLULE_NODE_ID-unset}:\${CLOUDFLARE_REGION-unset}" = unset:unset:unset`,
         'touch "$HOME/writable"',
     ].join("\n") }, 60000, [
         { step: { env: { TOOLS: "/own" }, run: 'test "$TOOLS" = /own' } },

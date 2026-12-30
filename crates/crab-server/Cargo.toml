@@ -32,8 +32,8 @@ blake3 = { workspace = true }
 bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
-cellar = { workspace = true }
-cellar-container = { workspace = true }
+cellule = { workspace = true }
+cellule-container = { workspace = true }
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }

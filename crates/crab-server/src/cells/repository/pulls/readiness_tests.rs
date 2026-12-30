@@ -460,7 +460,7 @@ async fn missing_closed_and_archived_pulls_reject_readiness_changes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn native_restart_restores_draft_readiness_and_command_receipts() {
-    use cellar::sdk::{NodeOutcome, ShutdownMode};
+    use cellule::sdk::{NodeOutcome, ShutdownMode};
     let directory = tempfile::tempdir().unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();

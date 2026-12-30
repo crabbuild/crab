@@ -913,7 +913,7 @@ jobs:
               raise SystemExit("expected exactly one native process receipt")
           receipt = json.loads(receipts[0].read_text())
           packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-          sdk = next(package for package in packages if package["name"] == "cellar-main")
+          sdk = next(package for package in packages if package["name"] == "cellule")
           # The build names the revision of a Git source after the version.
           revision = sdk["source"].partition("#")[2][:9]
           sdk_version = f"{sdk['version']}+{revision}" if revision else sdk["version"]

@@ -373,10 +373,10 @@ class CellarBoundaryTests(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 return GATES.check_cell_runtime_server_boundary(root, metadata)
 
-    def test_cellar_import_is_admitted(self):
-        self.assertTrue(self.check_source("use cellar::sdk::Node;\n"))
+    def test_cellule_sdk_and_container_are_admitted(self):
+        self.assertTrue(self.check_source("use cellule::sdk::Node;\n", ("cellule", "cellule-container")))
 
-    def test_cellule_import_is_rejected(self):
+    def test_retired_cellule_runtime_import_is_rejected(self):
         self.assertFalse(self.check_source("use cellule_runtime::CellRuntime;\n"))
 
     def test_native_construction_is_confined_to_the_runtime_module(self):

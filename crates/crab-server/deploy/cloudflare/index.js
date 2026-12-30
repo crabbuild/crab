@@ -19,7 +19,7 @@ export class CrabContainer extends Container {
       CRAB_CA_B64: env.CRAB_CA_B64,
       CRAB_CERT_B64: env.CRAB_CERT_B64,
       CRAB_KEY_B64: env.CRAB_KEY_B64,
-      RUST_LOG: 'crab_server=info,cellar=warn',
+      RUST_LOG: 'crab_server=info,cellule=warn',
     };
   }
   async onStop() {

@@ -1812,7 +1812,7 @@ async fn chunked_upload_resumes_after_cellar_restart() {
     crate::cells::runtime::finish_shutdown(
         node1
             .node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )
@@ -1904,7 +1904,7 @@ async fn chunked_upload_resumes_after_cellar_restart() {
     crate::cells::runtime::finish_shutdown(
         node2
             .node
-            .shutdown(cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

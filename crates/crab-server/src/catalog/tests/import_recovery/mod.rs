@@ -388,7 +388,7 @@ async fn native_import_retirement_check_observes_a_new_shard_head() {
     ));
     crate::cells::runtime::finish_shutdown(
         node.node
-            .shutdown(::cellar::sdk::ShutdownMode::Preserve)
+            .shutdown(::cellule::sdk::ShutdownMode::Preserve)
             .await
             .unwrap(),
     )

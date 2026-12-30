@@ -475,7 +475,7 @@ async fn queue_history_retirement(
 }
 
 async fn perform_scale_down(State(server): State<Arc<Server>>) -> Response {
-    match server.request_graceful_shutdown(cellar::sdk::ShutdownMode::Handoff) {
+    match server.request_graceful_shutdown(cellule::sdk::ShutdownMode::Handoff) {
         Ok(()) => (StatusCode::ACCEPTED, Json(json!({"status": "draining"}))).into_response(),
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
