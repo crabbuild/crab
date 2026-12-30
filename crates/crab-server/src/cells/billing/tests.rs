@@ -27,6 +27,51 @@ fn ticket(payer: Uuid) -> Ticket {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_checkpoint_fences_late_siblings_but_a_superseded_attempt_can_retry() {
+    use crate::cells::repository::git_publication::{
+        BillingOwner, ReleaseRoot, ReserveRoot, RootChange, RootRequest,
+    };
+
+    let runtime = start().await;
+    let client = &runtime.client;
+    let repo = Uuid::now_v7();
+    client.initialize(repo).await.unwrap();
+    let owner = BillingOwner {
+        organization: Uuid::now_v7(),
+        ownership_epoch: 1,
+    };
+    let reserve = async |before: &str, after: &str| {
+        let request = RootRequest {
+            attempt: Uuid::now_v7(),
+            change: RootChange {
+                owner,
+                placement: 1,
+                before_digest: before.repeat(64),
+                after_digest: after.repeat(64),
+            },
+        };
+        client
+            .command::<ReserveRoot>(repo, identity(), request)
+            .await
+            .unwrap()
+            .output
+    };
+    let first = reserve("a", "b").await.unwrap();
+    client
+        .command::<ReleaseRoot>(repo, identity(), (first, false))
+        .await
+        .unwrap();
+    let winner = reserve("a", "c").await.unwrap();
+    client
+        .command::<ReleaseRoot>(repo, identity(), (winner, true))
+        .await
+        .unwrap();
+    assert!(reserve("a", "d").await.is_none());
+    assert!(reserve("c", "d").await.is_some());
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upload_replay_and_policy_changes_preserve_capacity() {
     let runtime = start().await;
     let client = &runtime.client;

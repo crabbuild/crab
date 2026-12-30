@@ -82,6 +82,7 @@ fn remember(context: &Transaction<'_>, id: String) -> Result<()> {
 
 const PENDING: &str = "git/publication/pending";
 const PENDING_ROOT: &str = "git/publication/pending-root";
+const LAST_REPLACED_ROOT: &str = "git/publication/last-replaced-root";
 const BILLING_SEQUENCE: &str = "git/publication/billing-sequence";
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -799,7 +800,12 @@ impl Mutation for ReserveRoot {
                 MutationResult::Rejected(None)
             });
         }
-        if context.document::<Pending>(PENDING)?.is_some() {
+        // Maintenance can finish preparing a competing checkpoint just after
+        // recovery releases the winner. Its stale CAS would strand a new reservation.
+        if context.document::<Pending>(PENDING)?.is_some()
+            || context.document::<String>(LAST_REPLACED_ROOT)?.as_ref()
+                == Some(&change.before_digest)
+        {
             return Ok(MutationResult::Rejected(None));
         }
         // The checkpoint CAS and Git activation have independent storage keys.
@@ -832,14 +838,19 @@ pub(crate) struct ReleaseRoot;
 impl Mutation for ReleaseRoot {
     const CLASS: &'static str = super::CLASS;
     const ID: u32 = 510;
-    type Input = RootReservation;
+    type Input = (RootReservation, bool);
     type Output = ();
 
     fn execute(
         context: &mut Transaction<'_>,
-        reservation: RootReservation,
+        (reservation, confirmed): Self::Input,
     ) -> Result<MutationResult<()>> {
         if context.document::<RootReservation>(PENDING_ROOT)?.as_ref() == Some(&reservation) {
+            // A superseded CAS may leave the same bytes under a new provider token.
+            // Only a confirmed transition proves the predecessor was replaced.
+            if confirmed {
+                context.put_document(LAST_REPLACED_ROOT, &reservation.change.before_digest)?;
+            }
             context.delete_document(PENDING_ROOT)?;
         }
         Ok(MutationResult::Success(()))

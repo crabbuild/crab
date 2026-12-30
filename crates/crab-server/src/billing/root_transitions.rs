@@ -329,7 +329,7 @@ impl Billing {
         }
         let prepared = self.prepared(repository.id, &reservation.change).await?;
         if prepared.confirmed || prepared.superseded {
-            return release(&cells, repository.id, reservation).await;
+            return release(&cells, repository.id, reservation, prepared.confirmed).await;
         }
         let layout = &repository.layout;
         let (bytes, meta) = observe_root(layout, None).await?;
@@ -375,16 +375,19 @@ impl Billing {
             change.after_digest.clone(),
             None,
         );
-        if !super::write::<roots::Resolve>(&self.cells, input)
+        let confirmed = if super::write::<roots::Resolve>(&self.cells, input)
             .await?
             .output
         {
+            false
+        } else {
             let prior = self.prepared(repository.id, change).await?;
             if !prior.superseded && !prior.confirmed {
                 return Err(Error::Reconcile);
             }
-        }
-        release(&cells, repository.id, reservation).await
+            prior.confirmed
+        };
+        release(&cells, repository.id, reservation, confirmed).await
     }
 
     async fn prepared(&self, repository: Uuid, change: &RootChange) -> Result<Prepared, Error> {
@@ -463,7 +466,7 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        release(cells, repository, reservation).await
+        release(cells, repository, reservation, true).await
     }
 }
 
@@ -507,9 +510,10 @@ async fn release(
     cells: &CellClient,
     repository: Uuid,
     reservation: RootReservation,
+    confirmed: bool,
 ) -> Result<(), Error> {
     cells
-        .command::<ReleaseRoot>(repository, identity()?, reservation)
+        .command::<ReleaseRoot>(repository, identity()?, (reservation, confirmed))
         .await?;
     Ok(())
 }
