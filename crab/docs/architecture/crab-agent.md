@@ -3020,12 +3020,21 @@ effect or child retirement.
 
 ### Local checks during implementation
 
+The [Rust CI job](../../../.github/workflows/rust.yml) selects four
+loopback tests for Agent changes, manual runs and merge groups. It reuses
+the server test build with Node 24 and headless Chromium. The tests cover
+Ask continuation in the embedded UI, Cellar owner handoff, command refusal
+without an executor and [repair through a draft PR](../../../crates/crab-server/CELLAR.md#repair-a-committed-crab-checkout).
+Keep signed Linux commands and paid provider trials on dedicated hosts.
+
 From the repository root, after the documented toolchain and storage checks,
-run the affected suites in this order. Add focused worker and agent tests
-with the first implementation. Keep Linux daemon and real provider trials
-in isolated qualification environments.
+run the affected suites in this order. Install Chromium as described in the
+[worker guide](../../../packages/agent-worker/README.md#run-the-server-integration-tests).
 
 ```sh
+npm ci --prefix packages/agent-worker --ignore-scripts
+npm run typecheck --prefix packages/agent-worker
+npm test --prefix packages/agent-worker
 npm ci --prefix packages/ui
 npm run typecheck --prefix packages/ui
 npm test --prefix packages/ui
