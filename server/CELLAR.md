@@ -1609,6 +1609,33 @@ python crates/crab-server/tests/qualify_agent_restore.py \
    After disablement, expect an unchanged main branch, the reviewed file
    on one new branch and the original draft PR.
 
+### Repair a committed Crab checkout
+
+Use a reviewed checkout on a trusted machine. This [local trial](src/api/agents/qualification_tests.rs)
+copies the committed tree to a disposable private Git remote without
+history. No working files are published. The model is always a loopback
+fixture. No provider key or external repository is needed.
+
+Build the embedded UI and install the [pinned worker](../../packages/agent-worker/README.md)
+and Playwright Chromium. Run from the repository root.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked -- \
+  --ignored --exact api::agents::tests::qualification::qualify_committed_crab_change_in_chromium \
+  --test-threads=1 --nocapture
+```
+
+The disposable base marks a complete 4096-byte body as truncated and
+omits the regression tests. Chromium opens the issue, selects **Implement
+with Agent**, reviews both files and approves one digest. Expect one
+draft after session deletion and a fetched commit whose only parent is
+the disposable base. Compare the reported tree with `git rev-parse HEAD^{tree}`.
+The original branch stays unchanged.
+
+This tests source reads, editing, review and publication. The
+[signed build trial](#exercise-the-signed-command-path) separately checks
+execution. The local publication trial never runs model output on the host.
+
 ### Verify a Rust and React fix
 
 For a single session without a restore, start with the

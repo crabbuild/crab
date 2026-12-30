@@ -1,25 +1,34 @@
-// A single synthetic issue on the Rust test server. Never execute an arbitrary
-// model response. The Python verifier also checks the complete fixed file set.
+// Only the fixed synthetic form runs in the host verifier. The Crab trial
+// compares bytes here and verifies the entire fetched Git tree in Rust.
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const { chromium, expect } = createRequire(
   new URL("../../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
-const [, , origin, base] = process.argv;
+const [, , origin, base, crab] = process.argv;
 expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 expect(base).toMatch(/^[a-f0-9]{40}$/);
 const driver = fileURLToPath(new URL("./agent_validation.py", import.meta.url));
-const fixture = JSON.parse(execFileSync("python3", ["-B", driver, "fixture"]));
+const fixture = JSON.parse(
+  crab
+    ? readFileSync(crab, "utf8")
+    : execFileSync("python3", ["-B", driver, "fixture"]),
+);
 function verify(stage, files) {
+  if (crab) {
+    expect(files).toEqual(fixture.after);
+    return;
+  }
   const report = execFileSync("python3", ["-B", driver, stage], {
     input: JSON.stringify(files),
     timeout: 90000,
   });
   console.log(report.toString().trim());
 }
-verify("base", fixture.before);
+if (!crab) verify("base", fixture.before);
 const browser = await chromium.launch();
 try {
   const page = await browser.newPage({ baseURL: origin });
@@ -35,6 +44,11 @@ try {
   await page.getByRole("link", { name: "Implement with Agent" }).click();
   const preview = page.getByRole("region", { name: "Selected issue" });
   await expect(preview).toContainText(fixture.issue.body);
+  if (crab) {
+    expect(Buffer.byteLength(fixture.issue.body)).toBe(4096);
+    await expect(preview).toContainText("Full issue body shown.");
+    await expect(preview).not.toContainText("Only this excerpt");
+  }
   await page
     .getByLabel("Development request", { exact: true })
     .fill(fixture.prompt);
@@ -63,7 +77,7 @@ try {
   const snapshot = await read(session);
   const { usage, revision } = snapshot;
   console.log(
-    "Synthetic Develop",
+    crab ? "Crab Develop" : "Synthetic Develop",
     snapshot.status,
     snapshot.tool_calls,
     "tools",
@@ -119,13 +133,13 @@ try {
     false,
   );
   const review = await read(session + "/changes?revision=" + revision);
-  const body = "Refs #1\n\nShow the name error.";
+  const body = "Refs #1\n\n" + (crab ? fixture.body : "Show the name error.");
   expect(review).toMatchObject({
     revision,
     workspace_revision: 1,
     current_head: base,
     branch_exists: false,
-    file_count: 3,
+    file_count: Object.keys(fixture.after).length,
     commit: null,
     pull: null,
     proposal: { title: fixture.title, message: fixture.title, body },
@@ -224,7 +238,7 @@ try {
     draft: true,
     head_oid: commit,
   });
-  console.log("Synthetic Git", { base, commit });
+  console.log(crab ? "Crab Git" : "Synthetic Git", { base, commit });
 } finally {
   await browser.close();
 }

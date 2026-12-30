@@ -2813,6 +2813,16 @@ observed behavior and policy compliance independently of the model's wording.
    normal policy. Expire the session and verify that the PR survives while
    private payloads, source root and compute charges are released.
 
+The [committed checkout trial](../../../crates/crab-server/CELLAR.md#repair-a-committed-crab-checkout)
+seeds an issue preview defect in a disposable copy of Crab. A scripted
+Pi session must restore the [Rust excerpt logic and regression tests](../../../crates/crab-server/src/api/agents/excerpt.rs)
+and [React preview](../../../packages/ui/src/features/agents/issue.tsx).
+The fetched tree must match the complete original tree, including paths
+outside the review. The object-store budget from opening the issue through
+deleting the conversation is under 4,096 GETs and HEADs combined, 512 LISTs,
+512 PUTs and 64 MiB read. The counter includes ranges in GETs and excludes
+initial receive and the final independent fetch.
+
 **2026-12-27, validation form.** The [small private fixture](../../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix)
 used Pi 1.4.0, Node 24.15.0 and Cellar 0.4.0 on one macOS arm64 host.
 Chromium selected **Implement with Agent** on issue 1. Seven loopback

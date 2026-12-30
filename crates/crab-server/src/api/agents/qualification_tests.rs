@@ -1,4 +1,4 @@
-//! Exercise the same private, fixed task through Pi with a scripted or explicitly paid provider.
+//! Exercise private issue fixes through Pi. Only the synthetic form may use a paid provider.
 use super::*;
 use tokio::process::Command;
 
@@ -45,9 +45,9 @@ async fn scripted(
         2 => call("read_issue", json!({"number":1})),
         4 => {
             assert_eq!(receipt(3)["body"], fixture["issue"]["body"]);
-            call("read_workspace", json!({"path":"validation.rs"}))
+            call("read_workspace", json!({"path":fixture["paths"][0]}))
         }
-        6 => call("read_workspace", json!({"path":"form.jsx"})),
+        6 => call("read_workspace", json!({"path":fixture["paths"][1]})),
         8 => {
             let mut edits = Vec::new();
             for i in [5, 7] {
@@ -57,14 +57,21 @@ async fn scripted(
                 let change = &fixture["replacements"][path];
                 edits.push(json!({"path":path,"expected":page["version"],"find":change[0],"text":change[1],"delete":false}));
             }
-            edits.push(json!({"path":"validation_tests.rs","expected":"absent","text":fixture["after"]["validation_tests.rs"],"delete":false}));
+            for (path, text) in fixture["after"].as_object().unwrap() {
+                if fixture["before"].get(path).is_none() {
+                    edits.push(json!({"path":path,"expected":"absent","text":text,"delete":false}));
+                }
+            }
             call("edit_files", json!({"revision":0,"edits":edits}))
         }
         10 => {
-            assert_eq!(receipt(9)["file_count"], 3);
+            assert_eq!(
+                receipt(9)["file_count"],
+                fixture["after"].as_object().unwrap().len()
+            );
             call(
                 "propose_changes",
-                json!({"revision":1,"title":fixture["title"],"message":fixture["title"],"body":"Show the name error."}),
+                json!({"revision":1,"title":fixture["title"],"message":fixture["title"],"body":fixture["body"]}),
             )
         }
         12 => {
@@ -89,7 +96,9 @@ async fn qualify_synthetic_develop_in_chromium() {
         .await
         .unwrap();
     assert!(fixture.status.success());
-    let fixture = Arc::new(serde_json::from_slice::<Value>(&fixture.stdout).unwrap());
+    let mut fixture = serde_json::from_slice::<Value>(&fixture.stdout).unwrap();
+    fixture["paths"] = json!(["validation.rs", "form.jsx"]);
+    fixture["body"] = json!("Show the name error.");
     let checkout = tempfile::tempdir().unwrap();
     let tree = checkout.path();
     git::success(tree, &["init", "-b", "main", "--template="]).await;
@@ -99,6 +108,105 @@ async fn qualify_synthetic_develop_in_chromium() {
     git::success(tree, &["add", "validation.rs", "form.jsx"]).await;
     git::success(tree, &["commit", "-m", "Add the name form"]).await;
     let base = git::success(tree, &["rev-parse", "HEAD"]).await;
+    develop(tree, &base, &fixture, None).await;
+    assert_eq!(
+        git::success(tree, &["ls-tree", "--name-only", "-r", "FETCH_HEAD"]).await,
+        "form.jsx\nvalidation.rs\nvalidation_tests.rs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "pushes a disposable Crab tree to local Git receive and requires pinned Pi and Chromium"]
+async fn qualify_committed_crab_change_in_chromium() {
+    use std::path::Path;
+
+    let checkout = tempfile::tempdir().unwrap();
+    let tree = checkout.path().join("crab.git");
+    let pin = git::crab_revision().await;
+    git::bare_with_alternates(Path::new("."), &tree).await;
+    git::success(&tree, &["config", "pack.threads", "1"]).await;
+    let target = git::success(&tree, &["rev-parse", &format!("{pin}^{{tree}}")]).await;
+    git::success(&tree, &["read-tree", &target]).await;
+
+    // Reintroduce the boundary bug only in the disposable index. No source
+    // history or working files are sent to Crab or used as the expected result.
+    let rust = "crates/crab-server/src/api/agents/excerpt.rs";
+    let ui = "packages/ui/src/features/agents/issue.tsx";
+    let mut fixture = json!({
+        "issue":{"title":"Complete issue marked as truncated","body":"🦀".repeat(1024)},
+        "prompt":"Fix the 4 KiB boundary in Rust, cover it and label complete issues in React.",
+        "title":"Report complete issue previews","body":"Handle exact byte limits.",
+        "paths":[rust,ui],"before":{},"after":{},"replacements":{}
+    });
+    for path in [rust, ui] {
+        let blob = git::git(&tree, &["show", &format!("{pin}:{path}")]).await;
+        assert!(blob.status.success());
+        let fixed = String::from_utf8(blob.stdout).unwrap();
+        let (old, new) = if path == rust {
+            let (_, tail) = fixed.split_once("if take < line.len()").unwrap();
+            let ending = tail.split_once("#[cfg(test)]").unwrap().0;
+            (
+                format!("if take < line.len() || out.len() == LIMIT{ending}"),
+                format!("if take < line.len(){tail}"),
+            )
+        } else {
+            (
+                "Issue preview.".to_owned(),
+                "Full issue body shown.".to_owned(),
+            )
+        };
+        assert_eq!(fixed.matches(&new).count(), 1);
+        let before = fixed.replace(&new, &old);
+        let source = checkout.path().join("input");
+        std::fs::write(&source, &before).unwrap();
+        let oid = git::success(
+            &tree,
+            &[
+                "hash-object",
+                "-w",
+                "--no-filters",
+                source.to_str().unwrap(),
+            ],
+        )
+        .await;
+        git::success(
+            &tree,
+            &["update-index", "--cacheinfo", "100644", &oid, path],
+        )
+        .await;
+        fixture["before"][path] = json!(before);
+        fixture["after"][path] = json!(fixed);
+        fixture["replacements"][path] = json!([old, new]);
+    }
+    let start = git::success(&tree, &["write-tree"]).await;
+    assert_ne!(start, target);
+    let base = git::success(
+        &tree,
+        &[
+            "commit-tree",
+            &start,
+            "-m",
+            "Reproduce the issue preview bug",
+        ],
+    )
+    .await;
+    git::success(&tree, &["update-ref", "refs/heads/main", &base]).await;
+    let input = checkout.path().join("fixture.json");
+    std::fs::write(&input, serde_json::to_vec(&fixture).unwrap()).unwrap();
+    develop(&tree, &base, &fixture, Some(&input)).await;
+    assert_eq!(
+        git::success(&tree, &["rev-parse", "FETCH_HEAD^{tree}"]).await,
+        target
+    );
+    eprintln!("Verified the complete Crab tree {target} from {pin}");
+}
+
+async fn develop(
+    tree: &std::path::Path,
+    base: &str,
+    fixture: &Value,
+    crab: Option<&std::path::Path>,
+) {
     let (_key, mut p) = profile();
     p.max_input_tokens = 80_000;
     p.max_output_tokens = 3_000;
@@ -107,20 +215,24 @@ async fn qualify_synthetic_develop_in_chromium() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;
-    let provider = if configure(&mut p, &mut exec) {
+    // The checkout trial is always loopback, even with a live key configured.
+    exec.actor_spend_microusd = p.max_spend_microusd;
+    exec.repository_spend_microusd = p.max_spend_microusd;
+    let provider = if crab.is_none() && configure(&mut p, &mut exec) {
         eprintln!("Qualifying paid DeepSeek Develop with synthetic context");
         None
     } else {
-        eprintln!("Qualifying loopback Develop with synthetic context");
+        eprintln!("Qualifying loopback Develop");
         let model = Router::new()
             .route("/chat/completions", post(scripted))
-            .with_state(fixture.clone());
+            .with_state(Arc::new(fixture.clone()));
         Some(tokio::spawn(async move {
             axum::serve(listener, model).await.unwrap()
         }))
     };
     p.execution = Some(exec);
-    let mut h = harness(p).await;
+    let store = Arc::new(crate::tests::auth_state::DelayedAuth::default());
+    let mut h = Harness::with_agent(p, crab_storage::Store::new(store.clone())).await;
     let cleanup = tokio::spawn(crate::server::management::action_sources::run(
         h.server.clone(),
         h.source_work.take().unwrap(),
@@ -142,19 +254,28 @@ async fn qualify_synthetic_develop_in_chromium() {
         .unwrap();
     let token = token["token"].as_str().unwrap();
     assert!(git::with_http_token(tree, token, &["push", &remote, "main"]).await);
+    h.server.repositories.values()[0]
+        .finish_maintenance()
+        .await
+        .unwrap();
     h.write(Method::POST,"/api/repos/team/private/issues",&alice,
         json!({"request_id":Uuid::now_v7(),"title":fixture["issue"]["title"],"body":fixture["issue"]["body"]}))
         .await.error_for_status().unwrap();
+    // Exclude initial Git receive and the independent verification fetch.
+    let _ = std::mem::take(&mut *store.requests.lock().unwrap());
     let passed = Command::new("node")
         .arg("tests/qualify_agent_develop.mjs")
         .arg(&h.origin)
-        .arg(&base)
+        .arg(base)
+        .args(crab)
         .env_remove("CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE")
         .kill_on_drop(true)
         .status()
         .await
         .unwrap()
         .success();
+    let cost = std::mem::take(&mut *store.requests.lock().unwrap());
+    eprintln!("Issue through review, publication and deletion {cost:?}");
     let repo = h.server.repositories.values()[0].clone();
     let view = repo.open_ref_view().await.unwrap();
     let branches: Vec<_> = view
@@ -173,20 +294,20 @@ async fn qualify_synthetic_develop_in_chromium() {
         provider.abort();
     }
     assert!(passed && fetched);
+    assert!(
+        cost.gets + cost.heads < 4096
+            && cost.lists < 512
+            && cost.puts < 512
+            && cost.read_bytes < 64 << 20,
+        "{cost:?}"
+    );
     assert_eq!(view.refs()["refs/heads/main"], base);
     assert_eq!(
-        git::success(tree, &["rev-parse", "FETCH_HEAD^"]).await,
+        git::success(tree, &["show", "-s", "--format=%P", "FETCH_HEAD"]).await,
         base
     );
-    assert_eq!(
-        git::success(tree, &["ls-tree", "--name-only", "-r", "FETCH_HEAD"]).await,
-        "form.jsx\nvalidation.rs\nvalidation_tests.rs"
-    );
-    for path in ["validation.rs", "form.jsx", "validation_tests.rs"] {
+    for (path, expected) in fixture["after"].as_object().unwrap() {
         let blob = git::git(tree, &["show", &format!("FETCH_HEAD:{path}")]).await;
-        assert!(
-            blob.status.success()
-                && blob.stdout == fixture["after"][path].as_str().unwrap().as_bytes()
-        );
+        assert!(blob.status.success() && blob.stdout == expected.as_str().unwrap().as_bytes());
     }
 }
