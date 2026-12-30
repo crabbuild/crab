@@ -1648,6 +1648,20 @@ offline on the rebased tree. Its Linux guest build remains unverified.
 Keep the full build gate open. Repeat on a dedicated executor before
 approving an image for Crab development.
 
+**2026-12-30, build inputs.** The [build program](../../../crates/crab-server/tests/agent_build.py)
+now verifies the raw files and index in each guest before installation.
+Previously a changed file could reach npm even after a separate checkout
+probe passed. The [regression test](../../../crates/crab-server/tests/test_qualify_agent_guest.py)
+reproduced this with both staged and unstaged changes in all three build
+modes. All six now stop before npm starts.
+
+On macOS ARM64, tree `3fc80e54a35e67e8776ad36e082dd434c3871310`
+had 7,590 files and 24 links. The offline UI install took 4.57 seconds
+with Node 24.15.0. The cold and repeat builds took 27.64 and 27.43 seconds.
+Each verified 656 assets totaling 112,745,955 bytes. The final manifest
+matched the ordinary UI build. This run used the host toolchain. The
+signed Linux build remains open.
+
 **Signed build trial, 2026-12-29.** The [signed scenario](../../../crates/crab-server/CELLAR.md#exercise-the-signed-command-path)
 uses a loopback model and the same reviewed tree as the [direct build](../../../crates/crab-server/CELLAR.md#verify-the-linked-server).
 It requires one guest to verify the Git tree, build the UI, link Crab Server
@@ -2847,6 +2861,26 @@ build and runtime identity check before Pi proposes publication.
 Allow 48 MiB of additional reads per guest for a source pack, based on
 the measured 43 MB checkout. The combined limit is 160 MiB. Request
 limits stay unchanged. This scenario still needs a signed Linux run.
+
+**2026-12-30, complete Crab repair.** On macOS ARM64 with Cellar
+`2b7e56bd9`, Node 24.15.0 and Pi 1.4.0, embedded Chromium approved
+the two-file repair in three private repositories. Each independent
+fetch matched tree `839cf68c82595c5ccb1d8bfa6a8977a83ecbf13e`.
+The original branch stayed put. Each repository retained one Agent
+branch and one draft after session deletion. A lost branch reply needed
+explicit approval again to create the draft. A lost draft reply needed
+only a receipt check.
+
+| Lost reply | GET (range) | HEAD | LIST | PUT | DELETE | Bytes read | Bytes written |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| None | 1,183 (124) | 270 | 51 | 105 | 6 | 3,919,940 | 1,001,201 |
+| Branch | 1,401 (126) | 324 | 58 | 117 | 8 | 4,114,329 | 1,008,282 |
+| Draft | 1,334 (121) | 308 | 54 | 105 | 6 | 4,050,570 | 1,001,203 |
+
+Each session used five tools and a scripted loopback provider. These
+measurements cover one local peer and exclude signed commands. Earlier
+attempts timed out during sign-in on a slow loopback connection. All
+three passed after a host restart with the same navigation deadline.
 
 **2026-12-27, validation form.** The [small private fixture](../../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix)
 used Pi 1.4.0, Node 24.15.0 and Cellar 0.4.0 on one macOS arm64 host.

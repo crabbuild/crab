@@ -18,21 +18,23 @@ def run(stage, *args):
         raise SystemExit(1)
 
 
-def issue_regression(target):
-    rust = "crates/crab-server/src/api/agents/excerpt.rs"
-    react = "packages/ui/src/features/agents/issue.tsx"
+def verify_inputs(target):
     if target:
-        # The guest applies edits to files only. Compare the two raw blobs
-        # against the original reviewed tree before running any build scripts.
-        for path in (rust, react):
+        # Only the repair guest has edits. Reconstruct its expected index
+        # without Git filters before checking every file against the review.
+        for path in ("crates/crab-server/src/api/agents/excerpt.rs", "packages/ui/src/features/agents/issue.tsx"):
             oid = subprocess.check_output(["git", "hash-object", "-w", "--no-filters", path], text=True)
             subprocess.run(["git", "update-index", "--cacheinfo", "100644", oid.strip(), path], check=True)
-        # The index still describes unedited paths even if their files changed.
-        # Check the actual build inputs before any installation or compilation.
-        verifier = Path(__file__).with_name("verify_agent_tree.py")
-        subprocess.run([sys.executable, "-I", "-S", verifier, target], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        target = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    # Each command has a fresh checkout. A previous guest's receipt cannot
+    # establish which bytes this guest will compile.
+    verifier = Path(__file__).with_name("verify_agent_tree.py")
+    subprocess.run([sys.executable, "-I", "-S", verifier, target], check=True,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+
+def issue_regression(repaired):
     # The broken tree lacks the regression tests. Run an independent assertion
     # on both revisions and include the restored unit tests on the second.
     probe = '''
@@ -51,7 +53,7 @@ fn issue_body() {
                        input=probe.encode(), stderr=subprocess.DEVNULL, check=True)
         result = subprocess.run([test, "--test-threads=1"], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
-    if not target:
+    if not repaired:
         if result.returncode != 7:
             raise SystemExit(1)
         print("excerpt clipped")
@@ -120,8 +122,9 @@ if __name__ == "__main__":
     os.environ.update(RAYON_NUM_THREADS="2", GOMAXPROCS="2", npm_config_offline="true",
                       CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0", TOKIO_WORKER_THREADS="2")
     try:
+        verify_inputs(args[0] if args else None)
         if mode in ("repair", "regression"):
-            issue_regression(args[0] if args else None)
+            issue_regression(mode == "repair")
         manifest_digest = ui(mode)
         if mode != "ui":
             server(mode in ("binary", "repair"), manifest_digest, args[1] if args else None)

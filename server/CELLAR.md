@@ -923,7 +923,7 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Ask](docs/repository-apis.md#run-a-private-ask-conversation) | macOS and Linux ARM64 with Node 24, one [live synthetic DeepSeek conversation](../../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium) on macOS | Approved live task corpus, retention and rates |
 | [Develop from an Ask answer](docs/repository-apis.md#develop-from-an-ask-answer) | macOS ARM64 with Pi and a loopback provider, one archived answer, separate admission, deletion and draft recovery in Chromium | Live provider and cross-host recovery |
 | [Edit and publish](docs/repository-apis.md#review-private-text-changes) | Git and PR receipt checks after lost replies on macOS ARM64, independent required Actions runs on Linux ARM64 | Representative changes on signed release media |
-| [Implement an issue](#verify-a-rust-and-react-fix) | Fixed Rust and React form, embedded Chromium, cold publication recovery and a separate status writer | Full Crab checkout and live model with signed offline commands |
+| [Implement an issue](#verify-a-rust-and-react-fix) | Rust and React form, cold recovery and independent checks. [Complete Crab tree](#repair-a-committed-crab-checkout) with embedded Chromium and lost branch and draft replies | Signed offline repair build and live Develop |
 | [Ask about changes](docs/repository-apis.md#attach-a-source) | [Chromium and Pi](../../crab/docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews), 98 changed paths and 2,400 unchanged files, base movement during preview rejected | Representative production repositories and fleet load |
 | [Investigate failure](../../crab/docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews) | Rendered page, wrong merge rejected, separate repair and recheck. Chromium with fixture responses for selected lines | Selected lines through the signed Actions runner, live provider and fleet contention |
 | [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
@@ -1247,8 +1247,11 @@ disposable Linux daemon with a [16 GiB root overlay](#disk-space-for-jobs).
 Use a tree containing the reviewed [guest program](tests/agent_build.py).
 The build gets two CPUs, 4 GiB of memory, no swap and no network. Both
 passes share a 480-second command limit. The checkout probe runs first
-in its own guest. This measures the image and command budget independently
-of signed enrollment, model calls and the live session deadline.
+in its own guest. Each build verifies the index and raw working files
+against its own committed tree before installation. The checkout probe
+cannot attest to files in the next guest. This measures the image and
+command budget independently of signed enrollment, model calls and the
+live session deadline.
 
 1. On a trusted staging host, use a reviewed checkout at the exported
    revision. Set `BASE` to a locally approved Rust Bookworm image with

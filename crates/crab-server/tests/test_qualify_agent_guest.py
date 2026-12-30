@@ -17,6 +17,12 @@ from prepare_agent_build import manifests, verify
 from qualify_agent_guest import build_command, build_report, checkout_command
 
 
+def commit_fixture():
+    subprocess.run(["git", "add", "-f", "."], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "commit", "-qm", "fixture"], check=True)
+
+
 class BuildTrial(unittest.TestCase):
     def test_checkout_verifier_fits_and_checks_the_exported_revision(self):
         with tempfile.TemporaryDirectory() as directory, chdir(directory):
@@ -24,9 +30,7 @@ class BuildTrial(unittest.TestCase):
             suite = Path("crates/crab-server/tests/test_qualify_agent_session.py")
             suite.parent.mkdir(parents=True)
             suite.write_text('print("checked")\n')
-            subprocess.run(["git", "add", "--", suite], check=True)
-            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                            "commit", "-qm", "fixture"], check=True)
+            commit_fixture()
             tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
             for pin, status in ((tree, 0), ("0" * 40, 1)):
                 result = subprocess.run(["/bin/sh", "-ec", checkout_command(pin)], text=True, capture_output=True)
@@ -46,7 +50,6 @@ class BuildTrial(unittest.TestCase):
                 self.assertEqual(trial.stderr, "")
                 return trial.returncode, trial.stdout
 
-            git("init", "-q", "--template=", "--object-format=sha1")
             rust = Path("crates/crab-server/src/api/agents/excerpt.rs")
             ui = Path("packages/ui/src/features/agents/issue.tsx")
             for path in (rust, ui):
@@ -62,7 +65,7 @@ class BuildTrial(unittest.TestCase):
             rust.write_text(fixed.split("#[cfg(test)]")[0].replace(
                 "if take < line.len()", "if take < line.len() || out.len() == LIMIT"))
             ui.write_text("broken")
-            git("add", "--", rust, ui)
+            commit_fixture()
             self.assertEqual(probe("regression"), (7, "excerpt clipped\n"))
             rust.write_text("broken")
             self.assertEqual(probe("regression"), (1, ""))
@@ -107,10 +110,6 @@ class BuildTrial(unittest.TestCase):
             guest.parent.mkdir(parents=True)
             for name in ("agent_build.py", "verify_agent_tree.py"):
                 shutil.copyfile(Path(__file__).with_name(name), guest.with_name(name))
-            if target != "repair":
-                git = root / "git"
-                git.write_text("#!/bin/sh\ntest \"$*\" = 'rev-parse HEAD' && echo " + "a" * 40 + "\n")
-                git.chmod(0o755)
             if runtime == "cached":
                 cached = root / "target/debug/crab-server"
                 cached.parent.mkdir(parents=True)
@@ -154,7 +153,13 @@ fi
 """)
             for tool in (npm, cargo):
                 tool.chmod(0o755)
-            extra = self.issue_inputs(root) if target == "repair" else []
+            with chdir(root):
+                subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1"], check=True)
+                if target == "repair":
+                    extra = self.issue_inputs(root)
+                else:
+                    extra = []
+                    commit_fixture()
             binary = target in ("binary", "repair")
             result = subprocess.run([*shlex.split(build_command(target)), *extra], cwd=root, timeout=30,
                                     env={"PATH": f"{root}:{os.environ['PATH']}", "HOME": directory,
@@ -169,6 +174,31 @@ fi
             self.assertEqual(checks.read_text().splitlines() if checks.exists() else [],
                              ["checked"] * (count if target != "ui" and not corrupt and runtime != "cached" else 0))
             return result.returncode, dict(log=result.stdout, timeout=False, truncated=False)
+
+    def test_build_guest_checks_actual_sources_before_install(self):
+        driver = Path(__file__).resolve().with_name("agent_build.py")
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1"], check=True)
+            source = Path("packages/ui/input")
+            source.parent.mkdir(parents=True)
+            source.write_text("reviewed")
+            npm = Path("npm")
+            npm.write_text("#!/bin/sh\ntouch started\nexit 1\n")
+            npm.chmod(0o755)
+            commit_fixture()
+            source.write_text("changed")
+            for staged in (False, True):
+                if staged:
+                    subprocess.run(["git", "add", "--", source], check=True)
+                for target in ("ui", "server", "binary"):
+                    with self.subTest(target=target, staged=staged):
+                        marker = source.parent / "started"
+                        marker.unlink(missing_ok=True)
+                        result = subprocess.run([sys.executable, "-I", "-S", driver, target],
+                                                env={"PATH": f"{directory}:{os.environ['PATH']}"},
+                                                text=True, capture_output=True, timeout=15)
+                        self.assertFalse(marker.exists())
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", ""))
 
     def test_each_trial_requires_its_own_complete_sequence(self):
         for target in ("server", "ui", "binary"):
