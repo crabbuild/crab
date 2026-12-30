@@ -1319,6 +1319,33 @@ async fn remote_commit_streams_git_and_hydrated_content_and_resumes_from_its_pac
 #[cfg(feature = "files")]
 #[tokio::test(flavor = "multi_thread")]
 async fn recovered_hydrated_content_rejects_a_changed_xorb_without_moving_refs() {
+    resume_with_changed(|layout, token| {
+        let xorb = &token.content().unwrap().xorbs[0];
+        let hash = crab_xet::hash::MerkleHash::from(xorb.protocol_hash);
+        let path = layout.capsule_plan_recovery_xorb_path(token.plan_id(), &hash);
+        (path, xorb.size)
+    })
+    .await;
+}
+
+#[cfg(feature = "files")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recovered_pack_that_changed_moves_no_refs() {
+    resume_with_changed(|layout, token| {
+        let path = layout.capsule_plan_recovery_pack_path(token.plan_id());
+        (path, token.pack().unwrap().1)
+    })
+    .await;
+}
+
+/// Resume a saved commit whose object at the named path has other bytes of that length.
+#[cfg(feature = "files")]
+async fn resume_with_changed(
+    saved: impl FnOnce(
+        &crab_storage::StoreLayout<crab_storage::Store>,
+        &RecoveryToken,
+    ) -> (object_store::path::Path, u64),
+) {
     let client = memory_client();
     let locator = RepositoryLocator::new("repository").unwrap();
     let scratch = tempfile::tempdir().unwrap();
@@ -1354,20 +1381,16 @@ async fn recovered_hydrated_content_rejects_a_changed_xorb_without_moving_refs()
         .await,
     );
     let token = prepared.recovery_token().clone();
-    let xorb = &token.content().unwrap().xorbs[0];
     let layout = crab_storage::StoreLayout::new(
         client.0.store.clone(),
         locator.direct_prefix().unwrap().to_owned(),
     );
-    let path = layout.capsule_plan_recovery_xorb_path(
-        token.plan_id(),
-        &crab_xet::hash::MerkleHash::from(xorb.protocol_hash),
-    );
+    let (path, size) = saved(&layout, &token);
     client.0.store.delete(&path).await.unwrap();
     client
         .0
         .store
-        .put_exact(&path, bytes::Bytes::from(vec![0; xorb.size as usize]))
+        .put_exact(&path, bytes::Bytes::from(vec![0; size as usize]))
         .await
         .unwrap();
     drop(prepared);
