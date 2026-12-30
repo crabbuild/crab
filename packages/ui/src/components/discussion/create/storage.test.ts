@@ -1,5 +1,6 @@
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import {
+  listRecords,
   readRecord,
   writeRecord,
   removeRecord,
@@ -42,6 +43,10 @@ beforeEach(() => {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => values.set(key, value),
     removeItem: (key: string) => values.delete(key),
+    key: (index: number) => [...values.keys()][index] ?? null,
+    get length() {
+      return values.size;
+    },
   });
   vi.stubGlobal("window", { dispatchEvent: vi.fn() });
 });
@@ -96,6 +101,34 @@ it.each([
   values.set(key, raw);
   expect(() => readRecord(key, record.account)).toThrow();
   expect(values.get(key)).toBe(raw);
+});
+it("keeps a draft for one comparison apart from a draft for another", () => {
+  const pull = (head: string): CreationRecord => ({
+    format: 1,
+    account: record.account,
+    repo: record.repo,
+    kind: "pulls",
+    draft: {
+      title: head,
+      body: "",
+      metadata: { labels: [], assignees: [], milestone: null },
+      pull: {
+        link: { base: "main", head },
+        sourceRepository: record.repo.id,
+        base: "refs/heads/main",
+        fork: null,
+        heads: {},
+        description: null,
+        draft: false,
+      },
+    },
+  });
+  writeRecord(pull("alpha"), null);
+  writeRecord(pull("beta"), null);
+  const titles = listRecords(record.account).map(
+    (key) => readRecord(key, record.account)?.draft.title,
+  );
+  expect(titles).toEqual(["alpha", "beta"]);
 });
 it("refuses stale checkpoint replacement and acknowledgement cleanup", () => {
   const original = writeRecord(record, null);

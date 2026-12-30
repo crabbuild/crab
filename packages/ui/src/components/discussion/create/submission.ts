@@ -50,7 +50,7 @@ export function useCreateSubmission<
   const account = useContext(RequestIdentity);
   const activeAccount = useRef(account);
   activeAccount.current = account;
-  const key = recordKey(account ?? "", repo.id, kind);
+  const key = recordKey(account ?? "", repo.id, kind, initial.pull?.link);
   const [loaded] = useState(() => {
     try {
       if (!account)
@@ -110,13 +110,19 @@ export function useCreateSubmission<
     setRecord(next);
     setStorageError(undefined);
   }
-  function updateDraft(update: Draft | ((draft: Draft) => Draft)) {
+  function updateDraft(
+    update: Draft | ((draft: Draft) => Draft),
+    { startsDraft = true } = {},
+  ) {
     if (current.current.attempt || current.current.completed) return;
     const draft =
       typeof update === "function" ? update(current.current.draft) : update;
     const next = { ...current.current, draft };
     current.current = next;
     setRecord(next);
+    // What the page fills in, or what is picked only to compare, is no draft yet.
+    // Saved alone, it would replace what the next link to this comparison names.
+    if (!startsDraft && content.current === null) return;
     try {
       persist(next);
     } catch (cause) {

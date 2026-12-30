@@ -9,6 +9,13 @@ import type { Input } from "./submission";
 
 export type Kind = "issues" | "pulls";
 type Target = Pick<Repository, "id" | "owner" | "name">;
+/** The comparison that an opened link names, in the link's own words. */
+export interface ComparisonLink {
+  /** Fork whose page was opened. */
+  source?: string;
+  base?: string;
+  head?: string;
+}
 export interface Draft {
   title: string;
   body: string;
@@ -19,6 +26,7 @@ export interface Draft {
     settings: IssueSettings;
   };
   pull?: {
+    link?: ComparisonLink;
     sourceRepository: string;
     origin?: Target;
     expected?: { base_oid: string; head_oid: string };
@@ -47,8 +55,21 @@ export interface CreationRecord {
 export const changed = "crab-discussion-recovery-changed";
 const prefix = (account: string) =>
   `crab.discussions.creation.v1:${encodeURIComponent(account)}:`;
-export const recordKey = (account: string, repo: string, kind: Kind) =>
-  `${prefix(account)}${repo}:${kind}`;
+// Each comparison link has a record of its own. With one for all of them, a
+// draft for one comparison would replace the branches that another link names.
+export function recordKey(
+  account: string,
+  repo: string,
+  kind: Kind,
+  link?: ComparisonLink,
+) {
+  const names = link ? [link.source, link.base, link.head] : [];
+  return [
+    `${prefix(account)}${repo}`,
+    kind,
+    ...names.map((name = "") => encodeURIComponent(name)),
+  ].join(":");
+}
 function object(value: unknown): value is { [key: string]: unknown } {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
@@ -157,6 +178,11 @@ function draft(value: unknown, kind: Kind): value is Draft {
     const pull = value.pull;
     return (
       object(pull) &&
+      (pull.link === undefined ||
+        (object(pull.link) &&
+          [pull.link.source, pull.link.base, pull.link.head].every(
+            optionalText,
+          ))) &&
       text(pull.sourceRepository) &&
       (pull.origin === undefined ||
         (object(pull.origin) &&
@@ -300,8 +326,8 @@ function decodeRecord(
     !text(value.repo.owner) ||
     !text(value.repo.name) ||
     (value.kind !== "issues" && value.kind !== "pulls") ||
-    key !== recordKey(account, repoId, value.kind) ||
     !draft(value.draft, value.kind) ||
+    key !== recordKey(account, repoId, value.kind, value.draft.pull?.link) ||
     (value.attachments !== undefined &&
       (!Array.isArray(value.attachments) ||
         value.attachments.length > 20 ||
@@ -333,7 +359,12 @@ export function readRecord(
   return raw === null ? null : decodeRecord(raw, key, account);
 }
 export function writeRecord(value: CreationRecord, previous: string | null) {
-  const key = recordKey(value.account, value.repo.id, value.kind);
+  const key = recordKey(
+    value.account,
+    value.repo.id,
+    value.kind,
+    value.draft.pull?.link,
+  );
   if (sessionStorage.getItem(key) !== previous)
     throw new Error(
       "The saved discussion draft changed. Reload before making more changes.",

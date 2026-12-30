@@ -1,5 +1,46 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import { mockDiscussionCreation } from "./discussion-creation-fixture";
+import { chooseSelectOption } from "./select";
+
+async function mockSecondHead(page: Page) {
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/refs",
+    (route) =>
+      route.fulfill({
+        json: {
+          head: { name: "refs/heads/main", oid: "a".repeat(40) },
+          refs: [
+            { name: "refs/heads/main", oid: "a".repeat(40) },
+            { name: "refs/heads/feature/docs", oid: "b".repeat(40) },
+            { name: "refs/heads/other", oid: "c".repeat(40) },
+          ],
+          generation: 2,
+        },
+      }),
+  );
+  await page.route(
+    (url) => url.pathname === "/api/repos/team/project/changes",
+    (route) =>
+      route.fulfill({
+        json: {
+          base: "f".repeat(40),
+          base_tip: "a".repeat(40),
+          commit: "c".repeat(40),
+          generation: 2,
+          changes: [],
+        },
+      }),
+  );
+}
+
+async function openSavedDraft(page: Page) {
+  await page
+    .getByRole("button", { name: /Saved discussion drafts and submissions/ })
+    .click();
+  await page
+    .getByRole("link", { name: "Open saved draft", exact: true })
+    .click();
+}
 
 for (const kind of ["issues", "pulls"] as const) {
   test(`${kind}: qualified references replay their original prepared bytes after reload`, async ({
@@ -110,6 +151,99 @@ test("a pull draft retains its chosen head when refs reorder after reload", asyn
   await expect(
     page.getByRole("textbox", { name: "Title", exact: true }),
   ).toHaveValue("Retain comparison");
+});
+
+test("a comparison link shows its own branches beside a draft for another comparison", async ({
+  page,
+}) => {
+  await mockDiscussionCreation(page, "pulls", "none");
+  await mockSecondHead(page);
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
+  const compare = page.getByRole("combobox", { name: "compare:", exact: true });
+  await page.goto("/team/project/compare/main...feature%2Fdocs");
+  await title.fill("Draft for the documentation");
+
+  await page.goto(
+    "/team/project/compare/main...other?title=Other+title&body=Other+text",
+  );
+  await expect(compare).toHaveText("other");
+  await expect(title).toHaveValue("Other title");
+  await expect(
+    page.getByRole("textbox", { name: "Description", exact: true }),
+  ).toHaveValue("Other text");
+
+  await openSavedDraft(page);
+  await expect(compare).toHaveText("feature/docs");
+  await expect(title).toHaveValue("Draft for the documentation");
+});
+
+test("a comparison that nobody edited leaves no draft in the way of the next link", async ({
+  page,
+}) => {
+  await mockDiscussionCreation(page, "pulls", "none");
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
+  await page.goto("/team/project/compare/main...feature%2Fdocs?title=First");
+  await expect(title).toHaveValue("First");
+  await expect(
+    page.getByRole("button", { name: "Create pull request", exact: true }),
+  ).toBeEnabled();
+
+  await page.goto("/team/project/compare/main...feature%2Fdocs?title=Second");
+  await expect(title).toHaveValue("Second");
+  await expect(
+    page.getByRole("button", { name: /Saved discussion drafts/ }),
+  ).toHaveCount(0);
+});
+
+test("branches picked only to compare survive a reload", async ({ page }) => {
+  await mockDiscussionCreation(page, "pulls", "none");
+  await mockSecondHead(page);
+  const compare = page.getByRole("combobox", { name: "compare:", exact: true });
+  await page.goto("/team/project/compare/main...feature%2Fdocs");
+  await chooseSelectOption(compare, "refs/heads/other");
+  await page.reload();
+  await expect(compare).toHaveText("other");
+});
+
+test("a comparison link opens on its own branches after others were compared", async ({
+  page,
+}) => {
+  await mockDiscussionCreation(page, "pulls", "none");
+  await mockSecondHead(page);
+  const compare = page.getByRole("combobox", { name: "compare:", exact: true });
+  await page.goto("/team/project/compare/main...feature%2Fdocs");
+  await chooseSelectOption(compare, "refs/heads/other");
+  await expect(compare).toHaveText("other");
+
+  await page.goto("/team/project/compare");
+  await page.goto("/team/project/compare/main...feature%2Fdocs");
+  await expect(compare).toHaveText("feature/docs");
+  await expect(
+    page.getByRole("button", { name: /Saved discussion drafts/ }),
+  ).toHaveCount(0);
+});
+
+test("a draft for a stacked pull request reopens on its base", async ({
+  page,
+}) => {
+  await mockDiscussionCreation(page, "pulls", "none");
+  await mockSecondHead(page);
+  const title = page.getByRole("textbox", { name: "Title", exact: true });
+  const base = page.getByRole("combobox", { name: "base:", exact: true });
+  await page.goto(
+    "/team/project/compare?stack_base=refs%2Fheads%2Ffeature%2Fdocs",
+  );
+  await chooseSelectOption(
+    page.getByRole("combobox", { name: "compare:", exact: true }),
+    "refs/heads/other",
+  );
+  await title.fill("Next in the stack");
+
+  await page.goto("/team/project/compare");
+  await expect(base).toHaveText("main");
+  await openSavedDraft(page);
+  await expect(base).toHaveText("feature/docs");
+  await expect(title).toHaveValue("Next in the stack");
 });
 
 test("an uncertain pull displays and retries captured refs and commits after their deletion", async ({
