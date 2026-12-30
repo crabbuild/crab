@@ -81,13 +81,10 @@ async fn scattered_checkpoint_tips_keep_membership_proofs_bounded() {
     )
     .unwrap();
     let names = snapshot.refs.keys().map(String::as_str).collect::<Vec<_>>();
-    assert!(
-        reader
-            .refs_present(layout.store(), &names)
-            .await
-            .unwrap()
-            .into_iter()
-            .all(|present| present)
+    let counts = snapshot.refs.values().map(|closure| Some(closure.len()));
+    assert_eq!(
+        reader.object_counts(layout.store(), &names).await.unwrap(),
+        counts.collect::<Vec<_>>()
     );
     let oid = |index: u64| -> [u8; 20] {
         blake3::hash(&index.to_be_bytes()).as_bytes()[..20]

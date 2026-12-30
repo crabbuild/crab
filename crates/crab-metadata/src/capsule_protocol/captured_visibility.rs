@@ -222,7 +222,10 @@ pub struct Closure(usize);
 
 enum Evidence {
     /// The named ref's closure in the captured checkpoint.
-    Initial(String),
+    Initial {
+        name: String,
+        count: u64,
+    },
     Loaded {
         changes: Changes,
         replaces: bool,
@@ -244,14 +247,14 @@ impl Evidence {
         match self {
             Self::Loaded { replaces, .. } => *replaces,
             Self::Paged { header, .. } => header.replaces(),
-            Self::Initial(_) | Self::Recalled { .. } => false,
+            Self::Initial { .. } | Self::Recalled { .. } => false,
         }
     }
 
-    /// Count the changed objects.
+    /// Count the changed objects, or all of a checkpoint closure.
     fn size(&self) -> u64 {
         match self {
-            Self::Initial(_) => 0,
+            Self::Initial { count, .. } => *count,
             Self::Loaded { changes, .. } => (changes.added.len() + changes.removed.len()) as u64,
             Self::Paged { header, .. } => {
                 u64::from(header.added_count()) + u64::from(header.removed_count())
@@ -263,7 +266,7 @@ impl Evidence {
     /// Read both complete change sets, or `None` for a checkpoint closure.
     async fn changes(&self, store: &Store) -> Result<Option<Cow<'_, Changes>>> {
         Ok(match self {
-            Self::Initial(_) => None,
+            Self::Initial { .. } => None,
             Self::Loaded { changes, .. } => Some(Cow::Borrowed(changes)),
             Self::Paged { reader, header } => {
                 Some(Cow::Owned(Changes::load(reader, store, header).await?))
@@ -453,12 +456,10 @@ impl CapturedVisibility {
         initial: GitVisibilityIndex,
         tips: &BTreeMap<String, String>,
     ) -> Result<Self> {
-        let present = tips
-            .keys()
-            .map(|name| initial.contains_ref(name))
-            .collect::<Vec<_>>();
+        let counts = tips.keys().map(|name| initial.object_count(name));
+        let counts = counts.collect();
         let initial = Initial::Complete(Arc::new(initial));
-        Self::seed(store, initial, None, tips, present)
+        Self::seed(store, initial, None, tips, counts)
     }
 
     /// Seed captured closures from the checkpoint's authenticated visibility pages.
@@ -470,9 +471,9 @@ impl CapturedVisibility {
         tips: &BTreeMap<String, String>,
     ) -> Result<Self> {
         let names = tips.keys().map(String::as_str).collect::<Vec<_>>();
-        let present = reader.refs_present(&store, &names).await?;
+        let counts = reader.object_counts(&store, &names).await?;
         let initial = Initial::Paged(Arc::clone(&reader));
-        Self::seed(store, initial, Some(reader), tips, present)
+        Self::seed(store, initial, Some(reader), tips, counts)
     }
 
     /// Copy this capture for a reader whose `store` has everything that it names.
@@ -501,7 +502,7 @@ impl CapturedVisibility {
         initial: Initial,
         history: Option<Arc<LayeredVisibilityReader>>,
         tips: &BTreeMap<String, String>,
-        present: Vec<bool>,
+        counts: Vec<Option<u64>>,
     ) -> Result<Self> {
         let mut captured = Self {
             store,
@@ -515,10 +516,13 @@ impl CapturedVisibility {
             recalled: BTreeMap::new(),
         };
         let mut rows = Vec::with_capacity(tips.len());
-        for ((name, tip), present) in tips.iter().zip(present) {
-            if present {
+        for ((name, tip), count) in tips.iter().zip(counts) {
+            if let Some(count) = count {
                 let tip = decode_oid(tip)?;
-                let evidence = Evidence::Initial(name.clone());
+                let evidence = Evidence::Initial {
+                    name: name.clone(),
+                    count,
+                };
                 let layer = captured.add(tip, None, evidence, &mut rows)?;
                 captured.refs.insert(name.clone(), layer);
             }
@@ -623,6 +627,13 @@ impl CapturedVisibility {
         layers.find(is_tip).map(Closure)
     }
 
+    /// Estimate without a read how many objects `closure` holds. This is exact for one
+    /// that a checkpoint captured, and each recorded change counts as one more object.
+    #[must_use]
+    pub fn size_hint(&self, closure: Closure) -> u64 {
+        self.layers.get(closure.0).map_or(0, |layer| layer.total)
+    }
+
     /// Count the current refs.
     #[must_use]
     pub fn ref_count(&self) -> usize {
@@ -655,7 +666,7 @@ impl CapturedVisibility {
                 Evidence::Loaded { changes, .. } => changes,
                 Evidence::Recalled { changes, .. } => changes.get()?,
                 Evidence::Paged { .. } => return None,
-                Evidence::Initial(name) => {
+                Evidence::Initial { name, .. } => {
                     return match &self.initial {
                         Initial::Complete(index) => Some(index.contains_in_ref(name, oid)),
                         Initial::Paged(_) => None,
@@ -676,7 +687,7 @@ impl CapturedVisibility {
         let mut next = Some(closure.0);
         while let Some(index) = next {
             let layer = self.layers.get(index)?;
-            if let Evidence::Initial(name) = &layer.evidence {
+            if let Evidence::Initial { name, .. } = &layer.evidence {
                 return Some(name);
             }
             next = layer.next(index);
@@ -714,7 +725,7 @@ impl CapturedVisibility {
             Some(recalled) => *recalled,
             None => {
                 let mut layers = self.layers.iter();
-                let is_initial = |layer: &Arc<Layer>| matches!(&layer.evidence, Evidence::Initial(initial) if initial == name);
+                let is_initial = |layer: &Arc<Layer>| matches!(&layer.evidence, Evidence::Initial { name: initial, .. } if initial == name);
                 let oldest = layers.position(is_initial);
                 oldest.map(|oldest| Recalled { steps: 0, oldest })
             }
@@ -857,7 +868,7 @@ impl CapturedVisibility {
                 // Every closure comes after the one that it differs from.
                 (Some(want), Some(have)) if have > want => &mut held,
                 (Some(want), _) => {
-                    if matches!(self.layer(want)?.evidence, Evidence::Initial(_)) {
+                    if matches!(self.layer(want)?.evidence, Evidence::Initial { .. }) {
                         return Ok(None);
                     }
                     &mut wanted
@@ -951,7 +962,7 @@ impl CapturedVisibility {
             && let Some((index, mut removed)) = open.pop()
         {
             let layer = self.layer(index)?;
-            if let Evidence::Initial(name) = &layer.evidence {
+            if let Evidence::Initial { name, .. } = &layer.evidence {
                 initial.push((name.as_str(), removed));
                 continue;
             }
@@ -1118,7 +1129,7 @@ impl CapturedVisibility {
         let mut objects = Vec::new();
         while let Some((index, mut removed)) = open.pop() {
             let layer = self.layer(index)?;
-            if let Evidence::Initial(name) = &layer.evidence {
+            if let Evidence::Initial { name, .. } = &layer.evidence {
                 initial.push((name.as_str(), removed));
                 continue;
             }

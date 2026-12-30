@@ -1385,6 +1385,24 @@ async fn closures_answer_together_as_well_as_one_by_one() {
 }
 
 #[tokio::test]
+async fn a_checkpoint_tells_how_many_objects_each_closure_holds() {
+    for seed in 1..=8_u64 {
+        let history = RandomHistory::new(seed).await;
+        let VisibilityReconciliation::Paged(paged) = history.paged().await else {
+            unreachable!()
+        };
+        let (store, tips) = (history.layout.store().clone(), ref_tips(&history.initial));
+        let complete = CapturedVisibility::new(store, history.index.clone(), &tips).unwrap();
+        for captured in [&*paged, &complete] {
+            for (name, (_, objects)) in &history.initial {
+                let closure = captured.closure(name).unwrap();
+                assert_eq!(captured.size_hint(closure), objects.len() as u64);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn recorded_changes_tell_what_one_closure_lacks() {
     let mut connected = 0;
     for seed in 1..=8_u64 {

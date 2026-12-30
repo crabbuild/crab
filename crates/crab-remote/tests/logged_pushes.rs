@@ -2475,9 +2475,12 @@ fn created(name: &str, new: ObjectId) -> RefUpdate {
 async fn many_refs_at_old_commits_read_their_history_together() {
     const COMMITS: usize = 1_200;
     const REFS: usize = 100;
-    // The owner that took the import knows what each commit added. A new one does not.
-    // Either one opens the new checkpoint, which takes about ten requests.
-    for (has_history, most) in [(true, 14), (false, 25)] {
+    // The owner that took the import knows what each commit added. A new one learns that
+    // from the checkpoint, if this recorded it. Each one opens the new checkpoint first,
+    // which takes about ten requests.
+    for (has_history, is_recorded, most) in
+        [(true, true, 14), (false, true, 25), (false, false, 25)]
+    {
         let mut developer = Developer::new(7);
         let directory = developer.directory.path().to_owned();
         let reads = Arc::new(Reads::default());
@@ -2485,10 +2488,13 @@ async fn many_refs_at_old_commits_read_their_history_together() {
             .with_storage_observer(reads.clone());
         let mut session = Session::new(store).await;
         let commits = import_branch(&mut session, &mut developer, COMMITS).await;
-        if !has_history {
+        if !is_recorded {
             session.history = None;
         }
         session.checkpoint().await;
+        if !has_history {
+            session.history = None;
+        }
         let commits = commits.iter().step_by(COMMITS / REFS).enumerate();
         let updates = commits.map(|(number, commit)| match number % 3 {
             0 => annotate(&directory, &format!("v{number}"), "commit", *commit),
@@ -2509,6 +2515,47 @@ async fn many_refs_at_old_commits_read_their_history_together() {
         assert_view(&session, &developer, "old commits").await;
         session.runtime.shutdown().await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refs_that_come_back_list_their_common_history_only_once() {
+    const COMMITS: usize = 1_200;
+    const REFS: usize = 100;
+    let mut developer = Developer::new(7);
+    let directory = developer.directory.path().to_owned();
+    let mut session =
+        Session::new(Store::new(Arc::new(object_store::memory::InMemory::new()))).await;
+    let commits = import_branch(&mut session, &mut developer, COMMITS).await;
+    // Names do not tell which of the refs is older.
+    let refs = (0..REFS).map(|number| {
+        let commit = commits[number * 37 % REFS * (COMMITS / REFS)];
+        match number % 2 {
+            0 => annotate(&directory, &format!("v{number}"), "commit", commit),
+            _ => created(&format!("refs/heads/old-{number}"), commit),
+        }
+    });
+    let refs = refs.collect::<Vec<_>>();
+    session.push(&directory, refs.clone()).await;
+    session.checkpoint().await;
+    // From now on only the checkpoint knows what they reach. It has one closure for each,
+    // and nothing tells how these differ.
+    session.history = None;
+    let deleted = refs.iter().map(|update| RefUpdate {
+        name: update.name.clone(),
+        old: update.new,
+        new: None,
+    });
+    session.push(&directory, deleted.collect()).await;
+    session.push(&directory, refs).await;
+    let listed = listed_objects(session.waiting.last().unwrap());
+    let everything = developer.closure([&commits[COMMITS - 1]]).len();
+    println!("{listed} objects of {everything}");
+    // Each tag also adds itself, and takes away the one before it.
+    assert!(listed <= everything + REFS, "{listed} of {everything}");
+    assert_view(&session, &developer, "refs that came back").await;
+    session.checkpoint().await;
+    assert_view(&session, &developer, "checkpoint").await;
+    session.runtime.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1056,6 +1056,8 @@ struct Source<'a> {
     proof: Arc<CapturedVisibility>,
     /// Each new tip that is planned, and the commit beneath it. Both map to that tip.
     pushed: BTreeMap<ObjectId, Known>,
+    /// The last new tip that no known closure was near to, and all that it reaches.
+    listed: Option<(ObjectId, Vec<ObjectId>)>,
     missed_recalls: usize,
     base: &'a BTreeMap<String, ObjectId>,
     /// One ref for each tip.
@@ -1599,6 +1601,7 @@ async fn with_source<T: Send + 'static>(
             literals,
             proof,
             pushed: BTreeMap::new(),
+            listed: None,
             missed_recalls: 0,
             base: &base,
             tips,

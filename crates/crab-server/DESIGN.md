@@ -742,12 +742,14 @@ Which known closure is close to what the walk found?
   └─ None                       → list the full closure
 ```
 
+A push can bring many refs that find none. Nothing tells how the closures of one checkpoint differ, for example, so this happens to refs that were deleted and come back. Only the first of them lists its full closure. Each later one lists the difference to the one before it, unless its own closure is shorter.
+
 | Push | Stored evidence |
 | --- | --- |
 | Fast-forward | New objects |
 | Branch or tag at an existing tip | Nothing but the tip |
 | New branch, amend or rebase | New objects, and those that the known closure has beyond it |
-| Several tags or branches along one history | That history once, then the steps from one ref to the next |
+| Several tags or branches along one history, also if they were deleted before | That history once, then the steps from one ref to the next |
 | History that no ref shares | Every reachable object |
 
 The difference is exact in both directions. An object too many would let a fetch skip what its client lacks, and one too few would break a clone. Membership in the union of unrelated refs is no proof, because the new tip may not reach all of them.
