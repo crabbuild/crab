@@ -681,6 +681,7 @@ impl Catalog {
             } => {
                 let mut expired = 0_u64;
                 let mut compacted = 0_u64;
+                let mut stats = None;
                 let mut follow_up = None;
                 let index = super::manifest_cache::Index::open(if *compact {
                     self.server.iceberg.cache.as_deref()
@@ -738,6 +739,7 @@ impl Catalog {
                         }
                         updates.extend(rewrite.updates);
                         compacted = rewrite.inputs;
+                        stats = Some(rewrite.stats);
                     }
                     if updates.is_empty() {
                         continue;
@@ -759,6 +761,7 @@ impl Catalog {
                     follow_up,
                     expired_snapshots: retention.map(|_| expired),
                     compacted_files: compact.then_some(compacted),
+                    rewrite: stats,
                 });
                 let message = if *compact {
                     "Maintain Iceberg tables"

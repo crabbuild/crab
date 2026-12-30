@@ -792,9 +792,10 @@ the original row and the four new rows.
 
 The server-turn trial ran separately on the updated debug binary. Its 41
 shared-table appends added 41 acquire requests, 41 refreshes and 41 releases.
-Turn state stays in memory. The refresh can read table metadata, and release
-and acquisition both recheck repository access. Measure physical requests
-on the deployment before drawing conclusions about provider billing.
+This trial used in-memory turns. The current implementation adds a Cell
+mutation for each successful grant and release. Contended queues can also
+read the grant while awaiting a remote release. Repeat the trial and measure
+physical requests before drawing conclusions about provider billing.
 
 The check paginates LIST under the shared table's metadata prefix once
 per trial, including abandoned files. The 42 snapshots needed one
@@ -872,6 +873,20 @@ a complete wave at least every five minutes, a gap under 30 minutes
 between rewrites after the first, and evidence that replay cleanup ran
 without falling five minutes behind. The 24-hour fixture issues its own
 two-day test credential. Discard this repository after testing.
+
+To run only the mixed drill against a disposable loopback RustFS bucket,
+build the server and its libtest executable as above. From the repository
+root, set `SERVER_TEST` to that executable and run the following command.
+
+```sh
+"$CRAB_ICEBERG_PYTHON" -B crates/crab-server/tests/qualify_iceberg_recovery.py \
+  "$SERVER_TEST" --mixed short --repeats 1
+```
+
+Use `--mixed 1h` or `--mixed 24h` for endurance. The runner needs `rustfs`
+and the AWS CLI on PATH. It checks dashboard snapshot IDs and output file
+counts against the branch and requires measured input and output bytes.
+Long runs also verify that replay cleanup retired records under load.
 
 The first successful maintenance GET after each kill measures recovery
 of the status endpoint separately from data access. Check for the recovery

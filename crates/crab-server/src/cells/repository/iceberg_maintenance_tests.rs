@@ -111,6 +111,7 @@ fn only_the_current_lease_can_schedule_a_follow_up_from_a_receipt() {
         result: Ok(Counts {
             expired_snapshots: None,
             compacted_files: Some(512),
+            rewrite: None,
             follow_up: append(9).targets.pop(),
         }),
     };

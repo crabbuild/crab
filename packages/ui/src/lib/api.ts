@@ -218,6 +218,7 @@ export interface Timing {
 }
 export interface Loaded<T> {
   data?: T;
+  refreshFailed?: boolean;
   error?: string;
   code?: string;
   revision?: string | number;
@@ -746,7 +747,16 @@ export function useRequest<T>(
             identity,
             session: session?.key,
           });
-        } else backedOff = true;
+        } else {
+          backedOff = true;
+          // A live view can label its last successful sample during an outage.
+          // Access denial above still clears the sample immediately.
+          setState((previous) =>
+            previous.refreshFailed
+              ? previous
+              : { ...previous, refreshFailed: true },
+          );
+        }
       } finally {
         busy = false;
         if (

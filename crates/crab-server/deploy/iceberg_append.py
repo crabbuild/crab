@@ -39,29 +39,50 @@ def during_handoff(operation: Callable[[], T]) -> T:
             time.sleep(random.uniform(delay / 2, delay))
 
 
-@contextmanager
-def _server_turn(table: Table):
-    # PyIceberg 0.12 has no public custom-route API. Reuse its signed
-    # session and path encoding so forwarded requests keep the catalog Host.
-    catalog = table.catalog
-    if not isinstance(catalog, RestCatalog):
-        raise TypeError("Server coordination requires the Crab REST catalog")
-    path = catalog.url(Endpoints.load_table, **catalog._split_identifier_for_path(table.name()))
-    url = f"{path}/append-turns"
-    response = catalog._session.post(url, timeout=(10, 135), allow_redirects=False)
-    response.raise_for_status()
-    turn = UUID(response.json()["turn"])
-    try:
-        table.refresh()
-        yield
-    finally:
-        # Losing a release reply must never turn a committed batch into
-        # a retry. The owner expires abandoned turns without client polling.
+class _Turn:
+    """One producer's advisory grant, independent of its publication journal."""
+
+    def __init__(self):
+        self.request = uuid4()
+        self.held: UUID | None = None
+
+    @staticmethod
+    def _route(table: Table):
+        # PyIceberg 0.12 has no public custom-route API. Reuse its signed
+        # session and path encoding so forwarded requests keep the catalog Host.
+        catalog = table.catalog
+        if not isinstance(catalog, RestCatalog):
+            raise TypeError("Server coordination requires the Crab REST catalog")
+        path = catalog.url(Endpoints.load_table, **catalog._split_identifier_for_path(table.name()))
+        return catalog._session, f"{path}/append-turns"
+
+    def release(self, table: Table):
+        if self.held is None:
+            return
+        session, url = self._route(table)
         try:
-            reply = catalog._session.delete(f"{url}/{turn}", timeout=10, allow_redirects=False)
+            reply = session.delete(f"{url}/{self.held}", timeout=10, allow_redirects=False)
             reply.raise_for_status()
+            self.held = None
         except RequestException:
+            # Release cannot change a committed batch into a write retry.
             logging.getLogger(__name__).warning("Append turn release unconfirmed, awaiting expiry")
+
+    @contextmanager
+    def acquire(self, table: Table):
+        session, url = self._route(table)
+        response = session.post(url, headers={"X-Crab-Append-Request": str(self.request)},
+                                timeout=(10, 135), allow_redirects=False)
+        response.raise_for_status()
+        self.held = UUID(response.json()["turn"])
+        # Replay the same nonce only until the grant reaches this producer.
+        # A restaged upload must never reuse a turn being released.
+        self.request = uuid4()
+        try:
+            table.refresh()
+            yield
+        finally:
+            self.release(table)
 
 
 class TableAppender:
@@ -124,8 +145,10 @@ class TableAppender:
             if self._pending:
                 raise RuntimeError(f"Check snapshot history for crab.append-id={self._pending} before resuming")
 
+            turn = _Turn() if self._server_coordinated else None
+
             def write():
-                with _server_turn(self._table) if self._server_coordinated else nullcontext():
+                with turn.acquire(self._table) if turn else nullcontext():
                     return self._commit(batch, reconnect is not None)
 
             if reconnect is None:
@@ -142,6 +165,8 @@ class TableAppender:
                     raise ValueError("Handoff changed the warehouse, branch or table")
                 if self._journal:
                     self._journal.target(fresh)
+                if turn:
+                    turn.release(fresh)
                 return fresh
 
             def attempt():

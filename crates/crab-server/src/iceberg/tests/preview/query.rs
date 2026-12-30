@@ -2828,6 +2828,16 @@ async fn successive_compactions_preserve_every_row_across_the_file_limit() {
             .unwrap()
             .last()
             .unwrap()["summary"];
+        let operations = h
+            .json("/api/repos/team/private/tables/operations", &alice)
+            .await;
+        let stats = &operations["maintenance"]["history"][0]["rewrite"];
+        assert_eq!(stats["outputs"], count);
+        assert_eq!(
+            stats["output_bytes"].as_u64().unwrap().to_string(),
+            summary["total-files-size"]
+        );
+        assert!(stats["input_bytes"].as_u64().unwrap() > 0);
         assert_eq!(summary["total-data-files"], count.to_string(), "{summary}");
         assert_eq!(summary["deleted-data-files"], inputs.to_string());
         assert_eq!(summary["added-data-files"], count.to_string());
@@ -3067,6 +3077,20 @@ async fn native_monitor_records_duplicate_alerts_and_plans_small_files() {
     let detail = h.json(&detail, &bob).await;
     assert_eq!(detail["can_compute"], false);
     assert_eq!(detail["table"]["alerts"], 0);
+    let operations = format!("{base}/operations");
+    let summary = h.json(&operations, &alice).await;
+    assert_eq!(summary["monitors"], 1);
+    assert_eq!(summary["failing"], 1);
+    assert_eq!(
+        h.http
+            .get(format!("{}{operations}", h.origin))
+            .header("cookie", &bob)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     let restricted = h.json(&path, &bob).await;
     assert_eq!(restricted["audit"], json!([]));
     assert_eq!(restricted["history"], json!([]));

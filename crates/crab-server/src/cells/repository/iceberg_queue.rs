@@ -27,7 +27,7 @@ pub(super) fn key(request: Uuid) -> String {
     format!("iceberg-query/queued/{request}")
 }
 
-fn entries(cx: &Transaction<'_>) -> Result<Vec<Entry>> {
+pub(super) fn entries(cx: &Transaction<'_>) -> Result<Vec<Entry>> {
     Ok(cx.document(KEY)?.unwrap_or_default())
 }
 

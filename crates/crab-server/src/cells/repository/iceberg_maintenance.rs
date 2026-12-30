@@ -98,6 +98,8 @@ pub(crate) struct IcebergMaintenanceResult {
     pub expired_snapshots: Option<u64>,
     #[serde(default)]
     pub compacted_files: Option<u64>,
+    #[serde(default)]
+    pub rewrite: Option<IcebergRewrite>,
     pub error: Option<String>,
 }
 
@@ -255,7 +257,7 @@ impl State {
         if run.target.is_none() {
             self.next_ms = now.saturating_add(DAY_MS);
         }
-        let (expired_snapshots, compacted_files, error) = match input.result {
+        let (expired_snapshots, compacted_files, rewrite, error) = match input.result {
             Ok(counts) => {
                 if let Some(target) = counts.follow_up {
                     self.schedule(
@@ -268,9 +270,14 @@ impl State {
                         now,
                     )?;
                 }
-                (counts.expired_snapshots, counts.compacted_files, None)
+                (
+                    counts.expired_snapshots,
+                    counts.compacted_files,
+                    counts.rewrite,
+                    None,
+                )
             }
-            Err(error) => (None, None, Some(error.chars().take(512).collect())),
+            Err(error) => (None, None, None, Some(error.chars().take(512).collect())),
         };
         // A replacement owner resumes the same turn. Only the lease holder
         // settling a compaction run can advance the next starting table.
@@ -286,6 +293,7 @@ impl State {
                 reference: run.reference,
                 expired_snapshots,
                 compacted_files,
+                rewrite,
                 error,
             },
         );
@@ -331,6 +339,77 @@ pub(super) fn active(cx: &Transaction<'_>, scope: Scope) -> Result<Option<Uuid>>
         .map(|run| super::iceberg_replay::job_id(run.id).0))
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct IcebergRewrite {
+    pub snapshot: String,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub outputs: usize,
+}
+
+#[derive(Deserialize, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub(crate) struct IcebergOperations {
+    observed_ms: i64,
+    maintenance: IcebergMaintenanceView,
+    pending_compactions: usize,
+    append_turns: usize,
+    running_queries: usize,
+    queued_queries: usize,
+    awaiting_recovery: usize,
+    reserved_bytes: usize,
+    result_limit: usize,
+    retired_requests: u64,
+    monitors: usize,
+    unchecked: usize,
+    failing: usize,
+}
+
+pub(crate) struct Operations;
+
+impl Read for Operations {
+    const CLASS: &'static str = CLASS;
+    const ID: u32 = 545;
+    type Input = Scope;
+    type Output = IcebergOperations;
+
+    fn execute(cx: &mut Transaction<'_>, scope: Scope) -> Result<IcebergOperations> {
+        // Keep the dashboard on bounded Cell indexes. Never walk the catalog
+        // or disclose a statement, user identity or private result.
+        let state = scope.state(cx)?;
+        let pending_compactions = state.pending.len();
+        let sweep = super::iceberg_replay::oldest(cx, scope)?;
+        let activity = super::iceberg_query::activity(cx)?;
+        let (reserved_bytes, result_limit) = super::iceberg_outputs::usage(cx)?;
+        let monitors = super::iceberg_controls::Monitors::execute(cx, scope)?;
+        let mut unchecked = 0;
+        let mut failing = 0;
+        for (_, monitor) in &monitors {
+            match monitor.history.first() {
+                None => unchecked += 1,
+                Some(check) if !check.alerts.is_empty() => failing += 1,
+                _ => {}
+            }
+        }
+        Ok(IcebergOperations {
+            observed_ms: cx.now_ms(),
+            maintenance: state.view(cx, scope, sweep)?,
+            pending_compactions,
+            append_turns: super::iceberg_append::active(cx, scope)?,
+            running_queries: activity.running,
+            queued_queries: super::iceberg_queue::entries(cx)?.len(),
+            awaiting_recovery: activity.recovering,
+            reserved_bytes,
+            result_limit,
+            retired_requests: super::iceberg_replay::retired(cx, scope)?,
+            monitors: monitors.len(),
+            unchecked,
+            failing,
+        })
+    }
+}
+
 pub(crate) struct Status;
 
 impl Read for Status {
@@ -348,7 +427,7 @@ impl Read for Status {
         let cleanup = super::iceberg_replay::oldest(cx, scope)?;
         Ok((
             scope.state(cx)?.view(cx, scope, cleanup)?,
-            super::iceberg_query::due(cx)?,
+            super::iceberg_query::activity(cx)?.due,
             super::iceberg_controls::due(cx, scope)?,
             cleanup.filter(|sweep| sweep.due_ms <= cx.now_ms()),
         ))
@@ -476,6 +555,8 @@ impl Mutation for Claim {
 pub(crate) struct Counts {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<Target>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewrite: Option<IcebergRewrite>,
     pub expired_snapshots: Option<u64>,
     pub compacted_files: Option<u64>,
 }

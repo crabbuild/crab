@@ -172,6 +172,17 @@ impl Mutation for Reserve {
     }
 }
 
+fn retired_key(scope: Scope) -> String {
+    format!(
+        "iceberg-replay/retired/{}/{}",
+        scope.ownership, scope.placement
+    )
+}
+
+pub(super) fn retired(cx: &Transaction<'_>, scope: Scope) -> Result<u64> {
+    Ok(cx.document(&retired_key(scope))?.unwrap_or_default())
+}
+
 pub(crate) struct Reclaim;
 
 impl Mutation for Reclaim {
@@ -196,6 +207,11 @@ impl Mutation for Reclaim {
         } else {
             cx.delete_document(&key)?;
         }
+        // Count only reservations removed in this transaction. A retried
+        // object deletion cannot establish how many physical bytes were freed.
+        let count = entries.len().min(PAGE) as u64;
+        let total = retired(cx, scope)?.saturating_add(count);
+        cx.put_document(&retired_key(scope), &total)?;
         for (entry, opaque) in entries.into_iter().take(PAGE) {
             let id = Uuid::parse_str(&entry[prefix.len()..])
                 .map_err(|_| Error::Invalid("Invalid replay entry"))?;

@@ -1760,18 +1760,20 @@ def append_recovery_gate(tables):
             raise AssertionError("handoff accepted a different table")
 
     post = tables._session.post
-    attempts = 0
+    grants = []
 
-    def lose_turn(*args, **kwargs):
-        nonlocal attempts
-        attempts += 1
-        if attempts == 1:
-            raise requests.ConnectionError("owner unavailable")
-        return post(*args, **kwargs)
+    def lose_turn(url, **kwargs):
+        response = post(url, **kwargs)
+        if url.endswith("/append-turns"):
+            response.raise_for_status()
+            grants.append((kwargs["headers"]["X-Crab-Append-Request"], response.json()["turn"]))
+            if len(grants) == 1:
+                raise requests.ConnectionError("lost successful turn acknowledgement")
+        return response
 
     with patch.object(tables._session, "post", side_effect=lose_turn), patch("iceberg_append.time.sleep"):
         coordinated.append(rows(10), reconnect=reload)
-    assert attempts >= 2
+    assert len(grants) == 2 and grants[0] == grants[1], grants
     handoff = reload()
     with (patch.object(tables, "commit_table", side_effect=lose_response) as send,
           patch.object(handoff, "refresh", side_effect=requests.ConnectionError),
@@ -2381,19 +2383,32 @@ def mixed_compaction_gate():
     table = load(original)
     history = table.snapshots()
     replacements = sum(s.summary.operation == Operation.REPLACE for s in history)
+    with requests.Session() as session:
+        session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
+        repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
+        response = session.get(f"{SERVER}/api/repos/team/private/tables/operations",
+                               headers={"x-crab-repository-id": str(repo)}, timeout=60)
+        response.raise_for_status()
+        activity = response.json()
+    status = activity["maintenance"]
+    # Each recorded rewrite must come from the branch's published history.
+    # Compare IDs as strings, including values wider than a JS safe integer.
+    published_rewrites = {str(s.snapshot_id): s for s in history if s.summary.operation == Operation.REPLACE}
+    measured = [run["rewrite"] for run in status["history"] if run["rewrite"]]
+    assert measured, status
+    assert len({item["snapshot"] for item in measured}) == len(measured)
+    for rewrite in measured:
+        snapshot = published_rewrites[rewrite["snapshot"]]
+        assert rewrite["outputs"] == int(snapshot.summary["added-data-files"])
+        assert rewrite["input_bytes"] > 0 and rewrite["output_bytes"] > 0
+    print(f"Verified {len(measured)} operations dashboard rewrites against Iceberg snapshots", flush=True)
     if endurance >= 3600:
         rewrites = [s.timestamp_ms for s in history if s.summary.operation == Operation.REPLACE]
         checkpoints = [*rewrites, int(time.time() * 1000)]
-        with requests.Session() as session:
-            session.get(f"{SERVER}/auth/login?return_to=%2Fteam%2Fprivate", timeout=60).raise_for_status()
-            repo = uuid.UUID(urlsplit(table.location()).netloc.split("--")[0])
-            response = session.get(f"{SERVER}/api/repos/team/private/tables/maintenance",
-                                   headers={"x-crab-repository-id": str(repo)}, timeout=60)
-            response.raise_for_status()
-            status = response.json()
-            assert status["last_cleanup_ms"] is not None
-            assert status["cleanup_due_ms"] > checkpoints[-1] - 300_000, status
-            print("Verified replay reclamation under mixed traffic", flush=True)
+        assert activity["retired_requests"] > 0, activity
+        assert status["last_cleanup_ms"] is not None
+        assert status["cleanup_due_ms"] > checkpoints[-1] - 300_000, status
+        print("Verified replay reclamation under mixed traffic", flush=True)
         assert replacements >= 3 + endurance // 1800, replacements
         assert all(b - a < 1_800_000 for a, b in zip(checkpoints, checkpoints[1:])), checkpoints
     else:
