@@ -134,7 +134,7 @@ async fn qualify_synthetic_develop_in_chromium() {
     git::success(tree, &["add", "validation.rs", "form.jsx"]).await;
     git::success(tree, &["commit", "-m", "Add the name form"]).await;
     let base = git::success(tree, &["rev-parse", "HEAD"]).await;
-    develop(tree, &base, &fixture, None).await;
+    develop(tree, &base, &fixture, None, None).await;
     assert_eq!(
         git::success(tree, &["ls-tree", "--name-only", "-r", "FETCH_HEAD"]).await,
         "form.jsx\nvalidation.rs\nvalidation_tests.rs"
@@ -144,17 +144,21 @@ async fn qualify_synthetic_develop_in_chromium() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "pushes a disposable Crab tree to local Git receive and requires pinned Pi and Chromium"]
 async fn qualify_committed_crab_change_in_chromium() {
-    committed_issue(false).await;
+    // Give each lost reply its own repository and fetch destination. A prior
+    // trial's branch or draft must never satisfy the next receipt check.
+    for lost in [None, Some(Effect::Branch), Some(Effect::Draft)] {
+        committed_issue(false, lost).await;
+    }
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires reviewed Crab sources, the signed build executor, Pi and Chromium"]
 async fn signed_agent_sandbox_repairs_crab_through_review() {
-    committed_issue(true).await;
+    committed_issue(true, None).await;
 }
 
-async fn committed_issue(signed: bool) {
+async fn committed_issue(signed: bool, lost: Option<Effect>) {
     use std::path::Path;
 
     let checkout = tempfile::tempdir().unwrap();
@@ -238,7 +242,7 @@ async fn committed_issue(signed: bool) {
     git::success(&tree, &["update-ref", "refs/heads/main", &base]).await;
     let input = checkout.path().join("fixture.json");
     std::fs::write(&input, serde_json::to_vec(&fixture).unwrap()).unwrap();
-    develop(&tree, &base, &fixture, Some(&input)).await;
+    develop(&tree, &base, &fixture, Some(&input), lost).await;
     assert_eq!(
         git::success(&tree, &["rev-parse", "FETCH_HEAD^{tree}"]).await,
         target
@@ -251,6 +255,7 @@ async fn develop(
     base: &str,
     fixture: &Value,
     crab: Option<&std::path::Path>,
+    lost: Option<Effect>,
 ) {
     let (_key, mut p) = profile();
     p.max_input_tokens = 80_000;
@@ -325,11 +330,21 @@ async fn develop(
         .await.error_for_status().unwrap();
     // Exclude initial Git receive and the independent verification fetch.
     let _ = std::mem::take(&mut *store.requests.lock().unwrap());
+    let repo = h.server.repositories.values()[0].clone();
+    let interrupted = lost.map(|effect| {
+        lose_next(repo.id, effect);
+        match effect {
+            Effect::Branch => "branch",
+            Effect::Draft => "draft",
+            _ => unreachable!(),
+        }
+    });
     let passed = Command::new("node")
         .arg("tests/qualify_agent_develop.mjs")
         .arg(&h.origin)
         .arg(base)
         .args(crab)
+        .args(interrupted)
         .env_remove("CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE")
         .kill_on_drop(true)
         .status()
@@ -337,8 +352,8 @@ async fn develop(
         .unwrap()
         .success();
     let cost = std::mem::take(&mut *store.requests.lock().unwrap());
-    eprintln!("Issue through review, publication and deletion {cost:?}");
-    let repo = h.server.repositories.values()[0].clone();
+    eprintln!("Issue through review, publication and deletion, lost={interrupted:?} {cost:?}");
+    let report = agent_metrics(&h.server).await;
     let view = repo.open_ref_view().await.unwrap();
     let branches: Vec<_> = view
         .refs()
@@ -356,6 +371,9 @@ async fn develop(
         provider.abort();
     }
     assert!(passed && fetched);
+    if let Some(effect) = lost {
+        assert_writes(&report, effect);
+    }
     // A signed trial additionally reads the frozen pack once per guest.
     let read_mib = if signed { 64 + 2 * 48 } else { 64 };
     assert!(

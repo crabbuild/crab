@@ -2828,7 +2828,13 @@ seeds an issue preview defect in a disposable copy of Crab. A scripted
 Pi session must restore the [Rust excerpt logic and regression tests](../../../crates/crab-server/src/api/agents/excerpt.rs)
 and [React preview](../../../packages/ui/src/features/agents/issue.tsx).
 The fetched tree must match the complete original tree, including paths
-outside the review. The object-store budget from opening the issue through
+outside the review. Run once with normal delivery and once for each
+lost acknowledgement after the branch or draft owner commits. Each
+run uses a fresh repository. A receipt check after reload must recover
+the approved commit without creating a missing draft. Only the branch
+case permits a second publication request with the same approval.
+
+The object-store budget per repository from opening the issue through
 deleting the conversation is under 4,096 GETs and HEADs combined, 512 LISTs,
 512 PUTs and 64 MiB read. The counter includes ranges in GETs and excludes
 initial receive and the final independent fetch.

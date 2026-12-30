@@ -1627,12 +1627,19 @@ RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked -- \
 
 The disposable base marks a complete 4096-byte body as truncated and
 omits the regression tests. Chromium opens the issue, selects **Implement
-with Agent**, reviews both files and approves one digest. Expect one
-draft after session deletion and a fetched commit whose only parent is
-the disposable base. Compare the reported tree with `git rev-parse HEAD^{tree}`.
-The original branch stays unchanged.
+with Agent**, reviews both files and approves one digest. The test runs
+three independent repositories with five tool calls each. No model output
+runs on the host.
 
-This local trial uses five tools and never runs model output on the host.
+| Publication reply | Expected after clearing browser storage and checking the receipt |
+| --- | --- |
+| Normal delivery | The draft link survives reload without a receipt check. |
+| Lost after branch creation | The original commit appears. Only explicit approval with the same ID can open the draft. |
+| Lost after draft creation | The existing draft appears without another publication request. |
+
+Each trial must leave one draft after session deletion and a fetched
+commit whose only parent is the disposable base. Compare each reported
+tree with `git rev-parse HEAD^{tree}`. The original branch stays unchanged.
 
 #### Require a signed build before review
 
@@ -1645,7 +1652,8 @@ Linux library test executable for this revision. From the repository root run
 python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario issue
 ```
 
-Expect seven tool calls and two distinct guests. The first must report
+This trial uses normal publication delivery. Expect seven tool calls and
+two distinct guests. The first must report
 `excerpt clipped` and exit 7 at revision zero. A compiler failure stops the
 trial. The second [checks the guest files](tests/verify_agent_tree.py)
 against the original Git tree before running any build tools. Unexpected

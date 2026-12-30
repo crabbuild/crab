@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const { chromium, expect } = createRequire(
   new URL("../../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
-const [, , origin, base, crab] = process.argv;
+const [, , origin, base, crab, lost] = process.argv;
 expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
 expect(base).toMatch(/^[a-f0-9]{40}$/);
 const driver = fileURLToPath(new URL("./agent_validation.py", import.meta.url));
@@ -207,15 +207,24 @@ try {
   await expect(approval).toBeEnabled();
   await approval.check();
   await expect(publish).toBeEnabled();
-  const [publication] = await Promise.all([
-    page.waitForResponse(
-      (r) =>
-        r.request().method() === "POST" &&
-        new URL(r.url()).pathname === api + session + "/publish",
-    ),
-    publish.click(),
-  ]);
-  expect(publication.ok()).toBeTruthy();
+  const endpoint = api + session + "/publish";
+  const writes = [];
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === endpoint)
+      writes.push(request.postDataJSON());
+  });
+  async function submit(button, path = endpoint) {
+    const [response] = await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.request().method() === "POST" && new URL(r.url()).pathname === path,
+      ),
+      button.click(),
+    ]);
+    return response;
+  }
+  const publication = await submit(publish);
+  expect(publication.status()).toBe(lost ? 503 : 200);
   const approved = publication.request().postDataJSON();
   expect(approved).toEqual({
     request_id: expect.stringMatching(/^[0-9a-f-]{36}$/),
@@ -223,15 +232,52 @@ try {
     digest: review.digest,
   });
   const link = page.getByRole("link", { name: "Open pull request #1" });
+  let checkedCommit;
+  if (lost) {
+    const draft = lost === "draft";
+    const count = draft ? 1 : 0;
+    const check = page.getByRole("button", { name: "Check publication" });
+    const retry = page.getByRole("button", { name: "Retry draft PR" });
+    await expect(check).toBeVisible();
+    // Forget the tab's approval. Only the server's journal can identify
+    // the request after the owner wrote the effect and lost its reply.
+    await page.evaluate(() => sessionStorage.clear());
+    await page.reload();
+    await expect(check).toBeVisible();
+    await expect(retry).toHaveCount(0);
+    const partial = await read(session + "/changes?revision=" + revision);
+    expect(partial).toMatchObject({
+      ...approved,
+      commit: draft ? expect.stringMatching(/^[a-f0-9]{40}$/) : null,
+      pull: null,
+    });
+    expect((await read("/pulls")).items).toHaveLength(count);
+    const checked = await submit(check, endpoint + "/check");
+    expect(checked.status()).toBe(200);
+    expect(checked.request().postDataJSON()).toEqual(approved);
+    const receipt = await checked.json();
+    expect(receipt.commit).toMatch(/^[a-f0-9]{40}$/);
+    checkedCommit = receipt.commit;
+    expect(receipt.pull).toBe(draft ? 1 : null);
+    expect((await read("/pulls")).items).toHaveLength(count);
+    expect(writes).toEqual([approved]);
+    if (!draft) {
+      await expect(retry).toBeDisabled();
+      await approval.check();
+      expect((await submit(retry)).status()).toBe(200);
+    }
+  }
   await expect(link).toBeVisible();
   await page.reload();
   await expect(link).toBeVisible();
   // The UI reloads on success without consuming the POST body. Verify
   // the saved receipt bound to the browser's original approval instead.
   const saved = await read(session + "/changes?revision=" + revision);
+  expect(writes).toEqual(lost === "branch" ? [approved, approved] : [approved]);
   expect(saved).toMatchObject({ ...approved, pull: 1, files: review.files });
   const { commit } = saved;
   expect(commit).toMatch(/^[0-9a-f]{40}$/);
+  if (lost) expect(commit).toBe(checkedCommit);
   expect(await read("/pulls/1")).toMatchObject({
     draft: true,
     title: fixture.title,
