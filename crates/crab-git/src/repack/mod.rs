@@ -523,13 +523,18 @@ pub fn objects_to_store_whole(
 ///
 /// Returns the path of the pack, which bears the name of its content like those that
 /// maintenance installs. The caller verified the objects.
+///
+/// # Errors
+///
+/// Fails with [`PreparePackError::Limit`] before the pack takes more than `max_pack_bytes`.
 pub fn pack_full_copies(
     objects: impl IntoIterator<Item = (gix_object::Kind, Bytes)>,
     directory: &Path,
+    max_pack_bytes: u64,
 ) -> Result<PathBuf, RepackError> {
-    // The caller's own reads bound what this holds.
+    // The caller's own reads bound what this holds in memory.
     let limits = ReceiveLimits {
-        max_pack_bytes: u64::MAX,
+        max_pack_bytes,
         max_objects: u32::MAX,
         max_object_bytes: usize::MAX,
         max_inflated_bytes: u64::MAX,

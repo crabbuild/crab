@@ -584,20 +584,66 @@ async fn external_base_repack_verifies_bytes_and_fails_closed_on_corruption_or_c
     }
 }
 
-/// Two pushes store each object as a delta of the other. The pack that has one of them in
-/// full stays out of the merge.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_of_deltas_in_a_circle_stores_one_object_in_full() {
-    let (layout, _) = empty_fixture().await;
+/// Two pushes store each object of 1 MiB as a delta of the other. The pack that has one of
+/// them in full stays out of the merge.
+async fn checkpoint_of_a_circle(
+    layout: &StoreLayout<Store>,
+) -> crab_read::capsule_protocol::CapsuleRepositoryView {
     let base = (0..32768_u32)
         .flat_map(|ordinal| *blake3::hash(&ordinal.to_le_bytes()).as_bytes())
         .collect::<Vec<_>>();
     let mut changed = base.clone();
     changed[..16].fill(b'x');
-    publish_blobs(&layout, &[("base", &base)]).await;
-    publish_dependent_blob(&layout, "changed", &base, &changed).await;
-    publish_dependent_blob(&layout, "revisited", &changed, &base).await;
-    let before = checkpoint(&layout).await;
+    publish_blobs(layout, &[("base", &base)]).await;
+    publish_dependent_blob(layout, "changed", &base, &changed).await;
+    publish_dependent_blob(layout, "revisited", &changed, &base).await;
+    checkpoint(layout).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_merge_needs_room_for_the_objects_that_it_stores_in_full() {
+    let mib = 1024 * 1024;
+    // Beside the fixed 32 MiB, the packs of the two small deltas need far less than 1 MiB.
+    for (scratch, is_merged) in [(34 * mib, false), (36 * mib, true)] {
+        for is_whole_pass in [false, true] {
+            let (layout, _) = empty_fixture().await;
+            let before = checkpoint_of_a_circle(&layout).await;
+            let is_due = crab_remote::checkpoint::maintenance_is_due(
+                before.layered_checkpoint().unwrap(),
+                LIMIT,
+                scratch,
+            );
+            assert!(is_due.unwrap());
+
+            let cancel = CancellationToken::new();
+            let outcome = if is_whole_pass {
+                crab_remote::checkpoint::maintain_capsule_repository(
+                    &layout, 32, LIMIT, scratch, &cancel,
+                )
+                .await
+            } else {
+                crab_remote::checkpoint::repack_capsule_checkpoint_from_root_with_scratch_limit(
+                    &layout,
+                    before.root_snapshot().clone(),
+                    LIMIT,
+                    scratch,
+                    &cancel,
+                )
+                .await
+            };
+
+            assert_eq!(outcome.unwrap().published, is_merged, "{scratch}");
+            let after = view(&layout).await;
+            let is_same = after.root().digest() == before.root().digest();
+            assert_eq!(is_same, !is_merged, "{scratch}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_of_deltas_in_a_circle_stores_one_object_in_full() {
+    let (layout, _) = empty_fixture().await;
+    let before = checkpoint_of_a_circle(&layout).await;
     let merged = crab_remote::checkpoint::repack_capsule_checkpoint_from_root_with_scratch_limit(
         &layout,
         before.root_snapshot().clone(),

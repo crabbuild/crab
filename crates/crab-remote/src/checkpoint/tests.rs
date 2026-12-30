@@ -56,6 +56,7 @@ fn a_full_disk_is_out_of_capacity_wherever_it_was_met() {
             },
             true,
         ),
+        (CheckpointError::ScratchLimit { room: 0 }, true),
         (CheckpointError::Io(ErrorKind::StorageFull.into()), true),
         (read(ErrorKind::StorageFull), true),
         (repack(ErrorKind::QuotaExceeded), true),

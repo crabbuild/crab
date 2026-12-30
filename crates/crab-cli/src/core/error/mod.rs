@@ -1989,6 +1989,7 @@ impl From<crab_remote::checkpoint::CheckpointError> for CrabError {
             | CheckpointError::GitInit { .. }
             | CheckpointError::OutputLimit { .. }
             | CheckpointError::Capacity { .. }
+            | CheckpointError::ScratchLimit { .. }
             | CheckpointError::InvalidPackPath { .. }) => Self::Internal(error.to_string()),
         }
     }

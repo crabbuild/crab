@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use crab_git::incoming_pack::MAX_OUTSIDE_BASES;
+use crab_git::incoming_pack::{MAX_OUTSIDE_BASES, PreparePackError};
 use crab_git::pack::VerifiedPackIdentity;
 use crab_git::repack::{GeometricRepackedPack, RepackSource};
 use crab_metadata::capsule_protocol::{
@@ -29,7 +29,9 @@ use base_verification::BASE_VERIFICATION_BYTES;
 mod format_upgrade;
 pub use format_upgrade::upgrade_repository_format;
 mod merge_plan;
-use merge_plan::{admission_merges, maintenance_merge, merge_limit, repack_merges};
+use merge_plan::{
+    admission_merges, maintenance_merge, merge_limit, repack_merges, room_for_full_copies,
+};
 mod scratch;
 pub use scratch::{
     maintenance_is_due, repack_capsule_checkpoint_from_receipt_with_scratch_limit,
@@ -194,6 +196,8 @@ pub enum CheckpointError {
         "checkpoint has too many pack sources ({sources}) and no neighbours fit a {maximum}-byte merge"
     )]
     Capacity { sources: usize, maximum: u64 },
+    #[error("a merge must store objects in full, and {room} bytes of scratch are too few for them")]
+    ScratchLimit { room: u64 },
     #[error("checkpoint pack path has no canonical content identifier: {path}")]
     InvalidPackPath { path: PathBuf },
 }
@@ -207,7 +211,7 @@ impl CheckpointError {
     pub fn is_out_of_capacity(&self) -> bool {
         use std::io::ErrorKind::{QuotaExceeded, StorageFull};
 
-        matches!(self, Self::Capacity { .. })
+        matches!(self, Self::Capacity { .. } | Self::ScratchLimit { .. })
             || std::iter::successors(std::error::Error::source(self), |error| error.source())
                 .filter_map(|error| error.downcast_ref::<std::io::Error>())
                 .any(|error| matches!(error.kind(), StorageFull | QuotaExceeded))
@@ -621,8 +625,7 @@ pub async fn repack_capsule_repository_from_view(
             sources,
             merges,
             CatalogInput::Durable(catalog.map(Box::new)),
-            maximum_bytes,
-            cancel,
+            MergePolicy::new(maximum_bytes, UNMEASURED_SCRATCH, cancel),
             Publisher::default(),
         )
         .await?;
@@ -827,17 +830,8 @@ async fn publish_checkpoint(
         existing_sources(view),
         merge_limit(maximum_bytes, maximum_scratch_bytes),
     )?;
-    merge_and_publish(
-        layout,
-        view,
-        sources,
-        merges,
-        catalog,
-        maximum_bytes,
-        cancel,
-        publisher,
-    )
-    .await
+    let policy = MergePolicy::new(maximum_bytes, maximum_scratch_bytes, cancel);
+    merge_and_publish(layout, view, sources, merges, catalog, policy, publisher).await
 }
 
 /// Publish `sources` as one checkpoint after replacing each planned range.
@@ -847,24 +841,12 @@ async fn merge_and_publish(
     sources: Vec<PackSourceDescriptor>,
     merges: Vec<Range<usize>>,
     catalog: CatalogInput,
-    maximum_bytes: u64,
-    cancel: &CancellationToken,
+    policy: MergePolicy<'_>,
     publisher: Publisher<'_>,
 ) -> Result<CheckpointPublication, CheckpointError> {
     view.root().root().require_current_format()?;
     let started = Instant::now();
-    let merged = merge_sources(
-        layout,
-        view,
-        sources,
-        merges,
-        MergePolicy {
-            maximum_bytes,
-            outside_bases: MAX_OUTSIDE_BASES,
-            cancel,
-        },
-    )
-    .await?;
+    let merged = merge_sources(layout, view, sources, merges, policy).await?;
     let mut member_oids = view.capsule_run_member_oids().clone();
     member_oids.extend(merged.member_oids);
     checkpoint_phase("source_admission", started);
@@ -875,8 +857,8 @@ async fn merge_and_publish(
         member_oids,
         catalog,
         PublicationPolicy {
-            maximum_bytes,
-            cancel,
+            maximum_bytes: policy.maximum_bytes,
+            cancel: policy.cancel,
             allow_footer_consolidation: true,
             upgrade_epoch: None,
             publisher,
@@ -971,17 +953,21 @@ async fn repack_checkpoint_from_view(
     let Some(merge) = maintenance_merge(checkpoint.sources(), limit)? else {
         return Ok(CheckpointPublication::default());
     };
-    merge_and_publish(
+    let publication = merge_and_publish(
         layout,
         view,
         checkpoint.sources().to_vec(),
         vec![merge],
         CatalogInput::Durable(checkpoint.catalog().cloned().map(Box::new)),
-        maximum_bytes,
-        cancel,
+        MergePolicy::new(maximum_bytes, maximum_scratch_bytes, cancel),
         publisher,
     )
-    .await
+    .await;
+    match publication {
+        // Nothing needs this merge yet, so its packs can stay as they are.
+        Err(CheckpointError::ScratchLimit { .. }) => Ok(CheckpointPublication::default()),
+        publication => publication,
+    }
 }
 
 struct PublicationPolicy<'a> {
@@ -1074,9 +1060,8 @@ async fn publish_layered_sources(
                 let limit = merge_limit(maximum_bytes, UNMEASURED_SCRATCH);
                 let (merges, outside_bases) = footer_admission(&sources, bytes, maximum, limit)?;
                 let policy = MergePolicy {
-                    maximum_bytes,
                     outside_bases,
-                    cancel,
+                    ..MergePolicy::new(maximum_bytes, UNMEASURED_SCRATCH, cancel)
                 };
                 let merged = merge_sources(layout, view, sources, merges, policy).await?;
                 checkpoint_phase("footer_consolidation", started);
@@ -1228,9 +1213,22 @@ fn footer_admission_suffix_start(
 #[derive(Clone, Copy)]
 struct MergePolicy<'a> {
     maximum_bytes: u64,
+    /// Free space that the caller can spare for each merge.
+    scratch_bytes: u64,
     /// How many objects of other sources a merged pack may build on.
     outside_bases: usize,
     cancel: &'a CancellationToken,
+}
+
+impl<'a> MergePolicy<'a> {
+    fn new(maximum_bytes: u64, scratch_bytes: u64, cancel: &'a CancellationToken) -> Self {
+        Self {
+            maximum_bytes,
+            scratch_bytes,
+            outside_bases: MAX_OUTSIDE_BASES,
+            cancel,
+        }
+    }
 }
 
 /// Replace each range of neighbouring sources with one merged pack layer.
@@ -1268,6 +1266,7 @@ async fn merge_group(
 ) -> Result<LayeredConsolidation, CheckpointError> {
     let MergePolicy {
         maximum_bytes,
+        scratch_bytes,
         outside_bases,
         cancel,
     } = policy;
@@ -1327,15 +1326,12 @@ async fn merge_group(
     let whole = whole.into_iter().collect::<Vec<_>>();
     // Without them, chains of deltas would grow with every merge until no reader can
     // follow them any more, or the footer would name more bases than it has room for.
-    let full_copies = read_objects(
-        layout,
-        view,
-        &whole,
-        Some(workspace.path()),
-        maximum_bytes,
-        cancel,
-    )
-    .await?;
+    let copies = FullCopies {
+        directory: workspace.path(),
+        room: room_for_full_copies(group, scratch_bytes)?,
+    };
+    let full_copies =
+        read_objects(layout, view, &whole, Some(copies), maximum_bytes, cancel).await?;
     sources_for_repack.extend(repack_sources(full_copies, &mut delta_base_ids)?);
     // A merge keeps the streams of deltas. Re-verify the admitted sources of the bases
     // that only other packs hold in a fixed-size buffer, instead of reconstructing
@@ -1584,15 +1580,22 @@ fn layered_admission_error(reason: impl Into<String>) -> CheckpointError {
     })
 }
 
-/// Read and verify objects of the repository. If a directory is given, write packs with
-/// full copies of them there, and return where these are.
+/// Where a merge puts packs with full copies of objects.
+struct FullCopies<'a> {
+    directory: &'a Path,
+    /// How many bytes further packs may take.
+    room: u64,
+}
+
+/// Read and verify objects of the repository. Write packs with full `copies` of them if
+/// these are wanted, and return where they are.
 ///
 /// A merge of many pushes can need more objects than fit in memory together.
 async fn read_objects(
     layout: &StoreLayout<Store>,
     view: &crab_read::capsule_protocol::CapsuleRepositoryView,
     mut oids: &[gix_hash::ObjectId],
-    directory: Option<&Path>,
+    mut copies: Option<FullCopies<'_>>,
     maximum_bytes: u64,
     cancel: &CancellationToken,
 ) -> Result<Vec<PathBuf>, CheckpointError> {
@@ -1636,7 +1639,7 @@ async fn read_objects(
                     }
                     objects => objects?,
                 };
-                match pack_full_copies(now, objects, directory).await {
+                match pack_full_copies(now, objects, copies.as_mut()).await {
                     Ok(pack) => packs.extend(pack),
                     Err(error) => return Ok(Err(error)),
                 }
@@ -1661,7 +1664,7 @@ async fn read_objects(
 async fn pack_full_copies(
     oids: &[gix_hash::ObjectId],
     objects: Vec<crab_remote_git::RemoteGitObject>,
-    directory: Option<&Path>,
+    copies: Option<&mut FullCopies<'_>>,
 ) -> Result<Option<PathBuf>, CheckpointError> {
     if !objects.iter().map(|object| &object.oid).eq(oids) {
         return Err(CheckpointError::Repack(
@@ -1671,15 +1674,23 @@ async fn pack_full_copies(
             },
         ));
     }
-    let Some(directory) = directory.map(Path::to_owned) else {
+    let Some(copies) = copies else {
         return Ok(None);
     };
-    let pack = tokio::task::spawn_blocking(move || {
+    let (directory, room) = (copies.directory.to_owned(), copies.room);
+    let packed = tokio::task::spawn_blocking(move || {
         let objects = objects.into_iter();
         let objects = objects.map(|object| (object.kind, object.data));
-        crab_git::repack::pack_full_copies(objects, &directory)
+        crab_git::repack::pack_full_copies(objects, &directory, room)
     });
-    Ok(Some(pack.await??))
+    let pack = packed.await?.map_err(|error| match error {
+        crab_git::repack::RepackError::FullCopies(PreparePackError::Limit) => {
+            CheckpointError::ScratchLimit { room }
+        }
+        error => error.into(),
+    })?;
+    copies.room = room.saturating_sub(std::fs::metadata(&pack)?.len());
+    Ok(Some(pack))
 }
 
 fn repack_sources(

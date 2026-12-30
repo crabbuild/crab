@@ -68,6 +68,12 @@ Each merge must fit the caller's memory and scratch disk.
 The S3 gateway passes the free space it measured. Crab Server and the CLI do
 not measure their disk, so only memory limits their merges.
 
+A small delta can stand for a large object, so the input doesn't tell how much the
+objects take that a merge stores in full. They may use what three times the input leaves,
+and they need their space twice. If that is too little, a background merge stops and
+leaves its packs as they are. A checkpoint that can't do without the merge fails with
+`CheckpointError::ScratchLimit`.
+
 Only merges that shrink an oversized footer may exceed these limits, because no
 checkpoint can be published without them.
 

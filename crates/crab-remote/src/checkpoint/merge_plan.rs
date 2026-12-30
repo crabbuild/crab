@@ -18,7 +18,8 @@ const SIMILAR_SIZE: u64 = 4;
 /// Room for the temporary Git directory beside the pack copies.
 pub(super) const FIXED_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// How much scratch a merge may use, in copies of its input. The sources and the merged
-/// pack take two. The rest is for sidecars and for objects that the merge stores in full.
+/// pack take two, and their sidecars no more than another. The last one is for objects
+/// that the merge stores in full, see [`room_for_full_copies`].
 const SCRATCH_COPIES: u64 = 4;
 
 /// Largest input for one merge that fits the caller's memory and scratch space.
@@ -31,6 +32,21 @@ pub(super) fn merge_limit(maximum_bytes: u64, scratch_bytes: u64) -> u64 {
         maximum_bytes / 2
     };
     memory.min(scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES) / SCRATCH_COPIES)
+}
+
+/// How many bytes the objects may take that a merge of `sources` stores in full.
+///
+/// A small delta can stand for a large object, so the size of the input doesn't tell what
+/// they take. They need it twice, in packs of their own and in the merged one.
+pub(super) fn room_for_full_copies(
+    sources: &[PackSourceDescriptor],
+    scratch_bytes: u64,
+) -> Result<u64, CheckpointError> {
+    let costs = source_costs(sources)?.into_iter();
+    let input = costs.fold(0_u64, |input, cost| input.saturating_add(cost.footprint));
+    let packs = input.saturating_mul(SCRATCH_COPIES - 1);
+    let left = scratch_bytes.saturating_sub(FIXED_SCRATCH_BYTES);
+    Ok(left.saturating_sub(packs) / 2)
 }
 
 /// Merges that let `sources` fit one checkpoint.

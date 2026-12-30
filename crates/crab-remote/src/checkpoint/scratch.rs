@@ -16,8 +16,9 @@ pub fn maintenance_is_due(
 
 /// Repack a captured checkpoint within a conservative scratch budget.
 ///
-/// The budget covers source fetch/install, replacement body/sidecars and fixed
-/// workspace overhead. It bounds which packs the pass may select. Footer
+/// The budget covers source fetch/install, replacement body/sidecars, objects that
+/// the merge stores in full and fixed workspace overhead. It bounds which packs the
+/// pass may select, and packs whose objects need more stay as they are. Footer
 /// fallback is left to foreground admission, which has its own budget.
 pub async fn repack_capsule_checkpoint_from_root_with_scratch_limit(
     layout: &StoreLayout<Store>,
@@ -100,13 +101,13 @@ async fn repack_compacted_view_with_scratch_limit(
         view,
         checkpoint.sources().to_vec(),
         vec![merge],
-        MergePolicy {
-            maximum_bytes,
-            outside_bases: MAX_OUTSIDE_BASES,
-            cancel,
-        },
+        MergePolicy::new(maximum_bytes, maximum_scratch_bytes, cancel),
     )
-    .await?;
+    .await;
+    let merged = match merged {
+        Err(CheckpointError::ScratchLimit { .. }) => return Ok(CheckpointOutcome::default()),
+        merged => merged?,
+    };
     let publication = publish_layered_sources(
         layout,
         view,

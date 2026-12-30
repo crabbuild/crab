@@ -1405,7 +1405,7 @@ fn a_merge_ends_a_circle_of_deltas_with_a_full_copy() -> Result<(), RepackError>
     let named = |data: &Vec<u8>| crate::incoming_pack::object_id(blob, data);
     let copies = versions.iter().filter(|data| whole.contains(&named(data)));
     let copies = copies.map(|data| (blob, data.clone().into()));
-    let copy = pack_full_copies(copies, root.path())?;
+    let copy = pack_full_copies(copies, root.path(), u64::MAX)?;
     sources.push(source_descriptor(copy)?);
 
     let merged = merged(&sources, root.path())?;
