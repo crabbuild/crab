@@ -62,9 +62,10 @@ the latest selection. If another admin changed it, review the checkboxes
 again before saving.
 
 Return to **Agents** with the same account. Opening a conversation or
-returning to its tab checks access again. If the live stream skips an event
-or cuts off mid-message, Crab tries twice to read from the last complete
-event. If the server is busy, the same two retries respect the delay
+returning to its tab checks access again. If the live stream skips an event,
+cuts off mid-message or closes without data, Crab tries twice to read from
+the last complete event. Keep-alives during quiet commands preserve the
+retry budget. If the server is busy, the same two retries respect the delay
 it requests, up to a minute. **Reconnect** loads the saved history
 again. Neither action resends a prompt or an answer.
 

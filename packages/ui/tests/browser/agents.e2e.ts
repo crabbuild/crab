@@ -2459,6 +2459,7 @@ test("returning to an idle conversation rechecks access before showing the saved
 const liveFailures = [
   "gap",
   "truncated frame",
+  "empty stream",
   "capacity delay",
   "capacity limit",
   "service interruption",
@@ -2548,6 +2549,8 @@ async function recoverLiveEvents(
         }
         reads.push("stream " + after);
         if (stage === "stream") return route.fulfill({ status: 504 });
+        if (failure === "empty stream" && stage !== "recovered")
+          return route.fulfill({ contentType: "text/event-stream", body: "" });
         Object.assign(detail, {
           revision: 4,
           last_seq: 4,
@@ -2575,6 +2578,27 @@ async function recoverLiveEvents(
     },
   );
   await page.goto("/team/project/agents/" + session);
+  if (failure === "empty stream") {
+    await expect(page.getByRole("alert")).toContainText("Stream closed", {
+      timeout: 12000,
+    });
+    await expect(page.getByText(/Private question/)).toHaveCount(0);
+    expect(reads).toEqual([
+      "authorize",
+      "page 0",
+      "stream 1",
+      "authorize",
+      "stream 1",
+      "authorize",
+      "stream 1",
+    ]);
+    stage = "recovered";
+    Object.assign(detail, { last_seq: 4, revision: 4, status: "completed" });
+    await page.getByRole("button", { name: "Reconnect" }).click();
+    await expect(page.getByText("Saved answer.")).toBeVisible();
+    expect(writes).toBe(0);
+    return;
+  }
   if (failure === "service interruption") {
     const documentStart = await page.evaluate(() => performance.timeOrigin);
     for (const next of ["history", "stream", "restored"]) {

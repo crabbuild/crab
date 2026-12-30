@@ -1004,6 +1004,16 @@ rebuilt UI. Simulated failures in detail, history and streaming reads
 hid private text until recovery. The same document displayed the saved
 answer with zero writes. These tests used HTTP fixtures.
 
+**2026-12-29, empty stream.** A Chromium fixture closed the live HTTP
+response before the first event or keep-alive. In 12 seconds the original
+reader made 17 detail requests, one history read and 17 stream requests.
+The [stream reader](../../../packages/ui/src/features/agents/stream.ts)
+now counts an empty response against the same two retries. The rerun
+made three detail requests, one history read and three stream requests
+before hiding the transcript. **Reconnect** recovered the saved answer
+without a write. A stream with only keep-alives can still rotate normally
+during a long command.
+
 Before the first turn arrives, the browser checks that the `starting`
 response names the session in the URL. It shows **Stop** and waits for
 delivery before opening the event stream. The first detail retry waits

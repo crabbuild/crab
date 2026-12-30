@@ -14,6 +14,7 @@ export async function readEvents(
   const frame = new Uint8Array(32 * 1024);
   let length = 0;
   let start = 0;
+  let received = false;
   let data: string | undefined;
   let id: string | undefined;
   try {
@@ -29,6 +30,7 @@ export async function readEvents(
           .decode(frame.subarray(start, length - 1))
           .replace(/\r$/, "");
         start = length;
+        if (line) received = true;
         if (line.startsWith(":")) continue;
         if (line.startsWith("id:") && id === undefined) {
           id = line.slice(3).trim();
@@ -55,6 +57,10 @@ export async function readEvents(
       }
     }
     if (length) throw new StreamGap("Incomplete event.");
+    // Axum sends comments while a command is quiet. An empty response
+    // must spend a retry or a failing proxy can force endless reconnects.
+    if (!received)
+      throw new StreamGap("Stream closed without data. Reconnect to continue.");
     return after;
   } finally {
     await reader.cancel().catch(() => {});

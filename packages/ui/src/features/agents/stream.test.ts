@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readEvents } from "./stream";
+import { readEvents, StreamGap } from "./stream";
 
 function stream(text: string) {
   const bytes = new TextEncoder().encode(text);
@@ -12,6 +12,19 @@ function stream(text: string) {
 }
 
 describe("private agent events", () => {
+  it("accepts a quiet connection with only Axum keep-alives", async () => {
+    expect(await readEvents(stream(":\n\n:\n\n"), 3, () => {})).toBe(3);
+  });
+
+  it.each(["", "\n", "\r\n\r\n"])(
+    "treats a closed stream without an event or keep-alive as a gap %j",
+    async (input) => {
+      await expect(
+        readEvents(stream(input), 3, () => {}),
+      ).rejects.toBeInstanceOf(StreamGap);
+    },
+  );
+
   it("resumes after a confirmed cursor across split Unicode and keep-alives", async () => {
     const values: unknown[] = [];
     const event = { type: "user", text: "你好", request_id: "id", seq: 3 };
