@@ -80,6 +80,7 @@ async fn private_lance_qualification() {
                     .unwrap()
                 {}
             }
+            "memory-cold" => h.server.dataset_indexes.sharded.evict_memory().await,
             "cold" => {
                 h.server
                     .dataset_indexes

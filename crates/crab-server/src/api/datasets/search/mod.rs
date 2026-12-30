@@ -15,8 +15,10 @@ use sharded::store;
 mod build;
 mod directory;
 mod ivf;
+mod peers;
 mod remote;
 pub(super) use build::build;
+pub(crate) use peers::scoring_router;
 pub(super) use remote::{predicate, query_table};
 
 const MAX_PARTS: usize = 1024;
@@ -115,7 +117,7 @@ async fn load(
         file.slice(start..end)
     } else {
         cache
-            .read_part(reader.repo, route.file, route.offset, block)
+            .read_part(reader.repo, reader.server, route.file, route.offset, block)
             .await?
     };
     let (rows, ipc) = scan(reader, None, Scan::Unseal(&bytes)).await?;
@@ -284,10 +286,11 @@ async fn execute(
             let partitions = directory.open(&reader, &request).await?;
             let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT);
             let mut request = request;
-            let selected = select(&mut request, &item.spec, &partitions, item.rows, |route| {
+            let mut selected = select(&mut request, &item.spec, &partitions, item.rows, |route| {
                 load(&reader, route, &item.spec, exhaustive)
             })
             .await?;
+            selected.scores = peers::dispatch(&server, &selected, &item.spec.metric).await;
             let repository = repo.id;
             tokio::task::spawn_blocking(move || rank(repository, request, item.spec, selected))
                 .await
@@ -425,6 +428,7 @@ struct Candidates {
     batches: Vec<RecordBatch>,
     records: Vec<Value>,
     lists_read: usize,
+    scores: Vec<Option<Vec<f64>>>,
 }
 
 async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
@@ -520,6 +524,7 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         ordinals: vec![],
         batches: vec![],
         records: vec![],
+        scores: vec![],
         lists_read: usize::from(seed.is_some()),
     };
     let mut decoded = 0;
@@ -559,6 +564,7 @@ fn rank(
         batches,
         records,
         lists_read,
+        scores,
     } = selected;
     let columns = request.columns.as_ref().unwrap_or(&spec.columns);
     // Exact judgment queries include every list, even outside the filter.
@@ -573,7 +579,7 @@ fn rank(
     };
     let mut hits = Vec::new();
     let mut rows = records.into_iter().enumerate();
-    for batch in &batches {
+    for (leaf, batch) in batches.iter().enumerate() {
         for offset in 0..batch.num_rows() {
             let (i, mut row) = rows.next().ok_or(Error::Invalid)?;
             if Some(ordinals[i]) == exclude || !rows::matches_row(&row, &selection) {
@@ -582,11 +588,13 @@ fn rank(
             row.as_object_mut()
                 .ok_or(Error::Invalid)?
                 .retain(|name, _| columns.contains(name));
-            hits.push((
-                distance(&spec.metric, &query, vector(batch, offset)?),
-                i,
-                row,
-            ));
+            // Failed or incomplete peer work is retried once, locally, from the
+            // same verified batch. Never merge a partial list.
+            let score = match scores.get(leaf).and_then(Option::as_ref) {
+                Some(values) => *values.get(offset).ok_or(Error::Invalid)?,
+                None => distance(&spec.metric, &query, vector(batch, offset)?),
+            };
+            hits.push((score, i, row));
         }
     }
     // Arrow projection uses compact positions. JSON, exclusion and ties use

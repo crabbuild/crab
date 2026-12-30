@@ -41,19 +41,26 @@ async fn a_bad_range_cannot_populate_the_verified_posting_cache() {
         bytes: 5,
     };
     assert!(matches!(
-        cache.read_part(&repo, &file, 0, &part).await,
+        cache.read_part(&repo, &server, &file, 0, &part).await,
         Err(Error::Invalid)
     ));
     assert_eq!(
         cache
-            .read_part(&repo, &file, 5, &part)
+            .read_part(&repo, &server, &file, 5, &part)
             .await
             .unwrap()
             .as_ref(),
         b"right"
     );
+    cache.evict_memory().await;
+    let path = cache.disk.lock().await[0].dir.path().join("block");
+    tokio::fs::write(path, b"stale").await.unwrap();
+    assert!(cache.posting(&repo, &part).await.is_none());
+    assert!(cache.disk.lock().await.is_empty());
     assert!(matches!(
-        cache.read_part(&repo, &file, u64::MAX, &part).await,
+        cache
+            .read_part(&repo, &server, &file, u64::MAX, &part)
+            .await,
         Err(Error::Invalid)
     ));
 }

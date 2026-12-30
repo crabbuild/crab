@@ -30,6 +30,7 @@ mod queries;
 mod review;
 mod rows;
 mod search;
+pub(crate) use search::scoring_router;
 mod sharded;
 pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
 // Hub router tests prepare Splits the way the worker does.

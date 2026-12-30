@@ -380,6 +380,15 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
     assert selected["lists_read"] == 1 and selected["indexed_rows"] == 3
     cold = measure()["operations"]
     assert cold["dataset_range"] == 1 and cold["dataset_get"] == 1
+    measure("memory-cold")
+    warm = post(
+        "retrieve",
+        {**params, "spec": initial, "query": vector, "k": 1, "nprobes": 1},
+        200,
+    )
+    assert warm["rows"] == selected["rows"]
+    cached = measure()["operations"]
+    assert cached.get("dataset_range", 0) == 0, cached
     measure("cold")
     full = post(
         "retrieve",

@@ -61,9 +61,9 @@ fn remote_time(page: Option<&Page>, background: bool) -> Duration {
 }
 
 pub(crate) struct Fleet {
-    client: reqwest::Client,
+    pub(crate) client: reqwest::Client,
     inventory: Arc<dyn Inventory>,
-    node: OwnerNode,
+    pub(crate) node: OwnerNode,
     discovery: Mutex<Weak<OnceCell<Vec<NodeView>>>>,
 }
 
@@ -81,7 +81,7 @@ impl Fleet {
         }
     }
 
-    async fn peers(&self) -> Vec<NodeView> {
+    pub(crate) async fn peers(&self) -> Vec<NodeView> {
         // Share only overlapping observations. After the last waiter leaves,
         // a new wave must see current leases, generations and load.
         let wave = {
