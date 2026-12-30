@@ -504,11 +504,20 @@ impl Harness {
         origin: &str,
         root: &crate::storage_root::StorageRoot,
     ) -> Authentication {
+        Self::replica_identity(&self.provider.issuer, origin, root)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn replica_identity(
+        issuer: &str,
+        origin: &str,
+        root: &crate::storage_root::StorageRoot,
+    ) -> Authentication {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), [42_u8; 32]).unwrap();
         let config = crate::OidcConfig {
             provider: crate::AuthProvider::Oidc,
-            issuer: openidconnect::IssuerUrl::new(self.provider.issuer.clone()).unwrap(),
+            issuer: openidconnect::IssuerUrl::new(issuer.to_owned()).unwrap(),
             public_url: Url::parse(origin).unwrap(),
             client_id: "crab-browser".into(),
             client_secret_file: None,

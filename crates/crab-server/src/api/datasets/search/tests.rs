@@ -182,7 +182,7 @@ async fn routed(
     )
     .await?;
     assert_eq!(reads, selected.lists_read);
-    rank(uuid::Uuid::nil(), request, spec.clone(), selected)
+    rank(uuid::Uuid::nil(), request, spec.clone(), selected, None)
 }
 
 #[tokio::test]

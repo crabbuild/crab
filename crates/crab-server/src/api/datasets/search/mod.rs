@@ -16,7 +16,9 @@ mod build;
 mod directory;
 mod hybrid;
 mod ivf;
+mod live;
 mod peers;
+pub(super) use live::verify;
 mod remote;
 pub(super) use build::build;
 pub(crate) use peers::scoring_router;
@@ -26,10 +28,18 @@ const MAX_PARTS: usize = 1024;
 const MAX_ROWS: usize = 16_384;
 const MAX_FILE: u64 = 8 << 20;
 const MAX_TOTAL: u64 = 16 << 20;
+const MAX_DIRECTORY: u64 = 4 << 20;
 const MAX_ROOT: u64 = 2 << 20;
 
 pub(super) fn routes() -> Router<Arc<Server>> {
     Router::new()
+        .route(
+            "/api/repos/{owner}/{name}/datasets/lance/releases/query",
+            post(live::serve).layer(axum::extract::DefaultBodyLimit::max(128 << 10)),
+        )
+        .route_layer(axum::middleware::from_fn(
+            crate::metrics::DatasetMetrics::measure_query,
+        ))
         .route(
             "/api/repos/{owner}/{name}/datasets/search-index",
             get(status),
@@ -99,8 +109,13 @@ fn distance(metric: &str, a: &[f32], b: &[f32]) -> f64 {
     1.0 - (dot / (norm(a) * norm(b))).clamp(-1.0, 1.0)
 }
 
+struct Decoder<'a> {
+    server: &'a Server,
+    repo: &'a Repository,
+}
+
 async fn load(
-    reader: &sharded::Reader<'_>,
+    reader: &Decoder<'_>,
     route: ivf::Route<'_>,
     spec: &SearchSpec,
     exhaustive: bool,
@@ -123,7 +138,8 @@ async fn load(
             .read_part(reader.repo, reader.server, route.file, route.offset, block)
             .await?
     };
-    let (rows, ipc) = scan(reader, None, Scan::Unseal(&bytes)).await?;
+    let (rows, ipc) =
+        lance::worker::partition(reader.server, reader.repo, Scan::Unseal(&bytes)).await?;
     if rows != route.list.rows.len() as u64 {
         return Err(Error::Invalid.into());
     }
@@ -188,17 +204,7 @@ async fn retrieve(
     execute(server, principal, repo, request).await
 }
 
-async fn execute(
-    server: Arc<Server>,
-    principal: Principal,
-    repo: Arc<Repository>,
-    request: Request,
-) -> Result<Response, Problem> {
-    let content_type = if matches!(&request.query, QueryInput::Namespace { .. }) {
-        "application/vnd.apache.arrow.file"
-    } else {
-        "application/json"
-    };
+fn validate(request: &Request) -> Result<(), Problem> {
     if request.lexical().is_some()
         && (request.release.is_some()
             || request.unique_key.is_some()
@@ -220,6 +226,35 @@ async fn execute(
     {
         return Err(input("Invalid search specification or result limit"));
     }
+    Ok(())
+}
+
+fn approved_query(
+    request: &Request,
+    manifest: &crate::cells::repository::lance_releases::Manifest,
+) -> bool {
+    let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
+    usize::from(manifest.k) == request.k
+        && manifest.nprobes.map(usize::from) == probes
+        && request.conditions.is_empty()
+        && matches!(
+            request.query,
+            QueryInput::Vector { .. } | QueryInput::Namespace { offset: 0, .. }
+        )
+}
+
+async fn execute(
+    server: Arc<Server>,
+    principal: Principal,
+    repo: Arc<Repository>,
+    request: Request,
+) -> Result<Response, Problem> {
+    let content_type = if matches!(&request.query, QueryInput::Namespace { .. }) {
+        "application/vnd.apache.arrow.file"
+    } else {
+        "application/json"
+    };
+    validate(&request)?;
     let admission =
         read_admission::acquire_metadata(&server).map_err(|_| Problem::Capacity("metadata"))?;
     let cancel = server.cancellation.child_token();
@@ -260,14 +295,7 @@ async fn execute(
                     .ok_or(Problem::LanceConflict)?;
                 // The runner scores unfiltered top-k vectors. A row seed excludes
                 // itself and a smaller probe budget can change the winning hit.
-                let probes = request.nprobes.filter(|&n| n < ivf::LIMIT);
-                if usize::from(manifest.k) != request.k
-                    || manifest.nprobes.map(usize::from) != probes
-                    || !request.conditions.is_empty()
-                    || matches!(
-                        request.query,
-                        QueryInput::Row { .. } | QueryInput::Namespace { offset: 1.., .. }
-                    )
+                if !approved_query(&request, manifest)
                     || manifest.data.commit != request.rev
                     || manifest.data.config != request.config
                     || manifest.data.split != request.split
@@ -280,49 +308,16 @@ async fn execute(
                     return Err(Problem::LanceConflict);
                 }
             }
-            let reader = sharded::Reader::new(
-                &server,
-                &principal,
-                &repo,
-                &data,
-                &cancel,
-                &server.dataset_indexes.projections,
-                Some(&page),
-            );
-            let root = server
-                .dataset_indexes
-                .sharded
-                .read(&repo, &item.root, MAX_ROOT)
-                .await?;
-            let spec = item.spec.clone();
-            let directory = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-                directory::Root::decode(&root, &spec, item.rows)
-            })
-            .await
-            .map_err(Error::from)??;
-            let mut partitions = directory.open(&reader, &request).await?;
-            let lexical =
-                hybrid::prepare(&reader, &mut partitions, &request, &item.spec, item.rows).await?;
-            let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT)
-                && request.lexical().is_none()
-                && request.conditions.is_empty();
-            let mut request = request;
-            let mut selected = select(
-                &mut request,
-                &item.spec,
-                &partitions,
-                item.rows,
-                lexical,
-                |route| load(&reader, route, &item.spec, exhaustive),
+            search(
+                &Decoder {
+                    server: &server,
+                    repo: &repo,
+                },
+                item,
+                request,
+                None,
             )
-            .await?;
-            if !selected.query.is_empty() {
-                selected.scores = peers::dispatch(&server, &selected, &item.spec.metric).await;
-            }
-            let repository = repo.id;
-            tokio::task::spawn_blocking(move || rank(repository, request, item.spec, selected))
-                .await
-                .map_err(Error::from)?
+            .await
         }
         .await;
         data.operation.finish(Ok(())).await?;
@@ -340,6 +335,48 @@ async fn execute(
         no_store(([(header::CONTENT_TYPE, content_type)], result)),
         admission,
     ))
+}
+
+async fn search(
+    reader: &Decoder<'_>,
+    item: SearchIndex,
+    request: Request,
+    generation: Option<u64>,
+) -> Result<Vec<u8>, Problem> {
+    let Decoder { server, repo } = *reader;
+    let root = server
+        .dataset_indexes
+        .sharded
+        .read(repo, &item.root, MAX_DIRECTORY)
+        .await?;
+    let spec = item.spec.clone();
+    let directory = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+        directory::Root::decode(&root, &spec, item.rows)
+    })
+    .await
+    .map_err(Error::from)??;
+    let mut partitions = directory.open(reader, &request).await?;
+    let lexical = hybrid::prepare(reader, &mut partitions, &request, &item.spec, item.rows).await?;
+    let exhaustive = request.nprobes.is_none_or(|p| p == ivf::LIMIT)
+        && request.lexical().is_none()
+        && request.conditions.is_empty();
+    let mut request = request;
+    let mut selected = select(
+        &mut request,
+        &item.spec,
+        &partitions,
+        item.rows,
+        lexical,
+        |route| load(reader, route, &item.spec, exhaustive),
+    )
+    .await?;
+    if !selected.query.is_empty() {
+        selected.scores = peers::dispatch(server, &selected, &item.spec.metric).await;
+    }
+    let repository = repo.id;
+    tokio::task::spawn_blocking(move || rank(repository, request, item.spec, selected, generation))
+        .await
+        .map_err(Error::from)?
 }
 
 fn project(batch: &RecordBatch, spec: &SearchSpec) -> Result<Vec<u8>, Error> {
@@ -551,14 +588,29 @@ async fn select<'a, F: Future<Output = Result<Block, Problem>>>(
         lists_read: usize::from(seed.is_some()),
     };
     let mut decoded = 0;
-    for route in routes {
-        let block =
-            if let Some((_, block)) = seed.take_if(|(list, _)| std::ptr::eq(*list, route.list)) {
-                block
-            } else {
-                result.lists_read += 1;
-                fetch(route).await?
-            };
+    // One owner can use three sandbox slots. Preserve route order even when
+    // slower storage reads finish last, and drop outstanding work on error.
+    let mut pending = futures_util::stream::FuturesOrdered::new();
+    let mut routes = routes.into_iter();
+    loop {
+        while pending.len() < 3 {
+            let Some(route) = routes.next() else { break };
+            let cached = seed.take_if(|(list, _)| std::ptr::eq(*list, route.list));
+            let read = cached.is_none().then(|| fetch(route));
+            pending.push_back(async move {
+                let (block, extra) = match (cached, read) {
+                    (Some((_, block)), _) => (block, 0),
+                    (_, Some(read)) => (read.await?, 1),
+                    _ => return Err(Problem::from(Error::Invalid)),
+                };
+                Ok((route, block, extra))
+            });
+        }
+        let Some(entry) = pending.next().await else {
+            break;
+        };
+        let (route, block, extra) = entry?;
+        result.lists_read += extra;
         if route.list.rows.len() != block.batch.num_rows() {
             return Err(Error::Invalid.into());
         }
@@ -578,6 +630,7 @@ fn rank(
     request: Request,
     spec: SearchSpec,
     selected: Candidates,
+    generation: Option<u64>,
 ) -> Result<Vec<u8>, Problem> {
     let Candidates {
         query,
@@ -659,6 +712,12 @@ fn rank(
         });
         result["reranker"] = json!(text.reranker);
         result["lists_read"] = json!(lists_read);
+    }
+    if let Some(generation) = generation {
+        result["repository"] = json!(repository);
+        result["generation"] = json!(generation);
+        result["release"] = json!(request.release);
+        result["peer_lists"] = json!(scores.iter().flatten().count());
     }
     if let Some(probes) = request.nprobes {
         result["mode"] = json!("ivf_flat");

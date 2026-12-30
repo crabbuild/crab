@@ -27,7 +27,10 @@ async fn sources<'a>(
         // Bound one decoded batch separately from total table size. The
         // reader resolves Lance deletion vectors before slicing live rows.
         let window = MAX_ROWS.min((4 << 20) / (spec.dimension as usize * 4 + 64));
-        if rows == 0 || rows > (window * MAX_PARTS) as u64 {
+        if rows == 0
+            || rows > (MAX_PARTS * MAX_ROWS) as u64
+            || rows > (window * dataset_jobs::MAX_SHARDS as usize) as u64
+        {
             return Err(Problem::Budget);
         }
         return Ok((0..rows as usize)
@@ -370,6 +373,104 @@ async fn check_writer(reader: &sharded::Reader<'_>) -> Result<(), Problem> {
     Ok(())
 }
 
+async fn grouped(
+    reader: &sharded::Reader<'_>,
+    sources: &[Source<'_>],
+    spec: &SearchSpec,
+    lease: &PreparationLease<'_>,
+) -> Result<Update, Problem> {
+    let cache = &reader.server.dataset_indexes.sharded;
+    let fresh = Progress::new(sources.len() as u32).map_err(app::Error::Cell)?;
+    let mut progress = lease.progress().unwrap_or(fresh);
+    if progress.total_shards != fresh.total_shards || progress.shards > progress.total_shards {
+        return Err(Error::Invalid.into());
+    }
+    // Resume at the first uncommitted window. Replaying all earlier directory
+    // pages at every lease renewal makes preparation quadratic in table size.
+    for group in
+        sources[progress.shards as usize..].chunks(dataset_jobs::CHECKPOINT_SHARDS as usize)
+    {
+        let mut leaves = Vec::new();
+        let mut start = progress.rows as usize;
+        for source in group {
+            let (part, file) = partition(reader, source, spec, true).await?;
+            let leaf = directory::Segment::seal(reader, spec, part, start, Some(file)).await?;
+            start += leaf.rows;
+            leaves.push(leaf);
+        }
+        let artifact = store::publish_json(cache, reader.repo, &leaves, MAX_ROOT).await?;
+        let page = CheckpointPage {
+            artifact,
+            shards: group.len() as u32,
+            end: start as u64,
+        };
+        lease.checkpoint(progress, page.clone()).await?;
+        progress.append(&page).map_err(app::Error::Cell)?;
+        if lease.should_yield(progress) {
+            return Ok(Update::Yield(progress));
+        }
+    }
+    let mut replay = fresh;
+    let mut groups = Vec::new();
+    while replay.pages < progress.pages {
+        let saved = lease.checkpoints(replay.pages).await?;
+        if saved.is_empty() {
+            return Err(Error::Invalid.into());
+        }
+        let mut opened = stream::iter(saved)
+            .map(|page| async move {
+                let bytes = cache.read(reader.repo, &page.artifact, MAX_ROOT).await?;
+                let count = page.shards as usize;
+                let file = page.artifact.clone();
+                let spec = spec.clone();
+                let segment = tokio::task::spawn_blocking(move || {
+                    let children: Vec<directory::Segment> = serde_json::from_slice(&bytes)?;
+                    if children.len() != count {
+                        return Err(Error::Invalid);
+                    }
+                    directory::Segment::group(file, &children, &spec)
+                })
+                .await
+                .map_err(Error::from)??;
+                Ok::<_, Problem>((page, segment))
+            })
+            .buffered(4);
+        while let Some(entry) = opened.next().await {
+            let (page, segment) = entry?;
+            if segment.start != replay.rows as usize
+                || segment.start + segment.rows != page.end as usize
+            {
+                return Err(Error::Invalid.into());
+            }
+            replay.append(&page).map_err(app::Error::Cell)?;
+            groups.push(segment);
+        }
+    }
+    if replay != progress {
+        return Err(Error::Invalid.into());
+    }
+    publish(reader, spec, progress, groups).await
+}
+
+async fn publish(
+    reader: &sharded::Reader<'_>,
+    spec: &SearchSpec,
+    progress: Progress,
+    pages: Vec<directory::Segment>,
+) -> Result<Update, Problem> {
+    let pages = directory::Root::new(spec, pages);
+    pages.validate(spec, progress.rows)?;
+    let root = store::publish_json(
+        &reader.server.dataset_indexes.sharded,
+        reader.repo,
+        &pages,
+        MAX_DIRECTORY,
+    )
+    .await?;
+    check_writer(reader).await?;
+    Ok(Update::PublishSearch { progress, root })
+}
+
 pub(in crate::api::datasets) async fn build(
     server: &Server,
     repo: &Repository,
@@ -389,6 +490,9 @@ pub(in crate::api::datasets) async fn build(
     let reader = sharded::Reader::new(server, &principal, repo, data, cancel, &projection, None);
     check_writer(&reader).await?;
     let sources = sources(&reader, spec, split).await?;
+    if sources.len() > MAX_PARTS || sources.len() * spec.dimension as usize > 128_000 {
+        return grouped(&reader, &sources, spec, lease).await;
+    }
     let mut progress = Progress::new(sources.len() as u32).map_err(app::Error::Cell)?;
     let paged = sources.len() > 4;
     let mut pages = Vec::new();
@@ -440,9 +544,5 @@ pub(in crate::api::datasets) async fn build(
             return Ok(Update::Yield(progress));
         }
     }
-    let pages = directory::Root::new(spec, pages);
-    pages.validate(spec, progress.rows)?;
-    let root = store::publish_json(&server.dataset_indexes.sharded, repo, &pages, MAX_ROOT).await?;
-    check_writer(&reader).await?;
-    Ok(Update::PublishSearch { progress, root })
+    publish(&reader, spec, progress, pages).await
 }

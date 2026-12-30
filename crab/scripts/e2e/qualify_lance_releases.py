@@ -8,9 +8,10 @@ import shutil
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from threading import Thread
+from threading import Barrier, Thread
 
 import lance
 import lance_namespace as namespace
@@ -18,6 +19,7 @@ import managed_namespace
 import pyarrow as pa
 import requests
 from qualify_dataset_lance_private import git, manifest
+from verify_lance_replicas import verify_replicas
 
 CI = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
 RUNNER = CI / "retrieval_checks.py"
@@ -137,7 +139,7 @@ def run(config, ci):
         job = write("/datasets/jobs", body)["id"]
         step("prepare")
         status = browser.get(base + "/datasets/jobs/" + job, timeout=15).json()
-        assert status["state"] == "ready", status["state"]
+        assert status["state"] == "ready", status
         builds[rev] = job
         other_builds[rev] = write(
             "/datasets/jobs", dict(body, request_id=uid(), split="mirror")
@@ -285,8 +287,58 @@ def run(config, ci):
 
     route = "/datasets/lance/releases"
 
-    def promote(head, generation, expected=None):
-        body = {
+    nodes = [origin, *config["replicas"]]
+    vector = {"vector": [11, 1], "model": "survey", "revision": "r1"}
+
+    def query(node, **changes):
+        return requests.post(
+            node + "/api/repos/team/private" + route + "/query",
+            auth=("crab", reader),
+            json={"query": vector, "columns": ["id"], "k": 1, **changes},
+            timeout=35,
+        )
+
+    def verify(response, releases):
+        assert response.status_code == 200, response.status_code
+        assert "no-store" in response.headers["Cache-Control"]
+        result = response.json()
+        release, key = releases[result["release"]]
+        assert result["repository"] == repo
+        assert result["generation"] == release["generation"]
+        assert result["search"] == release["manifest"]["search"]
+        for field in ("commit", "spec", "config", "split"):
+            assert result[field] == release["manifest"]["data"][field]
+        assert [hit["row"] for hit in result["rows"]] == [{"id": key}]
+        return response.headers["crab-dataset-storage"]
+
+    def check_nodes(release, key, *stale):
+        for node in nodes:
+            expected = {release["id"]: (release, key)}
+            cold = verify(query(node), expected)
+            warm = verify(query(node, expected_release=release["id"]), expected)
+            if node != origin and release["generation"] == 1:
+                # Independent cold caches prove the HTTP request stayed local.
+                assert cold.startswith("get=2, head=0, range=0, "), cold
+            assert warm == "get=0, head=0, range=0, bytes=0", warm
+            print("generation", release["generation"], cold, warm, file=sys.stderr)
+            verify(query(node, nprobes=16), expected)
+            assert query(node, nprobes=1).status_code == 409
+            assert query(node, k=2).status_code == 409
+            for prior in stale:
+                assert query(node, expected_release=prior["id"]).status_code == 409
+
+        if len(nodes) > 1:
+            verify_replicas(
+                nodes,
+                "team/private",
+                reader,
+                release,
+                {"query": vector, "columns": ["id"], "k": 1},
+                [{"id": key}],
+            )
+
+    def promotion(head, generation):
+        return {
             "request_id": uid(),
             "expected_generation": generation,
             "action": {
@@ -298,32 +350,144 @@ def run(config, ci):
                 "run": runs[head],
             },
         }
-        result = write(route, body, expected=expected)
-        if result:
-            assert write(route, body) == result
-        return result
+
+    def race(previous, old_key, new_key, *commands):
+        # Sample the cutover on each listener. A read spanning two activations
+        # must return an intact snapshot or a conflict, never mixed rows.
+        barrier = Barrier(len(nodes) + len(commands), timeout=15)
+
+        def send(command):
+            barrier.wait()
+            return requests.post(
+                base + route, headers=dict(browser.headers), json=command, timeout=55
+            )
+
+        def sample(node):
+            barrier.wait()
+            return query(node)
+
+        with ThreadPoolExecutor(max_workers=barrier.parties) as pool:
+            reads = [pool.submit(sample, node) for node in nodes]
+            writes = [pool.submit(send, command) for command in commands]
+            replies = [future.result() for future in writes]
+        statuses = [reply.status_code for reply in replies]
+        assert sorted(statuses) == [200] + [409] * (len(commands) - 1), statuses
+        winner = statuses.index(200)
+        response = replies[winner]
+        release = response.json()
+        assert release["generation"] == previous["generation"] + 1
+        assert release["previous"] == previous["id"]
+        assert release["id"] == commands[winner]["request_id"]
+        cost = response.headers["crab-dataset-storage"]
+        print("activation", release["generation"], cost, file=sys.stderr)
+        if commands[winner]["action"]["kind"] == "rollback":
+            # Rollback has no Git manifest read. One root and one packed file.
+            assert cost.startswith("get=2, head=0, range=0, "), cost
+        assert write(route, commands[winner]) == release
+        for future in reads:
+            reply = future.result()
+            if reply.status_code != 409:
+                verify(
+                    reply,
+                    {
+                        previous["id"]: (previous, old_key),
+                        release["id"]: (release, new_key),
+                    },
+                )
+        return release
 
     pull("main", "feature")
     merge(failed, 409)
-    promote(failed, 0, 409)
+    write(route, promotion(failed, 0), expected=409)
+    for node in nodes:
+        assert query(node).status_code == 409
     fixed = publish("feature", 2, "restore ranking")
     step("sweep")
-    first = promote(fixed, 0)
+    command = promotion(fixed, 0)
+    first = write(route, command)
+    assert first["generation"] == 1 and write(route, command) == first
+    check_nodes(first, 9)
+    for node in nodes:
+        denied = requests.post(
+            node + "/api/repos/team/private" + route + "/query",
+            json={"query": vector, "k": 1},
+            timeout=15,
+            allow_redirects=False,
+        )
+        assert denied.status_code in (401, 403, 404), denied.status_code
+        assert query(node, query={"row_idx": 0}).status_code == 409
+        assert query(node, query={**vector, "revision": "wrong"}).status_code == 400
+        assert (
+            query(node, query={"row_idx": 0}, expected_release=first["id"]).status_code
+            == 409
+        )
+        assert query(node, config="default").status_code == 400
+        assert query(node, config="default", split="mirror").status_code == 409
     git("checkout", "-qb", "next")
-    second = publish("next", 2, "compatible release")
-    pull("feature", "next")
-    promote(second, 0, 409)
-    current = promote(second, 1)
-    assert current["previous"] == first["id"]
-    restored = write(
-        route,
-        {
-            "request_id": uid(),
-            "expected_generation": 2,
-            "action": {"kind": "rollback", "release": first["id"]},
-        },
+    table = lance.write_dataset(
+        pa.table({"id": [11], "vector": pa.array([[11, 1]], type=vectors.type)}),
+        "data.lance",
+        mode="append",
     )
+    shutil.copytree("data.lance", "mirror.lance", dirs_exist_ok=True)
+    second = publish("next", table.version, "compatible release")
+    pull("feature", "next")
+    write(route, promotion(second, 0), expected=409)
+    current = race(first, 9, 11, promotion(second, 1), promotion(second, 1))
+    check_nodes(current, 11, first)
+    rollback = {
+        "request_id": uid(),
+        "expected_generation": 2,
+        "action": {"kind": "rollback", "release": first["id"]},
+    }
+    step("remove_root\n" + first["manifest"]["root_blake3"])
+    write(route, rollback, expected=503)
+    check_nodes(current, 11, first)
+    step("restore_root")
+    restored = race(current, 11, 9, rollback)
     assert restored["manifest"] == first["manifest"] and restored["generation"] == 3
+    assert write(route, command) == first
+    check_nodes(restored, 9, first, current)
+    if config["crash_owner"]:
+        step("crash")
+        evidence = verify_replicas(
+            config["replicas"],
+            "team/private",
+            reader,
+            restored,
+            {"query": vector, "columns": ["id"], "k": 1},
+            [{"id": 9}],
+            recover_seconds=60,
+            prewarm=True,
+        )
+        print("recovery", json.dumps(evidence), file=sys.stderr)
+        for node in config["replicas"]:
+            assert query(node, expected_release=first["id"]).status_code == 409
+        # A surviving owner must be able to commit a new decision. Retry
+        # through the other listener to prove the receipt is durable.
+        change = {
+            "request_id": uid(),
+            "expected_generation": 3,
+            "action": {"kind": "rollback", "release": current["id"]},
+        }
+        decisions = []
+        for node in config["replicas"]:
+            response = browser.post(
+                node + "/api/repos/team/private" + route,
+                headers={"Origin": node},
+                json=change,
+                timeout=35,
+            )
+            assert response.status_code == 200, response.status_code
+            decisions.append(response.json())
+        assert decisions[0] == decisions[1]
+        decision = decisions[0]
+        assert decision["generation"] == 4 and decision["previous"] == restored["id"]
+        assert decision["manifest"] == current["manifest"]
+        for node in config["replicas"]:
+            verify(query(node), {decision["id"]: (decision, 11)})
+            assert query(node, expected_release=restored["id"]).status_code == 409
+        return
     auth = "Basic " + base64.b64encode(("crab:" + reader).encode()).decode()
     assert (
         requests.get(base + route, headers={"Authorization": auth}, timeout=15).json()
@@ -339,14 +503,14 @@ def run(config, ci):
             "header.x-crab-release": restored["id"],
         },
     )
-    query = {
+    arrow_query = {
         "id": ["default", "train"],
         "vector": {"single_vector": [5, 1]},
         "columns": {"column_names": ["id"]},
         "k": 1,
         "nprobes": 16,
     }
-    result = client.query_table(namespace.QueryTableRequest.from_dict(query))
+    result = client.query_table(namespace.QueryTableRequest.from_dict(arrow_query))
     assert pa.ipc.open_file(pa.BufferReader(result)).read_all().to_pylist() == [
         {"id": 4, "_distance": 1.0}
     ]
@@ -355,7 +519,7 @@ def run(config, ci):
     for change in ({"nprobes": 1}, {"offset": 1}, {"filter": "id > 4"}, {"k": 2}):
         denied = requests.post(
             uri + "/v1/table/default%24train/query",
-            json={**query, **change},
+            json={**arrow_query, **change},
             headers={
                 "Authorization": auth,
                 "x-crab-search-spec": builds[fixed],
@@ -412,7 +576,7 @@ def run(config, ci):
     assert last == {"requests": ids[32:], "next": None}
     stale = requests.post(
         uri + "/v1/table/default%24train/query",
-        json=query,
+        json=arrow_query,
         headers={
             "Authorization": auth,
             "x-crab-search-spec": builds[fixed],
@@ -450,6 +614,8 @@ def run(config, ci):
     assert view["id"] == staged["id"] and view["rollout"]["basis_points"] == 2500
     rollout = view["rollout"]
     selected = second if rollout["candidate"] else fixed
+    for node in nodes:
+        verify(query(node), {view["id"]: (view, 11 if selected == second else 9)})
     other = fixed if selected == second else second
     write(
         "/datasets/retrieve",
@@ -486,6 +652,22 @@ def run(config, ci):
     )
     live = transition(11, bundle)
     assert live["additional"][0]["data"]["split"] == "mirror"
+    if len(nodes) > 1:
+        verify_replicas(
+            nodes,
+            "team/private",
+            reader,
+            live,
+            {
+                "config": "default",
+                "split": "mirror",
+                "query": vector,
+                "columns": ["id"],
+                "k": 1,
+            },
+            [{"id": 11}],
+            prewarm=True,
+        )
     for member in (candidate, mirror):
         actual = write(
             "/datasets/retrieve",
@@ -498,9 +680,89 @@ def run(config, ci):
             ),
         )
         assert actual["rows"][0]["row"]["id"] == 4
-    transition(12, {"kind": "rollback", "release": first["id"]})
+    restored = transition(12, {"kind": "rollback", "release": first["id"]})
     merge(fixed)
     assert browser.get(base + "/pulls/1", timeout=15).json()["state"] == "merged"
+    write(
+        "/settings/integrations",
+        {
+            "kind": "rotate",
+            "id": connection,
+            "expected": connection,
+            "credential": uid(),
+        },
+    )
+    for node in nodes:
+        assert query(node).status_code == 409
+    assert browser.get(base + route, timeout=15).json() == restored
+
+    if len(nodes) == 1:
+        # Cross the grouped checkpoint boundary through real Git and Lance
+        # with a short final window. The nearest row must retain its split ID.
+        width, window = 4096, 255
+        kind = pa.list_(pa.float32(), width)
+        last = 32 * window
+        values = pa.concat_arrays(
+            [
+                pa.repeat(pa.scalar([0.0] * width, type=kind), last),
+                pa.array([[1.0] * width], type=kind),
+            ]
+        )
+        lance.write_dataset(
+            pa.table({"id": range(last + 1), "vector": values}),
+            "wide.lance",
+            # Keep ordinary Git fragments below the 1 MiB inline limit.
+            max_rows_per_file=window // 5,
+            max_rows_per_group=window // 5,
+        )
+        manifest(
+            {
+                "name": "train",
+                "format": "lance",
+                "path": "wide.lance",
+                "table_version": "1",
+            },
+            3,
+        )
+        git("add", "wide.lance", "crab-datasets.json")
+        git("commit", "-qm", "Cross a routing checkpoint")
+        git("push", "-q", remote, "HEAD:refs/heads/wide", token=writer)
+        params = {
+            "rev": git("rev-parse", "HEAD"),
+            "config": "default",
+            "split": "train",
+        }
+        search = {
+            "field": "vector",
+            "dimension": width,
+            "metric": "l2",
+            "model": "wide",
+            "revision": "r1",
+            "columns": ["id"],
+        }
+        job = write(
+            "/datasets/jobs",
+            dict(params, operation="prepare_search", search=search, request_id=uid()),
+        )
+        step("prepare")
+        status = browser.get(base + "/datasets/jobs/" + job["id"], timeout=15).json()
+        assert status["state"] == "ready", status
+        request = dict(
+            params,
+            spec=job["id"],
+            query={"vector": [1] * width, "model": "wide", "revision": "r1"},
+            k=1,
+        )
+        write("/datasets/retrieve", request, expected=422)
+        hit = write("/datasets/retrieve", dict(request, nprobes=2))
+        assert hit["indexed_rows"] == last + 1 and hit["lists_read"] == 2
+        assert hit["rows"] == [{"row_idx": last, "distance": 0.0, "row": {"id": last}}]
+        print(
+            "grouped Lance build",
+            hit["indexed_rows"],
+            hit["lists_read"],
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

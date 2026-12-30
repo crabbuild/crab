@@ -206,12 +206,16 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
             || crate::auth::device::machine_path(request.method(), request.uri().path());
     // Catalog metadata and ranked retrieval accept repository read tokens.
     // Browser POSTs still pass the ordinary CSRF and repository ID checks.
-    let dataset_read = repository_tail(request.uri().path()).is_some_and(|tail| {
-        crate::api::datasets::catalog_read(request.method(), tail)
-            || (request.method() == axum::http::Method::GET && tail == "datasets/lance/releases")
-            || (request.method() == axum::http::Method::POST
-                && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
-    });
+    let release_query = request.method() == axum::http::Method::POST
+        && repository_tail(request.uri().path()) == Some("datasets/lance/releases/query");
+    let dataset_read = release_query
+        || repository_tail(request.uri().path()).is_some_and(|tail| {
+            crate::api::datasets::catalog_read(request.method(), tail)
+                || (request.method() == axum::http::Method::GET
+                    && tail == "datasets/lance/releases")
+                || (request.method() == axum::http::Method::POST
+                    && matches!(tail, "datasets/retrieve" | "datasets/lance/nearest"))
+        });
     // Only the explicit coordinator and managed table edits accept write tokens.
     // It remains a mutation and takes the normal archive and publication checks.
     let lance_commit = matches!(
@@ -645,6 +649,8 @@ async fn boundary_request(server: Arc<Server>, mut request: Request, next: Next)
         && authorization_error.is_none()
         && redirect.is_none()
         && !delegated_request
+        // This read needs no local Git state. Keep owner checks on forwarded traffic.
+        && (!release_query || forwarded)
         && !git_capabilities
         && principal.import_grant().is_none()
         // Its handler finds the repository in the request body and dispatches itself.

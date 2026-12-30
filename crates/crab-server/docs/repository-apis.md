@@ -1814,15 +1814,18 @@ browser session and separate grants.
 
 Prepare one native Lance table, inline Parquet files or a compatible
 physical conversion. Version 2 sharded schemas declare only scalars.
-A native scan resolves deletions before slicing. At most 1,024 segments
-fit in a build, each limited to 16,384 rows and 8 MiB packed. Dimension,
-metadata and input limits can lower these bounds. Each Parquet input
-must fit one segment. Exact vector search requires at most 16 MiB packed.
+A native scan resolves deletions before slicing. Each segment holds at most
+16,384 rows and 8 MiB packed. The native window is the smaller of that row
+limit and 4 MiB divided by (4 × dimension + 64). Native builds admit up to
+16,384 windows and 16,777,216 total rows. Inline manifests admit up to 128 Parquet files,
+each fitting one segment.
+Dimension, metadata, total ordinal and input limits can lower these bounds.
+Exact vector search requires at most 16 MiB packed and a flat directory.
 Change the model or revision to target a new build.
 
 ### Indexed retrieval
 
-A digest-verified root up to 2 MiB binds the spec, live offsets and coarse
+A digest-verified root up to 4 MiB binds the spec, live offsets and coarse
 representatives. Small routing pages can be inline for up to four sources.
 Larger builds store pages separately. Each new segment writes a packed file
 and a reuse record, plus a routing page for paged builds. One root completes
@@ -1837,6 +1840,18 @@ A row seed may need an extra page and list. A small probe budget can miss
 hits even with filters. Omit the count or use 16 for exact search.
 Unfiltered exact search shares a whole-object GET across lists in each
 source. Key validation requires exact search.
+
+Above 1,024 windows or 128,000 window × dimension entries, the builder
+checkpoints groups of up to 32 consecutive windows. A version 2 directory
+routes by group, then window, then posting. It accepts vector queries with
+1–15 probes only. Exact scans, row seeds and text retrieval require a flat
+directory. Each level can miss neighbors, so measure recall on held-out
+queries before approving a probe count. A 10M-row, 768-dimensional table
+uses 7,480 windows and 234 group pages. A cold four-probe query needs at
+most 1 root GET, 4 group GETs, 4 window GETs and 4 posting range GETs.
+Group and window metadata each have a 16 MiB read budget per query.
+Encoded posting bytes and projected JSON also have separate 16 MiB limits.
+The coordinator fetches up to three postings concurrently.
 
 The coordinator verifies payloads and applies predicates before top-k.
 Multi-list requests can send vector batches to private fleet workers via
@@ -1997,6 +2012,122 @@ It does not collect them automatically. A rollback targets a saved full bundle.
 Open the dataset retrieval panel and select **Check repository release**
 for generation, cohort, actor pseudonym, last decision and activation time.
 Rollback time measures elapsed time since the preceding activation.
+
+Drain in-flight preparations and upgrade owners and serving replicas together.
+The internal activation command carries verified roots, and the Cell read IDs
+for managed history and unsettled requests have changed. Stored release records
+keep their format. Older servers cannot open grouped directories.
+
+Before publishing, the owner verifies the proposed roots against shared
+storage, bypassing local caches. For flat indexes it checks every routing
+page and, up to 32 segments and 16 MiB total, every packed file. Grouped
+indexes check the root and every group page. Verification caps external
+first-level metadata at 128 MiB per member. Large indexes authenticate
+deeper pages and payloads as selected. A missing posting can therefore fail
+a cold query after activation. The Cell rechecks the generation, approval
+and root identities together. Failed preflight leaves the pointer untouched.
+Replaying a successful request ID can return the original receipt.
+
+#### Query the active release on a replica
+
+Send a repository read token to `POST /api/repos/{owner}/{name}/datasets/lance/releases/query`.
+Browser requests use the usual session, CSRF and repository headers.
+For the example index, send this body.
+
+```json
+{
+  "query": {"vector": [11, 1], "model": "survey", "revision": "r1"},
+  "k": 1,
+  "columns": ["id"]
+}
+```
+
+The server chooses the reader's rollout cohort. Omit both `config` and
+`split` for the primary member or supply both for one approved bundle member.
+Use the approved model, revision, dimension, `k` and `nprobes`. An exact
+policy accepts omission or 16. Filters and row seeds are ineligible.
+The body limit is 128 KiB. The response includes `repository`, `release`,
+`generation`, `commit`, `config`, `split`, `spec`, `search`, `mode`, ranked
+`rows` and `peer_lists` (lists scored successfully by remote workers).
+Set `expected_release` to the returned UUID for a sequence of reads.
+Fleet responses identify the serving process through `crab-dataset-replica`,
+a repository-scoped digest that changes when the node generation changes.
+
+Each replica consults the Repository Cell, coordinates ranking from immutable
+artifacts and checks access, placement and activation again before returning
+the buffered result. The last successful check determines which generation
+a read observes. A response already in transit may arrive after a change.
+Rollback assigns a new UUID even when the bytes match a prior activation.
+
+| Result | Client action |
+| --- | --- |
+| 400 for a mismatched model, revision or dimension | Use the approved embedding and query again. |
+| 409 for an absent, superseded or ineligible activation | Fetch current state. Refresh the pins and check the query shape. Check the approval if the conflict persists. |
+| Storage, worker or authority failure | Retry after recovery. A cached release cannot authorize a read. |
+
+There is no replica polling or readiness quorum. Each verified member adds
+one root GET plus one GET per external first-level page, and one GET per
+packed file for small flat indexes. The example grouped build above needs
+235 GETs before retries for activation. A two-member release pays for both
+members. Promotion also pins Git manifests. Warm artifact hits require no
+storage reads for those files. `crab-dataset-storage` reports dataset GETs,
+HEADs, ranges and bytes, excluding Cell traffic and other repository operations.
+
+#### Check a deployment after promotion or rollback
+
+Save the approved POST response as `receipt.json`. For a staged rollout,
+use the release GET response for the same reader identity and confirm its
+selected cohort and generation against the approved change. Set `CRAB_READ_TOKEN` to a
+read token for the canary repository. Supply trusted direct origins for each
+replica, with TLS certificates valid for those names. A shared load balancer
+cannot demonstrate that every replica answered. Use a known vector and the
+ordered projected rows for this release in `canary.json`.
+
+```json
+{
+  "query": {"query": {"vector": [11, 1], "model": "survey", "revision": "r1"}, "k": 1, "columns": ["id"]},
+  "expected_rows": [{"id": 11}]
+}
+```
+
+Run from the repository root with Python and `requests`. Replace the
+repository name and origins with your own.
+
+```sh
+python crab/scripts/e2e/verify_lance_replicas.py team/private receipt.json canary.json \
+  https://replica-a.example.org https://replica-b.example.org https://replica-c.example.org
+```
+
+1. Before admitting traffic, add `--prewarm` to the command. It pins the
+   approved UUID first, checks the unpinned result and requires zero dataset
+   reads on replay. Repeat per bundle member and representative vector.
+   This warms the selected working set only. Eviction is possible.
+2. For a multi-list canary on a non-billing Fleet, add `--min-peer-lists 2`
+   to require remote scoring of at least two lists. For the 10M gate,
+   supply the approved `nprobes` and add `--min-indexed-rows 10000000`.
+   The reported index size must match the approved member's row count.
+   Record each origin's storage reads, peer counts and elapsed time.
+   The probe rejects repeated or changing replica IDs. Confirm distinct
+   host identities through deployment inventory and per-host logs.
+   Different URLs alone cannot prove host isolation.
+3. On an approved canary deployment with spare capacity, identify the
+   repository owner. Use the deployment's drain procedure to hand it off
+   (management mTLS POST `/internal/cells/v1/scale-down`, HTTP 202).
+   This removes the node from service. Immediately run the command against
+   at least two survivors with `--recover-seconds 60 --prewarm`. Confirm
+   ownership moved in the Fleet logs. Record elapsed time from the handoff
+   separately. The probe clock starts when the command runs.
+4. Bring the drained replica back, warm it, then roll back through the normal
+   protected release API. Repeat against every origin using the new receipt
+   and restored expected rows. Save JSON output for each pass.
+
+Each pass checks identity, ordered rows, cache policy and rejection of the
+previous UUID when present. During recovery only connection errors, timeouts
+and HTTP 502–504 are retried. A conflicting pin or mismatched response stops
+qualification. Keep a failing listener out of rotation and investigate before
+advancing. The probe sends no writes and never follows redirects.
+
+#### Use a pinned Git client
 
 For a consistent read, use the returned commit and specification and set
 `header.x-crab-release` on QueryTable or `release` on `POST /retrieve`.

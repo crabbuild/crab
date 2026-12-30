@@ -127,6 +127,13 @@ pub(super) async fn dispatch(
         "cosine" => 2,
         _ => return vec![],
     };
+    // Rotate the first worker by query, then stripe adjacent leaves. Repeated
+    // vectors in a large split should not send all scoring to the same peer.
+    let mut hash = blake3::Hasher::new();
+    for value in &selected.query {
+        hash.update(&value.to_le_bytes());
+    }
+    let first = (&hash.finalize().as_bytes()[..]).get_u64_le() as usize % peers.len();
     let tasks = stream::iter(0..selected.batches.len())
         .map(|i| {
             let batch = selected.batches[i].clone();
@@ -134,16 +141,14 @@ pub(super) async fn dispatch(
             let query = selected.query.clone();
             let peers = &peers;
             async move {
-                let (data, id, key) = tokio::task::spawn_blocking(move || {
+                let (data, id) = tokio::task::spawn_blocking(move || {
                     let data = packet(metric, &query, &batch)?;
                     let id = blake3::hash(&data);
-                    let key = &data[5 + query.len() * 4..];
-                    let key = (&blake3::hash(key).as_bytes()[..]).get_u64_le();
-                    Some((data, id, key))
+                    Some((data, id))
                 })
                 .await
                 .ok()??;
-                let peer = &peers[key as usize % peers.len()];
+                let peer = &peers[(first + i) % peers.len()];
                 let authority = peer.address.parse::<axum::http::uri::Authority>().ok()?;
                 let mut reply = fleet
                     .client
@@ -215,7 +220,7 @@ mod tests {
                     "query":{"vector":[4.0],"model":"survey","revision":"1"},"k":2
                 }))
                 .unwrap();
-                rank(uuid::Uuid::nil(), request, search.clone(), c).unwrap()
+                rank(uuid::Uuid::nil(), request, search.clone(), c, None).unwrap()
             };
             let local = ranked(candidates());
             for lose in [false, true] {

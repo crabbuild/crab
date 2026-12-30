@@ -171,7 +171,7 @@ pub(in crate::api::datasets) async fn scan(
     .await
 }
 
-pub(super) async fn partition(
+pub(in crate::api::datasets) async fn partition(
     server: &Server,
     repo: &Repository,
     scan: Scan<'_>,
