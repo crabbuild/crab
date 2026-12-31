@@ -9,15 +9,9 @@ use std::{ops::Range, sync::Arc};
 use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
 use crab_remote_git::{GitPath, Revision};
+use crab_server_dataset_filter::Filter;
 use crab_server_dataset_schema::Features;
 use crab_storage::Store;
-use datafusion::{
-    common::ScalarValue,
-    logical_expr::{
-        BinaryExpr, Expr, Operator as SqlOperator, SortExpr,
-        expr::{InList, Like},
-    },
-};
 use gix_hash::ObjectId;
 use parquet::{
     arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions},
@@ -28,7 +22,7 @@ use serde_json::Value;
 use super::{
     Configuration, DEADLINE, Dataset, Manifest, Problem, SplitView, dataset_path, index, input,
     open_snapshot, read_admission,
-    rows::{self, Condition, Operator, Row, Selection, Sort},
+    rows::{self, Row, Selection},
     sharded,
 };
 use crate::{
@@ -130,18 +124,6 @@ pub(crate) struct Page {
     pub(crate) total: u64,
     /// Arrow schema of the Split's Parquet conversion, which types `rows`.
     pub(crate) schema: SchemaRef,
-}
-
-/// A Viewer `where` and `orderby`, lowered to DataFusion logical expressions.
-///
-/// Execution supports the Viewer allowlist: `AND`, `OR` and `NOT` over
-/// column-literal comparisons, `IN` lists, `LIKE`/`ILIKE` without `ESCAPE`
-/// and `IS [NOT] NULL`, ordered by any number of columns. Other expressions
-/// return `Problem::Capability`. Evaluation follows SQL three-valued logic,
-/// and a missing cell is NULL.
-pub(crate) struct Filter {
-    pub(crate) predicate: Option<Expr>,
-    pub(crate) order: Vec<SortExpr>,
 }
 
 pub(crate) struct Statistics {
@@ -439,10 +421,17 @@ impl Snapshot {
         server: &Server,
         config: &str,
         split: &str,
-        filter: &Filter,
+        filter: Filter,
         window: Window,
     ) -> Result<Page, Problem> {
-        let selection = filter.selection()?;
+        let selection = if filter.predicate.is_none() && filter.order.is_empty() {
+            Selection::Rows
+        } else {
+            Selection::Where {
+                condition: filter.predicate,
+                order: filter.order,
+            }
+        };
         self.rows(server, (config, split), selection, window, false)
             .await
     }
@@ -737,152 +726,6 @@ fn observed(status: Option<Status>) -> SplitState {
         Some(Status::Job(job)) => failure(job).map_or(SplitState::Pending, SplitState::Failed),
         None => SplitState::Pending,
     }
-}
-
-impl Filter {
-    fn selection(&self) -> Result<Selection, Problem> {
-        let condition = self.predicate.as_ref().map(condition).transpose()?;
-        let order = self
-            .order
-            .iter()
-            .map(|sort| match &sort.expr {
-                Expr::Column(column) => Ok(Sort {
-                    column: column.name.clone(),
-                    descending: !sort.asc,
-                    nulls_first: sort.nulls_first,
-                }),
-                _ => Err(Problem::Capability),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        if condition.is_none() && order.is_empty() {
-            return Ok(Selection::Rows);
-        }
-        Ok(Selection::Where { condition, order })
-    }
-}
-
-/// Lowers the expressions the Viewer's `where` allowlist produces. Every
-/// leaf compares one column with literals.
-fn condition(expr: &Expr) -> Result<Condition, Problem> {
-    let not = |inner| Condition::Not(Box::new(inner));
-    let negate = |negated: bool, inner| if negated { not(inner) } else { inner };
-    Ok(match expr {
-        Expr::BinaryExpr(BinaryExpr {
-            left,
-            op: op @ (SqlOperator::And | SqlOperator::Or),
-            right,
-        }) => {
-            let (left, right) = (Box::new(condition(left)?), Box::new(condition(right)?));
-            if *op == SqlOperator::And {
-                Condition::And(left, right)
-            } else {
-                Condition::Or(left, right)
-            }
-        }
-        Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
-            let (column, op, value) = match (left.as_ref(), right.as_ref()) {
-                (column, Expr::Literal(value, _)) => (column, *op, value),
-                (Expr::Literal(value, _), column) => {
-                    (column, op.swap().ok_or(Problem::Capability)?, value)
-                }
-                _ => return Err(Problem::Capability),
-            };
-            let op = match op {
-                SqlOperator::Eq => Operator::Eq,
-                SqlOperator::NotEq => Operator::Ne,
-                SqlOperator::Lt => Operator::Lt,
-                SqlOperator::LtEq => Operator::Le,
-                SqlOperator::Gt => Operator::Gt,
-                SqlOperator::GtEq => Operator::Ge,
-                _ => return Err(Problem::Capability),
-            };
-            Condition::Compare {
-                column: name(column)?,
-                op,
-                value: literal(value)?,
-            }
-        }
-        Expr::Not(inner) => not(condition(inner)?),
-        Expr::IsNull(column) => Condition::IsNull(name(column)?),
-        Expr::IsNotNull(column) => not(Condition::IsNull(name(column)?)),
-        Expr::InList(InList {
-            expr,
-            list,
-            negated,
-        }) if !list.is_empty() => {
-            let values = list
-                .iter()
-                .map(|item| match item {
-                    Expr::Literal(value, _) => literal(value),
-                    _ => Err(Problem::Capability),
-                })
-                .collect::<Result<_, _>>()?;
-            negate(
-                *negated,
-                Condition::In {
-                    column: name(expr)?,
-                    values,
-                },
-            )
-        }
-        Expr::Like(Like {
-            negated,
-            expr,
-            pattern,
-            escape_char: None,
-            case_insensitive,
-        }) => {
-            let Expr::Literal(
-                ScalarValue::Utf8(Some(pattern))
-                | ScalarValue::LargeUtf8(Some(pattern))
-                | ScalarValue::Utf8View(Some(pattern)),
-                _,
-            ) = pattern.as_ref()
-            else {
-                return Err(Problem::Capability);
-            };
-            negate(
-                *negated,
-                Condition::Like {
-                    column: name(expr)?,
-                    pattern: pattern.clone(),
-                    case_insensitive: *case_insensitive,
-                },
-            )
-        }
-        _ => return Err(Problem::Capability),
-    })
-}
-
-fn name(expr: &Expr) -> Result<String, Problem> {
-    match expr {
-        Expr::Column(column) => Ok(column.name.clone()),
-        _ => Err(Problem::Capability),
-    }
-}
-
-/// A non-null literal as the JSON scalar the index compares, keeping
-/// integers exact. A null literal never satisfies a SQL comparison.
-fn literal(value: &ScalarValue) -> Result<Value, Problem> {
-    let float = |v: f64| serde_json::Number::from_f64(v).map(Value::Number);
-    let value = match value {
-        ScalarValue::Boolean(Some(v)) => Some(Value::Bool(*v)),
-        ScalarValue::Int8(Some(v)) => Some((*v).into()),
-        ScalarValue::Int16(Some(v)) => Some((*v).into()),
-        ScalarValue::Int32(Some(v)) => Some((*v).into()),
-        ScalarValue::Int64(Some(v)) => Some((*v).into()),
-        ScalarValue::UInt8(Some(v)) => Some((*v).into()),
-        ScalarValue::UInt16(Some(v)) => Some((*v).into()),
-        ScalarValue::UInt32(Some(v)) => Some((*v).into()),
-        ScalarValue::UInt64(Some(v)) => Some((*v).into()),
-        ScalarValue::Float32(Some(v)) => float(f64::from(*v)),
-        ScalarValue::Float64(Some(v)) => float(*v),
-        ScalarValue::Utf8(Some(v))
-        | ScalarValue::LargeUtf8(Some(v))
-        | ScalarValue::Utf8View(Some(v)) => Some(Value::String(v.clone())),
-        _ => None,
-    };
-    value.ok_or(Problem::Capability)
 }
 
 /// The message of a job that stopped without a Parquet conversion.

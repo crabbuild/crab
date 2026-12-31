@@ -1790,6 +1790,7 @@ PRIVATE_INTERNAL_PACKAGES = {
     "crab-server-discussion-search",
     "crab-server-graphql",
     "crab-server-dataset-conversion",
+    "crab-server-dataset-filter",
     "crab-server-dataset-schema",
     "crab-xtask",
     "crab-server",
@@ -1894,6 +1895,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
     # The server composes Git and native Cellar. Hub and package adapters
     # also use the Xet wire format and chunker directly.
     "crab-server-dataset-conversion": {"normal": {"crab-server-dataset-schema"}},
+    "crab-server-dataset-filter": {},
     "crab-server-dataset-schema": {},
     "crab-server-discussion-search": {},
     "crab-server-graphql": {},
@@ -1910,6 +1912,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
             "crab-server-discussion-search",
             "crab-server-graphql",
             "crab-server-dataset-conversion",
+            "crab-server-dataset-filter",
             "crab-server-dataset-schema",
             "crab-coordination",
             "crab-git",
@@ -2061,6 +2064,7 @@ WORKSPACE_DEPENDENCY_PATHS = {
     "crab-server-discussion-search": "server/crates/discussion-search",
     "crab-server-graphql": "server/crates/graphql",
     "crab-server-dataset-conversion": "server/crates/dataset-conversion",
+    "crab-server-dataset-filter": "server/crates/dataset-filter",
     "crab-server-dataset-schema": "server/crates/dataset-schema",
     "crab-write": "crates/crab-write",
     "crab-server": "server",

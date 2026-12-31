@@ -36,7 +36,6 @@ mod croissant;
 
 mod encode;
 mod error;
-mod filter;
 mod parquet;
 mod rows;
 mod search;
