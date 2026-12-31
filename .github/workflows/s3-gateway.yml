@@ -11,6 +11,8 @@ on:
       - "Cargo.toml"
       - "crab/**"
       - "crates/**"
+      - "server/**"
+      - "cli/**"
   workflow_dispatch:
     inputs:
       sustained_soak:

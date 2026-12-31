@@ -26,6 +26,7 @@ to see what stays fixed during a read. Then compare
 | Document | Scope |
 |----------|-------|
 | [Crab Server](../../../crates/crab-server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
+| [Rust workspace migration plan](rust-workspace-migration.md) | Product directories, shared tooling, crate extraction and build measurements |
 | [Organizations and teams](../../../crates/crab-server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
 | [Client compatibility](../../../crates/crab-server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
 | [Immutable releases](crab-immutable-releases.md) | Proposed publication policy, permanent tag and asset protection, recovery and rollout |
