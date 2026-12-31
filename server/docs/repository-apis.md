@@ -500,6 +500,22 @@ until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
    pauses for input or reaches 60 seconds. A future cursor returns 409.
    Disable proxy buffering for this route. An open stream uses a bulk
    read slot. If capacity is exhausted, honor `Retry-After` on HTTP 429.
+
+   To see provisional answer text, add `&preview=true` to the SSE request.
+   After a saved `reserved` event at sequence 2, a frame can look like this
+
+   ```text
+   data: {"type":"preview","after":2,"text":"The parser reads"}
+
+   ```
+
+   A preview has no `id` or `seq`. Replace the previous preview with the
+   full prefix only while `after` matches the latest reservation. Keep the
+   saved cursor unchanged. Discard the preview on the next committed event,
+   disconnect, expiry or loss of access. Never use it to resume, bill, copy
+   an answer into Develop or authorize a tool. Only the worker's process
+   can provide previews. JSON history and default SSE carry saved events only.
+
 5. If the last event is `waiting`, show its `question` and `choices` as
    plain text. Wait for the author to choose. Send `POST /sessions/{id}/resume`
    with a fresh `request_id`, the event's `seq` as `revision`, and the

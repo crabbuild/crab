@@ -30,8 +30,9 @@ async fn scripted(
     State(fixture): State<Arc<Value>>,
     headers: axum::http::HeaderMap,
     Json(body): Json<Value>,
-) -> Json<Value> {
+) -> impl IntoResponse {
     assert!(headers["authorization"] == "Bearer fixture-only");
+    assert_eq!(body["stream"], true);
     let messages = body["messages"].as_array().unwrap();
     assert_eq!(messages[1]["content"], fixture["prompt"]);
     let receipt =
@@ -103,13 +104,17 @@ async fn scripted(
         }
         _ => panic!("unexpected model decision"),
     };
-    let reason = if message["tool_calls"].is_null() {
+    let mut delta = message;
+    let reason = if delta["tool_calls"].is_null() {
         "stop"
     } else {
+        delta["tool_calls"][0]["index"] = json!(0);
         "tool_calls"
     };
-    Json(
-        json!({"choices":[{"message":message,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}}),
+    let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}});
+    (
+        [("content-type", "text/event-stream")],
+        format!("data: {frame}\n\ndata: [DONE]\n\n"),
     )
 }
 

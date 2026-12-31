@@ -1,6 +1,98 @@
 use super::*;
 use crate::AgentProvider::{ClaudeSonnet46, Gpt53Codex};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_preview_precedes_usage_and_only_the_checkpoint_replays() {
+    use axum::body::Body;
+    use tokio::sync::Notify;
+
+    for complete in [true, false] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_key, mut p) = profile();
+        p.execution = Some(execution(listener.local_addr().unwrap().port()));
+        let release = Arc::new(Notify::new());
+        let gate = release.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let handler = move |Json(body): Json<Value>| {
+            let gate = gate.clone();
+            let tx = tx.clone();
+            async move {
+                assert_eq!(body["stream"], true);
+                assert_eq!(body["stream_options"]["include_usage"], true);
+                tx.send(()).await.unwrap();
+                let frames = futures_util::stream::unfold(0, move |step| {
+                    let gate = gate.clone();
+                    async move {
+                        let data = match step {
+                            0 => {
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Answer so far \"}}]}\n\n"
+                            }
+                            1 => {
+                                gate.notified().await;
+                                if !complete {
+                                    return None;
+                                }
+                                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"confirmed.\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":50}}\n\ndata: [DONE]\n\n"
+                            }
+                            _ => return None,
+                        };
+                        Some((Ok::<_, std::convert::Infallible>(data), step + 1))
+                    }
+                });
+                (
+                    [("content-type", "text/event-stream")],
+                    Body::from_stream(frames),
+                )
+            }
+        };
+        let router = Router::new().route("/chat/completions", post(handler));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let h = harness(p).await;
+        let alice = h.login().await;
+        let path = submit(&h, &alice, request(&h).await).await;
+        let mut live = h
+            .http
+            .get(format!("{}{path}/events?preview=true", h.origin))
+            .header(reqwest::header::COOKIE, &alice)
+            .header("accept", "text/event-stream")
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let mut received = Vec::new();
+        while !String::from_utf8_lossy(&received).contains("Answer so far") {
+            received.extend_from_slice(&live.chunk().await.unwrap().unwrap());
+        }
+        let text = String::from_utf8(received).unwrap();
+        assert!(
+            text.contains("id: 2\n") && !text.contains("id: 3\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"after\":2") && text.contains("\"type\":\"preview\""));
+        let saved = h.json(&format!("{path}/events?after=2"), &alice).await;
+        assert_eq!(saved["events"], json!([]));
+        drop(live);
+        release.notify_one();
+        let replay = stream(&h, &alice, &path, 2).await;
+        assert!(!replay.contains("preview"));
+        if complete {
+            assert_eq!(replay.matches("Answer so far confirmed.").count(), 1);
+            assert!(replay.contains("completed"), "{replay}");
+        } else {
+            assert!(
+                replay.contains("unconfirmed_charge") && !replay.contains("Answer so far"),
+                "{replay}"
+            );
+        }
+        assert_eq!(rx.len(), 1);
+        h.close().await;
+        task.abort();
+    }
+}
+
 #[test]
 fn multiple_models_require_separate_credentials_and_one_repository_policy() {
     let (_key, mut deepseek) = profile();
@@ -56,6 +148,7 @@ async fn pi_native_providers_replay_private_tool_state_and_meter_the_follow_up()
             let tx = tx.clone();
             async move {
                 assert_eq!(body["model"], provider.model());
+                assert_eq!(body["stream"], true);
                 let args = json!({"path":"asset","start":2,"end":2});
                 let response = if matches!(provider, Gpt53Codex) {
                     assert_eq!(headers["authorization"], "Bearer fixture-only");
@@ -108,7 +201,36 @@ async fn pi_native_providers_replay_private_tool_state_and_meter_the_follow_up()
                         "usage":{"input_tokens":80,"cache_read_input_tokens":20,"output_tokens":50}})
                 };
                 tx.send(body).await.unwrap();
-                Json(response)
+                let frames = if matches!(provider, Gpt53Codex) {
+                    let mut frames = vec![];
+                    if response["output"][0]["type"] == "message" {
+                        frames.push(json!({"type":"response.output_text.delta","content_index":0,"delta":"Found it."}));
+                    }
+                    frames.push(json!({"type":"response.completed","response":response}));
+                    frames
+                } else {
+                    let mut block = response["content"][0].clone();
+                    let delta = if block["type"] == "text" {
+                        block["text"] = json!("");
+                        json!({"type":"text_delta","text":"Found it."})
+                    } else {
+                        block["input"] = json!({});
+                        json!({"type":"input_json_delta","partial_json":args.to_string()})
+                    };
+                    vec![
+                        json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"usage":{"input_tokens":100}}}),
+                        json!({"type":"content_block_start","index":0,"content_block":block}),
+                        json!({"type":"content_block_delta","index":0,"delta":delta}),
+                        json!({"type":"content_block_stop","index":0}),
+                        json!({"type":"message_delta","delta":{"stop_reason":response["stop_reason"]},"usage":{"input_tokens":null,"cache_read_input_tokens":null,"output_tokens":50}}),
+                        json!({"type":"message_stop"}),
+                    ]
+                };
+                let stream = frames
+                    .iter()
+                    .map(|event| format!("data: {event}\n\n"))
+                    .collect::<String>();
+                ([("content-type", "text/event-stream")], stream)
             }
         };
         let url = reqwest::Url::parse(provider.endpoint()).unwrap();

@@ -141,14 +141,14 @@ impl Request {
             .saturating_sub(used.output)
             .min(2048);
         let model = profile.provider.model();
-        let body = match profile.provider {
+        let mut body = match profile.provider {
             AgentProvider::DeepSeekFlash => {
                 let tools: Vec<_> = schemas
                     .iter()
                     .map(|f| json!({"type":"function","function":f}))
                     .collect();
                 json!({"model":model,"messages":messages,"tools":tools,
-                    "thinking":{"type":"disabled"},"max_tokens":output,"stream":false})
+                    "thinking":{"type":"disabled"},"max_tokens":output,"stream_options":{"include_usage":true}})
             }
             AgentProvider::Gpt53Codex => {
                 providers::codex_request(model, messages, schemas, output, continuations)
@@ -159,6 +159,7 @@ impl Request {
                     .ok_or(Failure::Worker)?
             }
         };
+        body["stream"] = json!(true);
         let payload = serde_json::to_vec(&body).map_err(|_| Failure::Worker)?;
         // Reserve the entire remaining input allowance. Bound serialized context
         // separately, leaving framing room without relying on Pi token estimates.
@@ -184,6 +185,7 @@ impl Request {
         self,
         profile: &AgentProfile,
         exec: &AgentExecution,
+        publish: impl FnMut(&str),
     ) -> Option<(Part, Usage, Option<CodexContinuation>)> {
         let file = tokio::fs::File::open(&profile.credential_file).await.ok()?;
         let mut key = String::new();
@@ -219,7 +221,7 @@ impl Request {
                 request.bearer_auth(key.trim())
             }
         };
-        let mut response = request
+        let response = request
             .header("content-type", "application/json")
             .body(self.payload)
             .send()
@@ -228,14 +230,7 @@ impl Request {
         if !response.status().is_success() {
             return None;
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if bytes.len() + chunk.len() > 128 * 1024 {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        let body = serde_json::from_slice(&bytes).ok()?;
+        let body = super::streaming::read(response, profile.provider, publish).await?;
         let (part, input, output, continuation) = match profile.provider {
             AgentProvider::DeepSeekFlash => {
                 let (part, usage) = decode(&body, exec, self.maximum)?;

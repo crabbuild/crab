@@ -159,6 +159,7 @@ impl AgentProfile {
             }
             hash.update(include_bytes!("gateway.rs"));
             hash.update(include_bytes!("providers.rs"));
+            hash.update(include_bytes!("streaming.rs"));
             hash.update(include_bytes!("disclosure.rs"));
             hash.update(include_bytes!("tools.rs"));
             hash.update(include_bytes!("excerpt.rs"));

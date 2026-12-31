@@ -602,8 +602,17 @@ impl Run<'_> {
         // counting the original reservation a second time.
         reservation.confirmed();
         let call = self.writer.server.metrics.agent_call(maximum.microusd);
+        let mut publisher = self
+            .writer
+            .server
+            .agent_events
+            .publisher(self.writer.key(self.id), decision);
         let (part, usage, continuation) = request
-            .send(self.profile, self.exec)
+            .send(self.profile, self.exec, |text| {
+                if let Some(publisher) = &mut publisher {
+                    publisher.publish(text);
+                }
+            })
             .await
             .ok_or(Failure::UnconfirmedCharge)?;
         self.permit().await?;

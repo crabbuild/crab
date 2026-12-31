@@ -39,6 +39,7 @@ mod preview;
 mod profile;
 mod providers;
 pub(crate) mod review;
+mod streaming;
 pub(crate) mod views;
 mod worker;
 pub(crate) mod workspace;
