@@ -860,6 +860,10 @@ test("private fork settings respect the organization policy", async ({
       return route.fulfill({ json: { head: null, refs: [] } });
     if (pathname.endsWith("/settings/merge-methods"))
       return route.fulfill({ json: { version: 0, enabled: ["merge_commit"] } });
+    if (pathname === `/api/repos/${repo.owner}/${repo.name}/settings/releases`)
+      return route.fulfill({
+        json: { version: 0, lock_future_releases: false },
+      });
     if (pathname === endpoint) {
       expect(request.method()).toBe("PUT");
       expect(request.headers()["x-csrf-token"]).toBe("csrf");

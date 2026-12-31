@@ -1,7 +1,7 @@
 FROM ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a AS system
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     bash ca-certificates curl git openssl python3 time unzip util-linux xz-utils \
-    build-essential cmake pkg-config libfuse3-dev libssl-dev protobuf-compiler shellcheck \
+    build-essential cmake pkg-config libfuse3-dev libssl-dev lld protobuf-compiler shellcheck \
     fonts-liberation fonts-noto-color-emoji fonts-wqy-zenhei libasound2t64 libatk-bridge2.0-0t64 \
     libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64 libdbus-1-3 libdrm2 libgbm1 \
     libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6 libxcb1 libxcomposite1 \

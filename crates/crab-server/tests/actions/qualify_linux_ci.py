@@ -92,7 +92,6 @@ def verify(fetch, run_id, attempt, directory):
         return original
 
     def download(name, job):
-        require(name in artifacts, f"missing artifact {name}")
         item = artifacts[name]
         require(0 <= item["job"] < len(jobs) and jobs[item["job"]]["id"] == job
                 and item.get("source_attempt", attempt) == source(job) <= attempt,
@@ -100,17 +99,33 @@ def verify(fetch, run_id, attempt, directory):
         body = fetch(f"/artifacts/{UUID(item['id'])}?attempt={attempt}")
         files = archive(item, body)
         report["artifacts"][name] = dict(attempt=source(job), sha256=item["sha256"], bytes=len(body))
-        if name.startswith("repository-browser-failures-"):
-            (directory / (name + ".zip")).write_bytes(body)
+        (directory / (name + ".zip")).write_bytes(body)
         return files
 
     def identity(row, job):
         require(row["run"] == str(UUID(run_id).int) and row["attempt"] == source(job)
                 and row["tested"] == run["commit"], "evidence belongs to another attempt")
 
+    # Recover sealed evidence before enforcing completeness. A cancelled
+    # sibling or a dead sandbox must not hide another shard's trace.
+    producers = {"linux-ci-inputs": "changes[0]", "linux-ci-rust-preflight": "rust[0]"}
+    for name in ("rust", "vfs", "web"):
+        producers[f"linux-ci-tests-{name}"] = f"{name}[0]"
+    for job, shard in shards.items():
+        producers[f"linux-ci-tests-browser-{shard}"] = job
+        producers[f"repository-browser-failures-{shard}"] = job
+    recovered = {}
+    for name, job in producers.items():
+        if name in artifacts:
+            recovered[name] = download(name, job)
     for job, state in states.items():
         if state != "skipped":
             report["steps"][job] = steps(fetch, job, source(job))
+    (directory / "diagnostics.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    def evidence(name):
+        require(name in recovered, f"missing artifact {name}")
+        return recovered[name]
 
     def check_step(job, label, ran=True):
         codes = [s["exit"] for s in report["steps"][job] if s["label"] == label]
@@ -119,7 +134,7 @@ def verify(fetch, run_id, attempt, directory):
     failed = states["changes[0]"] != "success"
     selected = set()
     if not failed:
-        inputs = json.loads(download("linux-ci-inputs", "changes[0]")["inputs.json"])
+        inputs = json.loads(evidence("linux-ci-inputs")["inputs.json"])
         identity(inputs, "changes[0]")
         require(all(re.fullmatch("[0-9a-f]{40}", oid)
                     for oid in [inputs["tree"], inputs["baseline"], *inputs["parents"]]), "invalid Git identity")
@@ -177,8 +192,11 @@ def verify(fetch, run_id, attempt, directory):
             check_step(job, "Verify the locked Playwright browser")
             check_step(job, "Retain failed browser traces", states[job] == "failure")
         suite = f"browser-{shard}" if shard else job.split("[")[0]
-        raw = download("linux-ci-tests-" + suite, job)["tests.jsonl"]
+        raw = evidence("linux-ci-tests-" + suite)["tests.jsonl"]
         results = [json.loads(line) for line in raw.splitlines()]
+        if suite == "rust" and (states[job] == "success" or "linux-ci-rust-preflight" in recovered):
+            prefix = evidence("linux-ci-rust-preflight")["tests.jsonl"].splitlines()
+            require(len(prefix) == 4 and prefix == raw.splitlines()[:4], "Rust preflight count mismatch")
         expected = ["ui", "catalog", "probes", "collector", "http", "language", "workspace"] if suite == "rust" else [suite]
         if states[job] == "failure" and results and results[-1]["exit"]:
             expected = expected[:len(results)]
@@ -195,7 +213,7 @@ def verify(fetch, run_id, attempt, directory):
         report["tests"][job] = results
         if shard and states[job] == "failure":
             require(results[0]["counts"].get("failed", 0) > 0, "missing failed browser test")
-            report["traces"][job] = traces(download(f"repository-browser-failures-{shard}", job))
+            report["traces"][job] = traces(evidence(f"repository-browser-failures-{shard}"))
     conclusion = "failure" if failed else "success"
     gate = report["steps"]["status[0]"]
     require(len(gate) == 2 and [s["exit"] for s in gate] == ([1, None] if failed else [None, 0]),

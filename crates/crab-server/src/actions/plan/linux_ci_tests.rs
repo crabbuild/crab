@@ -79,7 +79,7 @@ fn only_hosted_runners_install_chromium_and_both_run_every_shard() {
             );
             assert!(commands.iter().any(|s| s.contains("chromium.launch()")));
             assert!(commands.contains(&format!(
-                "python3 ../../crab/scripts/ci-test.py browser-{shard} npm run test:browser -- --fully-parallel --shard={shard}/4"
+                "python3 ../../crab/scripts/ci-test.py browser-{shard} npm run test:browser -- --fully-parallel --global-timeout=1560000"
             )));
             shards.push(shard);
         }
@@ -100,10 +100,12 @@ fn expanded_graph_preserves_all_requested_job_deadlines() {
     .unwrap();
     assert_eq!(plan.jobs.len(), 9);
     let mut limits = BTreeMap::new();
+    let mut slot_minutes = 0;
     for job in &plan.jobs {
         let (id, _) = job.id.split_once('[').unwrap();
         let requested = workflow["jobs"][id]["timeout-minutes"].as_u64().unwrap();
         limits.insert(id, (requested, job.timeout_minutes));
+        slot_minutes += job.timeout_minutes;
         let expected = match id {
             "changes" => vec![],
             "status" => plan
@@ -125,14 +127,18 @@ fn expanded_graph_preserves_all_requested_job_deadlines() {
             job.id, job.needs, job.timeout_minutes
         );
     }
+    assert!(
+        slot_minutes <= 6 * 60 - 15,
+        "reserve time for slot transitions"
+    );
     assert_eq!(
         limits,
         BTreeMap::from([
             ("changes", (5, 5)),
-            ("repository-ui", (20, 20)),
+            ("repository-ui", (32, 32)),
             ("rust", (150, 150)),
             ("status", (5, 5)),
-            ("vfs", (75, 75)),
+            ("vfs", (35, 35)),
             ("web", (20, 20)),
         ])
     );

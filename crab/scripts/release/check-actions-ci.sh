@@ -18,6 +18,7 @@ protoc --version
 cmake --version
 cc --version
 c++ --version
+ld.lld --version
 # Exercise the same action entrypoint and file commands as the step collector.
 export RUNNER_OS=Linux RUNNER_ARCH=X64 RUNNER_TEMP=/tmp/job/temp RUNNER_TOOL_CACHE=/probe/cache/tool_cache
 export GITHUB_ACTIONS=true GITHUB_WORKSPACE=$PWD GITHUB_OUTPUT=/tmp/job/output

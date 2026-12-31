@@ -105,6 +105,8 @@ def trial(attempt, trace=None, *, event="push", docs_only=False):
             names = ["ui", "catalog", "probes", "collector", "http", "language", "workspace"] if suite == "rust" else [suite]
             lines = [json.dumps(dict(**IDENTITY, attempt=source, suite=name, exit=int(failed),
                                      counts={"failed" if failed else "passed": 1})) for name in names]
+            if suite == "rust":
+                add("linux-ci-rust-preflight", bundle("tests.jsonl", "\n".join(lines[:4])))
             add("linux-ci-tests-" + suite, bundle("tests.jsonl", "\n".join(lines)))
             if failed:
                 add("repository-browser-failures-2", trace or bundle("failed/trace.zip", bundle("test.trace", b"{}")))
@@ -115,6 +117,34 @@ def trial(attempt, trace=None, *, event="push", docs_only=False):
 class Evidence(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_timeout_and_lost_server_preserve_other_sealed_evidence(self):
+        responses = trial(1)
+        view = json.loads(responses["?attempt=1"])
+        view["jobs"][1]["state"] = "failure"
+        view["jobs"][3]["state"] = "cancelled"
+        lost = {"linux-ci-tests-rust", "linux-ci-tests-browser-1"}
+        view["artifacts"] = [a for a in view["artifacts"] if a["name"] not in lost]
+        responses["?attempt=1"] = json.dumps(view)
+        with self.assertRaises(ValueError):
+            verify(responses.pop, RUN, 1, self.root)
+        saved = json.loads((self.root / "diagnostics.json").read_text())
+        self.assertEqual(saved["states"]["repository-ui[0]"], "cancelled")
+        for name in ("linux-ci-rust-preflight", "repository-browser-failures-2"):
+            body = (self.root / (name + ".zip")).read_bytes()
+            self.assertEqual(hashlib.sha256(body).hexdigest(), saved["artifacts"][name]["sha256"])
+        self.assertFalse((self.root / "report.json").exists())
+
+    def test_wrong_checkpoint_cannot_certify_success(self):
+        responses = trial(2)
+        view = json.loads(responses["?attempt=2"])
+        item = next(a for a in view["artifacts"] if a["name"] == "linux-ci-rust-preflight")
+        body = bundle("tests.jsonl", b"{}\n" * 4)
+        item.update(bytes=len(body), sha256=hashlib.sha256(body).hexdigest())
+        responses[f"/artifacts/{item['id']}?attempt=2"] = body
+        responses["?attempt=2"] = json.dumps(view)
+        with self.assertRaisesRegex(ValueError, "preflight count mismatch"):
+            verify(responses.pop, RUN, 2, self.root)
 
     def test_failed_shard_then_selective_retry(self):
         for attempt in (1, 2):
@@ -239,3 +269,15 @@ class Evidence(unittest.TestCase):
         self.assertEqual(counts("ui", "   Tests   25 passed | 1 skipped (26)"), dict(passed=25, skipped=1))
         self.assertEqual(counts("collector", "ℹ pass 78"), {"pass": 78})
         self.assertEqual(counts("catalog", "Ran 22 tests in 3.2s"), dict(tests=22))
+
+    def test_browser_shards_spread_adjacent_cases_without_loss(self):
+        select = runpy.run_path(SCRIPTS / "ci-test.py")["browser_shard"]
+        tests = [f"spec.ts:{i}:1 › group › case {i}" for i in range(11)]
+        listing = "\n".join(["Listing tests:", *tests, "Total: 11 tests in 1 file"])
+        for shard in range(1, 5):
+            command = [sys.executable, "-c", f"print({listing!r})"]
+            size = select(command, shard, self.root)
+            rows = Path(command[-1]).read_text().splitlines()
+            self.assertEqual((size, rows), (len(rows), tests[shard - 1::4]))
+        with self.assertRaisesRegex(ValueError, "discovery"):
+            select([sys.executable, "-c", "print('Total: 1 test in 1 file')"], 1, self.root)

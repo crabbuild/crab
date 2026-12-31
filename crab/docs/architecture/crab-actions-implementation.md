@@ -46,8 +46,8 @@ skip reasons. A green aggregate alone cannot prove parity.
 | --- | ---: | --- |
 | `changes` | 5 | Full history, diff and classification self-tests, actionlint 1.7.11, conditional documentation whitespace and JSON checks |
 | `rust` | 150 | Full history, layout and formatting, embedded UI, runner tests, server and CLI checks, workspace tests and managed OpenAPI |
-| `vfs` | 75 | Locked `crab-vfs` tests with `fuse,nfs`, one test thread and live diagnostics |
-| `repository-ui` × 4 | 20 | Node 22, clean install, Chromium, shards 1–4 with `fail-fast: false`, retain failed traces |
+| `vfs` | 35 | Locked `crab-vfs` tests with `fuse,nfs`, one test thread and live diagnostics |
+| `repository-ui` × 4 | 32 | Node 22, clean install, Chromium, shards 1–4 with `fail-fast: false`, retain failed traces |
 | `web` | 20 | Node 22, clean install, typecheck, lint, tests, build and links. Content-only changes select build and links after install |
 | `status` | 5 | Wait for all five groups with `always()`. Check all selected results, including matrix failures |
 
@@ -59,7 +59,7 @@ Preserve the Rust job's order and resource settings.
 2. Run server Clippy, the `qualify_http_load` example tests, the explicitly
    selected [language comparison](../../../crates/crab-server/src/actions/plan/language_tests.rs)
    and CLI Clippy with the existing flags.
-3. Build the real CLI for `CRAB_BIN`. Keep the lean profiles, two build jobs,
+3. Build the real CLI for `CRAB_BIN`. Keep the lean profiles, one Cargo build job, LLD,
    8 MiB worker stack and timed, locked workspace suite excluding only
    `crab-vfs`, with `--no-fail-fast -- --test-threads=2`.
 4. Generate and check the managed OpenAPI contract and compare against
@@ -96,7 +96,7 @@ At the audited revision, all four triggers stopped at
 `dtolnay/rust-toolchain@stable` on line 157. The tests now read the
 current file directly. They check planner admission and replay the recorded
 job outcomes through the scheduler, web step conditions and final gate.
-The signed v7 profile preserves the Rust and VFS limits of 150 and 75 minutes.
+The signed v7 profile preserves the Rust and VFS limits of 150 and 35 minutes.
 
 The [GitHub fixture](../../../crates/crab-server/tests/actions/linux-ci.json)
 records first attempts with the same workflow blob as the audited commit.
@@ -223,8 +223,16 @@ with `--long-job` for the one-hour boundary. Repeat with `--parallel` on
 a fresh two-slot host. Record both trials separately from accelerated
 clock tests. Native Linux qualification remains open.
 
-The nine limits sum to **335 slot-minutes**. With one slot that leaves
-25 minutes for waiting and overhead under the six-hour run deadline.
+Cellule 0.5.0 caps a slot at 12 GiB. Cargo serializes compiler work and
+uses LLD to limit link memory. The server job seals the first four suite
+counts before Clippy because a killed sandbox cannot run upload steps.
+Measure single-process peaks separately. Serial execution cannot guarantee
+that one compiler will fit.
+
+The first local VFS trial took 13.5 minutes. Its 35-minute budget leaves
+room to extend the four browser jobs without extending the run deadline.
+The nine limits sum to **343 slot-minutes**. With one slot that leaves
+17 minutes for waiting and overhead under the six-hour run deadline.
 Keep the one-hour first-start deadline and approval expiry. Measure the
 two-slot critical path including checkout and retirement before accepting
 parallel traffic. Do not infer seven-way execution from the matrix.
@@ -259,7 +267,10 @@ each attempt of a run. Start a new run to test a newer baseline.
 [Suite reports](../../scripts/ci-test.py) retain aggregate counts and exits
 in `linux-ci-tests-*`. The self-hosted wrapper keeps the first 256 KiB
 through the current read and up to 64 KiB of trailing diagnostics. Log
-visibility still follows the signed policy. A failed shard uploads its hidden
+visibility still follows the signed policy. Playwright lists every test and distributes consecutive tests round-robin
+across four shards. CI serves the built UI with two workers per shard.
+Playwright stops after 26 minutes so it can finish its report and uploads
+before the 32-minute job deadline. A failed shard uploads its hidden
 Playwright directory. Missing evidence blocks qualification.
 
 1. From the repository root, set `RUN_URL` to the HTTPS API detail URL
@@ -276,14 +287,16 @@ Playwright directory. Missing evidence blocks qualification.
 3. Inspect `report.json` for the selected jobs, resolved step skips and
    exits, test counts, artifact producers, trace digests and final gate.
    Success exits 0. An expected red trial exits 1 with a report and the
-   failed shard ZIP. No report means incomplete evidence. Treat downloads
+   failed shard ZIP. No report means incomplete evidence. For a hard stop,
+   inspect `diagnostics.json` and the surviving sealed ZIPs, including
+   `linux-ci-rust-preflight.zip`. These cannot certify a run. Treat downloads
    as private. After a selective retry, check the producing attempts of
    reused jobs. [Regression tests](../../../crates/crab-server/tests/actions/test_qualify_linux_ci.py)
    exercise both attempts.
 
-Budget one detail request, up to 64 log pages per job and at most 12
+Budget one detail request, up to 64 log pages per job and at most 13
 artifact downloads per verification. No idle polling. A full green run
-adds eight small evidence archives regardless of repository size. Budget
+adds nine small evidence archives regardless of repository size. Budget
 one PUT per archive, up to one verification GET, one GET per download and
 one DELETE after 30 days. No per-file HEAD or LIST. Count retries and
 accounting separately. The four possible failed shards each add up to

@@ -1,9 +1,16 @@
 import { defineConfig } from "@playwright/test";
 
+const ci = !!process.env.CI;
+
 export default defineConfig({
   testDir: "./tests/browser",
   testMatch: "**/*.e2e.ts",
   forbidOnly: true,
+  ...(ci && {
+    workers: 2,
+    timeout: 90_000,
+    expect: { timeout: 15_000 },
+  }),
   reporter: "list",
   outputDir: "node_modules/.cache/browser-tests",
   use: {
@@ -12,7 +19,12 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: "npm run dev -- --port 5175 --strictPort",
+    // Browser routing disables HTTP caching. Build once per CI shard to avoid
+    // reloading the entire development module graph on every navigation.
+    command: ci
+      ? "npm exec -- vite build && npm exec -- vite preview --host 127.0.0.1 --port 5175 --strictPort"
+      : "npm run dev -- --port 5175 --strictPort",
+    timeout: ci ? 300_000 : 60_000,
     url: "http://127.0.0.1:5175",
   },
 });

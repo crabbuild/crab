@@ -24,11 +24,32 @@ def counts(label, line):
     return {key: int(n) for n, key in re.findall(r"(\d+) (passed|failed|ignored|skipped|filtered out|todo)\b", line)}
 
 
+def browser_shard(command, number, root):
+    # Playwright's default contiguous ranges cluster expensive specs. Use
+    # its own list format to stripe the same discovered tests across jobs.
+    listing = subprocess.check_output(
+        [*command, "--list", "--reporter=list"], text=True,
+        env=dict(os.environ, FORCE_COLOR="0"),
+    )
+    tests = [line.strip() for line in listing.splitlines() if " › " in line]
+    summary = re.search(r"^Total: (\d+) tests? in ", listing, re.MULTILINE)
+    if not summary or int(summary[1]) != len(tests) or not 1 <= number <= 4:
+        raise ValueError("invalid Playwright discovery or shard number")
+    selected = tests[number - 1::4]
+    if not selected:
+        raise ValueError("empty Playwright shard")
+    path = root / "browser-tests.txt"
+    path.write_text("\n".join(selected) + "\n")
+    command.extend(["--test-list", str(path)])
+    return len(selected)
+
+
 def main(label, command):
     root = Path(os.environ["RUNNER_TEMP"])
     env = os.environ.copy()
     browser = label.startswith("browser-")
     if browser:
+        planned = browser_shard(command, int(label.removeprefix("browser-")), root)
         # The JSON report contains test paths and output. Only retain its counters.
         report = root / "playwright.json"
         env["PLAYWRIGHT_JSON_OUTPUT_FILE"] = str(report)
@@ -51,17 +72,21 @@ def main(label, command):
             totals.update(counts(label, line.decode(errors="replace")))
     if tail:
         sys.stdout.buffer.write(b"\n--- final test output ---\n" + tail)
+    code = process.returncode
     if browser and report.exists():
         stats = json.loads(report.read_bytes())["stats"]
         totals = {"passed": stats["expected"], "failed": stats["unexpected"],
                   "flaky": stats["flaky"], "skipped": stats["skipped"]}
-    result = dict(suite=label, exit=process.returncode, counts=dict(totals),
+    if browser and sum(totals.values()) != planned:
+        print(f"Expected {planned} Playwright results, got {sum(totals.values())}", file=sys.stderr)
+        code = code or 1
+    result = dict(suite=label, exit=code, counts=dict(totals),
                   run=env["GITHUB_RUN_ID"], attempt=int(env["GITHUB_RUN_ATTEMPT"]), tested=env["GITHUB_SHA"])
     with (root / "tests.jsonl").open("a") as evidence:
         print(json.dumps(result), file=evidence)
-    if not process.returncode and not totals:
+    if not code and not totals:
         raise SystemExit(f"{label} produced no test counts")
-    return process.returncode
+    return code
 
 
 if __name__ == "__main__":
