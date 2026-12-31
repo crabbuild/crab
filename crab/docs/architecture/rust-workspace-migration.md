@@ -46,6 +46,22 @@ cargo nextest run --locked -p crab-server --lib api::datasets::index::features
 cargo build --locked -p crab-server --bin crab-server --timings
 ```
 
+### Comparison point
+
+At `382629d3b07`, locked Cargo metadata lists 27 workspace packages with
+187 dependency declarations between members, counting dev and target-specific
+entries. Compare names, versions, target names, features and dependency kinds
+by package name, ignoring checkout paths. Keep the CLI, auth server, cache
+server and desktop agent at the same release version in their manifests and
+lockfile. Check the [release workflow](../../../.github/workflows/release.yml)
+and [server image build](../../../crates/crab-server/deploy/Dockerfile)
+separately.
+
+[Historical CI run 51746992097](https://github.com/crabbuild/crab/actions/runs/51746992097)
+took 4 h 19 min including queue time. The Rust job ran for 2 h 20 min 31 s.
+That workflow predates the runner changes. Collect fresh warm timings when
+the shared build queue clears before attributing a speedup to extraction.
+
 ## Move one ownership boundary per pull request
 
 Land in order. Keep each rename and its callers in the same PR. Separate

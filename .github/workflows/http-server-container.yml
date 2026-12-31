@@ -34,6 +34,8 @@ on:
       - "Cargo.toml"
       - "crab/**"
       - "crates/**"
+      - "server/**"
+      - "cli/**"
       - "packages/ui/**"
       - "packages/workflow-results/**"
   workflow_dispatch:
