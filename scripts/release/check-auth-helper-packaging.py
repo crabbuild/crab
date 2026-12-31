@@ -22,7 +22,7 @@ def crab_root() -> Path:
 
 
 def auth_dir() -> Path:
-    return crab_root() / "crab" / "deploy" / "auth-service"
+    return crab_root() / "deploy" / "auth-service"
 
 
 def read_text(path: Path) -> str:
@@ -91,8 +91,8 @@ def checks() -> list[TextCheck]:
             "docker-compose uses repo root build context",
             root / "docker-compose.yaml",
             contains=(
-                "context: ../../..",
-                "dockerfile: crab/deploy/auth-service/Dockerfile",
+                "context: ../..",
+                "dockerfile: deploy/auth-service/Dockerfile",
             ),
         ),
         TextCheck(
@@ -168,7 +168,7 @@ def checks() -> list[TextCheck]:
             "auth quick start builds the container and links to deployment instructions",
             root / "README.md",
             contains=(
-                "docker build -f crab/deploy/auth-service/Dockerfile -t crab-auth .",
+                "docker build -f deploy/auth-service/Dockerfile -t crab-auth .",
                 "](deployment.md)",
             ),
         ),
@@ -176,7 +176,7 @@ def checks() -> list[TextCheck]:
             "auth deployment options cover helper packaging",
             root / "deployment.md",
             contains=(
-                "docker build -f crab/deploy/auth-service/cloudrun/Dockerfile",
+                "docker build -f deploy/auth-service/cloudrun/Dockerfile",
                 "Terraform builds the Lambda zip locally",
                 "./scripts/build-receive-helper.sh --linux-amd64",
                 "/opt/bin/git",

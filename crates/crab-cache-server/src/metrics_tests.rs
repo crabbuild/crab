@@ -6,13 +6,13 @@ const MONITORING_DOCS: &str =
 const RUNBOOK_DOCS: &str =
     include_str!("../../../packages/web/content/docs/cli/cache-service/runbooks.mdx");
 const GRAFANA_DASHBOARD: &str =
-    include_str!("../../../crab/deploy/cache-service/grafana-dashboard.json");
+    include_str!("../../../deploy/cache-service/grafana-dashboard.json");
 const KUBERNETES_SERVICE: &str =
-    include_str!("../../../crab/deploy/cache-service/kubernetes/service.yaml");
+    include_str!("../../../deploy/cache-service/kubernetes/service.yaml");
 const PROMETHEUS_RULES: &str =
-    include_str!("../../../crab/deploy/cache-service/kubernetes/prometheus-rules.yaml");
+    include_str!("../../../deploy/cache-service/kubernetes/prometheus-rules.yaml");
 const SERVICE_MONITOR: &str =
-    include_str!("../../../crab/deploy/cache-service/kubernetes/service-monitor.yaml");
+    include_str!("../../../deploy/cache-service/kubernetes/service-monitor.yaml");
 
 #[derive(Debug, serde::Deserialize)]
 struct KubernetesServiceManifest {
@@ -388,7 +388,7 @@ fn monitoring_docs_include_cache_service_alert_rules() {
         );
     }
 
-    assert!(MONITORING_DOCS.contains("crab/deploy/cache-service/kubernetes/prometheus-rules.yaml"));
+    assert!(MONITORING_DOCS.contains("deploy/cache-service/kubernetes/prometheus-rules.yaml"));
     assert!(MONITORING_DOCS.contains("runbook_url"));
     assert!(MONITORING_DOCS.contains("/docs/cli/cache-service/runbooks"));
 }
@@ -430,7 +430,7 @@ fn service_monitor_scrapes_cache_service_metrics_endpoint() {
     assert_eq!(endpoint.interval, "30s");
     assert_eq!(endpoint.scrape_timeout, "10s");
     assert!(MONITORING_DOCS.contains("/v1/metrics"));
-    assert!(MONITORING_DOCS.contains("crab/deploy/cache-service/kubernetes/service-monitor.yaml"));
+    assert!(MONITORING_DOCS.contains("deploy/cache-service/kubernetes/service-monitor.yaml"));
 }
 
 #[test]
@@ -514,7 +514,7 @@ fn grafana_dashboard_queries_exported_cache_service_metrics() {
             "monitoring docs missing dashboard metric {metric}"
         );
     }
-    assert!(MONITORING_DOCS.contains("crab/deploy/cache-service/grafana-dashboard.json"));
+    assert!(MONITORING_DOCS.contains("deploy/cache-service/grafana-dashboard.json"));
 }
 
 fn sum_prometheus_metric(body: &str, name: &str) -> f64 {

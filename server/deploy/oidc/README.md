@@ -2,7 +2,7 @@
 
 Use Keycloak as the local OpenID Connect (OIDC) identity provider.
 This exercises the real browser sign-in flow. The CLI device-login fixture
-under `crab/deploy/auth-service/mock-idp` uses a different flow.
+under `deploy/auth-service/mock-idp` uses a different flow.
 
 ```mermaid
 sequenceDiagram

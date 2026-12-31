@@ -6,7 +6,7 @@ without downloading them from object storage again.
 
 ![In strict mode, the shared cache can serve immutable reads. Misses, mutable reads and repository writes go to the origin.](../../diagram/crab-cache-mechanism/routes.svg)
 
-Start with the [deployment guide](../../crab/deploy/cache-service/README.md)
+Start with the [deployment guide](../../deploy/cache-service/README.md)
 for preflight and client checks. For a request-handling change, compare
 [HTTP handlers](src/handlers.rs) with [their tests](src/handlers_tests.rs).
 

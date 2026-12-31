@@ -21,7 +21,7 @@ from cdn_qualification import SHA256, CdnEvidenceError, matches, require, scope_
 
 
 def sign_probe(fixture: dict, edge: str, physical: str, prefix: str, key_file: Path, key_id: str) -> dict[str, str]:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "crab/deploy/auth-service"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy/auth-service"))
     try:
         from src.cdn import CdnExport, sign_viewer_prefixes
     except ImportError:

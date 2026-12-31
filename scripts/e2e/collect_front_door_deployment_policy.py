@@ -24,7 +24,7 @@ from cdn_qualification import (
 
 
 ARM = urlsplit("https://management.azure.com")
-AZURE_TEMPLATES = Path(__file__).resolve().parents[2] / "crab/deploy/cdn/azure"
+AZURE_TEMPLATES = Path(__file__).resolve().parents[2] / "deploy/cdn/azure"
 SUBSCRIPTION = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
 RESOURCE_GROUP = re.compile(r"[A-Za-z0-9._()-]{1,90}")
 PROFILE = re.compile(r"[A-Za-z0-9]+(?:-+[A-Za-z0-9]+)*")
