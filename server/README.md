@@ -195,6 +195,19 @@ Start with [AGENTS.md](AGENTS.md) and the [source layout](docs/architecture.md#s
 The binary starts in [main.rs](src/main.rs), parses the command in
 [cli](src/cli/mod.rs) and starts [the server](src/server/mod.rs).
 
+### Test one library
+
+From the repository root, run the package you changed. These tests skip the
+embedded UI build and the server test harness.
+
+```sh
+cargo test --locked -p crab-server-dataset-schema
+```
+
+See the [package and reviewer guide](../docs/architecture/rust-workspace-migration.md#private-libraries)
+for GraphQL, Iceberg and SQL. For changes across packages, run
+`python3 scripts/check_affected.py test`. Build the UI before checking the server.
+
 ### Trace a successful issue submission
 
 ```mermaid

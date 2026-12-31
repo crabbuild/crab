@@ -1,7 +1,7 @@
 # Rust workspace migration plan
 
-Proposed for Crab Server and Crab CLI. Keep one root Cargo workspace and
-lockfile, independent releases and the existing executables. The directory
+Crab Server and Crab CLI share one root Cargo workspace and lockfile.
+They retain independent releases and their existing executables. The directory
 moves clarify ownership. Smaller compilation and test targets should shorten
 the edit loop. Measure those changes separately.
 
@@ -36,7 +36,7 @@ with the server to `server/lance-reader/`. Leave user data under `.crab/` alone.
    duration and which packages a reviewer needs to inspect. Repeat after the
    moves and after each extraction on comparable hardware.
 
-Use these commands from the root for the server baseline. Measure full test
+Use these commands from the root at `3319ad4aefb` for the server baseline. Measure full test
 compilation separately from executing the selected tests.
 
 ```sh
@@ -152,6 +152,65 @@ The [selector](../../scripts/check_affected.py) follows reverse Cargo dependenci
 including optional and test dependencies. SQL and schemas belong to their
 nearest crate. UI inputs select the server. Unknown paths and workspace changes
 select all packages. CI keeps the full workspace checks.
+
+## Private libraries
+
+Run `cargo test --locked -p PACKAGE` from the repository root. Substitute a
+package below. For example, a change to field validation starts in
+[GraphQL](../../server/crates/graphql/src/lib.rs) and its [tests](../../server/crates/graphql/src/tests.rs).
+Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavior changes.
+
+| Package | Review here | Application still owns |
+| --- | --- | --- |
+| [`crab-server-dataset-schema`](../../server/crates/dataset-schema/src/lib.rs) | YAML, JSON, Arrow features and labels | Data Studio indexing, Hub responses |
+| [`crab-server-graphql`](../../server/crates/graphql/src/lib.rs) | Parsing, validation, budgets and execution | Schema, resolvers, authorization |
+| [`crab-server-iceberg-metadata`](../../server/crates/iceberg-metadata/src/lib.rs) | Schema evolution, managed locations, requirements | REST errors, storage and Git commits |
+| [`crab-server-sql-protocol`](../../server/crates/sql-protocol/src/lib.rs) | Frames, plan types and limits | Worker launch and resource admission |
+| [`crab-server-sql-worker`](../../server/crates/sql-worker/src/lib.rs) | DataFusion planning, execution and spill | Input selection, authorization and the child entry point |
+| [`crab-cli-hosted-target`](../../cli/crates/hosted-target/src/lib.rs) | Host, explicit target and remote selection | Git processes, login state, output and error codes |
+
+The SQL protocol has two consumers. A protocol edit selects both the worker
+suite and the server check. The [Lance reader](../../server/lance-reader/src/main.rs)
+is a separate workspace that includes `policy.rs` and `sum.rs` from the worker.
+Check its [source build](../../server/README.md#from-source) when either file changes.
+
+### Measurements
+
+At `3319ad4aefb`, the locked server and CLI dependency graphs contained 767
+and 699 packages. With the extra libraries the full graphs contain 772 and
+700. Counts include the target and dev dependencies, deduplicated by name
+and version using `cargo tree --locked -p PACKAGE --prefix none --format '{p}'`.
+
+| Focused test target | Packages | Median | Range |
+| --- | ---: | ---: | ---: |
+| Dataset schema | 20 | 0.66 s | 0.60–1.81 s |
+| GraphQL | 19 | 0.88 s | 0.76–1.04 s |
+| Iceberg metadata | 26 | 2.65 s | 2.00–2.99 s |
+| SQL protocol | 11 | 0.54 s | 0.51–0.76 s |
+| SQL worker | 228 | 3.69 s | 3.34–5.49 s |
+| CLI hosted target | 33 | 0.52 s | 0.43–0.55 s |
+
+On a shared Apple silicon Mac with rustc 1.100.1 and the huacnlee Cargo
+fork, each target ran once to warm the cache. Each of five subsequent
+`cargo test --locked --lib -p PACKAGE` runs changed one numeric literal
+without changing its value and recompiled only that library.
+These samples used default features, one compiler job and no scheduler
+reservation for individual libraries. One GraphQL run reported a lock wait.
+The full application builds encountered extended scheduler waits. A comparable
+server baseline is still needed to evaluate the twofold speedup target.
+
+For the CLI, changing the upper bound in `component` from `100` to `100_usize`
+and back took a median 22.65 s (21.98–40.48 s) for `cargo check --lib --locked -p crab-cli`
+at `3319ad4aefb`. The same edit with `-p crab-cli-hosted-target` after
+extraction took 0.30 s (0.296–0.310 s). A separate run measured 0.36 s.
+Each comparison used five warm checks with one compiler job and no scheduler
+reservation. Host load varied. These times describe feedback on the parser
+alone. Checking a change through the full application still recompiles its consumer.
+
+In the first-parent range `64a5ea7fab0..382629d3b07`, 18 of 141 server
+changes touched the SQL worker and 15 touched the protocol. Of 48 CLI changes,
+16 touched hosted commands. Count each area separately. These counts measure
+change frequency across the area, including edits outside the extracted code.
 
 ## Extract and measure
 

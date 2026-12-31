@@ -203,6 +203,7 @@ for the embedded UI prerequisite.
 
 | Task | Command |
 | --- | --- |
+| Test [host and remote selection](crates/hosted-target/src/lib.rs) | `cargo test --locked -p crab-cli-hosted-target` |
 | Compile CLI | `make check` |
 | Run CLI tests | `make test` |
 | Lint | `make clippy` |
