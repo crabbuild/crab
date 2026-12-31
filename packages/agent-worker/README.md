@@ -112,7 +112,10 @@ env -u CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE RUST_MIN_STACK=8388608 \
   api::agents::tests::qualification::qualify_synthetic_develop_in_chromium --nocapture
 ```
 
-Expect a failing Rust regression and a missing alert at `base`. Chromium
+Expect a failing Rust regression and a missing alert at `base`. The
+loopback model reads one file twice and deliberately submits another
+file's version. Crab must refuse the whole batch. The model then uses
+the returned reference to submit the correction. Chromium
 opens issue 1, requests a fix and reloads the exact three-file review.
 Both `review` and `published` must pass the regression, show the alert and
 allow a valid save. The [verifier](../../crates/crab-server/tests/agent_validation.py)
@@ -126,8 +129,10 @@ issue, Rust and React files, test specification, tool results and Git IDs
 to DeepSeek. Verify the model and rates above, then replace `-u` and the
 variable name with `CRAB_AGENT_QUALIFY_DEEPSEEK_KEY_FILE=/absolute/private/key-file`
 for that invocation only. Expect `Qualifying paid DeepSeek Develop`. One
-turn allows five tool calls, 80,000 input tokens, 3,000 output tokens
-and $0.03. There is no automatic retry. A rerun can incur a new charge.
+turn allows seven tool calls (five planned and two for recovery), 80,000
+input tokens, 3,000 output tokens and $0.03. Corrections count against
+those limits. Crab never retries a paid request automatically. A rerun
+can incur a new charge.
 
 ## Run the deterministic check
 

@@ -562,8 +562,12 @@ fn model_versions_bind_a_verified_read_to_its_path_and_revision_across_replay() 
         listing_after: None,
         workspace_snapshot: None,
     });
-    let shown: Value = serde_json::from_str(&model_read(&result, 3).unwrap()).unwrap();
+    let mut model = ModelWorkspace::default();
+    let shown: Value = serde_json::from_str(&model.model_read(&result, 3).unwrap()).unwrap();
     assert_eq!(shown["version"], "read-3");
+    log.records.push(log.records[0].clone());
+    log.records.push(log.records[2].clone());
+    assert_eq!(model.model_read(&result, 5).unwrap(), shown.to_string());
     let saved = Workspace::load(&log).unwrap();
     let edit = |path: &str, expected: &str, revision: u32| {
         gateway::tool(
@@ -574,7 +578,12 @@ fn model_versions_bind_a_verified_read_to_its_path_and_revision_across_replay() 
         )
         .unwrap()
     };
-    for (path, expected) in [("a", "read-2"), ("b", "read-3"), ("a", "wrong")] {
+    for (path, expected) in [
+        ("a", "read-2"),
+        ("b", "read-3"),
+        ("a", "wrong"),
+        ("a", "read-5"),
+    ] {
         assert!(matches!(
             saved.resolve(edit(path, expected, 0)),
             Err("stale_file")
@@ -586,9 +595,57 @@ fn model_versions_bind_a_verified_read_to_its_path_and_revision_across_replay() 
     assert_eq!(edits[0].expected, version);
     let changed = saved.apply(&edits, &base()).unwrap();
     assert!(matches!(
+        changed.resolve(edit("a", "read-3", 0)),
+        Err("stale_revision")
+    ));
+    assert!(matches!(
         changed.resolve(edit("a", "read-3", 1)),
         Err("stale_file")
     ));
+}
+
+#[test]
+fn repeated_reads_cannot_rebind_a_reference_to_different_bytes() {
+    let mut model = ModelWorkspace::default();
+    let page = |revision: u32, text: &str| {
+        json!({"revision":revision,"workspace_path":"a","text":text,
+        "version":blake3::hash(text.as_bytes()).to_string()})
+        .to_string()
+    };
+    model.model_read(&page(0, "one"), 3).unwrap();
+    assert!(model.model_read(&page(0, "two"), 6).is_err());
+    let next = model.model_read(&page(1, "two"), 9).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&next).unwrap()["version"],
+        "read-9"
+    );
+}
+
+#[test]
+fn import_corrections_exclude_unread_unrequested_and_stale_versions() {
+    let mut model = ModelWorkspace::default();
+    for (path, seq) in [("a", 3), ("other", 6)] {
+        let read =
+            json!({"workspace_path":path,"revision":0,"text":"old","version":"private digest"});
+        model.model_read(&read.to_string(), seq).unwrap();
+    }
+    let args = json!({"revision":0,"files":[{"path":"a"},{"path":"unread"}]});
+    let refused = json!({"revision":0,"omitted":"stale_file"});
+    let Ok(first) = model.model_edit(&args, &refused.to_string()) else {
+        panic!("expected a correction");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&first).unwrap(),
+        json!({"revision":0,"omitted":"stale_file","expected_by_path":{"a":"read-3"}})
+    );
+    let moved = json!({"revision":1,"omitted":"stale_revision"});
+    let Ok(second) = model.model_edit(&args, &moved.to_string()) else {
+        panic!("expected a fresh read");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&second).unwrap()["expected_by_path"],
+        json!({})
+    );
 }
 
 #[test]

@@ -138,7 +138,9 @@ def ready_for_review(owner, writer, repo, base, head, fetched):
 def qualification():
     # Keep the same specification and exact byte gate for the scripted and
     # paid trials. A different implementation must never run on this host.
-    prompt = (PROMPT + "Use exactly five tool calls, one per response. Read issue 1 with read_issue, "
+    prompt = (PROMPT + "Plan five tool calls, one per response. Reserve two extra calls only for "
+              "recovery. If an edit is refused, correct the entire batch using the returned "
+              "expected_by_path versions or a fresh read. Read issue 1 with read_issue, "
               "then read_workspace for validation.rs and then form.jsx. In one edit_files call use find "
               "to change only the Rust error string to the exact message in the issue, and replace "
               "the JSX failure branch null with <p role=\"alert\">{result.message}</p>. "

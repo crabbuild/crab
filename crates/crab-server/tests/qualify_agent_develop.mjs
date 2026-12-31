@@ -96,10 +96,44 @@ try {
     }
     expect(batch.next).toBe(events.length);
   }
-  // A final answer can follow a refused edit without creating a review.
-  // Report only the server's reason codes, never private tool payloads.
+  // Only the synthetic form has two recovery slots. Check every extra
+  // call and its receipt before checking the original five-step sequence.
+  const recovery = new Set();
+  const reads = new Map();
+  for (const event of events) {
+    const call = events[event.seq - 2];
+    if (event.type === "workspace_read") {
+      expect(call.tool).toBe("read_workspace");
+      if (!crab && reads.has(event.path)) {
+        const { text, version, revision } = reads.get(event.path);
+        expect(event).toMatchObject({ text, version, revision });
+        recovery.add(call.seq);
+      } else {
+        expect(reads.has(event.path)).toBe(false);
+        reads.set(event.path, event);
+      }
+    }
+    if (
+      !crab &&
+      event.type === "tool_result" &&
+      call.tool === "edit_files" &&
+      ["stale_file", "stale_revision", "workspace_read_required"].includes(
+        event.omitted,
+      )
+    ) {
+      recovery.add(call.seq);
+    }
+  }
+  expect(recovery.size).toBeLessThanOrEqual(2);
+  const accepted = events.filter((e) => e.type === "workspace");
+  expect(accepted).toHaveLength(1);
+  for (const seq of recovery) expect(seq).toBeLessThan(accepted[0].seq);
   const failures = events
-    .filter((event) => event.omitted || event.type === "interrupted")
+    .filter(
+      (event) =>
+        (event.omitted && !recovery.has(event.seq - 1)) ||
+        event.type === "interrupted",
+    )
     .map(({ seq, reason, omitted }) => ({ seq, reason: reason ?? omitted }));
   expect(failures).toEqual([]);
   expect(snapshot.status).toBe("completed");
@@ -109,9 +143,10 @@ try {
     issue: 1,
     issue_version: 1,
   });
-  expect(snapshot.tool_calls).toBe(signed ? 7 : 5);
+  expect(snapshot.tool_calls).toBe(signed ? 7 : 5 + recovery.size);
   const decisions = events.filter((event) => event.usage);
-  expect(decisions.map((e) => e.tool ?? e.type)).toEqual([
+  const required = decisions.filter((event) => !recovery.has(event.seq));
+  expect(required.map((e) => e.tool ?? e.type)).toEqual([
     "read_issue",
     "read_workspace",
     "read_workspace",
@@ -132,7 +167,7 @@ try {
       decisions.reduce((sum, event) => sum + event.usage[field], 0),
     );
   }
-  expect(events.filter((e) => e.type === "workspace_read")).toMatchObject(
+  expect([...reads.values()]).toMatchObject(
     Object.entries(fixture.before).map(([path, text]) => ({
       path,
       text,

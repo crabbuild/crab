@@ -720,6 +720,7 @@ impl Run<'_> {
             .collect();
         let mut used = Usage::default();
         let mut decisions = 0;
+        let mut workspace = workspace::ModelWorkspace::default();
         let mut continuations = Vec::new();
         loop {
             while self
@@ -861,9 +862,15 @@ impl Run<'_> {
                     let result = match self.log.records.get(cursor) {
                         Some(Record::Observation {
                             id: saved, result, ..
-                        }) if *saved == id && name == "read_workspace" => {
-                            workspace::model_read(result, cursor + 1)
-                                .map_err(|_| Failure::Worker)?
+                        }) if *saved == id && name == "read_workspace" => workspace
+                            .model_read(result, cursor + 1)
+                            .map_err(|_| Failure::Worker)?,
+                        Some(Record::Observation {
+                            id: saved, result, ..
+                        }) if *saved == id
+                            && matches!(name.as_str(), "edit_files" | "import_files") =>
+                        {
+                            workspace.model_edit(&arguments, result)?
                         }
                         Some(Record::Observation {
                             id: saved, result, ..
@@ -903,6 +910,7 @@ impl Run<'_> {
                     pipe.send("finished", json!(prompt)).await?;
                     cursor += 2;
                     decisions = 0;
+                    workspace.refused_edits = 0;
                 }
             }
         }

@@ -2,7 +2,7 @@
 //! receipt. Only a matching edit or import observation advances the manifest.
 use super::{disclosure, tools::Tool, *};
 use crate::{
-    cells::agents::{Journal, Part, Record},
+    cells::agents::{Failure, Journal, Part, Record},
     repository::code_index,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -239,14 +239,91 @@ impl File {
     }
 }
 
-// Pi echoes a short journal reference. The durable read and browser event
-// retain the full digest, including for files disclosed in excerpts.
-pub(super) fn model_read(result: &str, seq: usize) -> serde_json::Result<String> {
-    let mut page: Value = serde_json::from_str(result)?;
-    if page["text"].is_string() {
-        page["version"] = json!(format!("read-{seq}"));
+// Rebuild the same first-read reference in Pi history and manifest replay.
+// Further excerpts at this revision must describe the same complete file.
+#[derive(Default, Clone)]
+struct ReadVersions {
+    revision: u32,
+    files: BTreeMap<String, (String, String)>,
+}
+
+impl ReadVersions {
+    fn observe(&mut self, revision: u32, path: &str, digest: &str, seq: usize) -> Result<&str> {
+        if self.revision != revision {
+            self.revision = revision;
+            self.files.clear();
+        }
+        let (reference, saved) = self
+            .files
+            .entry(path.into())
+            .or_insert_with(|| (format!("read-{seq}"), digest.into()));
+        if saved.as_str() != digest {
+            return Err(Error::Conflict);
+        }
+        Ok(reference)
     }
-    Ok(page.to_string())
+}
+
+#[derive(Default)]
+pub(super) struct ModelWorkspace {
+    versions: ReadVersions,
+    pub refused_edits: u8,
+}
+
+impl ModelWorkspace {
+    pub fn model_read(&mut self, result: &str, seq: usize) -> Result<String> {
+        let mut page: Value = serde_json::from_str(result)?;
+        if page["text"].is_string() {
+            let reference = self.versions.observe(
+                serde_json::from_value(page["revision"].clone())?,
+                page["workspace_path"].as_str().ok_or(Error::Conflict)?,
+                page["version"].as_str().ok_or(Error::Conflict)?,
+                seq,
+            )?;
+            page["version"] = json!(reference);
+        }
+        Ok(page.to_string())
+    }
+
+    pub fn model_edit(
+        &mut self,
+        arguments: &Value,
+        result: &str,
+    ) -> std::result::Result<String, Failure> {
+        let mut page: Value = serde_json::from_str(result).map_err(|_| Failure::Worker)?;
+        let Some(reason) = page["omitted"].as_str() else {
+            return Ok(result.into());
+        };
+        // Count saved refusals during replay too. A restart cannot grant
+        // another round of paid corrections after the second retry fails.
+        self.refused_edits += 1;
+        if self.refused_edits > 2 {
+            return Err(Failure::Budget);
+        }
+        if !matches!(
+            reason,
+            "stale_file" | "stale_revision" | "workspace_read_required"
+        ) {
+            return Ok(result.into());
+        }
+        // Only repeat references already disclosed for these exact paths.
+        // A correction requires a new decision and the usual write checks.
+        let mut expected = BTreeMap::new();
+        if arguments["revision"] == page["revision"] && page["revision"] == self.versions.revision {
+            let files = arguments["edits"]
+                .as_array()
+                .or_else(|| arguments["files"].as_array())
+                .ok_or(Failure::Worker)?;
+            for file in files.iter().take(8) {
+                let path = file["path"].as_str().ok_or(Failure::Worker)?;
+                if let Some((reference, _)) = self.versions.files.get(path) {
+                    expected.insert(path, reference);
+                }
+            }
+        }
+        page["expected_by_path"] = json!(expected);
+        Ok(page.to_string())
+    }
 }
 
 #[derive(Default, Clone, Serialize)]
@@ -262,7 +339,7 @@ pub(super) struct Workspace {
     #[serde(skip)]
     reads: BTreeMap<String, String>,
     #[serde(skip)]
-    versions: BTreeMap<String, (String, String)>,
+    versions: ReadVersions,
     #[serde(skip)]
     windows: BTreeMap<String, Vec<std::ops::Range<usize>>>,
 }
@@ -556,7 +633,7 @@ impl Workspace {
                     }
                     saved
                         .versions
-                        .insert(format!("read-{}", index + 1), (path.into(), version));
+                        .observe(saved.revision, path, &version, index + 1)?;
                     saved.reads.insert(path.into(), text);
                 }
                 continue;
@@ -622,8 +699,9 @@ impl Workspace {
                 if edit.expected == "absent" {
                     continue;
                 }
-                let (path, version) = self.versions.get(&edit.expected).ok_or("stale_file")?;
-                if path != &edit.path {
+                let (reference, version) =
+                    self.versions.files.get(&edit.path).ok_or("stale_file")?;
+                if reference != &edit.expected {
                     return Err("stale_file");
                 }
                 edit.expected.clone_from(version);
@@ -761,7 +839,7 @@ impl Workspace {
         }
         self.revision += 1;
         self.reads.clear();
-        self.versions.clear();
+        self.versions = ReadVersions::default();
         self.windows.clear();
         self.proposal = None;
         self.capture = None;
@@ -916,10 +994,16 @@ impl Workspace {
                 };
                 // Overlay bytes already belong to a saved edit. Keep one
                 // snapshot of an untouched base across consecutive windows.
-                if self.windows.contains_key(path)
-                    && let Some(text) = self.reads.get(path)
-                {
-                    return Ok(excerpt(text, None));
+                if let Some(text) = self.reads.get(path) {
+                    if self.windows.contains_key(path) {
+                        return Ok(excerpt(text, None));
+                    }
+                    // The journal verified these bytes at the current revision.
+                    // Repeating the read still consumes a tool slot, but no blob fetch.
+                    let version = blake3::hash(text.as_bytes()).to_string();
+                    return Ok(
+                        json!({"workspace_path":path,"revision":revision,"version":version,"text":text}),
+                    );
                 }
                 let snapshot_needed = !self.files.contains_key(path);
                 let file = match self.files.remove(path) {

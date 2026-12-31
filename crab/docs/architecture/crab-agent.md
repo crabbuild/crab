@@ -448,11 +448,25 @@ An edit command compares the workspace revision and expected file version.
 Commit its new manifest pointer and tool receipt atomically.
 
 For existing files, Pi copies the short `version` from `read_workspace`
-into `expected` for an edit or import. For example, `read-7` identifies the
-seventh journal event. Crab checks that the read belongs to the same path
-and workspace revision, then compares the full content digest. The journal
-and browser retain that digest. An accepted change invalidates all prior
-read references. Use `absent` for a new file.
+into `expected` for an edit or import. For example, `read-7` identifies
+the first verified read of this path at this revision, at journal event
+seven. Further reads and excerpts reuse that reference. A different full
+digest for the same path and revision fails replay. Crab checks the path,
+revision and full digest again before applying the edit. The journal and
+browser retain the digest. An accepted change invalidates all prior read
+references. Use `absent` for a new file.
+
+When a version check fails, Pi receives `expected_by_path` for paths in
+the attempted batch that it already read at this revision. A stale revision
+returns an empty map. Pi must read any missing existing files and submit
+a corrected batch as a new decision. Crab never substitutes a version
+into the rejected request. The worker reconstructs the hints and refusal
+count from saved observations, including after a restart.
+
+The third refused edit or import in one turn stops the turn with
+`budget` before another inference. A new user turn resets that count.
+All reads and attempts still use the conversation's tool allowance.
+Every new decision requires its own token and spend reservation.
 
 Materialize the verified manifest over the checkout in the guest. If applying
 a saved edit fails, discard the guest and reconstruct from the acknowledged

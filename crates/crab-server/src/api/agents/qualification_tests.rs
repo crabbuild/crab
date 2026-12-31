@@ -50,7 +50,11 @@ async fn scripted(
     };
     let commands = &fixture["commands"];
     let signed = commands.is_array();
-    let message = match (id, signed) {
+    let recovery = fixture["exercise_recovery"] == true;
+    // The synthetic trial spends two extra slots on a repeat read and
+    // a rejected edit. The signed and real-tree trials stay unchanged.
+    let step = if recovery && id >= 12 { id - 4 } else { id };
+    let message = match (step, signed) {
         (2, _) => call("read_issue", json!({"number":1})),
         (4, _) => {
             assert_eq!(receipt(3)["body"], fixture["issue"]["body"]);
@@ -62,6 +66,19 @@ async fn scripted(
             call("read_workspace", json!({"path":fixture["paths"][1]}))
         }
         (8, true) => call("run_command", json!({"revision":0,"command":commands[0]})),
+        (8, false) if recovery && id == 8 => {
+            call("read_workspace", json!({"path":fixture["paths"][0]}))
+        }
+        (10, false) if recovery && id == 10 => {
+            assert_eq!(receipt(9)["version"], receipt(5)["version"]);
+            call(
+                "edit_files",
+                json!({"revision":0,"edits":[
+                    {"path":"discarded.txt","expected":"absent","delete":false,"text":"must not publish"},
+                    {"path":fixture["paths"][0],"expected":receipt(7)["version"],"delete":false,"text":"wrong file"}
+                ]}),
+            )
+        }
         (8, false) | (10, true) => {
             if signed {
                 let failed = receipt(9);
@@ -76,7 +93,16 @@ async fn scripted(
                 assert_eq!(page["text"], fixture["before"][path]);
                 assert!(page["version"].as_str().unwrap().starts_with("read-"));
                 let change = &fixture["replacements"][path];
-                edits.push(json!({"path":path,"expected":page["version"],"find":change[0],"text":change[1],"delete":false}));
+                let expected = if recovery && i == 5 {
+                    let refused = receipt(11);
+                    assert_eq!(refused["omitted"], "stale_file");
+                    assert_eq!(refused["revision"], 0);
+                    assert_eq!(refused["expected_by_path"], json!({(path):page["version"]}));
+                    refused["expected_by_path"][path].clone()
+                } else {
+                    page["version"].clone()
+                };
+                edits.push(json!({"path":path,"expected":expected,"find":change[0],"text":change[1],"delete":false}));
             }
             for (path, text) in fixture["after"].as_object().unwrap() {
                 if fixture["before"].get(path).is_none() {
@@ -99,7 +125,7 @@ async fn scripted(
                 eprintln!("Reviewed workspace build\n{output}");
             } else {
                 assert_eq!(
-                    receipt(9)["file_count"],
+                    receipt(id - 1)["file_count"],
                     fixture["after"].as_object().unwrap().len()
                 );
             }
@@ -145,6 +171,7 @@ async fn qualify_synthetic_develop_in_chromium() {
     assert!(fixture.status.success());
     let mut fixture = serde_json::from_slice::<Value>(&fixture.stdout).unwrap();
     fixture["paths"] = json!(["validation.rs", "form.jsx"]);
+    fixture["exercise_recovery"] = json!(true);
     fixture["body"] = json!("Show the name error.");
     let checkout = tempfile::tempdir().unwrap();
     let tree = checkout.path();
@@ -283,7 +310,7 @@ async fn develop(
     p.max_output_tokens = 3_000;
     p.max_spend_microusd = 30_000;
     let signed = fixture["commands"].is_array();
-    p.max_tool_calls = if signed { 7 } else { 5 };
+    p.max_tool_calls = if signed || crab.is_none() { 7 } else { 5 };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut exec = execution(listener.local_addr().unwrap().port());
     exec.review_edits = true;

@@ -1933,6 +1933,23 @@ async fn development_model(Json(body): Json<Value>) -> Json<Value> {
     }
     let call = |id: &str, name: &str, args: Value| json!({"role":"assistant","content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]});
     let count = body["messages"].as_array().unwrap().len();
+    if prompt == "Retry a stale edit" {
+        assert!(
+            count <= 6,
+            "unexpected inference after the second correction"
+        );
+        let decision = call(
+            &format!("edit_{count}"),
+            "edit_files",
+            json!({
+                "revision":0, "edits":[{"path":"asset","expected":"read-0","text":"wrong","delete":false}]
+            }),
+        );
+        return Json(
+            json!({"choices":[{"message":decision,"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":50}}),
+        );
+    }
     if prompt == "Inspect the workspace" {
         let messages = &body["messages"];
         assert!(!messages.to_string().contains(".env."));
@@ -2475,6 +2492,28 @@ async fn browser_publication(mode: &str) {
             .count(),
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Node 24 and pinned Pi dependencies"]
+async fn pi_stops_after_two_failed_edit_corrections_and_meters_every_decision() {
+    let (h, _file, task, cleanup, _) = develop_fixture(false).await;
+    let alice = h.login().await;
+    let mut input = request(&h).await;
+    input["mode"] = json!("develop");
+    input["prompt"] = json!("Retry a stale edit");
+    let path = submit(&h, &alice, input).await;
+    let events = stream(&h, &alice, &path, 0).await;
+    let session = h.json(&path, &alice).await;
+    h.close().await;
+    cleanup.await.unwrap().unwrap();
+    task.abort();
+    assert_eq!(events.matches("stale_file").count(), 3, "{events}");
+    assert!(events.contains("\"reason\":\"budget\""), "{events}");
+    assert!(!events.contains("expected_by_path"));
+    assert_eq!(session["tool_calls"], 3);
+    assert_eq!(session["usage"]["input"], 300);
+    assert_eq!(session["usage"]["output"], 150);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

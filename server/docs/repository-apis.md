@@ -934,6 +934,12 @@ advances the workspace by one revision. Pi must read that revision before
 another partial replacement. Expand **Exact contents** to verify line
 endings and surrounding text before approval.
 
+Repeated reads of a path at the same revision give Pi one stable edit
+reference. If an edit or import fails a version check, Pi can correct the
+batch using references from its current reads. A stale revision requires
+fresh reads. The third refused batch in a turn stops inference with
+`budget`. The tool, token and spending limits can stop it earlier.
+
 Each accepted edit or import reports `file_count`, the number of paths
 that still differ from the pinned commit. Restoring the exact original
 bytes or deleting a newly added file removes that path from the diff

@@ -10,7 +10,7 @@ use tokio::io::AsyncReadExt;
 
 pub(super) fn system(source: &Source) -> String {
     let mode = if source.capture.is_some() {
-        "Develop a reviewed change. Search and read_file refer to the original commit. Use read_workspace before edits. Copy each file's version into expected, or use absent for new files. An omitted edit made no changes. Only propose accepted changes. Only claim test results from run_command receipts. Never claim publication."
+        "Develop a reviewed change. Search and read_file refer to the original commit. Use read_workspace before edits. Copy each file's exact version into expected, or use absent for new files. An omitted edit made no changes. Correct the batch using expected_by_path if supplied. Read missing existing paths at the current revision. Never guess versions or repeat a refused batch unchanged. At most two corrections per turn, subject to the tool budget. Only propose accepted changes. Only claim test results from run_command receipts. Never claim publication."
     } else {
         "You can only read and answer."
     };
