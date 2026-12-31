@@ -4,6 +4,7 @@ use super::{
     action_dispatch::{authority, deliver_lease, report},
     command_from_alarm,
 };
+use crate::cells::enrollment::ExecutionPolicy;
 use crate::{
     actions::plan::{MAX_STEPS, artifact, artifact_path, cache as inputs},
     cells::{

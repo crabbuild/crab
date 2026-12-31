@@ -16,7 +16,7 @@ use crate::cells::{
     runtime, unix_now_ms,
 };
 use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use permits::{Assignment, Evidence, ExecutorPermit};
 use serde_json::json;
 use std::sync::Arc;
@@ -245,7 +245,7 @@ fn publish(
 }
 
 fn approved_by(ctx: &Transaction<'_>) -> Arc<push::Policy> {
-    let approvals = ctx.executor.unwrap().approvals.current();
+    let approvals = ctx.executor.unwrap().approvals();
     let repository = approvals.policies().next().unwrap().repository;
     approvals.policy(repository).unwrap()
 }
@@ -938,8 +938,7 @@ fn long_job(ctx: &mut Transaction<'_>, repository: Uuid, cancel: bool) -> Result
             caches: Vec::new(),
             signature: Vec::new(),
         };
-        let key = &ctx.executor.unwrap().key;
-        input.signature = key.sign(&input.message(&permit)?).to_bytes().to_vec();
+        input.signature = ctx.executor.unwrap().sign_report(&input.message(&permit)?);
         Ok(input)
     };
     // Renew through the old one-hour ceiling using the repository clock.
@@ -1106,8 +1105,7 @@ fn unstarted(ctx: &mut Transaction<'_>, repository: Uuid) -> Result<()> {
             caches: Vec::new(),
             signature: Vec::new(),
         };
-        let signature = host.key.sign(&report.message(&permit)?);
-        report.signature = signature.to_bytes().to_vec();
+        report.signature = host.sign_report(&report.message(&permit)?);
         reports::Report::execute(ctx, report)
     };
     for result in [None, Some(Outcome::default())] {

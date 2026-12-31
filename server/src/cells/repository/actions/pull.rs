@@ -110,7 +110,7 @@ fn wake(at: i64, id: Uuid) -> String {
 
 /// What the approvals of this server start in this repository.
 pub(super) fn configured(ctx: &Transaction<'_>) -> Result<Option<Arc<Policy>>> {
-    let approvals = ctx.executor.map(|host| host.approvals.current());
+    let approvals = ctx.executor.map(|host| host.approvals());
     let Some(approvals) = approvals.filter(|a| a.policies().next().is_some()) else {
         return Ok(None);
     };
