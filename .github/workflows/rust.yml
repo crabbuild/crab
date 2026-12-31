@@ -84,6 +84,7 @@ jobs:
                 docs/*) repo_docs=true ;;
                 scripts/*|deploy/*|Makefile) rust=true ;;
                 packages/web/content/*) docs=true ;;
+                packages/web/crab.optimized.svg) rust=true; web=true ;;
                 packages/web/*) web=true ;;
               esac
             done <<< "${changed_files}"
@@ -113,6 +114,7 @@ jobs:
           assert_classification 'cli/src/main.rs' 'true false false false'
           assert_classification 'packages/web/content/docs/index.mdx' 'false false true false'
           assert_classification 'packages/web/app/page.tsx' 'false true false false'
+          assert_classification 'packages/web/crab.optimized.svg' 'true true false false'
           assert_classification 'packages/ui/src/App.tsx' 'true false false false'
           assert_classification $'packages/agent-worker/worker.ts\ndocs/architecture/crab-agent.md' 'true false false true' true
           assert_classification 'server/src/cells/repository/agents.rs' 'true false false false' true

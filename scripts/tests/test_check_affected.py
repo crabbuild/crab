@@ -1,7 +1,9 @@
 from pathlib import Path
+import subprocess
+import tempfile
 import unittest
 
-from scripts.check_affected import affected
+from scripts.check_affected import affected, changed_paths
 
 
 def package(directory, name, *dependencies):
@@ -28,6 +30,7 @@ class AffectedPackages(unittest.TestCase):
             ([], set()),
             (["server/crates/c/query.sql"], {"crab-server-c", "crab-server-a", "crab-server"}),
             (["cli/schemas/x.json", "server/schema.graphql"], {"crab-cli", "crab-server"}),
+            (["packages/web/crab.optimized.svg"], {"crab-server"}),
             (["packages/ui/src/app.tsx"], {"crab-server"}),
             (["crates/crab-types/src/lib.rs"], all_names - {"crab-server-b"}),
             (["crates/removed/Cargo.toml"], all_names),
@@ -35,3 +38,28 @@ class AffectedPackages(unittest.TestCase):
         ]:
             with self.subTest(paths=changes):
                 self.assertEqual(affected(metadata, map(Path, changes)), expected)
+
+    def test_local_edits_include_new_files_but_ci_only_compares_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args):
+                subprocess.run(["git", *args], check=True, cwd=root)
+
+            git("init", "--quiet")
+            (root / "file.rs").write_text("before")
+            (root / ".gitignore").write_text("ignored/\n")
+            git("add", ".")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "initial")
+            (root / "file.rs").write_text("after")
+            (root / "new file.rs").touch()
+            (root / "staged.rs").touch()
+            git("add", "staged.rs")
+            (root / "ignored").mkdir()
+            (root / "ignored/file").touch()
+            self.assertCountEqual(changed_paths(None, root), [
+                Path("new file.rs"), Path("file.rs"), Path("staged.rs"),
+            ])
+            self.assertEqual(changed_paths("HEAD", root), [])
+            self.assertEqual(changed_paths("0" * 40, root), [Path("Cargo.toml")])
