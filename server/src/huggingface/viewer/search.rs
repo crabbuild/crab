@@ -4,7 +4,7 @@
 //! match in `num_rows_total` and returns `Problem::Budget` when the scan
 //! passes the interactive Request_Budget. `where` and `orderby` pass the
 //! `filter` allowlist before any row read.
-use super::{Answer, Request, error::ViewerError, filter, rows};
+use super::{Answer, Request, error::ViewerError, rows};
 use crate::huggingface::Hub;
 
 pub(super) async fn search(hub: &Hub, request: &Request) -> Result<Answer, ViewerError> {
@@ -33,14 +33,15 @@ pub(super) async fn filter(hub: &Hub, request: &Request) -> Result<Answer, Viewe
     let schema = request.snapshot.filter_schema(server, config, name).await;
     let schema = rows::ready(hub, request, split, schema).await?;
     let parameters = &request.query.parameters;
-    let filter = filter::parse(
+    let filter = crab_server_dataset_filter::parse(
         parameters.get("where").map(String::as_str),
         parameters.get("orderby").map(String::as_str),
         &schema,
-    )?;
+    )
+    .map_err(ViewerError::Invalid)?;
     let result = request
         .snapshot
-        .filter(server, config, name, &filter, window)
+        .filter(server, config, name, filter, window)
         .await;
     let page = rows::ready(hub, request, split, result).await?;
     rows::answer(hub, request, split, window, page)

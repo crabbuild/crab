@@ -1,30 +1,20 @@
 //! The `/filter` endpoint's `where` and `orderby` parameters.
 //!
-//! Both parse with the DuckDB dialect of the `sqlparser` crate DataFusion
-//! re-exports, matching the Reference_Viewer's DuckDB quoting: double quotes
+//! Both parse with the DuckDB dialect of `sqlparser`, matching the Reference_Viewer's DuckDB quoting: double quotes
 //! delimit identifiers and single quotes delimit strings. Identifiers resolve
 //! like DuckDB's, exactly first and then case-insensitively. An allowlist
-//! check lowers the AST to DataFusion expressions over the Split's columns;
+//! check lowers the AST to row predicates over the Split's columns;
 //! anything outside it is a 422 before any read.
 
+use super::{Condition, Filter, Operator, Sort};
 use arrow_schema::{DataType, FieldRef, Schema};
-use datafusion::{
-    common::{Column, ScalarValue},
-    logical_expr::{
-        BinaryExpr, Expr, Operator, SortExpr,
-        expr::{InList, Like},
-        lit,
-    },
-    sql::sqlparser::{
-        ast::{self, BinaryOperator, Ident, OrderByExpr, UnaryOperator, Value},
-        dialect::DuckDbDialect,
-        parser::Parser,
-        tokenizer::Token,
-    },
+use serde_json::Value as Json;
+use sqlparser::{
+    ast::{self, BinaryOperator, Ident, OrderByExpr, UnaryOperator, Value},
+    dialect::DuckDbDialect,
+    parser::Parser,
+    tokenizer::Token,
 };
-
-use super::error::ViewerError;
-use crate::api::datasets::hub::Filter;
 
 /// Longest accepted parameter, in bytes.
 const MAX_LENGTH: usize = 4096;
@@ -32,17 +22,17 @@ const MAX_LENGTH: usize = 4096;
 /// statement under its expression depth and parameter limits.
 const MAX_NODES: usize = 256;
 const MAX_ORDER: usize = 8;
-const WHERE: ViewerError = ViewerError::Invalid("Parameter 'where' is invalid");
-const ORDER_BY: ViewerError = ViewerError::Invalid("Parameter 'orderby' is invalid");
+const WHERE: &str = "Parameter 'where' is invalid";
+const ORDER_BY: &str = "Parameter 'orderby' is invalid";
 
 /// Parses `where` and `orderby` over `schema`'s columns. An absent or blank
-/// parameter adds nothing. Returns `ViewerError::Invalid` for SQL outside the
+/// parameter adds nothing. Returns the parameter error for SQL outside the
 /// allowlist, unknown or ambiguous columns and type mismatches.
-pub(super) fn parse(
+pub fn parse(
     predicate: Option<&str>,
     order: Option<&str>,
     schema: &Schema,
-) -> Result<Filter, ViewerError> {
+) -> Result<Filter, &'static str> {
     let predicate = match present(predicate) {
         Some(sql) => Some(predicate_ast(sql, schema)?.1),
         None => None,
@@ -66,7 +56,7 @@ fn parser(sql: &str) -> Option<Parser<'_>> {
 }
 
 /// The accepted `where` AST and its lowering.
-fn predicate_ast(sql: &str, schema: &Schema) -> Result<(ast::Expr, Expr), ViewerError> {
+fn predicate_ast(sql: &str, schema: &Schema) -> Result<(ast::Expr, Condition), &'static str> {
     let accepted = parser(sql).and_then(|mut parser| {
         let expr = parser.parse_expr().ok()?;
         (parser.peek_token().token == Token::EOF).then_some(expr)
@@ -79,7 +69,7 @@ fn predicate_ast(sql: &str, schema: &Schema) -> Result<(ast::Expr, Expr), Viewer
 
 /// The accepted `orderby` AST and its lowering. Unspecified null placement
 /// is DuckDB's default, `NULLS LAST` in both directions.
-fn order_ast(sql: &str, schema: &Schema) -> Result<(Vec<OrderByExpr>, Vec<SortExpr>), ViewerError> {
+fn order_ast(sql: &str, schema: &Schema) -> Result<(Vec<OrderByExpr>, Vec<Sort>), &'static str> {
     let accepted = parser(sql).and_then(|mut parser| {
         let list = parser
             .parse_comma_separated(Parser::parse_order_by_expr)
@@ -96,12 +86,12 @@ fn order_ast(sql: &str, schema: &Schema) -> Result<(Vec<OrderByExpr>, Vec<SortEx
             if item.with_fill.is_some() {
                 return None;
             }
-            let (expr, _) = lowering.column(&item.expr)?;
-            Some(SortExpr::new(
-                expr,
-                item.options.asc.unwrap_or(true),
-                item.options.nulls_first.unwrap_or(false),
-            ))
+            let (column, _) = lowering.column(&item.expr)?;
+            Some(Sort {
+                column,
+                descending: item.options.asc == Some(false),
+                nulls_first: item.options.nulls_first.unwrap_or(false),
+            })
         })
         .collect::<Option<Vec<_>>>()
         .ok_or(ORDER_BY)?;
@@ -154,25 +144,29 @@ impl Lowering<'_> {
         (self.nodes <= MAX_NODES).then_some(())
     }
 
-    fn predicate(&mut self, expr: &ast::Expr) -> Option<Expr> {
+    fn predicate(&mut self, expr: &ast::Expr) -> Option<Condition> {
         self.visit()?;
         match expr {
             ast::Expr::Nested(inner) => self.predicate(inner),
             ast::Expr::BinaryOp { left, op, right } => {
-                let op = match op {
-                    BinaryOperator::And => Operator::And,
-                    BinaryOperator::Or => Operator::Or,
+                let combine = match op {
+                    BinaryOperator::And => Condition::And,
+                    BinaryOperator::Or => Condition::Or,
                     op => return self.compare(left, comparison(op)?, right),
                 };
-                let left = self.predicate(left)?;
-                Some(binary(left, op, self.predicate(right)?))
+                Some(combine(
+                    Box::new(self.predicate(left)?),
+                    Box::new(self.predicate(right)?),
+                ))
             }
             ast::Expr::UnaryOp {
                 op: UnaryOperator::Not,
                 expr,
-            } => Some(Expr::Not(Box::new(self.predicate(expr)?))),
-            ast::Expr::IsNull(column) => Some(Expr::IsNull(Box::new(self.column(column)?.0))),
-            ast::Expr::IsNotNull(column) => Some(Expr::IsNotNull(Box::new(self.column(column)?.0))),
+            } => Some(Condition::Not(Box::new(self.predicate(expr)?))),
+            ast::Expr::IsNull(column) => Some(Condition::IsNull(self.column(column)?.0)),
+            ast::Expr::IsNotNull(column) => Some(Condition::Not(Box::new(Condition::IsNull(
+                self.column(column)?.0,
+            )))),
             ast::Expr::InList {
                 expr,
                 list,
@@ -186,7 +180,13 @@ impl Lowering<'_> {
                     .iter()
                     .map(|item| self.literal(item, kind))
                     .collect::<Option<_>>()?;
-                Some(Expr::InList(InList::new(Box::new(column), list, *negated)))
+                Some(negate(
+                    *negated,
+                    Condition::In {
+                        column,
+                        values: list,
+                    },
+                ))
             }
             ast::Expr::Like {
                 negated,
@@ -204,7 +204,11 @@ impl Lowering<'_> {
             } => self.like(expr, pattern, *negated, true),
             // DuckDB reads a boolean column as a predicate.
             ast::Expr::Identifier(_) => match self.column(expr)? {
-                (column, Kind::Bool) => Some(binary(column, Operator::Eq, lit(true))),
+                (column, Kind::Bool) => Some(Condition::Compare {
+                    column,
+                    op: Operator::Eq,
+                    value: Json::Bool(true),
+                }),
                 _ => None,
             },
             _ => None,
@@ -212,14 +216,22 @@ impl Lowering<'_> {
     }
 
     /// One side is a column and the other a literal of its kind.
-    fn compare(&mut self, left: &ast::Expr, op: Operator, right: &ast::Expr) -> Option<Expr> {
+    fn compare(&mut self, left: &ast::Expr, op: Operator, right: &ast::Expr) -> Option<Condition> {
         if let Some((column, kind)) = self.comparable(left) {
             let value = self.literal(right, kind)?;
-            return Some(binary(column, op, value));
+            return Some(Condition::Compare { column, op, value });
         }
         let (column, kind) = self.comparable(right)?;
         let value = self.literal(left, kind)?;
-        Some(binary(value, op, column))
+        // Normalize a literal on the left to the index's column-first comparison.
+        let op = match op {
+            Operator::Lt => Operator::Gt,
+            Operator::Le => Operator::Ge,
+            Operator::Gt => Operator::Lt,
+            Operator::Ge => Operator::Le,
+            other => other,
+        };
+        Some(Condition::Compare { column, op, value })
     }
 
     fn like(
@@ -228,27 +240,30 @@ impl Lowering<'_> {
         pattern: &ast::Expr,
         negated: bool,
         case_insensitive: bool,
-    ) -> Option<Expr> {
+    ) -> Option<Condition> {
         let column = match self.column(expr)? {
             (column, Kind::Text) => column,
             _ => return None,
         };
-        let pattern = self.literal(pattern, Kind::Text)?;
-        Some(Expr::Like(Like::new(
+        let Json::String(pattern) = self.literal(pattern, Kind::Text)? else {
+            return None;
+        };
+        Some(negate(
             negated,
-            Box::new(column),
-            Box::new(pattern),
-            None,
-            case_insensitive,
-        )))
+            Condition::Like {
+                column,
+                pattern,
+                case_insensitive,
+            },
+        ))
     }
 
     /// A column whose values compare with literals.
-    fn comparable(&mut self, expr: &ast::Expr) -> Option<(Expr, Kind)> {
+    fn comparable(&mut self, expr: &ast::Expr) -> Option<(String, Kind)> {
         self.column(expr).filter(|(_, kind)| *kind != Kind::Opaque)
     }
 
-    fn column(&mut self, expr: &ast::Expr) -> Option<(Expr, Kind)> {
+    fn column(&mut self, expr: &ast::Expr) -> Option<(String, Kind)> {
         self.visit()?;
         match expr {
             ast::Expr::Nested(inner) => self.column(inner),
@@ -258,15 +273,14 @@ impl Lowering<'_> {
                     return None;
                 }
                 let kind = kind(field.data_type())?;
-                let column = Column::new_unqualified(field.name());
-                Some((Expr::Column(column), kind))
+                Some((field.name().clone(), kind))
             }
             _ => None,
         }
     }
 
     /// A non-null literal of `kind`. Integers stay exact 64-bit values.
-    fn literal(&mut self, expr: &ast::Expr, kind: Kind) -> Option<Expr> {
+    fn literal(&mut self, expr: &ast::Expr, kind: Kind) -> Option<Json> {
         self.visit()?;
         let (value, found) = match expr {
             ast::Expr::Nested(inner) => return self.literal(inner, kind),
@@ -284,37 +298,39 @@ impl Lowering<'_> {
             },
             ast::Expr::Value(value) => match &value.value {
                 Value::Number(digits, false) => (number(digits, false)?, Kind::Number),
-                Value::SingleQuotedString(text) => {
-                    (ScalarValue::Utf8(Some(text.clone())), Kind::Text)
-                }
-                Value::Boolean(value) => (ScalarValue::Boolean(Some(*value)), Kind::Bool),
+                Value::SingleQuotedString(text) => (Json::String(text.clone()), Kind::Text),
+                Value::Boolean(value) => (Json::Bool(*value), Kind::Bool),
                 _ => return None,
             },
             _ => return None,
         };
-        (found == kind).then(|| lit(value))
+        (found == kind).then_some(value)
     }
 }
 
 fn comparison(op: &BinaryOperator) -> Option<Operator> {
     Some(match op {
         BinaryOperator::Eq => Operator::Eq,
-        BinaryOperator::NotEq => Operator::NotEq,
+        BinaryOperator::NotEq => Operator::Ne,
         BinaryOperator::Lt => Operator::Lt,
-        BinaryOperator::LtEq => Operator::LtEq,
+        BinaryOperator::LtEq => Operator::Le,
         BinaryOperator::Gt => Operator::Gt,
-        BinaryOperator::GtEq => Operator::GtEq,
+        BinaryOperator::GtEq => Operator::Ge,
         _ => return None,
     })
 }
 
-fn binary(left: Expr, op: Operator, right: Expr) -> Expr {
-    Expr::BinaryExpr(BinaryExpr::new(Box::new(left), op, Box::new(right)))
+fn negate(negated: bool, condition: Condition) -> Condition {
+    if negated {
+        Condition::Not(Box::new(condition))
+    } else {
+        condition
+    }
 }
 
 /// A decimal literal: integers as `Int64` or `UInt64`, others as finite
 /// `Float64`. Integers past 64 bits are rejected rather than rounded.
-fn number(digits: &str, negative: bool) -> Option<ScalarValue> {
+fn number(digits: &str, negative: bool) -> Option<Json> {
     if digits.bytes().all(|b| b.is_ascii_digit()) {
         let signed = if negative {
             format!("-{digits}")
@@ -322,13 +338,10 @@ fn number(digits: &str, negative: bool) -> Option<ScalarValue> {
             digits.to_owned()
         };
         if let Ok(value) = signed.parse::<i64>() {
-            return Some(ScalarValue::Int64(Some(value)));
+            return Some(value.into());
         }
         return match negative {
-            false => digits
-                .parse::<u64>()
-                .ok()
-                .map(|v| ScalarValue::UInt64(Some(v))),
+            false => digits.parse::<u64>().ok().map(Json::from),
             true => None,
         };
     }
@@ -338,12 +351,8 @@ fn number(digits: &str, negative: bool) -> Option<ScalarValue> {
     {
         return None;
     }
-    let value = digits.parse::<f64>().ok().filter(|v| v.is_finite())?;
-    Some(ScalarValue::Float64(Some(if negative {
-        -value
-    } else {
-        value
-    })))
+    let value = digits.parse::<f64>().ok()?;
+    serde_json::Number::from_f64(if negative { -value } else { value }).map(Json::Number)
 }
 
 /// DuckDB resolution: an exact name, else the one case-insensitive match.
@@ -366,5 +375,5 @@ fn resolve<'a>(schema: &'a Schema, ident: &Ident) -> Option<&'a FieldRef> {
 }
 
 #[cfg(test)]
-#[path = "filter_tests.rs"]
+#[path = "parse_tests.rs"]
 mod tests;

@@ -34,7 +34,7 @@ pub(super) use convert::{export_csv, export_parquet};
 mod db;
 use crab_server_dataset_conversion::SOURCE_LIMIT;
 pub(super) use crab_server_dataset_conversion::{Compression, Format, OptionError, Options};
-pub(super) use db::{ordered_float, scalar};
+pub(super) use crab_server_dataset_filter::{ordered_float, scalar};
 mod profile;
 mod stats;
 mod worker;

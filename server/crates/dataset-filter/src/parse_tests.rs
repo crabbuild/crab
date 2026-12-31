@@ -1,12 +1,9 @@
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema};
-use datafusion::{
-    common::ScalarValue,
-    logical_expr::{SortExpr, col, ident, lit},
-};
-
 use super::{order_ast, parse, predicate_ast};
+use crate::{Condition, Operator, Sort};
+use arrow_schema::{DataType, Field, Schema};
+use serde_json::json;
 
 fn schema() -> Schema {
     Schema::new(vec![
@@ -164,24 +161,46 @@ fn printing_an_accepted_ast_and_parsing_it_again_yields_the_same_ast() {
 }
 
 #[test]
-fn accepted_sql_lowers_to_exact_datafusion_expressions() {
+fn accepted_sql_lowers_to_exact_row_predicates() {
     let filter = parse(
         Some("ID = 18446744073709551615 OR \"mixed case\" IN ('x') OR flag"),
         Some("score DESC, Name"),
         &schema(),
     )
     .unwrap();
-    let expected = col("id")
-        .eq(lit(ScalarValue::UInt64(Some(u64::MAX))))
-        .or(ident("Mixed Case").in_list(vec![lit("x")], false))
-        .or(col("flag").eq(lit(true)));
+    let expected = Condition::Or(
+        Box::new(Condition::Or(
+            Box::new(Condition::Compare {
+                column: "id".into(),
+                op: Operator::Eq,
+                value: json!(u64::MAX),
+            }),
+            Box::new(Condition::In {
+                column: "Mixed Case".into(),
+                values: vec![json!("x")],
+            }),
+        )),
+        Box::new(Condition::Compare {
+            column: "flag".into(),
+            op: Operator::Eq,
+            value: json!(true),
+        }),
+    );
     assert_eq!(
         (filter.predicate, filter.order),
         (
             Some(expected),
             vec![
-                SortExpr::new(col("score"), false, false),
-                SortExpr::new(ident("Name"), true, false),
+                Sort {
+                    column: "score".into(),
+                    descending: true,
+                    nulls_first: false
+                },
+                Sort {
+                    column: "Name".into(),
+                    descending: false,
+                    nulls_first: false
+                },
             ]
         )
     );
@@ -201,4 +220,41 @@ fn oversized_predicates_are_rejected() {
         parse(Some(&many), None, &schema()).is_err()
             && parse(Some(&long), None, &schema()).is_err()
     );
+}
+
+#[test]
+fn literal_on_left_reverses_only_ordered_comparisons() {
+    for (left, right) in [
+        ("=", "="),
+        ("<>", "<>"),
+        ("<", ">"),
+        ("<=", ">="),
+        (">", "<"),
+        (">=", "<="),
+    ] {
+        let parse_one = |sql: String| parse(Some(&sql), None, &schema()).unwrap().predicate;
+        assert_eq!(
+            parse_one(format!("1 {left} id")),
+            parse_one(format!("id {right} 1"))
+        );
+    }
+}
+
+#[test]
+fn negation_preserves_unknown_and_exact_integers() {
+    let filter = parse(
+        Some("id NOT IN (9223372036854775806) AND name NOT ILIKE 'a%'"),
+        None,
+        &schema(),
+    )
+    .unwrap();
+    let predicate = filter.predicate.unwrap();
+    for (row, expected) in [
+        (json!({"id":i64::MAX,"name":"Bob"}), Some(true)),
+        (json!({"id":i64::MAX-1,"name":"Bob"}), Some(false)),
+        (json!({"id":i64::MAX,"name":"Al"}), Some(false)),
+        (json!({"id":i64::MAX}), None),
+    ] {
+        assert_eq!(predicate.eval(&row), expected);
+    }
 }

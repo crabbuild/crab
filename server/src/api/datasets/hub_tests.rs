@@ -15,10 +15,9 @@ use crab_storage::{
 };
 use sha2::{Digest as _, Sha256};
 
-use datafusion::logical_expr::{SortExpr, col, lit};
 use serde_json::{Value, json};
 
-use super::{Capabilities, FileSource, Filter, Page, Problem, Snapshot, SplitState, Window, open};
+use super::{Capabilities, FileSource, Page, Problem, Snapshot, SplitState, Window, open};
 use crate::{
     auth::Principal,
     repository::Repository,
@@ -619,40 +618,31 @@ async fn search_counts_every_match_and_windows_them_in_row_order() {
 async fn filter_applies_predicates_and_order_before_the_window() {
     let f = Fixture::new().await;
     let snapshot = f.prepare().await;
-    let filter = async |predicate, order, w| {
-        let filter = Filter {
-            predicate: Some(predicate),
-            order,
-        };
+    let schema = snapshot
+        .filter_schema(&f.h.server, "default", "native")
+        .await
+        .unwrap();
+    let filter = async |predicate: &str, order: Option<&str>, w| {
+        let filter = crab_server_dataset_filter::parse(Some(predicate), order, &schema).unwrap();
         snapshot
-            .filter(&f.h.server, "default", "native", &filter, w)
+            .filter(&f.h.server, "default", "native", filter, w)
             .await
             .map(|page| hits(&page))
     };
     let sorted = filter(
-        lit(1i64)
-            .lt(col("id"))
-            .and(col("text").not_eq(lit("row 3"))),
-        vec![SortExpr::new(col("id"), false, true)],
+        "1 < id AND text <> 'row 3'",
+        Some("id DESC NULLS FIRST"),
         window(0, 100),
     )
     .await
     .unwrap();
-    let unsorted = filter(col("id").gt_eq(lit(2i64)), vec![], window(1, 2))
+    let unsorted = filter("id >= 2", None, window(1, 2)).await.unwrap();
+    let either = filter("id = 1 OR id = 2", None, window(0, 1))
         .await
         .unwrap();
-    let either = filter(
-        col("id").eq(lit(1i64)).or(col("id").eq(lit(2i64))),
-        vec![],
-        window(0, 1),
-    )
-    .await
-    .unwrap();
     let excluded = filter(
-        col("id")
-            .in_list(vec![lit(2i64), lit(i64::MAX)], true)
-            .and(col("text").like(lit("row%"))),
-        vec![SortExpr::new(col("text"), false, false)],
+        "id NOT IN (2, 9223372036854775807) AND text LIKE 'row%'",
+        Some("text DESC NULLS LAST"),
         window(0, 100),
     )
     .await
@@ -736,13 +726,14 @@ async fn counting_scans_past_the_interactive_budget_fail_but_row_pages_do_not() 
         .await
         .unwrap()
     {}
+    let schema = snapshot
+        .filter_schema(&h.server, "default", "train")
+        .await
+        .unwrap();
+    let filter = crab_server_dataset_filter::parse(Some("id >= 0"), None, &schema).unwrap();
     counter.reset();
-    let filter = Filter {
-        predicate: Some(col("id").gt_eq(lit(0i64))),
-        order: vec![],
-    };
     let refused = snapshot
-        .filter(&h.server, "default", "train", &filter, window(0, 10))
+        .filter(&h.server, "default", "train", filter, window(0, 10))
         .await;
     let refused_reads = counter.counts();
     let states = snapshot.state(&h.server, None, None).await.unwrap();

@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use crab_server_dataset_filter::scalar;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::Value;
@@ -17,35 +18,6 @@ const GROUP_BYTES: i64 = 128 * 1024 * 1024;
 
 fn escape(name: &str) -> String {
     name.replace('~', "~0").replace('/', "~1")
-}
-
-pub(in crate::api::datasets) fn scalar(value: &Value) -> Option<(i64, Vec<u8>)> {
-    Some(match value {
-        Value::Null => (0, Vec::new()),
-        Value::Bool(value) => (1, vec![u8::from(*value)]),
-        Value::Number(value) => {
-            let integral = value
-                .as_i64()
-                .map(i128::from)
-                .or_else(|| value.as_u64().map(i128::from));
-            let floating = value.as_f64()?;
-            // Integers that round to the same double still have distinct keys.
-            // The residual is bounded by one ulp over the JSON integer domain.
-            let residual = integral.map_or(0, |number| number - floating as i128);
-            let residual = i64::try_from(residual).ok()?;
-            let mut key = ordered_float(floating).to_be_bytes().to_vec();
-            key.extend(((residual as u64) ^ (1 << 63)).to_be_bytes());
-            (2, key)
-        }
-        Value::String(value) => (3, value.as_bytes().to_vec()),
-        Value::Array(_) | Value::Object(_) => return None,
-    })
-}
-
-pub(in crate::api::datasets) fn ordered_float(value: f64) -> u64 {
-    let sign = 1 << 63;
-    let bits = if value == 0.0 { 0 } else { value.to_bits() };
-    if bits & sign == 0 { bits ^ sign } else { !bits }
 }
 
 pub(super) fn build(

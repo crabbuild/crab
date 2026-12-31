@@ -3744,6 +3744,7 @@ dependencies = [
  "crab-remote-git",
  "crab-s3-gateway",
  "crab-server-dataset-conversion",
+ "crab-server-dataset-filter",
  "crab-server-dataset-schema",
  "crab-server-discussion-search",
  "crab-server-graphql",
@@ -3848,6 +3849,16 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "crab-server-dataset-filter"
+version = "0.1.0"
+dependencies = [
+ "arrow-schema 59.3.3",
+ "serde",
+ "serde_json",
+ "sqlparser",
 ]
 
 [[package]]

@@ -225,8 +225,8 @@ impl Extrema {
             }
             // The first eight bytes sort by float value. Short prefixes place
             // all tie-breaking integer keys on the same side of a bin edge.
-            let low = db::ordered_float(lower).to_be_bytes();
-            let high = db::ordered_float(upper).to_be_bytes();
+            let low = ordered_float(lower).to_be_bytes();
+            let high = ordered_float(upper).to_be_bytes();
             let count: u64 = query.query_row(params![name, low, high], |row| row.get(0))?;
             remaining = remaining.checked_sub(count).ok_or(Error::Invalid)?;
             bins.push(Bin {
