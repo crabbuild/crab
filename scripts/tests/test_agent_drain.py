@@ -11,10 +11,10 @@ import threading
 import unittest
 import uuid
 
-from crab.scripts.e2e.hosted_git import certificates
+from scripts.e2e.hosted_git import certificates
 
 
-CHECK = Path(__file__).resolve().parents[3] / "crates/crab-server/deploy/check_agent_drain.py"
+CHECK = Path(__file__).resolve().parents[2] / "server/deploy/check_agent_drain.py"
 
 
 class Admission(http.server.BaseHTTPRequestHandler):

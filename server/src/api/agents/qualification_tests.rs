@@ -219,7 +219,7 @@ async fn committed_issue(signed: bool, lost: Option<Effect>) {
 
     // Reintroduce the boundary bug only in the disposable index. No source
     // history or working files are sent to Crab or used as the expected result.
-    let rust = "crates/crab-server/src/api/agents/excerpt.rs";
+    let rust = "server/src/api/agents/excerpt.rs";
     let ui = "packages/ui/src/features/agents/issue.tsx";
     let mut fixture = json!({
         "issue":{"title":"Complete issue marked as truncated","body":"🦀".repeat(1024)},
@@ -228,7 +228,7 @@ async fn committed_issue(signed: bool, lost: Option<Effect>) {
         "paths":[rust,ui],"before":{},"after":{},"replacements":{}
     });
     if signed {
-        let driver = "python3 -I -S crates/crab-server/tests/agent_build.py";
+        let driver = "python3 -I -S server/tests/agent_build.py";
         fixture["commands"] = json!([
             format!("{driver} regression"),
             format!("{driver} repair {target} {pin}")

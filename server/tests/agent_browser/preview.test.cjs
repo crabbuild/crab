@@ -4,7 +4,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
-const { chromium } = require("../../../../packages/ui/node_modules/playwright");
+const { chromium } = require("../../../packages/ui/node_modules/playwright");
 const render = require("../../src/cells/agents/preview.cjs");
 
 test("only the selected page and bounded local assets reach the offline context", async (t) => {

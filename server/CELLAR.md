@@ -920,12 +920,12 @@ disable new use. Keep the signed sandbox executor separate from CI.
 
 | Operation | Local evidence | Remaining release gate |
 | --- | --- | --- |
-| [Ask](docs/repository-apis.md#run-a-private-ask-conversation) | macOS and Linux ARM64 with Node 24, one [live synthetic DeepSeek conversation](../../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium) on macOS | Approved live task corpus, retention and rates |
+| [Ask](docs/repository-apis.md#run-a-private-ask-conversation) | macOS and Linux ARM64 with Node 24, one [live synthetic DeepSeek conversation](../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium) on macOS | Approved live task corpus, retention and rates |
 | [Develop from an Ask answer](docs/repository-apis.md#develop-from-an-ask-answer) | macOS ARM64 with Pi and a loopback provider, one archived answer, separate admission, deletion and draft recovery in Chromium | Live provider and cross-host recovery |
 | [Edit and publish](docs/repository-apis.md#review-private-text-changes) | Git and PR receipt checks after lost replies on macOS ARM64, independent required Actions runs on Linux ARM64 | Representative changes on signed release media |
-| [Implement an issue](#verify-a-rust-and-react-fix) | Rust and React form with [live DeepSeek recovery and streamed Markdown](../../crab/docs/architecture/crab-agent.md#streaming-answers-and-checkpoints), cold recovery and independent checks. [Complete Crab tree](#repair-a-committed-crab-checkout) with embedded Chromium and lost branch and draft replies | Signed offline repair build and live Develop on a representative repository |
-| [Ask about changes](docs/repository-apis.md#attach-a-source) | [Chromium and Pi](../../crab/docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews), 98 changed paths and 2,400 unchanged files, base movement during preview rejected | Representative production repositories and fleet load |
-| [Investigate failure](../../crab/docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews) | Rendered page, wrong merge rejected, separate repair and recheck. Chromium with fixture responses for selected lines | Selected lines through the signed Actions runner, live provider and fleet contention |
+| [Implement an issue](#verify-a-rust-and-react-fix) | Rust and React form with [live DeepSeek recovery and streamed Markdown](../docs/architecture/crab-agent.md#streaming-answers-and-checkpoints), cold recovery and independent checks. [Complete Crab tree](#repair-a-committed-crab-checkout) with embedded Chromium and lost branch and draft replies | Signed offline repair build and live Develop on a representative repository |
+| [Ask about changes](docs/repository-apis.md#attach-a-source) | [Chromium and Pi](../docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews), 98 changed paths and 2,400 unchanged files, base movement during preview rejected | Representative production repositories and fleet load |
+| [Investigate failure](../docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews) | Rendered page, wrong merge rejected, separate repair and recheck. Chromium with fixture responses for selected lines | Selected lines through the signed Actions runner, live provider and fleet contention |
 | [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
 | [Check out Crab](#check-the-committed-crab-tree) | Server pack, 128 MiB refusal and 512 MiB offline checkout with Python tests on Linux ARM64 | Full Rust and UI build through signed dispatch |
 | [Worker installation](#install-the-agent-worker-offline) | Signed fixtures, offline install, non-root Pi check and side-by-side restore on Debian 13 ARM64 | Approved release and coordinated server upgrade |
@@ -933,9 +933,9 @@ disable new use. Keep the signed sandbox executor separate from CI.
 | [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay, cleanup and a [stopped build change](#restore-develop-on-a-different-build) with a waiting session on one or three local processes | Active guest, release upgrades and independent hosts |
 | [Profile change](#recover-after-a-profile-change) | One or three local peers refused old grants, reported pending work and recovered a fresh copy with the original build | Signed upgrades, active sandbox and independent hosts |
 | [Process death during inference](#lose-a-model-response-during-develop) | One and three local processes killed after a saved edit, loopback provider, Chromium and a cold restore | Live provider, independent hosts and active sandbox |
-| [Conversation recovery](../../crab/docs/architecture/crab-agent.md#phase-1--repository-questions-and-durable-conversations) | Local peer handoff, interrupted tool read, damaged history, clarification across restart and a lost reply | Independent hosts and partitions |
+| [Conversation recovery](../docs/architecture/crab-agent.md#phase-1--repository-questions-and-durable-conversations) | Local peer handoff, interrupted tool read, damaged history, clarification across restart and a lost reply | Independent hosts and partitions |
 | [Browser tests](#offline-agent-browser-trial) | Signed Linux ARM64 fixture, Rust, React, Chromium and a guest-local screenshot | Representative Crab build, approved production image |
-| [Interactive previews](docs/repository-apis.md#inspect-a-running-html-change) | [Saved HTML](../../packages/ui/docs/previews.md#preview-agent-changes), opt-in offline Chromium, click, close and 404 on Linux ARM64 | Representative app, guest loss during viewing and fleet revocation |
+| [Interactive previews](docs/repository-apis.md#inspect-a-running-html-change) | [Saved HTML](../packages/ui/docs/previews.md#preview-agent-changes), opt-in offline Chromium, click, close and 404 on Linux ARM64 | Representative app, guest loss during viewing and fleet revocation |
 
 **Private Agent state.** Deploy the class and binding on every peer.
 New Repository Cells have an empty queue. For an existing repository,
@@ -1026,7 +1026,7 @@ unconfirmed cleanup retains one of four capture slots until reconciled.
 
 ### Install the Agent worker offline
 
-The [packager](../../crab/scripts/release/agent_worker.py) targets Linux
+The [packager](../scripts/release/agent_worker.py) targets Linux
 ARM64 and Node 24.15.0. The builder needs Git, Python 3.9 or later,
 npm and the pinned Node archive. The serving host needs Python, OpenSSL 3
 and `/usr/bin/bwrap` with namespace creation available to the service
@@ -1044,7 +1044,7 @@ Keep Agent execution disabled on hosts without the required isolation.
 
    ```sh
    npm ci --prefix packages/agent-worker --ignore-scripts
-   python3 -IB crab/scripts/release/agent_worker.py prepare \
+   python3 -IB scripts/release/agent_worker.py prepare \
      --source "$(git rev-parse HEAD)" --node "$NODE_ARCHIVE" --output "$MEDIA"
    ```
 
@@ -1052,7 +1052,7 @@ Keep Agent execution disabled on hosts without the required isolation.
    commit. It ignores uncommitted changes. A missing file or a tree ID
    in place of a commit stops preparation.
 2. Compare this build with the candidate and follow the
-   [offline signing procedure](../../RELEASING.md#crab-agent-staging-media).
+   [offline signing procedure](../RELEASING.md#crab-agent-staging-media).
    Set `MEDIA` on the destination to the signed distribution directory
    containing `worker.json`, `worker.tar` and the detached `worker.sig`.
 3. On each Linux ARM64 host set `SOURCE` to the independently approved
@@ -1061,7 +1061,7 @@ Keep Agent execution disabled on hosts without the required isolation.
    Run the trusted installer from the matching release source.
 
    ```sh
-   python3 -IB crab/scripts/release/agent_worker.py install \
+   python3 -IB scripts/release/agent_worker.py install \
      --source "$SOURCE" --media "$MEDIA" --key "$PUBLIC_KEY" --output "$WORKER"
    ```
 
@@ -1073,7 +1073,7 @@ Keep Agent execution disabled on hosts without the required isolation.
    `worker.sig`. The archive can remain offline.
 
    ```sh
-   python3 -IB crab/scripts/release/agent_worker.py check \
+   python3 -IB scripts/release/agent_worker.py check \
      --source "$SOURCE" --media "$MEDIA" --key "$PUBLIC_KEY" --worker "$WORKER"
    ```
 
@@ -1198,7 +1198,7 @@ repository root substitute a local runner image ID with a writable
 `/tmp/job`. The default trial supplies only synthetic packs.
 
 ```sh
-python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID
+python3 server/tests/qualify_agent_guest.py sha256:IMAGE_ID
 ```
 
 Add `--long-command` to include a 31-second sleep under a 90-second
@@ -1233,7 +1233,7 @@ of logs and release media. Remove it after the trial.
    on each overlay size. Substitute the directory holding both files.
 
    ```sh
-   python3 crates/crab-server/tests/qualify_agent_guest.py sha256:IMAGE_ID --checkout DIRECTORY
+   python3 server/tests/qualify_agent_guest.py sha256:IMAGE_ID --checkout DIRECTORY
    ```
 
 4. Expect a disk refusal at 128 MiB for the current Crab tree. At 512 MiB
@@ -1284,12 +1284,12 @@ live session deadline.
    image caches.
 
    ```sh
-   cp crates/crab-server/tests/AgentBuild.Dockerfile "$stage/Dockerfile"
+   cp server/tests/AgentBuild.Dockerfile "$stage/Dockerfile"
    tar -C "$stage" -cf - Dockerfile node npm cargo | docker build --network=none \
      --pull=false --build-arg BASE="$BASE" -t crab-agent-build -
    image=$(docker image inspect --format '{{.Id}}' crab-agent-build)
-   python3 crates/crab-server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build ui
-   python3 crates/crab-server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   python3 server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build ui
+   python3 server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build server
    ```
 
 4. For a prepared server image, run the [dependency build](tests/prepare_agent_build.py)
@@ -1302,12 +1302,12 @@ live session deadline.
 
    ```sh
    mkdir "$stage/check"
-   python3 crates/crab-server/tests/prepare_agent_build.py "$image" "$stage/check/target.tar"
-   cp crates/crab-server/tests/AgentCheck.Dockerfile "$stage/check/Dockerfile"
+   python3 server/tests/prepare_agent_build.py "$image" "$stage/check/target.tar"
+   cp server/tests/AgentCheck.Dockerfile "$stage/check/Dockerfile"
    docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
      -t crab-agent-check "$stage/check"
    prepared=$(docker image inspect --format '{{.Id}}' crab-agent-check)
-   python3 crates/crab-server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   python3 server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build server
    ```
 
 5. Check the reported tree ID, exit and stage timings in seconds.
@@ -1330,12 +1330,12 @@ From the repository root on the disposable host, run
 
 ```sh
 mkdir "$stage/binary"
-python3 crates/crab-server/tests/prepare_agent_build.py "$image" "$stage/binary/target.tar" --binary
-cp crates/crab-server/tests/AgentCheck.Dockerfile "$stage/binary/Dockerfile"
+python3 server/tests/prepare_agent_build.py "$image" "$stage/binary/target.tar" --binary
+cp server/tests/AgentCheck.Dockerfile "$stage/binary/Dockerfile"
 docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
   -t crab-agent-build-probe "$stage/binary"
 prepared=$(docker image inspect --format '{{.Id}}' crab-agent-build-probe)
-python3 crates/crab-server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build binary
+python3 server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build binary
 ```
 
 The guest rejects a preinstalled server, installs the locked UI packages
@@ -1349,7 +1349,7 @@ This direct check isolates failures before signed dispatch.
 #### Exercise the signed command path
 
 For the full signed trial on a disposable Linux host, build the embedded
-UI and install the [worker dependencies](../../packages/agent-worker/README.md#run-the-server-integration-tests).
+UI and install the [worker dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
 Use a local base image ID in `BASE`. Provide the approved Cellar nftables
 image under the local tag `crab-agent-probe-fence`. The test generates
 disposable keys, signs both image IDs, and uses a loopback model. The
@@ -1366,7 +1366,7 @@ Preserve the lease deadline and inspect existing allocations before retrying.
 Run from the repository root with an empty daemon.
 
 ```sh
-docker build --network=none --pull=false --build-arg BASE="$BASE" -t crab-agent-probe - < crates/crab-server/tests/Agent.Dockerfile
+docker build --network=none --pull=false --build-arg BASE="$BASE" -t crab-agent-probe - < server/tests/Agent.Dockerfile
 RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib -- signed_agent_sandbox_reconstructs_after_each_command --ignored --test-threads=1 --nocapture
 ```
 
@@ -1379,12 +1379,12 @@ library test executable printed by Cargo. Use a Linux host with Docker's
 systemd cgroup v2 driver and readable CPU, peak memory and I/O counters.
 
 ```sh
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario import
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario revoke
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario loss
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario browser
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario required
+python3 server/tests/qualify_agent_session.py BINARY
+python3 server/tests/qualify_agent_session.py BINARY --scenario import
+python3 server/tests/qualify_agent_session.py BINARY --scenario revoke
+python3 server/tests/qualify_agent_session.py BINARY --scenario loss
+python3 server/tests/qualify_agent_session.py BINARY --scenario browser
+python3 server/tests/qualify_agent_session.py BINARY --scenario required
 ```
 
 For the full build, use the [prepared binary layer](#verify-the-linked-server)
@@ -1394,7 +1394,7 @@ repository, without its history. Keep the 16 GiB runsc overlay. Run from
 the repository root after the other trials have released the daemon.
 
 ```sh
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario build
+python3 server/tests/qualify_agent_session.py BINARY --scenario build
 ```
 
 Expect one signed guest, a matching tree ID before the build, the same
@@ -1431,8 +1431,8 @@ For `browser`, first build the [offline browser image](#offline-agent-browser-tr
 Expect two command guests with exits 7 and 0, four files in review, a
 third interactive guest and a recovered draft after approval.
 
-Use a fresh Actions host for `required`. Install the [Linux probe images](../../crab/docs/architecture/crab-actions-runner.md#live-linux-cellar-probe)
-and the [Pi and Chromium test dependencies](../../packages/agent-worker/README.md#run-the-server-integration-tests).
+Use a fresh Actions host for `required`. Install the [Linux probe images](../docs/architecture/crab-actions-runner.md#live-linux-cellar-probe)
+and the [Pi and Chromium test dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
 The fixture signs its own workflow approval and leaves Agent commands off.
 Expect three `ActionSandbox` guests. The advisory run registers the
 workflow. Requiring it starts a fresh run whose failure blocks merge.
@@ -1443,7 +1443,7 @@ updated PR allows the original merge.
 The monitor checks nonoverlapping start-to-destroy intervals and compares
 container, network and volume inventories. It samples counters
 every 100 ms. These are lower bounds. Block counters do not measure guest
-filesystem usage. See the [observed limits](../../crab/docs/architecture/crab-agent.md#phase-2--isolated-coding-and-test-execution).
+filesystem usage. See the [observed limits](../docs/architecture/crab-agent.md#phase-2--isolated-coding-and-test-execution).
 
 ### Offline Agent browser trial
 
@@ -1482,7 +1482,7 @@ test host for the embedded UI driver.
 3. Bundle the locked React runtime from the repository root and build offline.
 
    ```sh
-   cp crates/crab-server/tests/agent_browser/{Dockerfile,render.cjs} "$STAGE/"
+   cp server/tests/agent_browser/{Dockerfile,render.cjs} "$STAGE/"
    (cd packages/ui && node_modules/.bin/esbuild --bundle --minify --outfile="$STAGE/react.js" <<'JS'
    import React from "react";
    import {createRoot} from "react-dom/client";
@@ -1502,13 +1502,13 @@ test host for the embedded UI driver.
    reload and verify the same draft and the unchanged original branch.
 
 For a synthetic check of the [offline resource policy](src/cells/agents/preview.cjs)
-without Docker, run `node --test crates/crab-server/tests/agent_browser/preview.test.cjs`
+without Docker, run `node --test server/tests/agent_browser/preview.test.cjs`
 from the repository root with the UI Playwright browser installed.
 
 The offline browser profile digest includes the entry page policy. Drain
 browser-enabled sessions and reapprove changed digests before upgrading.
 To check selection after a branch move, build the UI and install the
-[worker dependencies](../../packages/agent-worker/README.md#run-the-server-integration-tests).
+[worker dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
 From the repository root run the following test. It uses a loopback model
 and stops at admission without a runner.
 
@@ -1533,12 +1533,12 @@ check. Set `TMPDIR` to that directory.
    `PLAYWRIGHT_BROWSERS_PATH` to an absolute directory for Chromium and run
 
    ```sh
-   python -m pip install -r crates/crab-server/tests/process-requirements.txt
+   python -m pip install -r server/tests/process-requirements.txt
    npm ci --prefix packages/ui
    (cd packages/ui && npx playwright install chromium)
    npm run build --prefix packages/ui
    cargo build --locked -p crab-server --bin crab-server
-   python crates/crab-server/tests/qualify_agent_restore.py \
+   python server/tests/qualify_agent_restore.py \
      --crab "$(command -v crab)" --binary target/debug/crab-server
    ```
 
@@ -1583,7 +1583,7 @@ fixture. It requires the disposable profile and synthetic credential.
 Never supply a provider key. Use `--fleet` to repeat with three local peers.
 
 ```sh
-python crates/crab-server/tests/qualify_agent_restore.py \
+python server/tests/qualify_agent_restore.py \
   --crab "$(command -v crab)" --binary target/debug/crab-server \
   --develop-peer "$TEST_PEER"
 ```
@@ -1619,7 +1619,7 @@ copies the committed tree to a disposable private Git remote without
 history. No working files are published. The model is always a loopback
 fixture. No provider key or external repository is needed.
 
-Build the embedded UI and install the [pinned worker](../../packages/agent-worker/README.md)
+Build the embedded UI and install the [pinned worker](../packages/agent-worker/README.md)
 and Playwright Chromium. Run from the repository root.
 
 ```sh
@@ -1652,7 +1652,7 @@ Prepare its binary image and empty daemon first. Replace `BINARY` with the
 Linux library test executable for this revision. From the repository root run
 
 ```sh
-python3 crates/crab-server/tests/qualify_agent_session.py BINARY --scenario issue
+python3 server/tests/qualify_agent_session.py BINARY --scenario issue
 ```
 
 This trial uses normal publication delivery. Expect seven tool calls and
@@ -1675,7 +1675,7 @@ check. Run the independent Actions trial separately.
 ### Verify a Rust and React fix
 
 For a single session without a restore, start with the
-[synthetic Develop trial](../../packages/agent-worker/README.md#verify-a-synthetic-develop-change).
+[synthetic Develop trial](../packages/agent-worker/README.md#verify-a-synthetic-develop-change).
 It checks the metered decisions, browser approval and Git tree. The
 restore procedure below always uses a loopback model.
 
@@ -1684,7 +1684,7 @@ a Rust 2024 compiler available through `rustup which rustc`. Run from the
 repository root. Allow about 25 minutes for two real session expiries.
 
 ```sh
-python crates/crab-server/tests/qualify_agent_restore.py \
+python server/tests/qualify_agent_restore.py \
   --crab "$(command -v crab)" --binary target/debug/crab-server \
   --develop-peer "$TEST_PEER" --validation
 ```
@@ -1724,7 +1724,7 @@ unverified model output. Repository commands require the
 Repeat with each [publication interruption](#restore-an-unconfirmed-publication).
 These variants use explicit deletion after recovery. Add `--fleet` for three
 local peers. The trial uses ordinary commit statuses. See the separate
-[Actions trial](../../crab/docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation)
+[Actions trial](../docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation)
 for a required workflow in a Linux guest.
 
 ### Restore Develop on a different build
@@ -1894,7 +1894,7 @@ Cell. The decision applies across ingress hosts and survives restarts.
    covered by its TLS certificate. A load balancer can hide a stale peer.
 
    ```sh
-   python3 crates/crab-server/deploy/check_agent_drain.py team/project \
+   python3 server/deploy/check_agent_drain.py team/project \
      --repository 01941d40-a8b2-74ee-b639-8d0671d97033 --owner-epoch 1 --version 1 \
      --peer api-a.internal:8789 --peer api-b.internal:8789 \
      --ca peer-ca.crt --cert operator.crt --key operator.key

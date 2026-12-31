@@ -27,7 +27,7 @@ class BuildTrial(unittest.TestCase):
     def test_checkout_verifier_fits_and_checks_the_exported_revision(self):
         with tempfile.TemporaryDirectory() as directory, chdir(directory):
             subprocess.run(["git", "init", "-q", "--template=", "--object-format=sha1"], check=True)
-            suite = Path("crates/crab-server/tests/test_qualify_agent_session.py")
+            suite = Path("server/tests/test_qualify_agent_session.py")
             suite.parent.mkdir(parents=True)
             suite.write_text('print("checked")\n')
             commit_fixture()
@@ -50,11 +50,11 @@ class BuildTrial(unittest.TestCase):
                 self.assertEqual(trial.stderr, "")
                 return trial.returncode, trial.stdout
 
-            rust = Path("crates/crab-server/src/api/agents/excerpt.rs")
+            rust = Path("server/src/api/agents/excerpt.rs")
             ui = Path("packages/ui/src/features/agents/issue.tsx")
             for path in (rust, ui):
                 path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(driver.parents[3] / path, path)
+                shutil.copyfile(driver.parents[2] / path, path)
             other = Path("other.rs")
             other.write_bytes(b"// original\r\n")
             link = Path("source")
@@ -72,7 +72,7 @@ class BuildTrial(unittest.TestCase):
             rust.write_text(fixed)
             self.assertEqual(probe("regression"), (1, ""))
             self.assertEqual(probe("repair", tree, "a" * 40), (1, ""))
-            shutil.copyfile(driver.parents[3] / ui, ui)
+            shutil.copyfile(driver.parents[2] / ui, ui)
             # Each failure leaves the same reviewed index. No build program
             # should start or log private bytes from a different checkout.
             def refused():
@@ -106,7 +106,7 @@ class BuildTrial(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "packages/ui").mkdir(parents=True)
-            guest = root / "crates/crab-server/tests/agent_build.py"
+            guest = root / "server/tests/agent_build.py"
             guest.parent.mkdir(parents=True)
             for name in ("agent_build.py", "verify_agent_tree.py"):
                 shutil.copyfile(Path(__file__).with_name(name), guest.with_name(name))
@@ -143,7 +143,7 @@ if test "$1" = build; then
     cat >"$exe" <<'SH'
 #!/bin/sh
 set -eu
-test "$*" = "--config crates/crab-server/deploy/server.example.toml cells runtime"
+test "$*" = "--config server/deploy/server.example.toml cells runtime"
 if test "$RUNTIME" = source; then GIT_SHA=wrong; fi
 if test "$RUNTIME" = digest; then MANIFEST=wrong; fi
 printf '{"runtime":"cellar","build":{"source_revision":"%s","ui_manifest_sha256":"%s"}}' "$GIT_SHA" "$MANIFEST"
@@ -248,12 +248,12 @@ fi
 
 class RegistryLayer(unittest.TestCase):
     def test_all_local_packages_are_stubbed_including_the_path_patch(self):
-        with chdir(Path(__file__).resolve().parents[3]):
+        with chdir(Path(__file__).resolve().parents[2]):
             data, names = manifests()
             packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
         self.assertCountEqual(names, [p["name"] for p in packages if "source" not in p])
         with tarfile.open(fileobj=io.BytesIO(data)) as bundle:
-            self.assertIn("crates/crab-server/build.rs", bundle.getnames())
+            self.assertIn("server/build.rs", bundle.getnames())
             for entry in bundle:
                 if entry.name.endswith(".rs"):
                     self.assertIn(bundle.extractfile(entry).read(), (b"", b"fn main() {}\n"))

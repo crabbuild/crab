@@ -29,7 +29,7 @@ import agent_validation as app
 from agent_develop import CASE, Task, checkpoint, develop_peer
 from project_root_backup import copy_root
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "crab/scripts/e2e"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/e2e"))
 from benchmark_hosted_git import counted_storage
 from hosted_git import Browser, hosted_round_trip, isolated_client
 from run_serverless_git_rustfs import main as rustfs
@@ -254,7 +254,7 @@ max_tool_calls = {16 if model else 2}
     # Exercise the ordinary binary before introducing the fixture peer.
     # Capability and UI reads never submit work to the configured provider.
     if model and not interrupt and not crash:
-        worker = Path(__file__).resolve().parents[3] / "packages/agent-worker"
+        worker = Path(__file__).resolve().parents[2] / "packages/agent-worker"
 
         def configure_worker(node):
             execution = f"""

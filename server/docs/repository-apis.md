@@ -614,7 +614,7 @@ After a stream break, read the session again. For the same authorized
 session, resume with `after` equal to the last consecutive sequence you
 received. Discard the transcript on access loss or expiry. If the new
 revision is behind your cursor, reload the history before taking action.
-The [browser recovery guide](../../../packages/ui/docs/recovery.md#crab-agent-conversations)
+The [browser recovery guide](../../packages/ui/docs/recovery.md#crab-agent-conversations)
 describes the separate steps for an unconfirmed write.
 
 If a page is unavailable or fails verification, the events request can
@@ -679,7 +679,7 @@ check the original request ID even if the Ask has expired.
 To include repository guidance when starting Ask or Develop, choose
 **Attach file** beside the branch in **Agents**. This also works from an
 issue. Enter a repository-relative path such as `AGENTS.md` or
-`crates/crab-server/AGENTS.md` and choose **Preview file**. Crab reads the
+`server/AGENTS.md` and choose **Preview file**. Crab reads the
 first 100 lines or fewer at the displayed commit. Adjust the range and
 review the preview before sending. **Remove attachment** unlocks the
 branch and keeps the draft prompt. Other entry points with a selection
@@ -1046,7 +1046,7 @@ Use the [signed browser image](../CELLAR.md#offline-agent-browser-trial)
 and set `browser_preview = true` under `[agent_profiles.execution]`. Both
 the catalog and the pinned profile must opt in. A new conversation is
 required. For the session author, `GET /changes` reports `browser_preview`
-on a completed, unapproved Develop session. The [review pane](../../../packages/ui/docs/previews.md#preview-agent-changes)
+on a completed, unapproved Develop session. The [review pane](../../packages/ui/docs/previews.md#preview-agent-changes)
 offers this action for a nonempty set of changes. Scripts run inside the guest.
 
 Choose a changed HTML file or an existing page such as `public/index.html`

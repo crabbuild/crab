@@ -7,7 +7,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const ui = createRequire(
-  new URL("../../../packages/ui/package.json", import.meta.url),
+  new URL("../../packages/ui/package.json", import.meta.url),
 );
 const { chromium, expect } = ui("@playwright/test");
 const { build } = await import(pathToFileURL(ui.resolve("vite")));

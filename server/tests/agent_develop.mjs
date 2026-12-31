@@ -3,7 +3,7 @@ import { readFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 
 const { chromium, expect } = createRequire(
-  new URL("../../../packages/ui/package.json", import.meta.url),
+  new URL("../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
 const [, , origin, id, step, interrupt] = process.argv;
 const task = ["start", "publish", "recover", "changed-profile"].includes(step)

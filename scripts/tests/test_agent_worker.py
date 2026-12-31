@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from crab.scripts.release import agent_worker as worker
+from scripts.release import agent_worker as worker
 
 
 def commit_inputs(repo):

@@ -14,7 +14,7 @@ import sys
 import tarfile
 import tempfile
 
-ROOT = (Path(__file__).resolve().parent / "../../..").resolve()
+ROOT = Path(__file__).resolve().parents[2]
 NODE = "node-v24.15.0-linux-arm64"
 NODE_SHA256 = "f3d5a797b5d210ce8e2cb265544c8e482eaedcb8aa409a8b46da7e8595d0dda0"
 LIMIT = 256 << 20
@@ -23,7 +23,7 @@ INPUTS = {
     "worker.ts": "packages/agent-worker/worker.ts",
     LOCK: "packages/agent-worker/package-lock.json",
     "package.json": "packages/agent-worker/package.json",
-    "gateway.rs": "crates/crab-server/src/api/agents/gateway.rs",
+    "gateway.rs": "server/src/api/agents/gateway.rs",
 }
 CORE = "node_modules/@earendil-works/pi-agent-core/package.json"
 

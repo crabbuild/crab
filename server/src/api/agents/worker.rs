@@ -16,9 +16,9 @@ use tokio::{
     sync::Semaphore,
 };
 
-pub(super) const SCRIPT: &str = include_str!("../../../../../packages/agent-worker/worker.ts");
+pub(super) const SCRIPT: &str = include_str!("../../../../packages/agent-worker/worker.ts");
 pub(super) const LOCK: &[u8] =
-    include_bytes!("../../../../../packages/agent-worker/package-lock.json");
+    include_bytes!("../../../../packages/agent-worker/package-lock.json");
 static WORKERS: Semaphore = Semaphore::const_new(4);
 
 type Outcome<T> = std::result::Result<T, Failure>;

@@ -866,7 +866,7 @@ fn execution(port: u16) -> crate::AgentExecution {
         node: String::from_utf8(node.stdout).unwrap().trim().into(),
         worker_directory: std::env::current_dir()
             .unwrap()
-            .join("../../packages/agent-worker")
+            .join("../packages/agent-worker")
             .canonicalize()
             .unwrap(),
         rate_version: "fixture".into(),
@@ -1880,7 +1880,7 @@ async fn browser(h: &Harness, mode: &str) -> bool {
     tokio::process::Command::new("node")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../packages/ui/scripts/smoke-agent.mjs"
+            "/../packages/ui/scripts/smoke-agent.mjs"
         ))
         .arg(&h.origin)
         .arg(mode)
@@ -3070,7 +3070,7 @@ fn build_command(prompt: &str) -> String {
     let tree = prompt.strip_prefix("Build Crab tree ").unwrap();
     assert!(tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()));
     format!(
-        "test \"$(git rev-parse HEAD^{{tree}})\" = {tree} && python3 -I -S crates/crab-server/tests/agent_build.py binary"
+        "test \"$(git rev-parse HEAD^{{tree}})\" = {tree} && python3 -I -S server/tests/agent_build.py binary"
     )
 }
 

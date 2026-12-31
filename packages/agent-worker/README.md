@@ -1,6 +1,6 @@
 # Crab Agent qualification
 
-Exercise the [Phase 0 design](../../crab/docs/architecture/crab-agent.md#phase-0--qualify-the-pi-and-cellar-boundary)
+Exercise the [Phase 0 design](../../docs/architecture/crab-agent.md#phase-0--qualify-the-pi-and-cellar-boundary)
 on macOS or Linux with Node 24, npm, Rust and `ps`. This disposable experiment
 has no production server route. It uses a synthetic `hello.txt` in a native
 Cell. Run only on a trusted development host. The loopback listeners have
@@ -8,20 +8,20 @@ no authentication and the worker has no OS sandbox.
 
 ## Run the server integration tests
 
-The [offline installer](../../crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
+The [offline installer](../../server/CELLAR.md#install-the-agent-worker-offline)
 packages locked dependencies and Node for the Linux ARM64 trial. Its
 `check` command verifies the installed files and runs a synthetic Pi tool
 exchange as the service account in Bubblewrap.
 The source checkout below is for development.
 
 The worker forwards `run_command` and `import_files` only when the server
-supplies their schemas. A [capture](../../crates/crab-server/docs/repository-apis.md#import-generated-text)
+supplies their schemas. A [capture](../../server/docs/repository-apis.md#import-generated-text)
 returns paths and a digest to Pi. Crab keeps the file bytes in the private journal.
-The [offline command trial](../../crates/crab-server/CELLAR.md#agent-command-qualification)
+The [offline command trial](../../server/CELLAR.md#agent-command-qualification)
 executes it in a separate disposable guest. The Pi process never starts
 a shell or reads the repository checkout.
 
-The [Ask pilot](../../crates/crab-server/docs/repository-apis.md#run-a-private-ask-conversation)
+The [Ask pilot](../../server/docs/repository-apis.md#run-a-private-ask-conversation)
 uses the same Pi stream adapter with server-supplied tool schemas. After the
 UI build and worker install below, install Chromium with
 `npx playwright install chromium` from `packages/ui`. The peer fixture
@@ -43,9 +43,9 @@ Two organization repositories compete for one shared budget. Only one
 conversation can reach the provider and finish its answer.
 The embedded browser tests cover file selection, reload, continuation
 from the last saved event, idle expiry and cancellation or deletion from
-another tab. Check the private [worker metrics](../../crates/crab-server/deploy/operations.md#monitor-crab-agent)
+another tab. Check the private [worker metrics](../../server/deploy/operations.md#monitor-crab-agent)
 for three new model calls in the two-turn fixture. Chromium also starts
-[Develop from an Ask answer](../../crates/crab-server/docs/repository-apis.md#develop-from-an-ask-answer),
+[Develop from an Ask answer](../../server/docs/repository-apis.md#develop-from-an-ask-answer),
 recovers a lost admission response, deletes the original Ask and verifies
 the copy. The issue fixture opens **Implement with Agent**, checks the
 preview against the model's `read_issue` result and verifies that the
@@ -69,10 +69,10 @@ interruption on a damaged page, explicit recovery and deletion. Selecting
 one archived answer should fetch just its page once each for preview,
 admission and the worker.
 
-On a disposable Linux Actions host, use the [required workflow trial](../../crates/crab-server/CELLAR.md#agent-command-qualification)
+On a disposable Linux Actions host, use the [required workflow trial](../../server/CELLAR.md#agent-command-qualification)
 to follow a failed check from the PR through a reviewed repair in Chromium.
 It uses the loopback model and separate guests for an advisory run and
-two required checks. The [browser trial](../../crates/crab-server/CELLAR.md#offline-agent-browser-trial)
+two required checks. The [browser trial](../../server/CELLAR.md#offline-agent-browser-trial)
 uses a dedicated Agent host for a small Rust and React repair.
 
 ### Verify a server conversation in Chromium
@@ -118,11 +118,11 @@ file's version. Crab must refuse the whole batch. The model then uses
 the returned reference to submit the correction. Chromium
 opens issue 1, requests a fix and reloads the exact three-file review.
 Both `review` and `published` must pass the regression, show the alert and
-allow a valid save. The [verifier](../../crates/crab-server/tests/agent_validation.py)
+allow a valid save. The [verifier](../../server/tests/agent_validation.py)
 accepts only the fixed fixture bytes before running local code. The trial
 compares the reviewed bytes with a Git fetch and checks that `main` stayed
 unchanged. For recovery and merge policy, run the
-[cold restore trial](../../crates/crab-server/CELLAR.md#verify-a-rust-and-react-fix).
+[cold restore trial](../../server/CELLAR.md#verify-a-rust-and-react-fix).
 
 **A paid Develop trial needs separate approval.** It sends a synthetic
 issue, Rust and React files, test specification, tool results and Git IDs
@@ -136,7 +136,7 @@ can incur a new charge.
 
 ## Run the deterministic check
 
-1. From the repository root, [build the embedded UI](../../crates/crab-server/README.md)
+1. From the repository root, [build the embedded UI](../../server/README.md)
    and the Rust example. The UI is a build prerequisite of `crab-server`.
 
    ```sh
@@ -162,8 +162,8 @@ can incur a new charge.
 
 The [harness](test/qualify.mjs) counts calls outside the three processes it
 interrupts. [Pi](worker.ts) requests a read, an edit and a summary. The
-[Rust supervisor](../../crates/crab-server/examples/qualify_agent/main.rs)
-releases a decision only after the [Cell](../../crates/crab-server/examples/qualify_agent/owner.rs)
+[Rust supervisor](../../server/examples/qualify_agent/main.rs)
+releases a decision only after the [Cell](../../server/examples/qualify_agent/owner.rs)
 acknowledges it. The fixture allows one extra request only for a response
 lost before the decision save.
 
@@ -178,7 +178,7 @@ npm run qualify --prefix packages/agent-worker -- --live
 ```
 
 This sends synthetic data to [Chat Completions](https://api-docs.deepseek.com/api/create-chat-completion/).
-The launcher passes the key only to the Rust supervisor. The [gateway](../../crates/crab-server/examples/qualify_agent/gateway.rs)
+The launcher passes the key only to the Rust supervisor. The [gateway](../../server/examples/qualify_agent/gateway.rs)
 allows three requests, each with at most 8 KiB of JSON input and 512 output
 tokens. It stops on an unconfirmed charge. A fresh invocation creates a new
 session and can incur new charges.
@@ -186,4 +186,4 @@ session and can incur new charges.
 Expect usage for all three decisions, a streamed answer after cold recovery,
 and identical receipts when the harness replays the task without the key.
 The paid run interrupts the supervisor after the edit and restarts the Cell
-owner with empty local state. See the [live qualification results](../../crab/docs/architecture/crab-agent.md#live-deepseek-qualification-on-2026-12-25).
+owner with empty local state. See the [live qualification results](../../docs/architecture/crab-agent.md#live-deepseek-qualification-on-2026-12-25).

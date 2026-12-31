@@ -17,8 +17,8 @@ jobs:
         run: |
           set -euo pipefail
           work=$(mktemp -d)
-          node=$(python3 -B -c 'from crab.scripts.release.agent_worker import NODE; print(NODE)')
-          digest=$(python3 -B -c 'from crab.scripts.release.agent_worker import NODE_SHA256; print(NODE_SHA256)')
+          node=$(python3 -B -c 'from scripts.release.agent_worker import NODE; print(NODE)')
+          digest=$(python3 -B -c 'from scripts.release.agent_worker import NODE_SHA256; print(NODE_SHA256)')
           version=${node#node-}
           curl -fsSL --retry 3 "https://nodejs.org/dist/${version%%-*}/$node.tar.xz" -o "$work/node.tar.xz"
           echo "$digest  $work/node.tar.xz" | sha256sum --strict -c -
@@ -28,7 +28,7 @@ jobs:
           npm run typecheck --prefix packages/agent-worker
           npm test --prefix packages/agent-worker
           for output in candidate "$work/rebuild"; do
-            python3 -IB crab/scripts/release/agent_worker.py prepare \
+            python3 -IB scripts/release/agent_worker.py prepare \
               --source "$GITHUB_SHA" --node "$work/node.tar.xz" --output "$output"
           done
           cmp candidate/worker.json "$work/rebuild/worker.json"
@@ -42,15 +42,15 @@ jobs:
           trap 'rm -- "$work/test.pem"' EXIT
           openssl pkey -in "$work/test.pem" -pubout -out "$work/test.pub"
           digest=$(sha256sum candidate/worker.json | cut -d' ' -f1)
-          python3 -IB crab/scripts/release/agent_worker.py sign \
+          python3 -IB scripts/release/agent_worker.py sign \
             --media candidate --source "$GITHUB_SHA" --sha256 "$digest" \
             --release-key "$work/test.pem" --key "$work/test.pub" --output "$work/dist"
-          python3 -IB crab/scripts/release/agent_worker.py install \
+          python3 -IB scripts/release/agent_worker.py install \
             --media "$work/dist" --source "$GITHUB_SHA" --key "$work/test.pub" --output "$work/installed"
           cmp packages/agent-worker/worker.ts "$work/installed/worker.ts"
           cmp packages/agent-worker/package.json "$work/installed/package.json"
           cmp packages/agent-worker/package-lock.json "$work/installed/package-lock.json"
-          cmp crates/crab-server/src/api/agents/gateway.rs "$work/installed/gateway.rs"
+          cmp server/src/api/agents/gateway.rs "$work/installed/gateway.rs"
           "$work/installed/node" --version
           printf 'Source %s · linux/arm64 · unsigned worker manifest SHA-256 %s\n' \
             "$GITHUB_SHA" "$digest" >> "$GITHUB_STEP_SUMMARY"

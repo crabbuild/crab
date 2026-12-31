@@ -92,7 +92,7 @@ serving hosts.
    offline builds and rehearses signing and installation with a disposable
    key. Download the unsigned `worker.json` and `worker.tar` within seven days.
 2. Review the source, tool schemas, Node and locked dependencies. Independently
-   [prepare the worker](crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
+   [prepare the worker](server/CELLAR.md#install-the-agent-worker-offline)
    from the same commit and toolchain. Compare both files byte for byte.
    Record the approved `worker.json` SHA-256 separately. A hash supplied by
    the candidate alone cannot establish approval.
@@ -103,7 +103,7 @@ serving hosts.
    PEM public key path. Use a fresh distribution directory and receipt.
 
    ```sh
-   python3 -IB crab/scripts/release/agent_worker.py sign \
+   python3 -IB scripts/release/agent_worker.py sign \
      --media "$CANDIDATE" --source "$(git rev-parse HEAD)" --sha256 "$DIGEST" \
      --release-key "$RELEASE_KEY" --key "$PUBLIC_KEY" \
      --output dist-agent > agent-receipt.json
@@ -115,7 +115,7 @@ serving hosts.
    manifest from Git before using the signing key. It verifies the new
    signature before exposing the directory. Deliver only `worker.json`,
    `worker.tar` and `worker.sig` from `dist-agent`. Supply the public key
-   separately and [verify the installation](crates/crab-server/CELLAR.md#install-the-agent-worker-offline)
+   separately and [verify the installation](server/CELLAR.md#install-the-agent-worker-offline)
    as the serving account before enabling execution.
 
 The steps below apply to the CLI. Local release tooling only builds artifacts.

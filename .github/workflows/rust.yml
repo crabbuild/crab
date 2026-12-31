@@ -75,13 +75,13 @@ jobs:
             while IFS= read -r file; do
               case "${file}" in
                 packages/agent-worker/*|packages/ui/*agent*|packages/ui/package-lock.json|\
-                crates/crab-server/*agent*|server/*agent*|crab/scripts/*agent*|scripts/*agent*|.github/workflows/rust.yml)
+                server/*agent*|scripts/*agent*|.github/workflows/rust.yml)
                   rust=true
                   agent=true
                   ;;
                 .cargo/config.toml|Cargo.toml|Cargo.lock|crates/*|server/*|cli/*|packages/desktop/agent/*|packages/ui/*|.github/workflows/*) rust=true ;;
-                crab/docs/*|docs/*) repo_docs=true ;;
-                crab/*|scripts/*|deploy/*|Makefile) rust=true ;;
+                docs/*) repo_docs=true ;;
+                scripts/*|deploy/*|Makefile) rust=true ;;
                 packages/web/content/*) docs=true ;;
                 packages/web/*) web=true ;;
               esac
@@ -113,10 +113,10 @@ jobs:
           assert_classification 'packages/web/content/docs/index.mdx' 'false false true false'
           assert_classification 'packages/web/app/page.tsx' 'false true false false'
           assert_classification 'packages/ui/src/App.tsx' 'true false false false'
-          assert_classification $'packages/agent-worker/worker.ts\ncrab/docs/architecture/crab-agent.md' 'true false false true' true
-          assert_classification 'crates/crab-server/src/cells/repository/agents.rs' 'true false false false' true
+          assert_classification $'packages/agent-worker/worker.ts\ndocs/architecture/crab-agent.md' 'true false false true' true
+          assert_classification 'server/src/cells/repository/agents.rs' 'true false false false' true
           assert_classification 'packages/ui/src/features/agents/stream.ts' 'true false false false' true
-          assert_classification $'crab/docs/design/layout.md\ncrates/crab-cli/src/main.rs' 'true false false true'
+          assert_classification $'docs/design/layout.md\ncli/src/main.rs' 'true false false true'
           assert_classification $'packages/web/content/docs/index.mdx\npackages/web/app/page.tsx' 'false true true false'
           assert_classification 'README.md' 'true false false false'
 
@@ -222,8 +222,8 @@ jobs:
           npm ci --prefix packages/agent-worker --ignore-scripts
           npm run typecheck --prefix packages/agent-worker
           npm test --prefix packages/agent-worker
-          python3 -B -m unittest crab.scripts.tests.test_agent_worker crab.scripts.tests.test_agent_drain
-          (cd crates/crab-server/tests && python3 -B -m unittest test_qualify_agent_session test_qualify_agent_guest test_qualify_agent_restore)
+          python3 -B -m unittest scripts.tests.test_agent_worker scripts.tests.test_agent_drain
+          (cd server/tests && python3 -B -m unittest test_qualify_agent_session test_qualify_agent_guest test_qualify_agent_restore)
 
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
@@ -301,12 +301,12 @@ jobs:
       - name: Check HTTP server
         run: |
           cargo clippy -p crab-server --all-targets --locked -- -D warnings
-          python3 crab/scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
+          python3 scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
 
       - name: Compare native planning with GitHub Actions language services
         run: |
-          npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
-          python3 crab/scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+          npm ci --prefix server/tests/actions/language --ignore-scripts
+          python3 scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-

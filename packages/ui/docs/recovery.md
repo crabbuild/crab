@@ -55,7 +55,7 @@ See [manual workflows](../../../server/docs/checks.md#browse-native-runs).
 
 ## Crab Agent conversations
 
-Repository admins can open [Agent profiles](../../../crates/crab-server/docs/repository-apis.md#restrict-agent-profiles)
+Repository admins can open [Agent profiles](../../../server/docs/repository-apis.md#restrict-agent-profiles)
 from the conversation list. Removing a profile closes its sessions
 permanently. After a lost reply, choose **Check saved profiles** to read
 the latest selection. If another admin changed it, review the checkboxes
@@ -122,7 +122,7 @@ check which step failed before starting another conversation.
 From an issue, choose **Ask Crab Agent** or **Implement with Agent**.
 Review **Issue text the model can read** before sending. Comments and
 issue attachments are excluded. To add guidance from the repository,
-[attach one file](../../../crates/crab-server/docs/repository-apis.md#attach-a-source)
+[attach one file](../../../server/docs/repository-apis.md#attach-a-source)
 and review both excerpts. If the issue changed, check any unconfirmed
 submission first. Then reopen the issue to start a conversation with
 its current text. An edit after approval leaves **Check publication**
@@ -167,7 +167,7 @@ For a larger source file, tell Develop which line to read and which unique
 passage to replace. It can change only passages it read at the current
 revision. The browser checks the complete compressed contents before
 enabling approval. Files up to 64 KiB must also fit the
-[encoded review limits](../../../crates/crab-server/docs/repository-apis.md#edit-a-passage).
+[encoded review limits](../../../server/docs/repository-apis.md#edit-a-passage).
 
 Before publishing, you can ask Develop to undo one or more edits in a
 follow-up. Restored files disappear from the diff. If all edits are
@@ -203,7 +203,7 @@ the approved request, the conversation owns recovery across tabs.
    Use **Review current branch comparison** to inspect a new comparison
    before opening a separate PR.
 
-See [review private changes](../../../crates/crab-server/docs/repository-apis.md#review-private-text-changes)
+See [review private changes](../../../server/docs/repository-apis.md#review-private-text-changes)
 for receipt states and terminal rejections.
 
 ## Issues and pull requests

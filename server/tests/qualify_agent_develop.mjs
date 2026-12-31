@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
 const { chromium, expect } = createRequire(
-  new URL("../../../packages/ui/package.json", import.meta.url),
+  new URL("../../packages/ui/package.json", import.meta.url),
 )("@playwright/test");
 const [, , origin, base, crab, lost] = process.argv;
 expect(origin).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);

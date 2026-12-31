@@ -20,13 +20,13 @@ def checkout_command(tree):
     program = shlex.quote(f"exec({verify!r})")
     command = (f'test "$(git rev-parse HEAD^{{tree}})" = {tree} && '
                f"python3 -I -S -c {program} {tree} && "
-               "python3 -B -S crates/crab-server/tests/test_qualify_agent_session.py")
+               "python3 -B -S server/tests/test_qualify_agent_session.py")
     assert command.isprintable() and len(command.encode()) <= 2048
     return command
 
 
 def build_command(target):
-    return f"python3 -I -S crates/crab-server/tests/agent_build.py {shlex.quote(target)}"
+    return f"python3 -I -S server/tests/agent_build.py {shlex.quote(target)}"
 
 
 def build_report(target, status, output):

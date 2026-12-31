@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 
 const { chromium } = createRequire(
-  new URL("../../../packages/ui/package.json", import.meta.url),
+  new URL("../../packages/ui/package.json", import.meta.url),
 )("playwright");
 const [, , origin, session, citation, note] = process.argv;
 const browser = await chromium.launch();

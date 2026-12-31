@@ -22,7 +22,7 @@ def verify_inputs(target):
     if target:
         # Only the repair guest has edits. Reconstruct its expected index
         # without Git filters before checking every file against the review.
-        for path in ("crates/crab-server/src/api/agents/excerpt.rs", "packages/ui/src/features/agents/issue.tsx"):
+        for path in ("server/src/api/agents/excerpt.rs", "packages/ui/src/features/agents/issue.tsx"):
             oid = subprocess.check_output(["git", "hash-object", "-w", "--no-filters", path], text=True)
             subprocess.run(["git", "update-index", "--cacheinfo", "100644", oid.strip(), path], check=True)
     else:
@@ -38,7 +38,7 @@ def issue_regression(repaired):
     # The broken tree lacks the regression tests. Run an independent assertion
     # on both revisions and include the restored unit tests on the second.
     probe = '''
-#[path="crates/crab-server/src/api/agents/excerpt.rs"] mod excerpt;
+#[path="server/src/api/agents/excerpt.rs"] mod excerpt;
 #[test]
 fn issue_body() {
     let body = "🦀".repeat(1024);
@@ -103,7 +103,7 @@ def server(binary, digest, revision=None):
     if binary:
         start = time.monotonic()
         # Runtime validates the config but opens no repository or listener.
-        command = [executable, "--config", "crates/crab-server/deploy/server.example.toml", "cells", "runtime"]
+        command = [executable, "--config", "server/deploy/server.example.toml", "cells", "runtime"]
         info = json.loads(subprocess.check_output(command, stderr=subprocess.DEVNULL))
         assert info["runtime"] == "cellar" and info["build"]["source_revision"] == revision
         assert info["build"]["ui_manifest_sha256"] == digest
