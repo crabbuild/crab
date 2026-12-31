@@ -79,7 +79,7 @@ fn only_hosted_runners_install_chromium_and_both_run_every_shard() {
             );
             assert!(commands.iter().any(|s| s.contains("chromium.launch()")));
             assert!(commands.contains(&format!(
-                "python3 ../crab/scripts/ci-test.py browser-{shard} npm run test:browser -- --fully-parallel --global-timeout=1560000"
+                "python3 ../../crab/scripts/ci-test.py browser-{shard} npm run test:browser -- --fully-parallel --global-timeout=1560000"
             )));
             shards.push(shard);
         }
