@@ -1,6 +1,5 @@
 //! The Repository Cell authorizes each private task, its optional file
 //! assignment and its completion. A peer never trusts paths from the RPC.
-mod placement;
 pub(super) mod shuffle;
 
 use super::{
@@ -31,6 +30,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cellule::fleet::management::{FleetClient, NodeView, PageRequest};
+use crab_server_query_placement::{Input, Workload, split_joins};
 use crab_server_sql_protocol::{
     JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, ScanPlan, WorkerFailure,
 };
@@ -190,7 +190,7 @@ fn join_splits(job: &Job, maps: &[Part]) -> Result<Vec<(JoinSplit, usize)>, Cata
             }
         }
     }
-    Ok(placement::split_joins(&rows, bytes))
+    Ok(split_joins(&rows, bytes))
 }
 
 pub(super) async fn join_split(
@@ -300,6 +300,31 @@ async fn checkpoint(
     Ok(())
 }
 
+fn workload(prepared: &Prepared) -> Workload {
+    Workload {
+        inputs: prepared
+            .inputs
+            .iter()
+            .map(|input| Input {
+                files: input.scan.workload(),
+                row_limit: input.scan.row_limit(),
+            })
+            .collect(),
+    }
+}
+
+fn scan_pages(
+    work: &Workload,
+    prepared: &Prepared,
+    count: usize,
+) -> Result<Vec<Page>, CatalogError> {
+    let [input] = prepared.inputs.as_slice() else {
+        return Ok(Vec::new());
+    };
+    let slots = work.slots(count).ok_or_else(busy)?;
+    Ok(input.scan.pages(&slots[0], count))
+}
+
 async fn scan(
     catalog: &Catalog,
     mut prepared: Prepared,
@@ -309,7 +334,13 @@ async fn scan(
     if prepared.fingerprint()? != job.fingerprint || task.slot >= job.partitions {
         return Err(busy());
     }
-    placement::Workload::new(&prepared).assign(&mut prepared, task.slot, job.partitions);
+    let slots = workload(&prepared).slots(job.partitions).ok_or_else(busy)?;
+    let independent = matches!(prepared.plan.plans.as_slice(), [p] if p.independent());
+    for (input, slots) in prepared.inputs.iter_mut().zip(slots) {
+        input
+            .scan
+            .partition(task.slot, job.partitions, slots, independent);
+    }
     execute_scan(catalog, prepared, job, task.lease.request).await
 }
 
@@ -681,7 +712,7 @@ pub(super) async fn execute(
     }
     let exchange = prepared.plan.plans.iter().all(|p| p.exchange.is_some());
     let ordered = matches!(prepared.plan.plans.as_slice(), [p] if p.ordered);
-    let work = placement::Workload::new(&prepared);
+    let work = workload(&prepared);
     let admitted = has_capacity(server) && (!exchange || server.iceberg_task_bytes() >= MAP_BYTES);
     if !recovering
         && (server.iceberg.pressure.local_only()
@@ -705,11 +736,11 @@ pub(super) async fn execute(
         pages = if job.pages.is_empty() {
             Vec::new()
         } else {
-            work.pages(&prepared, job.partitions)
+            scan_pages(&work, &prepared, job.partitions)?
         };
         job
     } else {
-        let Some(partitions) = work.width((peers.len() + 1).min(MAX_SLOTS)) else {
+        let Some(partitions) = work.width(peers.len() + 1) else {
             return local(catalog, reader, prepared, stream).await;
         };
         let json = serde_json::to_string(request).map_err(|_| busy())?;
@@ -718,7 +749,7 @@ pub(super) async fn execute(
         }
         let mut digests = Vec::new();
         if let [input] = prepared.inputs.as_slice() {
-            let mut assigned = work.pages(&prepared, partitions);
+            let mut assigned = scan_pages(&work, &prepared, partitions)?;
             let logical = prepared.plan.fingerprint()?;
             for page in &assigned {
                 if serde_json::to_vec(page).map_err(|_| busy())?.len() > PAGE_BYTES {

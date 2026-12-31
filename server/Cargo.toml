@@ -13,6 +13,7 @@ provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualifi
 
 [dependencies]
 crab-server-sql-worker = { workspace = true }
+crab-server-query-placement = { workspace = true }
 crab-server-sql-protocol = { workspace = true }
 crab-server-iceberg-metadata = { workspace = true }
 crab-server-graphql = { workspace = true }

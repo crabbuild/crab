@@ -1,0 +1,11 @@
+[package]
+name = "crab-server-query-placement"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic scan placement and skewed join splitting for Crab Server."
+publish = false
+
+[dependencies]
+crab-server-sql-protocol = { workspace = true }

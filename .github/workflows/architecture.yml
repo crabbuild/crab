@@ -411,6 +411,7 @@ jobs:
             -- --ignored --exact --nocapture
           run_test cargo test -p crab-server --locked --lib
           run_test cargo test -p crab-server --locked --bin crab-server
+          run_test cargo test -p crab-server-query-placement --locked --lib
           run_test cargo test -p crab-server-sql-worker --locked --lib
           run_test cargo test -p crab-server-sql-worker --locked --lib \
             tests::ordered_scan_spills_and_reclaims_disk_after_streaming_all_rows \

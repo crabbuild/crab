@@ -194,6 +194,7 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 | [`crab-server-dataset-schema`](../../server/crates/dataset-schema/src/lib.rs) | YAML, JSON, Arrow features and labels | Data Studio indexing, Hub responses |
 | [`crab-server-graphql`](../../server/crates/graphql/src/lib.rs) | Parsing, validation, budgets and execution | Schema, resolvers, authorization |
 | [`crab-server-iceberg-metadata`](../../server/crates/iceberg-metadata/src/lib.rs) | Schema evolution, managed locations, requirements | REST errors, storage and Git commits |
+| [`crab-server-query-placement`](../../server/crates/query-placement/src/lib.rs) | Scan width, slot assignment and join skew | Verified inputs, peer admission, scan mutation and recovery |
 | [`crab-server-sql-protocol`](../../server/crates/sql-protocol/src/lib.rs) | Frames, plan types and limits | Worker launch and resource admission |
 | [`crab-server-sql-worker`](../../server/crates/sql-worker/src/lib.rs) | DataFusion planning, execution and spill | Input selection, authorization and the child entry point |
 | [`crab-cli-hosted-target`](../../cli/crates/hosted-target/src/lib.rs) | Host, explicit target and remote selection | Git processes, login state, output and error codes |

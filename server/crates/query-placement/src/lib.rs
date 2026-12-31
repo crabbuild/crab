@@ -1,14 +1,17 @@
 //! Deterministic file or row-group assignments from the verified snapshot. Fleet load
 //! chooses the width once. A replacement host must reproduce the same slots.
-use super::Prepared;
+use crab_server_sql_protocol::{JoinSplit, MAP_BYTES, MAX_SLOTS};
 
-pub(super) struct Workload {
-    inputs: Vec<Input>,
+/// Verified scan inputs in the order shared by all peers.
+pub struct Workload {
+    pub inputs: Vec<Input>,
 }
 
-struct Input {
-    files: Vec<(u64, u64)>,
-    row_limit: u64,
+/// File or row-group estimates and the input's row budget.
+pub struct Input {
+    /// Pairs of bytes and rows in snapshot order.
+    pub files: Vec<(u64, u64)>,
+    pub row_limit: u64,
 }
 
 struct Layout {
@@ -18,20 +21,8 @@ struct Layout {
 }
 
 impl Workload {
-    pub(super) fn new(prepared: &Prepared) -> Self {
-        Self {
-            inputs: prepared
-                .inputs
-                .iter()
-                .map(|input| Input {
-                    files: input.scan.workload(),
-                    row_limit: input.scan.row_limit(),
-                })
-                .collect(),
-        }
-    }
-
-    pub(super) fn files(&self) -> usize {
+    /// Largest number of independently assignable units in one input.
+    pub fn files(&self) -> usize {
         self.inputs
             .iter()
             .map(|input| input.files.len())
@@ -39,7 +30,8 @@ impl Workload {
             .unwrap_or(0)
     }
 
-    pub(super) fn prefer_local_join(&self) -> bool {
+    /// Whether a small dimension favors a local join over a shuffle.
+    pub fn prefer_local_join(&self) -> bool {
         let [a, b] = self.inputs.as_slice() else {
             return false;
         };
@@ -56,12 +48,13 @@ impl Workload {
         x <= u128::from(a.row_limit) && y <= u128::from(b.row_limit) && x.min(y) * 32 <= x.max(y)
     }
 
-    pub(super) fn width(&self, available: usize) -> Option<usize> {
+    /// Choose a useful parallel width within the available slot budget.
+    pub fn width(&self, available: usize) -> Option<usize> {
         // Each additional peer adds dispatch and checkpoint work. Require
         // at least a one-eighth reduction in peak estimated scan cost.
         let mut peak = self.layout(1).peak;
         let mut width = None;
-        for n in 2..=available.min(self.files()) {
+        for n in 2..=available.min(MAX_SLOTS).min(self.files()) {
             let layout = self.layout(n);
             if layout.fits && layout.peak * 8 <= peak * 7 {
                 width = Some(n);
@@ -71,19 +64,11 @@ impl Workload {
         width
     }
 
-    pub(super) fn pages(&self, prepared: &Prepared, count: usize) -> Vec<super::Page> {
-        let [input] = prepared.inputs.as_slice() else {
-            return Vec::new();
-        };
-        input.scan.pages(&self.layout(count).slots[0], count)
-    }
-
-    pub(super) fn assign(&self, prepared: &mut Prepared, index: usize, count: usize) {
-        let layout = self.layout(count);
-        let independent = matches!(prepared.plan.plans.as_slice(), [p] if p.independent());
-        for (input, slots) in prepared.inputs.iter_mut().zip(layout.slots) {
-            input.scan.partition(index, count, slots, independent);
-        }
+    /// Reproduce the assignments for a saved width, one slot per scan unit in input order.
+    pub fn slots(&self, count: usize) -> Option<Vec<Vec<usize>>> {
+        (1..=MAX_SLOTS)
+            .contains(&count)
+            .then(|| self.layout(count).slots)
     }
 
     fn layout(&self, count: usize) -> Layout {
@@ -136,11 +121,11 @@ impl Workload {
     }
 }
 
-// Each heavy bucket borrows at most one different reducer. Sorting once by
-// cost and slot gives both members the same partner on replay. No bucket
-// can be read a third time, even when several keys are hot.
-pub(super) fn split_joins(rows: &[[u64; 2]], bytes: usize) -> Vec<(super::JoinSplit, usize)> {
-    if bytes > super::MAP_BYTES {
+/// Pair heavy join buckets with distinct helpers within the exchange budget.
+/// Sorting by cost and slot reproduces the same partners on replay and keeps
+/// each bucket to at most two reads, even when several keys are hot.
+pub fn split_joins(rows: &[[u64; 2]], bytes: usize) -> Vec<(JoinSplit, usize)> {
+    if bytes > MAP_BYTES {
         return Vec::new();
     }
     let mut costs: Vec<_> = rows
@@ -160,7 +145,7 @@ pub(super) fn split_joins(rows: &[[u64; 2]], bytes: usize) -> Vec<(super::JoinSp
             continue;
         }
         splits.push((
-            super::JoinSplit {
+            JoinSplit {
                 hot,
                 side: usize::from(right > left),
             },
@@ -177,11 +162,11 @@ mod tests {
     #[test]
     fn dominant_join_shares_only_with_the_lightest_reducer_within_budget() {
         let rows = [[25, 20], [200, 1000], [20, 5]];
-        let splits = split_joins(&rows, super::super::MAP_BYTES);
+        let splits = split_joins(&rows, MAP_BYTES);
         assert_eq!(splits.len(), 1);
         let (split, helper) = splits[0];
         assert_eq!((split.hot, split.side, helper), (1, 1, 2));
-        assert!(split_joins(&rows, super::super::MAP_BYTES + 1).is_empty());
+        assert!(split_joins(&rows, MAP_BYTES + 1).is_empty());
         assert!(split_joins(&[[500, 500]; 2], 100).is_empty());
         assert!(split_joins(&[[5, 50], [0, 0]], 100).is_empty());
     }
@@ -208,7 +193,9 @@ mod tests {
         let plan = work.layout(2);
         assert_eq!(plan.slots, [vec![0, 1, 1, 1], vec![1]]);
         assert_eq!(plan.peak, 1034);
-        assert_eq!(plan.slots, work.layout(2).slots);
+        assert_eq!(plan.slots, work.slots(2).unwrap());
+        assert!(work.slots(0).is_none());
+        assert!(work.slots(MAX_SLOTS + 1).is_none());
     }
 
     #[test]

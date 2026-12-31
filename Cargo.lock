@@ -3746,6 +3746,7 @@ dependencies = [
  "crab-server-dataset-schema",
  "crab-server-graphql",
  "crab-server-iceberg-metadata",
+ "crab-server-query-placement",
  "crab-server-sql-protocol",
  "crab-server-sql-worker",
  "crab-storage",
@@ -3862,6 +3863,13 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "crab-server-query-placement"
+version = "0.1.0"
+dependencies = [
+ "crab-server-sql-protocol",
 ]
 
 [[package]]

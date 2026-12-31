@@ -908,7 +908,7 @@ past the tail. Each slot then fetches its selected ranges outside the
 tail. Other files remain on one slot each. Physical file and group
 totals count the shared input once.
 
-The [placement planner](../../server/src/iceberg/scheduler/placement.rs)
+The [placement planner](../../server/crates/query-placement/src/lib.rs)
 evaluates eligible widths up to the number of files or selected groups.
 It estimates each file's cost as bytes plus eight bytes per physical row.
 Within each input it assigns largest files first to the least loaded slot,
@@ -991,7 +991,7 @@ alone sends all those pairs to one reducer. For plain projections and
 eligible scalar and grouped aggregates, each mapper records the two row
 counts per bucket in its private Cell receipt. No key samples leave the worker.
 
-The [scheduler](../../server/src/iceberg/scheduler/placement.rs)
+The [placement planner](../../server/crates/query-placement/src/lib.rs)
 uses the product of the totals as an upper bound on candidate pairs.
 Different keys can share a bucket, so this estimate can overstate work.
 Rank buckets by this estimate, breaking ties by slot. Pair the largest
