@@ -75,18 +75,38 @@ def outstanding(repo):
     return targets
 
 
+def confirm_cancellations(pending, requested):
+    # GitHub can take five minutes to terminate a job after accepting cancellation.
+    # Allow one extra poll interval for propagation without issuing more writes.
+    if pending <= requested.keys():
+        deadline = max(requested[run_id] for run_id in pending) + 330
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(30, remaining))
+            pending.intersection_update(run["id"] for run in active_runs())
+    if pending:
+        raise RuntimeError(f"Runs still active after cancellation: {sorted(pending)}")
+
+
 def cleanup(repo):
     # Cancellation is asynchronous. Rescan before escalating, including runs
     # that became visible late. Never force a run on its first observation.
-    requested = set()
+    requested = {}
+    forced = set()
     for attempt in range(4):
         active = outstanding(repo)
         if not active:
             print("No outstanding runs for merged PRs")
             return
         if attempt == 3:
-            raise RuntimeError(f"Runs still active after cancellation: {sorted(active)}")
+            confirm_cancellations(set(active), requested)
+            print("All outstanding cancellations confirmed")
+            return
         for run_id, number in sorted(active.items()):
+            if run_id in forced:
+                continue
             action = "force-cancel" if run_id in requested else "cancel"
             print(f"PR #{number} {action} run {run_id}", flush=True)
             # Runs can complete between listing and POST. Verify on the next
@@ -96,7 +116,9 @@ def cleanup(repo):
                 f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/{action}",
             ])
             if result.returncode == 0:
-                requested.add(run_id)
+                requested.setdefault(run_id, time.monotonic())
+                if action == "force-cancel":
+                    forced.add(run_id)
         time.sleep(30)
 
 

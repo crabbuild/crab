@@ -106,3 +106,33 @@ class MergeCleanup(unittest.TestCase):
                     cancel.cleanup(REPO)
         self.assertEqual(post.call_count, 3)
         self.assertTrue(all(call.args[0][-1].endswith("/cancel") for call in post.call_args_list))
+
+    def test_slow_cancellation_gets_a_bounded_read_only_confirmation_window(self):
+        for finish_at, expected_time in [(100, 120), (301, 330), (None, 330)]:
+            with self.subTest(finish_at=finish_at):
+                elapsed = 0
+
+                def advance(seconds):
+                    nonlocal elapsed
+                    elapsed += seconds
+
+                def active():
+                    if finish_at is None or elapsed < finish_at:
+                        yield RUN
+                    yield dict(RUN, id=101)
+
+                with (
+                    patch.object(cancel.time, "monotonic", side_effect=lambda: elapsed),
+                    patch.object(cancel.time, "sleep", side_effect=advance),
+                    patch.object(cancel, "outstanding", return_value={100: 42}),
+                    patch.object(cancel, "active_runs", side_effect=active),
+                    patch.object(cancel.subprocess, "run", return_value=Mock(returncode=0)) as post,
+                ):
+                    if finish_at is not None:
+                        cancel.cleanup(REPO)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, r"still active.*100"):
+                            cancel.cleanup(REPO)
+                self.assertEqual(elapsed, expected_time)
+                self.assertEqual([call.args[0][-1].split("/runs/")[1] for call in post.call_args_list],
+                                 ["100/cancel", "100/force-cancel"])
