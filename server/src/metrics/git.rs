@@ -130,15 +130,17 @@ pub(crate) enum AssemblyEvent {
     Completed,
     Rebuilt,
     Refused,
+    WorkerCancelled,
 }
 
 #[cfg(feature = "git-assembly-qualification")]
-const ASSEMBLY_EVENTS: [&str; 5] = [
+const ASSEMBLY_EVENTS: [&str; 6] = [
     "offered",
     "accepted",
     "completed_remote",
     "rebuilt_local",
     "refused",
+    "worker_cancelled",
 ];
 
 pub(super) struct GitReadMetrics {
@@ -240,7 +242,7 @@ impl GitReadMetrics {
         super::describe_counter(
             recorder,
             "crab_git_assembly_events_total",
-            "Owner observations of delegated Git pack jobs.",
+            "Owner and worker observations of delegated Git pack jobs.",
         );
         Self {
             #[cfg(feature = "git-assembly-qualification")]

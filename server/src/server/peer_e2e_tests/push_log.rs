@@ -1,5 +1,9 @@
 //! Native pushes that the Repository Cell commits before the origin has them.
 
+#[cfg(feature = "git-assembly-qualification")]
+#[path = "push_log_assembly.rs"]
+mod assembly;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
@@ -2345,156 +2349,6 @@ async fn a_crowd_of_fetches_finds_the_owner() {
     let refused = answers.iter().filter(|status| **status != StatusCode::OK);
     assert_eq!(refused.count(), 0);
     host.stop(ShutdownMode::Preserve).await;
-}
-
-#[cfg(feature = "git-assembly-qualification")]
-async fn assembly_peer(
-    fleet: &Fleet,
-    owner: &Host,
-    repo: &Repository,
-    reads: &Arc<Requests>,
-) -> Host {
-    let server = owner.server.as_ref().unwrap();
-    let proof = owner.cells.client.repository_owner(repo.id).await.unwrap();
-    // A live overlay is intentionally local. Close the log so this test
-    // exercises the settled capture that a second process can reopen.
-    drop(
-        repo.push_log
-            .settle(server, repo, proof.epoch)
-            .await
-            .unwrap(),
-    );
-    let peer = fleet.start("pack-worker", reads).await;
-    let inventory = server.iceberg.fleet.as_ref().unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while inventory.peers().await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap();
-    peer
-}
-
-#[cfg(feature = "git-assembly-qualification")]
-fn assert_one_remote_build(owner: &Host, expected_producers: u64) {
-    let report = owner
-        .server
-        .as_ref()
-        .unwrap()
-        .metrics
-        .render(Default::default());
-    // A local cache miss could build another pack without a peer offer.
-    // Count every producer to distinguish reuse from that second build.
-    let producers: u64 = report
-        .lines()
-        .filter(|line| line.starts_with("crab_git_pack_producers_total{"))
-        .map(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .unwrap()
-                .parse::<u64>()
-                .unwrap()
-        })
-        .sum();
-    assert_eq!(producers, expected_producers);
-    for (event, count) in [
-        ("offered", 1),
-        ("accepted", 1),
-        ("completed_remote", 1),
-        ("refused", 0),
-        ("rebuilt_local", 0),
-    ] {
-        let expected = format!(r#"crab_git_assembly_events_total{{event="{event}"}} {count}"#);
-        assert!(report.lines().any(|line| line == expected), "{expected}");
-    }
-}
-
-#[cfg(feature = "git-assembly-qualification")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stock_git_reuses_one_verified_peer_pack_then_fetches_the_new_tip_locally() {
-    let fleet = Fleet::new();
-    let requests = Arc::new(Requests::default());
-    let owner = fleet.start("owner", &requests).await;
-    let (repo, path) = fleet.repository(&owner).await;
-    let peer = assembly_peer(&fleet, &owner, &repo, &requests.peer()).await;
-    let initial = success(&path, &["rev-parse", "HEAD"]).await;
-    let root = fleet.local.path();
-    for (client, host) in [("direct", &owner), ("relayed", &peer)] {
-        success(
-            root,
-            &["-c", "fetch.fsckObjects=true", "clone", &url(host), client],
-        )
-        .await;
-        let checkout = root.join(client);
-        assert_eq!(success(&checkout, &["rev-parse", "HEAD"]).await, initial);
-        success(&checkout, &["fsck", "--strict"]).await;
-        assert_one_remote_build(&owner, 1);
-    }
-    let tip = commit(&path, "incremental").await;
-    success(&path, &["push", &url(&owner), "main"]).await;
-    let checkout = root.join("relayed");
-    success(&checkout, &["fetch", "origin", "main"]).await;
-    assert_eq!(success(&checkout, &["rev-parse", "FETCH_HEAD"]).await, tip);
-    success(&checkout, &["fsck", "--strict"]).await;
-    assert_one_remote_build(&owner, 2);
-    peer.stop(ShutdownMode::Preserve).await;
-    owner.stop(ShutdownMode::Preserve).await;
-}
-
-#[cfg(feature = "git-assembly-qualification")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn revocation_during_peer_execution_withholds_the_verified_pack() {
-    let requests = Arc::new(Requests::default());
-    let fleet = Fleet::with_accounts(&requests).await;
-    let owner = fleet.start("owner", &requests).await;
-    let token = fleet.token(&owner).await;
-    let server = owner.server.as_ref().unwrap();
-    let repo = server.repositories.by_id(token.repository).unwrap();
-    let checkout = fleet.local.path().join("writer");
-    std::fs::create_dir(&checkout).unwrap();
-    success(&checkout, &["init", "--initial-branch=main", "."]).await;
-    let tip = commit(&checkout, "private").await;
-    let remote = url(&owner).replacen("//", &format!("//crab:{}@", token.secret), 1);
-    // The normal success helper prints arguments on failure.
-    assert!(
-        git(&checkout, &["push", &remote, "main"])
-            .await
-            .status
-            .success()
-    );
-    let reads = requests.peer();
-    let peer = assembly_peer(&fleet, &owner, &repo, &reads).await;
-    reads.take();
-    reads.hold_reads(LEAVES);
-    let fetch = async {
-        let request = format!("0012command=fetch\n00010032want {tip}\n0009done\n0000");
-        let response = post(&remote, "git-upload-pack", request).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        response.bytes().await.unwrap()
-    };
-    let revoke = async {
-        reads.arrival("GET", LEAVES).await;
-        let accounts = fleet.accounts.as_ref().unwrap();
-        let revoked = accounts
-            .write(Method::DELETE, &token.path, &token.cookie, json!({}))
-            .await;
-        reads.release();
-        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
-    };
-    let (body, ()) = tokio::time::timeout(Duration::from_secs(45), async {
-        tokio::join!(fetch, revoke)
-    })
-    .await
-    .unwrap();
-    assert_one_remote_build(&owner, 1);
-    // The non-multiplexed packfile header and empty keepalives are legal.
-    // A data channel carrying even a prefix of the pack is not.
-    assert!(crate::tests::git::sideband_channel(&body, 1).is_empty());
-    assert!(!crate::tests::git::sideband_channel(&body, 3).is_empty());
-    peer.stop(ShutdownMode::Preserve).await;
-    owner.stop(ShutdownMode::Preserve).await;
-    fleet.accounts.unwrap().close().await;
 }
 
 /// The owner checks every clone, but sends the same reply to another node only once.

@@ -61,6 +61,7 @@ class PushCostsTest(unittest.TestCase):
             ("missing generated pack", producer[:-1], events),
             ("duplicate", producer, events * 2),
             ("partial delegation", producer * 2, events),
+            ("cancelled", producer, events + [b'Git assembly event outcome="worker_cancelled"']),
             ("refused", producer, events + [b'Git assembly event outcome="refused"']),
             ("rebuilt", producer, events[:1] + [b'Git assembly event outcome="rebuilt_local"']),
         ]:

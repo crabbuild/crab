@@ -379,9 +379,19 @@ async fn receive(
     let stop = cancel.clone().drop_guard();
     let mut task = tokio::spawn(async move {
         let held = (slot, transfer, scratch);
-        let pack = retention::build(&server, snapshot, &cancel)
-            .await
-            .map_err(|_| FAILED)?;
+        let build = retention::build(&server, snapshot, &cancel);
+        tokio::pin!(build);
+        let pack = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                // Record the stop before draining. The pinned read and its
+                // reservations must outlive any outstanding provider work.
+                server.metrics.assembly(AssemblyEvent::WorkerCancelled);
+                let _ = build.await;
+                return Err(FAILED);
+            }
+            result = &mut build => result.map_err(|_| FAILED)?,
+        };
         if pack.size() > MAX_RESPONSE {
             return Err(FAILED);
         }

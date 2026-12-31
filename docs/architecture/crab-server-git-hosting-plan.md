@@ -511,12 +511,15 @@ under a new claim for the same capture. Invalid headers, short bodies,
 verification failures, exceeded limits and failed authorization end the job.
 No retry can splice a second pack into a client response.
 
-Inspect the owner counter `crab_git_assembly_events_total` by
+Inspect the counter `crab_git_assembly_events_total` by
 `event`. Expect `offered`, `accepted` and
 `completed_remote` for a delegated success. Admission refusal
 increments `refused`. A successful retry after connection loss
 increments `rebuilt_local`. Completion counts verified builds,
-independent of how many clients finish downloading.
+independent of how many clients finish downloading. The worker counts
+`worker_cancelled` when it observes a stop during generation. This
+precedes draining reads and releasing the claim. A cancellation count
+alone does not prove cleanup.
 
 #### Prove remote execution
 
@@ -533,16 +536,30 @@ python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --nodes 2 \
 The flag enables fetch tracing. The runner compares the counts of offers,
 acceptances and verified completions with the total producers, candidates,
 encoded selections and generated packs across both routes. It rejects an
-empty sample, refusals, local builds and incomplete attempts. Waiters can
+empty sample, refusals, worker cancellations, local builds and incomplete attempts. Waiters can
 share a single producer. The counts cover the measurement window and do
 not identify individual clients. Keep the regular client success and
 mirror integrity checks. Measure performance separately without tracing.
 
-The [two-node Git tests](../../server/src/server/peer_e2e_tests/push_log.rs)
-check a direct clone and a relayed clone against the same tip, followed by
-an incremental fetch of a new commit. A separate test revokes the client's
-credential while a worker read is held. It requires a verified completion,
-a fatal Git response and zero pack data bytes.
+Run the [two-node Git tests](../../server/src/server/peer_e2e_tests/push_log_assembly.rs)
+from the repository root after building the UI. These use two native
+Cellule nodes, real HTTP and private mutual TLS in one process, a local
+Cell bucket and an in-memory Git object store.
+
+```sh
+cargo nextest run -p crab-server --locked --lib --features git-assembly-qualification \
+  --test-threads 1 -E 'test(peer_e2e_tests::push_log::assembly::)'
+```
+
+| Case | Required evidence |
+| --- | --- |
+| Direct and relayed clone, then incremental fetch | One verified worker build for both clones. The incremental fetch advances the tip locally. Stock Git passes strict integrity checks. |
+| Revoke the credential during a worker read | One verified completion, fatal sideband, no pack bytes and a rejected follow-up request. |
+| Client disconnect | Both nodes observe the stop before storage resumes. The worker releases its claim, disk and transfer capacity. A fresh request completes remotely. |
+| Owner handoff during a worker read | The peer takes a different Repository Cell epoch while the claim stays live. The old response carries a fatal sideband and no pack bytes. The new owner serves a strict, tip-matching clone. |
+
+Run the separate RustFS process tests in M3.2 and M3.3 for abrupt
+issuer death, repacking, GC protection and cross-process dispatch.
 
 #### Verification gates
 
@@ -829,7 +846,7 @@ cargo nextest run -p crab-server --locked --lib \
 cargo nextest run -p crab-server --locked --lib \
   -E 'test(git::assembly::tests::) | test(git::replies::tests::) | test(git::clones::tests::) | test(git::shallow_fetch_tests::) | test(metrics::tests::fetch_metrics)'
 cargo nextest run -p crab-server --locked --lib --features git-assembly-qualification \
-  -E 'test(git::retention::tests::) | test(git::dispatch::tests::) | test(git::keepalive::tests::) | test(git::assembly::tests::) | test(git::clones::tests::) | test(metrics::tests::delegated_assembly) | test(stock_git_reuses_one_verified_peer_pack) | test(revocation_during_peer_execution)'
+  -E 'test(git::retention::tests::) | test(git::dispatch::tests::) | test(git::keepalive::tests::) | test(git::assembly::tests::) | test(git::clones::tests::) | test(metrics::tests::delegated_assembly) | test(peer_e2e_tests::push_log::assembly::)'
 cargo nextest run -p crab-remote-git --locked --lib \
   -E 'test(verified_response_keeps) | test(a_matching_peer_digest) | test(response_staging_rejects)'
 cargo nextest run -p crab-metadata --locked --lib --features storage \

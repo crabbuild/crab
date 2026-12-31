@@ -271,6 +271,7 @@ fn delegated_assembly_counts_completion_separately_from_admission_and_retry() {
         AssemblyEvent::Completed,
         AssemblyEvent::Rebuilt,
         AssemblyEvent::Refused,
+        AssemblyEvent::WorkerCancelled,
     ] {
         metrics.assembly(event);
     }
@@ -281,6 +282,7 @@ fn delegated_assembly_counts_completion_separately_from_admission_and_retry() {
         "completed_remote",
         "rebuilt_local",
         "refused",
+        "worker_cancelled",
     ] {
         let expected = format!(r#"crab_git_assembly_events_total{{event="{event}"}} 1"#);
         assert!(rendered.lines().any(|line| line == expected), "{expected}");

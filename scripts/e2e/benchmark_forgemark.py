@@ -424,12 +424,12 @@ def fetch_trace(lines):
 
 
 def assembly_trace(lines, routes, *, required):
-    """Count owner events in the same window as the producers, without job or repository IDs."""
+    """Count owner and worker events in the same window as the producers, without job or repository IDs."""
     events = Counter()
     for line in lines:
         if b"Git assembly event" not in line:
             continue
-        outcome = re.search(rb'\boutcome="(offered|accepted|completed_remote|refused|rebuilt_local)"', line)
+        outcome = re.search(rb'\boutcome="(offered|accepted|completed_remote|refused|rebuilt_local|worker_cancelled)"', line)
         if not outcome:
             raise ValueError("Unknown Git assembly event")
         events[outcome[1].decode()] += 1
