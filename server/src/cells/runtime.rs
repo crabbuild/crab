@@ -478,7 +478,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None, None, None, None).await
+    start_test_node(directory, public_address, None, None, None, None, None).await
 }
 
 #[cfg(test)]
@@ -491,6 +491,7 @@ pub(crate) async fn test_node_with_application(
         directory,
         public_address,
         Some(application),
+        None,
         None,
         None,
         None,

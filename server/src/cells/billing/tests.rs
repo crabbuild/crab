@@ -471,6 +471,7 @@ async fn measure_capacity(depth: usize, truncate_pages: u32) {
         None,
         None,
         None,
+        None,
         Some(truncate_pages),
     )
     .await;
@@ -605,7 +606,8 @@ async fn acknowledged_groups_recover_from_bucket_after_process_loss() {
 
     if let Some(directory) = std::env::var_os(CHILD) {
         let root = std::path::Path::new(&directory);
-        let node = runtime::start_test_node(root, address, None, None, None, Some(LONG_WAL)).await;
+        let node =
+            runtime::start_test_node(root, address, None, None, None, None, Some(LONG_WAL)).await;
         let payer = Uuid::now_v7();
         node.client.initialize(target).await.unwrap();
         node.client
