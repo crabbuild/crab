@@ -48,7 +48,7 @@ Restrict management traffic to those peers and trusted operators over mTLS.
 ## Install and verify
 
 1. Put the trusted Linux `crab-server` executable and the three
-   [signed distribution files](../../../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation)
+   [signed distribution files](../../../docs/architecture/crab-actions-runner.md#standalone-offline-installation)
    in a protected transfer directory. Set `source` and `server_sha256` from
    the independent server build record. Keep the packaging receipt
    `receipt.json` separately. Installation imports verified images but

@@ -79,7 +79,7 @@ misses.
    verify native listing, snapshot and version requests cannot expose
    unapproved data, and keep the source's authorizations separate.
    Record the live route, WAF and Blob account settings using the
-   [deployment collector](../../../../crab/docs/guides/provider-qualification.md#record-the-deployed-policy).
+   [deployment collector](../../../../docs/guides/provider-qualification.md#record-the-deployed-policy).
 4. Use the `liveSourceOrigin`, `exportOrigin`, `sourceRepositoryPrefix`
    and `baseUrl` outputs to configure `access = "public"` after qualification.
    In `publication`, set the absolute receipt `path` and publisher-reported

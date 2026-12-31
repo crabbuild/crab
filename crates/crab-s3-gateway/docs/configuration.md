@@ -108,7 +108,7 @@ Gateway
 ranges and ETags come from the pinned repository object and its attributes.
 Container builds include `provider-cdn` and enable only qualified scopes.
 The `GIT_SHA` build argument records the source revision for qualification.
-Follow the [CDN release guide](../../../crab/docs/guides/provider-qualification.md#cdn-release-evidence)
+Follow the [CDN release guide](../../../docs/guides/provider-qualification.md#cdn-release-evidence)
 to verify a deployment against a live provider.
 
 ### Background maintenance

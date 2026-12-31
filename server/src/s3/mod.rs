@@ -7,7 +7,7 @@
 //! key, pass the browser API's repository admission, and write through native
 //! publication. A bucket named `<repository id>--tables` is instead that
 //! repository's Iceberg table storage (`tables.rs`).
-//! `crab/docs/architecture/crab-server-s3.md` records the design.
+//! `docs/architecture/crab-server-s3.md` records the design.
 
 use std::{borrow::Cow, convert::Infallible, sync::Arc};
 

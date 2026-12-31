@@ -1157,6 +1157,8 @@ pub struct FailoverAutomationDecision {
 
 const FAILOVER_ORCHESTRATION: &str = "manual-fence-repair-resume";
 const FAILOVER_SPLIT_BRAIN_POLICY: &str = "fail-closed";
+// v2.0.0-alpha.4 validates this identifier in stored reports. Changing it
+// with the document path would invalidate earlier failover evidence.
 const FAILOVER_ADR: &str = "crab/docs/design/replica-active-active-failover.md";
 
 #[derive(Debug, Serialize, JsonSchema)]

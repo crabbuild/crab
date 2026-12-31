@@ -26,7 +26,7 @@ The CLI and repository HTTP server have separate release workflows.
   from an empty directory.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
   Qualified server releases are disabled pending [native Cellar qualification](server/CELLAR.md).
-  For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
+  For isolated runner trials, [package and authenticate offline Actions media](docs/architecture/crab-actions-runner.md#standalone-offline-installation).
   A CLI release does not require a server tag or a server version bump.
 
 ## Crab Actions staging media
@@ -75,7 +75,7 @@ release publication disabled during qualification. Choose the matching platform.
 
 4. Retain the receipt. Deliver only `crab-actions.pyz`, `installer.sig` and
    `media.tar` from `dist-actions`. Distribute the two public keys separately.
-   Follow [offline installation](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation)
+   Follow [offline installation](docs/architecture/crab-actions-runner.md#standalone-offline-installation)
    and compare the installed catalog and image IDs with the receipt.
    The signed catalog expires 14 days after the CI build. Drain, replace
    the media and reapprove plans before expiry.

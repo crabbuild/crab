@@ -101,4 +101,4 @@ receive HTTP 403 after warmup. [R2 credentials](https://crab.build/docs/cli/auth
 ### Roll back to direct reads
 
 To roll back a client to direct R2, remove its generated `[[cdn]]` block.
-For release evidence, use the [provider qualification guide](../../../crab/docs/guides/provider-qualification.md).
+For release evidence, use the [provider qualification guide](../../../docs/guides/provider-qualification.md).

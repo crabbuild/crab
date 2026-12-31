@@ -26,7 +26,7 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 ├── Makefile           Workspace commands
 ├── scripts/           CI, release and qualification tooling
 ├── deploy/            Auth, cache, CDN and CLI deployment bundles
-├── crab/              Engineering docs
+├── docs/              Engineering docs
 ├── server/            Crab Server, embedded UI integration and deployment
 ├── cli/               Crab CLI and Git remote helper
 ├── crates/            Shared Rust crates, other services and workspace tools
@@ -41,7 +41,7 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 The [desktop application](packages/desktop/README.md) uses the Rust sidecar in
 `packages/desktop/agent` for SDK reads and operations through the bundled CLI.
 The Rust SDK is unpublished. See the [SDK README](crates/crab-sdk/README.md)
-for installation and the [SDK design](crab/docs/architecture/crab-sdk.md) for
+for installation and the [SDK design](docs/architecture/crab-sdk.md) for
 delivery gates. There is no Python SDK package.
 
 ## Architecture

@@ -13,8 +13,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MATRIX = ROOT / "crab/docs/architecture/git-capability-matrix.json"
-DOC = ROOT / "crab/docs/architecture/git-capability-matrix.md"
+MATRIX = ROOT / "docs/architecture/git-capability-matrix.json"
+DOC = ROOT / "docs/architecture/git-capability-matrix.md"
 ALLOWED_STATUS = {"supported", "preview", "unsupported"}
 
 

@@ -325,7 +325,7 @@ bindings are retained. GC retains the layer object and therefore every embedded
 page.
 
 See the [format and qualification
-contract](../../../crab/docs/architecture/indexed-remote-reads.md#paged-path-state-format).
+contract](../../../docs/architecture/indexed-remote-reads.md#paged-path-state-format).
 
 Path-state nodes retain deletion/type-reset ordinals and historical descendants.
 A reset masks older visible values; it does not mutate prior commit roots.

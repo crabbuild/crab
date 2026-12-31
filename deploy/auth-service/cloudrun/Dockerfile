@@ -18,7 +18,6 @@ COPY vendor/nfs3_server/ vendor/nfs3_server/
 COPY crates/ crates/
 COPY cli/ cli/
 COPY server/ server/
-COPY crab/ crab/
 COPY packages/desktop/agent/ packages/desktop/agent/
 RUN cargo build --release --locked -p crab-auth-server \
     --bin crab-auth-receive \

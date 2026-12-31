@@ -32,7 +32,7 @@ on:
       - "compose.yaml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/**"
+      - "docs/**"
       - "deploy/**"
       - "scripts/**"
       - "Makefile"

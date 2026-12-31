@@ -1728,7 +1728,7 @@ isolation enabled if the probe fails. Deploy the server and reader
 together. macOS permits directory creation and removal only within
 the worker's private scratch. The worker sets a zero file size limit.
 Run the [private qualification
-suite](../../crab/docs/architecture/crab-datasets-lance.md#qualification-commands)
+suite](../../docs/architecture/crab-datasets-lance.md#qualification-commands)
 for actual reads.
 
 At most four workers run at once, three per owner. Queue admission waits
@@ -3114,7 +3114,7 @@ For example, a
 sampled LFS STL with receipts costs four object HEADs, four receipt GETs and
 four data GETs in addition to repository metadata. Payload reads do not list
 or write objects. Server coordination and background work can issue additional
-LISTs and writes. See the [RustFS measurements](../../crab/docs/benchmarks/asset-previews-rustfs.md).
+LISTs and writes. See the [RustFS measurements](../../docs/benchmarks/asset-previews-rustfs.md).
 
 ### File downloads
 
@@ -3826,7 +3826,7 @@ a new version. Review it before publishing again.
 with exclusive control of the repository and a prepared release asset
 ledger. Older writers and direct storage edits can bypass enforcement.
 Keep incompatible writers offline even if the setting is later disabled.
-See the [qualification and recovery plan](../../crab/docs/architecture/crab-immutable-releases.md)
+See the [qualification and recovery plan](../../docs/architecture/crab-immutable-releases.md)
 before enabling in production.
 
 ### Recover uploads and prepare existing release asset ledgers

@@ -122,7 +122,7 @@ operator collector for customer repositories.
 It can sign the initial
 probe with the local operator key while the issuer is gated. Once approval
 is installed, verify a grant from the issuer.
-[Customer repository approval](../../crab/docs/guides/provider-qualification.md#collect-approval-for-a-customer-repository) · [Qualification fixture approval](../../crab/docs/guides/provider-qualification.md#inspect-a-private-deployment-binding)
+[Customer repository approval](../../docs/guides/provider-qualification.md#collect-approval-for-a-customer-repository) · [Qualification fixture approval](../../docs/guides/provider-qualification.md#inspect-a-private-deployment-binding)
 
 The issuer checks the approval after authorizing the native credentials
 and selecting the repository or view. It checks the selected placement

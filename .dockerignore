@@ -13,8 +13,6 @@
 !Makefile
 !scripts/
 !scripts/**
-!crab/
-!crab/**
 !server/
 !server/**
 !cli/

@@ -66,7 +66,7 @@ modeled fields fail explicitly rather than being silently ignored.
 Notable exclusions include bucket creation/deletion, ACLs, bucket policies,
 AWS version IDs, browser POST policies, Select, object lock, retention,
 replication, notifications, and server-side-encryption request headers. The
-[protocol contract](../../../crab/docs/architecture/s3-gateway-contract.md) is the
+[protocol contract](../../../docs/architecture/s3-gateway-contract.md) is the
 canonical compatibility reference; this README is only an overview.
 
 ## Large objects, range reads, and deduplication

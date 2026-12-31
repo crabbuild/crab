@@ -9,7 +9,7 @@ on:
       - ".github/workflows/s3-gateway.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/**"
+      - "docs/**"
       - "deploy/**"
       - "scripts/**"
       - "Makefile"

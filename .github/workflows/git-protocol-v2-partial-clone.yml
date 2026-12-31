@@ -63,10 +63,10 @@ on:
       - "crates/crab-remote-git/**"
       - "crates/crab-storage/**"
       - "crates/crab-vfs/**"
-      - "crab/docs/architecture/git-protocol-v2.md"
-      - "crab/docs/architecture/git-capability-matrix.json"
-      - "crab/docs/architecture/git-capability-matrix.md"
-      - "crab/docs/design/adr-git-protocol-v2-local-helper.md"
+      - "docs/architecture/git-protocol-v2.md"
+      - "docs/architecture/git-capability-matrix.json"
+      - "docs/architecture/git-capability-matrix.md"
+      - "docs/design/adr-git-protocol-v2-local-helper.md"
   pull_request:
     paths:
       - ".github/workflows/git-protocol-v2-partial-clone.yml"
@@ -128,10 +128,10 @@ on:
       - "crates/crab-remote-git/**"
       - "crates/crab-storage/**"
       - "crates/crab-vfs/**"
-      - "crab/docs/architecture/git-protocol-v2.md"
-      - "crab/docs/architecture/git-capability-matrix.json"
-      - "crab/docs/architecture/git-capability-matrix.md"
-      - "crab/docs/design/adr-git-protocol-v2-local-helper.md"
+      - "docs/architecture/git-protocol-v2.md"
+      - "docs/architecture/git-capability-matrix.json"
+      - "docs/architecture/git-capability-matrix.md"
+      - "docs/design/adr-git-protocol-v2-local-helper.md"
   schedule:
     - cron: "17 3 * * *"
   workflow_dispatch:

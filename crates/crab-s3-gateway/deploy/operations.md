@@ -483,5 +483,5 @@ cycle.
   external TLS, task replacement, credential rotation, and active-transfer
   recovery profile has passed in a dedicated AWS account.
 
-See `crab/docs/guides/operational-playbooks.md` for Crab-wide provider,
+See `docs/guides/operational-playbooks.md` for Crab-wide provider,
 repository, backup, and disaster-recovery policy.

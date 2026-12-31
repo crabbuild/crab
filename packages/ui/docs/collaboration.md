@@ -35,7 +35,7 @@ stable during selection. Filtering one page cannot produce repository counts.
 The [bulk controls](../src/components/discussion/bulk/) share page and range
 selection, versioned changes and recovery. Require current Triage access and
 the original repository UUID. Apply only metadata deltas. Search the full
-milestone catalog. See [coverage](../../../crab/docs/architecture/github-ui-parity.md).
+milestone catalog. See [coverage](../../../docs/architecture/github-ui-parity.md).
 
 ## Organize a tree
 

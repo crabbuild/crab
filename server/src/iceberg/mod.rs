@@ -8,7 +8,7 @@
 //! live in the repository's table storage, which engines reach through the S3
 //! listener as `s3://<repository id>--tables/` (`src/s3/tables.rs`). Requests
 //! sign with an account's S3 access key, so the catalog serves only with
-//! `[s3]`. `crab/docs/architecture/iceberg-tables.md` records the design.
+//! `[s3]`. `docs/architecture/iceberg-tables.md` records the design.
 //!
 //! Keyed mutations recover through the Repository Cell and Git publication
 //! receipt. Table storage accepts create-only writes, including multipart.

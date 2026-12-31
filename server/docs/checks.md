@@ -149,7 +149,7 @@ Treat every nonzero exit or missing report as a failed job. Limit the
 policy to 4 MiB, 1–32 queries and `k` of 1–100. Each judgment requires
 two sequential exhaustive reads. The runner performs no retries, follows
 no redirects and uses a 35-second request timeout. Set a job deadline.
-Use the [private fixture](../../crab/docs/architecture/lancedb-enterprise-plan.md#reproduce-the-first-changes)
+Use the [private fixture](../../docs/architecture/lancedb-enterprise-plan.md#reproduce-the-first-changes)
 to verify a known regression and repair.
 
 ### Require retrieval evidence
@@ -334,7 +334,7 @@ The job reports pending, then success, failure or error. Missing reports
 cannot satisfy a required context. Omit `--report` for an exit-code-only job.
 The checker projects one column, materializes up to 1,000,001 rows and
 refuses to certify more than one million. Enforce memory and time limits
-in CI. Use [Spark checks](../../crab/docs/architecture/iceberg-tables.md#operator-quality-checks)
+in CI. Use [Spark checks](../../docs/architecture/iceberg-tables.md#operator-quality-checks)
 for larger inputs. An interactive browser check cannot publish a status.
 
 ### Schedule a table monitor

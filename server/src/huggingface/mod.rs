@@ -7,7 +7,7 @@
 //! access token as a Bearer credential and pass the browser API's repository
 //! admission. Reads serve Git, Git LFS, and Crab files; Crab files also travel
 //! over the Xet CAS protocol, served per repository under `/xet/{id}`. Writes
-//! publish native commits. `crab/docs/architecture/crab-server-huggingface.md`
+//! publish native commits. `docs/architecture/crab-server-huggingface.md`
 //! records the design.
 
 use std::{convert::Infallible, sync::Arc, time::Instant};

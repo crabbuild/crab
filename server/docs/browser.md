@@ -441,7 +441,7 @@ panels keeps your SQL editor and loaded rows in memory for that table version.
   [Review changes and recover lost replies](../../packages/ui/docs/browsing.md#review-table-writes)
   before making a second submission.
 - **SQL** opens the workbench. Choose **Run on server** to execute a query.
-  See [native SQL limits](../../crab/docs/architecture/iceberg-query.md#native-worker-preview).
+  See [native SQL limits](../../docs/architecture/iceberg-query.md#native-worker-preview).
 - **Profile** measures a supported scalar column at the selected snapshot.
   **Profile column** requests up to two server scans. Repeated values count
   non-null occurrences after the first. Shares include rows with nulls.
@@ -463,7 +463,7 @@ Exceeding a limit fails the comparison without publishing partial counts.
 **Cancel** requests cancellation. Keep **Compare** open for foreground work.
 Filtered pages contain up to 25 changes each. Foreground results expire
 after five minutes or a restart. **New comparison** releases the foreground
-result. **Download changes** saves [all changes as NDJSON](../../crab/docs/architecture/iceberg-query.md#server-row-comparison).
+result. **Download changes** saves [all changes as NDJSON](../../docs/architecture/iceberg-query.md#server-row-comparison).
 An incomplete download can be retried without running another scan.
 
 In **History**, **Storage trends** compares the newest and oldest snapshot
@@ -1299,7 +1299,7 @@ When using the HTTP remote from the repository's **Code** menu, publish with
 [Git and Git LFS](git.md) using a repository-scoped write token.
 
 Open **Datasets** and select a split. For a published dataset release, tag
-the commit and use [Crab release manifests](../../crab/docs/guides/release-manifests.md)
+the commit and use [Crab release manifests](../../docs/guides/release-manifests.md)
 to record the revision and verify Crab-managed file bytes. Downstream readers
 can use standard DuckDB or Python datasets readers against the same Parquet
 files in a hydrated checkout. For example:

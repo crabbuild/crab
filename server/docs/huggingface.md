@@ -10,7 +10,7 @@ use the Xet protocol, which moves only the chunks a client lacks. Every
 commit publishes natively, so repository grants, rulesets, locks, and archive
 state apply as they do to a Git push.
 
-[The design record](../../crab/docs/architecture/crab-server-huggingface.md)
+[The design record](../../docs/architecture/crab-server-huggingface.md)
 explains each decision.
 
 ```text

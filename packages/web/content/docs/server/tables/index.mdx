@@ -36,7 +36,7 @@ Browser comparisons download both snapshots. Check their sizes and access requir
 
 ## Run SQL on the server
 
-The native SQL worker is a preview. Administrators and members with compute grants can open **SQL** and select **Run on server**. Review the [worker limits](https://github.com/crabbuild/crab/blob/main/crab/docs/architecture/iceberg-query.md#native-worker-preview) first. Even a small result can require a full scan.
+The native SQL worker is a preview. Administrators and members with compute grants can open **SQL** and select **Run on server**. Review the [worker limits](https://github.com/crabbuild/crab/blob/main/docs/architecture/iceberg-query.md#native-worker-preview) first. Even a small result can require a full scan.
 
 ```sql
 SELECT * FROM data LIMIT 100

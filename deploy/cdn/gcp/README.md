@@ -68,7 +68,7 @@ GCP project because Cloud CDN uses a project-wide cache-fill identity.
    `protected_view_suffix` to the deployed suffix for a protected view. For
    a repository-local fixture, approve `allow_unfiltered`. Configure the
    matching private `[[cdn]]` entry using the logical repository prefix.
-   [Crab Auth setup](../../auth-service/README.md) · [Crab storage configuration](../../../crab/docs/architecture/storage-layer.md)
+   [Crab Auth setup](../../auth-service/README.md) · [Crab storage configuration](../../../docs/architecture/storage-layer.md)
 
 ## Validate and qualify
 
@@ -117,7 +117,7 @@ bucket-global namespace.
 Retain fixture outputs and redacted evidence. For cleanup, remove the
 dedicated viewer DNS record, remove the fixture's signing keys and fill IAM
 binding, and empty only its test-owned bucket before destroying the module.
-Use the [deployment collector](../../../crab/docs/guides/provider-qualification.md#record-the-deployed-policy)
+Use the [deployment collector](../../../docs/guides/provider-qualification.md#record-the-deployed-policy)
 to bind the live HTTPS route, edge policy and bucket IAM to the release row.
 
 [Cloud CDN signed cookies](https://docs.cloud.google.com/cdn/docs/using-signed-cookies)

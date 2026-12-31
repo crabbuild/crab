@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DIRECTORY = ROOT / "crab/docs/architecture"
+DIRECTORY = ROOT / "docs/architecture"
 
 
 def test_exists(root: Path, reference: str) -> bool:
@@ -33,7 +33,7 @@ def validate(matrix: dict, root: Path = ROOT) -> None:
         raise ValueError("activated_phase must be an integer from 0 through 8")
     if matrix["backends"] != ["direct", "managed", "http"]:
         raise ValueError("backend contract changed")
-    plan = (root / "crab/docs/architecture/crab-sdk.md").read_text()
+    plan = (root / "docs/architecture/crab-sdk.md").read_text()
     section = plan.split("## 8. SDK 1.0 compatibility matrix")[1].split("## 9.")[0]
     rows = [line.split("|")[1:-1] for line in section.splitlines()
             if line.startswith("| ")][2:]

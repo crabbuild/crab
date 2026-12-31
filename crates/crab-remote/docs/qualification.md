@@ -6,7 +6,7 @@ The `publication` feature exposes `qualify_remote` and `qualify_browse` examples
 They compose capsule capture, read APIs and explicit browse-index maintenance at
 this orchestration boundary. The low-level remote Git reader retains its narrow
 Git/storage/metadata dependency boundary. See the
-[indexed-read qualification contract](../../../crab/docs/architecture/indexed-remote-reads.md)
+[indexed-read qualification contract](../../../docs/architecture/indexed-remote-reads.md)
 for commands, native Git oracles and cold/warm measurement semantics.
 
 Foreground qualification uses `open_git_view_from_root`; browse-index builders
