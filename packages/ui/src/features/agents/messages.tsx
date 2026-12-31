@@ -16,12 +16,20 @@ import { Link } from "@/components/navigation/link";
 import {
   ArrowDown,
   Bot,
+  ChevronRight,
+  FilePenLine,
   FileText,
+  FolderOpen,
+  ListChecks,
+  MessageCircleQuestion,
   Search,
+  Terminal,
   CheckCircle2,
   LoaderCircle,
+  type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Trace, TraceLine } from "@/components/ui/trace";
 import { CommandResult, commandFailed } from "./commands";
 
 function Answer({
@@ -40,10 +48,15 @@ function Answer({
       className="min-w-0"
     >
       <Message from="assistant">
-        <div className="flex items-center gap-2 text-xs font-medium">
-          <Bot size={16} aria-hidden /> Crab Agent
+        <div className="flex items-center gap-2 text-sm font-semibold">
+          <Bot
+            className="size-6 rounded-lg bg-info/10 p-1 text-info"
+            aria-hidden
+          />{" "}
+          Crab Agent
           {streaming && (
-            <span className="rounded-full bg-muted px-2 py-0.5 text-muted-foreground">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-info/10 px-2 py-0.5 text-xs font-medium text-info">
+              <span className="size-1.5 rounded-full bg-current motion-safe:animate-pulse" />
               Unsaved preview
             </span>
           )}
@@ -57,16 +70,16 @@ function Answer({
   );
 }
 
-const labels: Record<string, string> = {
-  ask_user: "Asking for clarification",
-  read_file: "Reading file",
-  search_code: "Searching source",
-  read_issue: "Reading issue",
-  read_workspace: "Reading workspace file",
-  list_files: "Listing workspace files",
-  edit_files: "Editing private files",
-  import_files: "Importing selected command outputs",
-  propose_changes: "Preparing changes for review",
+const tools: Record<string, [LucideIcon, string]> = {
+  ask_user: [MessageCircleQuestion, "Asking for clarification"],
+  read_file: [FileText, "Reading file"],
+  search_code: [Search, "Searching source"],
+  read_issue: [FileText, "Reading issue"],
+  read_workspace: [FileText, "Reading workspace file"],
+  list_files: [FolderOpen, "Listing workspace files"],
+  edit_files: [FilePenLine, "Editing private files"],
+  import_files: [FolderOpen, "Importing selected command outputs"],
+  propose_changes: [ListChecks, "Preparing changes for review"],
 };
 const editRefusals = new Map([
   [
@@ -137,7 +150,7 @@ function Citation({ url, label }: AgentCitation) {
   return (
     <Link
       href={url}
-      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-md border px-2 py-1 text-xs hover:underline"
+      className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full border bg-muted/40 px-2.5 py-1 text-xs hover:bg-muted hover:underline"
     >
       <FileText className="shrink-0" size={14} />
       <bdi className="min-w-0 [overflow-wrap:anywhere]">{label}</bdi>
@@ -170,11 +183,13 @@ function SavedText({ text }: { text: string }) {
 function JournalEntry({
   event,
   latest,
+  running,
   revision,
   developHref,
 }: {
   event: AgentEvent;
   latest: boolean;
+  running: boolean;
   revision: number;
   developHref?: (seq: number) => string;
 }) {
@@ -300,7 +315,7 @@ function JournalEntry({
     }
     case "workspace":
       return (
-        <div className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+        <div className="rounded-lg bg-muted/60 px-3 py-2 text-xs text-muted-foreground [overflow-wrap:anywhere] [&_p]:m-0">
           <p>
             Saved workspace revision {event.revision}
             {event.imported.length > 0 && (
@@ -310,8 +325,12 @@ function JournalEntry({
           {event.edited.length > 0 && (
             <ul className="my-1 font-mono text-foreground">
               {event.edited.map((path) => (
-                <li key={path}>
-                  <bdi>{path}</bdi>
+                <li key={path} className="flex items-center gap-1.5">
+                  <FilePenLine
+                    aria-hidden
+                    className="size-3.5 shrink-0 text-info"
+                  />
+                  <bdi className="min-w-0">{path}</bdi>
                 </li>
               ))}
             </ul>
@@ -327,30 +346,35 @@ function JournalEntry({
       );
     case "command_call":
       return (
-        <div className="min-w-0 space-y-1">
-          <p className="text-xs font-medium text-muted-foreground">
+        <>
+          <TraceLine icon={Terminal} running={running}>
             Offline command · Revision {event.revision}
-          </p>
+          </TraceLine>
           <pre
             dir="ltr"
-            className="overflow-auto rounded-md border p-3 text-xs"
+            className="m-0 flex min-w-0 items-start gap-1.5 rounded-lg bg-muted px-3 py-2 text-xs whitespace-pre-wrap"
           >
+            <ChevronRight
+              aria-hidden
+              className="size-4 shrink-0 text-muted-foreground"
+            />
             <code>{event.command}</code>
           </pre>
-        </div>
+        </>
       );
     case "command_result":
       return <CommandResult event={event} revision={revision} />;
-    case "tool_call":
+    case "tool_call": {
+      const tool = tools[event.tool];
       return (
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Search size={14} />
-          {labels[event.tool] ?? event.tool}
-        </div>
+        <TraceLine icon={tool?.[0] ?? Search} running={running}>
+          {tool?.[1] ?? event.tool}
+        </TraceLine>
       );
+    }
     case "tool_result":
       return (
-        <div className="flex flex-wrap gap-2">
+        <div className="flex min-w-0 flex-wrap gap-2 empty:hidden">
           {event.sources.map((source, i) => (
             <Citation key={i} {...source} />
           ))}
@@ -373,8 +397,8 @@ function JournalEntry({
       );
     case "completed":
       return (
-        <p className="flex gap-1 items-center text-xs text-muted-foreground">
-          <CheckCircle2 size={14} />
+        <p className="m-0 flex gap-1.5 items-center text-xs text-muted-foreground">
+          <CheckCircle2 className="text-success" size={14} />
           Turn complete
         </p>
       );
@@ -451,6 +475,11 @@ export function Transcript({
     // Review arrives independently. Its column and the growing composer
     // can reflow a completed transcript without a new event.
     const observer = new ResizeObserver(() => {
+      // Collapsing a trace can expose the tail without a scroll event.
+      if (el.scrollHeight <= el.clientHeight) {
+        following.current = true;
+        setAway(false);
+      }
       if (following.current) {
         el.scrollTop = el.scrollHeight;
         position.current = el.scrollTop;
@@ -472,6 +501,7 @@ export function Transcript({
       key={event.seq}
       event={event}
       latest={event === events.at(-1)}
+      running={active && event === events.at(-1)}
       revision={revision}
       developHref={developHref}
     />
@@ -494,25 +524,23 @@ export function Transcript({
       (e) => e.type === "command_result" && commandFailed(e),
     ).length;
     items.push(
-      <details
-        open
+      <Trace
         key={event.seq}
-        className="min-w-0 rounded-lg border bg-muted/25 text-xs"
+        summary={
+          <TraceLine icon={ListChecks}>
+            Tool activity
+            {count > 0 && ` · ${count} ${count === 1 ? "call" : "calls"}`}
+            {failures > 0 && (
+              <span className="text-destructive">
+                {" "}
+                · {failures} failed or unconfirmed
+              </span>
+            )}
+          </TraceLine>
+        }
       >
-        <summary className="cursor-pointer px-3 py-2 font-medium">
-          Tool activity
-          {count > 0 && ` · ${count} ${count === 1 ? "call" : "calls"}`}
-          {failures > 0 && (
-            <span className="text-destructive">
-              {" "}
-              · {failures} failed or unconfirmed
-            </span>
-          )}
-        </summary>
-        <div className="grid min-w-0 gap-3 border-t bg-background p-3">
-          {group.map(render)}
-        </div>
-      </details>,
+        {group.map(render)}
+      </Trace>,
     );
   }
   const last = events.at(-1);
@@ -524,7 +552,7 @@ export function Transcript({
       : last?.type === "command_call"
         ? "Running an offline command…"
         : last?.type === "tool_call"
-          ? labels[last.tool]
+          ? (tools[last.tool]?.[1] ?? last.tool)
           : "Crab Agent is working…";
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -545,12 +573,12 @@ export function Transcript({
         }}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain border-t px-1 py-3 text-sm"
       >
-        <div className="grid min-w-0 gap-3">
+        <div className="grid min-w-0 grid-cols-1 gap-3">
           {items}
           {preview && <Answer text={preview} streaming />}
           <p
             role="status"
-            className="flex items-center gap-2 text-xs text-muted-foreground"
+            className="m-0 flex items-center gap-2 text-xs text-muted-foreground"
           >
             {active && (
               <LoaderCircle size={14} className="motion-safe:animate-spin" />

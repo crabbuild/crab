@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   ArrowUp,
+  Blocks,
   Bot,
   Bug,
   CodeXml,
@@ -29,7 +30,12 @@ import {
 } from "@/components/ui/dialog";
 import { FieldSelect } from "@/components/ui/field-select";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
+import {
+  InputGroup,
+  InputGroupAddon,
+  InputGroupButton,
+  InputGroupTextarea,
+} from "@/components/ui/input-group";
 import {
   endpoint,
   navigate,
@@ -121,12 +127,12 @@ function AnswerForm({
         {choices.map((text, index) => (
           <label
             key={index}
-            className="flex items-start gap-2 rounded-md px-2 py-1 hover:bg-muted"
+            className="flex cursor-pointer items-start gap-2 rounded-lg border px-3 py-2 hover:bg-muted has-checked:border-info has-checked:bg-info/5 has-focus-visible:ring-2 has-focus-visible:ring-ring"
           >
             <input
               type="radio"
               name="choice"
-              className="mt-1"
+              className="mt-1 accent-info"
               checked={choice === index}
               onChange={() => select(index)}
             />
@@ -790,7 +796,7 @@ function AgentPanel({
           href={sessionLink(s.session_id)}
           onClick={() => setBrowsing(false)}
           aria-current={id === s.session_id ? "page" : undefined}
-          className="min-w-0 rounded-md px-3 py-2 text-sm hover:bg-muted aria-current:bg-muted"
+          className="min-w-0 rounded-lg px-3 py-2 text-sm hover:bg-muted aria-current:bg-info/5 aria-current:ring-1 aria-current:ring-inset aria-current:ring-info/20"
         >
           <span className="block truncate font-medium">{s.title}</span>
           <span className="mt-1 flex items-center gap-1.5 text-xs text-muted-foreground">
@@ -919,7 +925,7 @@ function AgentPanel({
       </aside>
       <div
         className={cn(
-          "flex min-h-0 min-w-0 flex-col gap-3",
+          "flex min-h-0 min-w-0 flex-col gap-3 max-md:px-2",
           !id && "mx-auto w-full max-w-3xl md:py-6",
         )}
       >
@@ -974,17 +980,17 @@ function AgentPanel({
         <header className="flex min-w-0 flex-wrap items-center gap-3">
           <span
             className={cn(
-              !id &&
-                "rounded-xl border border-info/20 bg-info/10 p-2 text-info",
+              "rounded-xl bg-info/10 text-info",
+              id ? "p-1.5" : "p-2",
             )}
           >
-            <Bot aria-hidden="true" size={24} />
+            <Bot aria-hidden="true" size={id ? 19 : 24} />
           </span>
           <h1
             title={detail?.title}
             className={cn(
               "min-w-0 flex-1 truncate font-semibold",
-              id ? "text-lg" : "text-2xl tracking-tight",
+              id ? "text-lg" : "text-2xl tracking-tight max-[370px]:text-xl",
             )}
           >
             {detail?.title ??
@@ -1015,7 +1021,7 @@ function AgentPanel({
             <div
               role="group"
               aria-label="Mode"
-              className="flex gap-1 rounded-lg bg-muted p-1"
+              className="flex gap-1 rounded-xl bg-muted p-1"
             >
               <Button
                 aria-pressed={!develop}
@@ -1038,26 +1044,7 @@ function AgentPanel({
                 </Button>
               )}
             </div>
-            <FieldSelect
-              label="Model and profile"
-              className="w-full bg-background disabled:opacity-100 sm:ml-auto sm:w-fit"
-              disabled={!!pending || busy || eligible.length < 2}
-              value={profile.id}
-              onValueChange={(id) => {
-                const next = eligible.find((p) => p.id === id);
-                if (next) selectProfile({ id, model: next.model });
-              }}
-              options={eligible.map((p) => ({
-                value: p.id,
-                label: p.model + " · " + p.id,
-                group: p.tools.includes("run_command")
-                  ? "Develop with commands"
-                  : p.tools.includes("edit_files")
-                    ? "Ask and Develop"
-                    : "Ask only",
-              }))}
-            />
-            <p className="m-0 w-full text-sm text-muted-foreground">
+            <p className="m-0 min-w-0 flex-1 basis-64 text-sm text-muted-foreground">
               {develop
                 ? "Review private changes before publishing a branch and draft pull request."
                 : profile.tools.includes("edit_files")
@@ -1362,7 +1349,7 @@ function AgentPanel({
           <div
             className={cn(
               "grid min-w-0 gap-1.5 text-xs leading-5 text-muted-foreground [&_p]:m-0",
-              !id && "rounded-lg border bg-muted/30 px-3 py-2",
+              !id && "rounded-xl bg-muted/60 px-3 py-2",
               id && "max-h-[26dvh] overflow-y-auto border-t pt-2",
               id && !detail && "hidden",
             )}
@@ -1590,8 +1577,8 @@ function AgentPanel({
               (!develop || (changes.data && !changes.data.request_id)))) && (
             <form
               className={cn(
-                "grid min-w-0 shrink-0 gap-2 rounded-xl border bg-background p-2 shadow-sm focus-within:border-ring",
-                id ? "sticky bottom-2" : "border-input/60 sm:p-3",
+                "grid min-w-0 shrink-0 grid-cols-1 gap-2",
+                id && "sticky bottom-2",
               )}
               onSubmit={(event) => {
                 event.preventDefault();
@@ -1614,7 +1601,7 @@ function AgentPanel({
               </label>
               {!id && !prompt && !busy && !pending && (
                 <div
-                  className="flex flex-wrap gap-1"
+                  className="order-last flex flex-wrap gap-1.5 pt-1"
                   role="group"
                   aria-label="Prompt starters"
                 >
@@ -1656,8 +1643,8 @@ function AgentPanel({
                   ).map(([Icon, label, text]) => (
                     <Button
                       key={label}
-                      variant="secondary"
-                      className="rounded-full px-2"
+                      variant="outline"
+                      className="rounded-full px-2.5"
                       size="sm"
                       onClick={() => {
                         edit(text);
@@ -1669,71 +1656,117 @@ function AgentPanel({
                   ))}
                 </div>
               )}
-              <Textarea
-                id="agent-prompt"
-                aria-invalid={!!promptIssue}
-                aria-describedby={
-                  promptIssue ? "agent-prompt-error" : undefined
-                }
-                className={cn(
-                  "border-0 shadow-none max-h-[22dvh] resize-none overflow-y-auto",
-                  id ? "min-h-12" : "min-h-24",
+              <InputGroup
+                data-slot="prompt-input"
+                className="rounded-2xl shadow-sm has-disabled:bg-background has-disabled:opacity-100 focus-within:border-ring"
+              >
+                <InputGroupTextarea
+                  id="agent-prompt"
+                  aria-invalid={!!promptIssue}
+                  aria-describedby={
+                    promptIssue ? "agent-prompt-error" : undefined
+                  }
+                  className={cn(
+                    "max-h-[22dvh] overflow-y-auto rounded-2xl p-3.5",
+                    id ? "min-h-12" : "min-h-24",
+                  )}
+                  rows={id ? 2 : 4}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.nativeEvent.isComposing &&
+                      (event.metaKey || event.ctrlKey)
+                    ) {
+                      event.preventDefault();
+                      event.currentTarget.form?.requestSubmit();
+                    }
+                  }}
+                  disabled={busy || !!pending}
+                  placeholder={
+                    id
+                      ? develop
+                        ? "Request another change…"
+                        : "Ask about this answer…"
+                      : develop
+                        ? "Describe the change you want to review…"
+                        : "Where is this behavior implemented?"
+                  }
+                  value={prompt}
+                  onChange={(e) => edit(e.target.value)}
+                />
+                {promptIssue && (
+                  <p
+                    id="agent-prompt-error"
+                    role="alert"
+                    className="m-0 w-full px-3 text-sm text-destructive"
+                  >
+                    {promptIssue}
+                  </p>
                 )}
-                rows={id ? 2 : 4}
-                onKeyDown={(event) => {
-                  if (
-                    event.key === "Enter" &&
-                    !event.nativeEvent.isComposing &&
-                    (event.metaKey || event.ctrlKey)
-                  ) {
-                    event.preventDefault();
-                    event.currentTarget.form?.requestSubmit();
-                  }
-                }}
-                disabled={busy || !!pending}
-                placeholder={
-                  id
-                    ? develop
-                      ? "Request another change…"
-                      : "Ask about this answer…"
-                    : develop
-                      ? "Describe the change you want to review…"
-                      : "Where is this behavior implemented?"
-                }
-                value={prompt}
-                onChange={(e) => edit(e.target.value)}
-              />
-              {promptIssue && (
-                <p id="agent-prompt-error" role="alert">
-                  {promptIssue}
-                </p>
-              )}
-              <div className="flex flex-wrap items-center justify-between gap-1">
-                <span className="px-1 text-xs text-muted-foreground">
-                  <span className="hidden sm:inline">Ctrl / ⌘ + Enter · </span>
-                  {new TextEncoder()
-                    .encode(prompt)
-                    .length.toLocaleString()} /{" "}
-                  {limits.prompt_bytes.toLocaleString()} bytes
-                </span>
-                <Button
-                  className="ml-auto"
-                  type="submit"
-                  disabled={
-                    !head ||
-                    busy ||
-                    !!pending ||
-                    !canSendPrompt ||
-                    invalidAnswer ||
-                    issue.blocked ||
-                    sourceBlocked ||
-                    invalidRange
-                  }
-                >
-                  <ArrowUp />
-                  {develop ? "Send request" : "Send question"}
-                </Button>
-              </div>
+                <InputGroupAddon align="block-end" className="gap-2 pb-2.5">
+                  {!id && !fromAnswer && (
+                    <FieldSelect
+                      label="Model and profile"
+                      className="bg-muted border-transparent rounded-full disabled:opacity-100 text-xs"
+                      disabled={!!pending || busy || eligible.length < 2}
+                      value={profile.id}
+                      onValueChange={(id) => {
+                        const next = eligible.find((p) => p.id === id);
+                        if (next) selectProfile({ id, model: next.model });
+                      }}
+                      options={eligible.map((p) => ({
+                        value: p.id,
+                        label: (
+                          <>
+                            <Blocks aria-hidden />
+                            <span className="truncate">
+                              {p.model} · {p.id}
+                            </span>
+                          </>
+                        ),
+                        group: p.tools.includes("run_command")
+                          ? "Develop with commands"
+                          : p.tools.includes("edit_files")
+                            ? "Ask and Develop"
+                            : "Ask only",
+                      }))}
+                    />
+                  )}
+                  <span className="shrink-0 text-xs font-normal text-muted-foreground tabular-nums">
+                    <span className="hidden lg:inline">
+                      Ctrl / ⌘ + Enter ·{" "}
+                    </span>
+                    {new TextEncoder().encode(prompt).length.toLocaleString()} /{" "}
+                    {limits.prompt_bytes.toLocaleString()} bytes
+                  </span>
+                  <InputGroupButton
+                    className={cn(
+                      "ml-auto rounded-full px-3",
+                      !id && !fromAnswer && "max-sm:size-9 max-sm:p-0",
+                    )}
+                    variant="default"
+                    size="sm"
+                    type="submit"
+                    disabled={
+                      !head ||
+                      busy ||
+                      !!pending ||
+                      !canSendPrompt ||
+                      invalidAnswer ||
+                      issue.blocked ||
+                      sourceBlocked ||
+                      invalidRange
+                    }
+                  >
+                    <ArrowUp data-icon="inline-start" />
+                    <span
+                      className={cn(!id && !fromAnswer && "max-sm:sr-only")}
+                    >
+                      {develop ? "Send request" : "Send question"}
+                    </span>
+                  </InputGroupButton>
+                </InputGroupAddon>
+              </InputGroup>
             </form>
           )}
         </div>

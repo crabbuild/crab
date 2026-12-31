@@ -1,4 +1,5 @@
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import type { AgentEvent } from "@/lib/contracts";
 
 type Result = Extract<AgentEvent, { type: "command_result" }>;
@@ -57,16 +58,25 @@ export function CommandResult({
       data-command-result={event.seq}
       tabIndex={-1}
     >
-      <p className="flex flex-wrap items-center gap-2">
-        <span
-          className={commandFailed(event) ? "text-destructive" : "font-medium"}
+      <p className="mt-0 flex flex-wrap items-center gap-2">
+        {/* A receipt also lives inside collapsed review details. Switch themes
+            immediately so hidden badges never hold a pending transition. */}
+        <Badge
+          className="transition-none"
+          variant={
+            commandFailed(event)
+              ? "destructive"
+              : event.exit === 0
+                ? "success"
+                : "secondary"
+          }
         >
           {!event.timeout &&
             event.exit !== null &&
             event.exit !== 0 &&
             "Failed · "}
           {commandStatus(event)}
-        </span>
+        </Badge>
         <span className="text-muted-foreground">
           Revision {event.revision} · Untrusted output
         </span>
@@ -75,7 +85,8 @@ export function CommandResult({
       {event.output && (
         <pre
           dir="ltr"
-          className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md bg-muted p-3 [overflow-wrap:anywhere]"
+          tabIndex={0}
+          className="max-h-64 overflow-auto whitespace-pre-wrap rounded-lg bg-primary px-3 py-2.5 leading-5 text-primary-foreground [overflow-wrap:anywhere] dark:border dark:bg-background dark:text-foreground"
         >
           <code>{event.output}</code>
         </pre>

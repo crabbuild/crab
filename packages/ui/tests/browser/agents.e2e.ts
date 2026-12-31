@@ -1655,6 +1655,7 @@ async function previewSession(
   browserPreview = false,
   commands?: AgentEvent[],
   filePath = "index.html",
+  answer = "Ready for review.\n\n" + "Additional context.\n\n".repeat(24),
 ) {
   const { root, session, lifecycle } = await setup(page);
   const usage = { input: 410, output: 125, microusd: 32 };
@@ -1681,7 +1682,7 @@ async function previewSession(
     {
       seq: 4,
       type: "assistant",
-      text: "Ready for review.\n\n" + "Additional context.\n\n".repeat(24),
+      text: answer,
       usage,
     },
     { seq: 5, type: "completed" },
@@ -2941,6 +2942,32 @@ async function recoverLiveEvents(
   await expect(page.getByText("Private title")).toHaveCount(0);
   expect(writes).toBe(1);
 }
+
+test("collapsing the tool trace hides the jump button when the answer fits", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await previewSession(
+    page,
+    false,
+    undefined,
+    "index.html",
+    "Ready for review.",
+  );
+  const history = page.getByRole("region", { name: "Conversation history" });
+  const trigger = history.getByText(/Tool activity/);
+  await expect(trigger).toBeVisible();
+  await history.evaluate((el) => (el.scrollTop = 0));
+  const jump = page.getByRole("button", { name: "Latest message" });
+  await expect(jump).toBeVisible();
+  await trigger.click();
+  await expect(history.getByText("npm test", { exact: true })).toBeHidden();
+  await expect(jump).toBeHidden();
+  await trigger.click();
+  await expect(
+    history.getByRole("region", { name: "Command result" }),
+  ).toContainText("Exit 0");
+});
 
 test("review and conversation scroll independently and keep a mobile draft", async ({
   page,
