@@ -145,6 +145,9 @@ jobs:
           path: ${{ runner.temp }}/inputs.json
           if-no-files-found: error
 
+      - name: Test merged PR workflow cancellation
+        run: python3 -B -m unittest scripts.tests.test_cancel_merged_pr
+
       - name: Lint GitHub Actions workflows
         shell: bash
         run: |
