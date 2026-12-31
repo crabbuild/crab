@@ -199,6 +199,14 @@ reservation for individual libraries. One GraphQL run reported a lock wait.
 The full application builds encountered extended scheduler waits. A comparable
 server baseline is still needed to evaluate the twofold speedup target.
 
+For the CLI, changing the upper bound in `component` from `100` to `100_usize`
+and back took a median 22.65 s (21.98–40.48 s) for `cargo check --lib --locked -p crab-cli`
+at `3319ad4aefb`. The same edit with `-p crab-cli-hosted-target` after
+extraction took 0.30 s (0.296–0.310 s). A separate run measured 0.36 s.
+Each comparison used five warm checks with one compiler job and no scheduler
+reservation. Host load varied. These times describe feedback on the parser
+alone. Checking a change through the full application still recompiles its consumer.
+
 In the first-parent range `64a5ea7fab0..382629d3b07`, 18 of 141 server
 changes touched the SQL worker and 15 touched the protocol. Of 48 CLI changes,
 16 touched hosted commands. Count each area separately. These counts measure
