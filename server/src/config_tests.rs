@@ -275,7 +275,12 @@ fn cell_durability_defaults_to_bucket_and_requires_explicit_fleet() {
     ] {
         assert_eq!(parse(name).unwrap().cells.durability, mode);
     }
-    assert!(parse("quorum").is_err());
+    let mut quorum = parse("quorum").unwrap();
+    assert!(quorum.validate().is_err());
+    quorum.cells.quorum = Some("/etc/crab/voter.json".into());
+    quorum.validate().unwrap();
+    quorum.cells.durability = CellDurabilityMode::Bucket;
+    assert!(quorum.validate().is_err());
 }
 
 #[test]

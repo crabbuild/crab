@@ -414,12 +414,18 @@ async fn read_heads(
     client: &CellClient,
     partitions: impl IntoIterator<Item = Partition>,
 ) -> Result<Heads, CatalogError> {
+    // All three voters load the catalog on boot. Their first reads enroll
+    // the partitions on a single Raft group and share its admission budget.
+    let concurrency = match client.durability {
+        crate::CellDurabilityMode::Quorum => 4,
+        _ => READ_CONCURRENCY,
+    };
     stream::iter(
         partitions
             .into_iter()
             .map(|partition| async move { Ok((partition, read_head(client, partition).await?)) }),
     )
-    .buffer_unordered(READ_CONCURRENCY)
+    .buffer_unordered(concurrency)
     .try_collect()
     .await
 }

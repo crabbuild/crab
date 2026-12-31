@@ -6,16 +6,14 @@
 
 use std::{
     cell::Cell,
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Mutex, PoisonError},
 };
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
 
-use super::{
-    Error, Result, application::Reply, catalog::Partition, repository::git_log::Authority,
-};
+use super::{Error, Result, application::Reply, repository::git_log::Authority};
 
 tokio::task_local! {
     /// How long a request may rely on what this task has read so far.
@@ -85,12 +83,12 @@ impl Shared {
 }
 
 #[derive(Default)]
-struct CatalogReads {
+struct FreshReads {
     active: tokio::sync::Mutex<()>,
     waiting: Mutex<Arc<OnceCell<Reply>>>,
 }
 
-impl CatalogReads {
+impl FreshReads {
     async fn read(&self, ask: impl Future<Output = Result<Reply>>) -> Result<Reply> {
         let waiting = || self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         let batch = Arc::clone(&waiting());
@@ -111,11 +109,11 @@ impl CatalogReads {
     }
 }
 
-/// Shared answers by request and pending catalog reads by partition.
+/// Authorization answers and pending fresh reads have separate lifetimes.
 #[derive(Default)]
 pub(super) struct Recent {
     answers: Mutex<HashMap<Bytes, Shared>>,
-    views: Mutex<BTreeMap<Partition, Arc<CatalogReads>>>,
+    pending: Mutex<HashMap<Bytes, Arc<FreshReads>>>,
 }
 
 impl Recent {
@@ -124,20 +122,20 @@ impl Recent {
         UNTIL.try_with(|_| ()).is_ok()
     }
 
-    /// Only ReadView has no input beyond its partition. Never share push
-    /// grants, minimum-revision reads or catalog mutations with these readers.
-    pub(super) async fn catalog_view(
+    /// Only combine identical reads that have yet to start. The key includes
+    /// the Cell address, operation and the complete serialized input.
+    pub(super) async fn fresh(
         &self,
-        partition: Partition,
+        request: Bytes,
         ask: impl Future<Output = Result<Reply>>,
     ) -> Result<Reply> {
-        let reads = self
-            .views
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(partition)
-            .or_default()
-            .clone();
+        let reads = {
+            let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            if pending.len() == pending.capacity() {
+                pending.retain(|_, reads| Arc::strong_count(reads) > 1);
+            }
+            Arc::clone(pending.entry(request).or_default())
+        };
         reads.read(ask).await
     }
 
@@ -237,6 +235,21 @@ mod tests {
 
     async fn authorized<T>(reads: impl Future<Output = T>) -> (T, Authority) {
         authorize(reads).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_reads_share_only_the_next_dispatch_after_cancellation() {
+        let recent = Recent::default();
+        let reads = Arc::<Reads>::default();
+        let key = Bytes::from_static(b"policy");
+        let mut active = Box::pin(recent.fresh(key.clone(), std::future::pending()));
+        assert!(futures_util::poll!(&mut active).is_pending());
+        let read = || recent.fresh(key.clone(), Arc::clone(&reads).next());
+        let mut waiting = Box::pin(futures_util::future::join_all((0..12).map(|_| read())));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(active);
+        assert!(waiting.await.into_iter().all(|r| r.unwrap().revision == 1));
+        assert_eq!(read().await.unwrap().revision, 2);
     }
 
     #[tokio::test]

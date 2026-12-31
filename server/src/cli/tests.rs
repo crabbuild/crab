@@ -383,6 +383,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
             peer_certificate: "/run/secrets/crab/peer/tls.crt".into(),
             peer_private_key: "/run/secrets/crab/peer/tls.key".into(),
             peer_ca: "/run/secrets/crab/peer/ca.crt".into(),
+            quorum: None,
             durability: crab_server::CellDurabilityMode::default(),
         },
         import: crab_server::ImportConfig::default(),

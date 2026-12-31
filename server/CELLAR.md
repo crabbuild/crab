@@ -2043,6 +2043,9 @@ storage and Cellar, including fresh `docker exec` administration processes.
 The managed profiles keep their explicit identity, preparation and durability
 configuration.
 
+[Experimental Quorum](docs/quorum.md) requires a fresh storage root and
+three persistent voters. The bucket alone can lag acknowledged transactions.
+
 ### Fleet durability
 
 With explicit `cells.durability = "fleet"`, Cellule can acknowledge a commit

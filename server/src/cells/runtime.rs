@@ -216,14 +216,30 @@ pub(crate) async fn start_with_buckets(
     #[cfg(test)] test_truncate_pages: Option<u32>,
 ) -> Result<RunningCells> {
     let (bucket, lease_bucket) = buckets;
+    let quorum = config.cells.durability == CellDurabilityMode::Quorum;
+    let raft_store = if quorum {
+        Some((super::quorum::Manifest::load(config).await?, bucket.clone()))
+    } else {
+        None
+    };
     let fleet = Arc::new(cellule::fleet::management::FleetClient::new(
         bucket.clone(),
         false,
     ));
     let bootstrap = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
-    let key = bootstrap.run(PeerAuth::load_or_create(&bucket)).await;
+    let key = bootstrap
+        .run(async {
+            // Validate the root before creating peer keys or claiming a lease.
+            if let Some((manifest, _)) = &raft_store {
+                manifest.verify_root(&bucket, false).await?;
+            } else {
+                super::quorum::check_ordinary(&bucket).await?;
+            }
+            PeerAuth::load_or_create(&bucket).await.map_err(Error::sdk)
+        })
+        .await;
     bootstrap.shutdown().await;
-    let key = key.map_err(Error::sdk)?.map_err(Error::sdk)?;
+    let key = key.map_err(Error::sdk)??;
     let peer_auth = Arc::new(PeerAuth::new(key, &node_name).map_err(Error::sdk)?);
     let signer = Arc::new(PeerProbeSigner::generate());
     let advertise =
@@ -371,14 +387,18 @@ pub(crate) async fn start_with_buckets(
     let mut graph = graph();
     let mut application = match application {
         Some(application) => application,
-        None => application::compiled(Some(Arc::new(application::RepositoryHost {
-            local: local.clone(),
-            sql_work: sql_sender,
-            source_work: sender,
-            agent_host: agent_host.clone(),
-            executor: executor.clone(),
-            publications: publications.clone(),
-        })))?,
+        None => application::register(
+            Some(Arc::new(application::RepositoryHost {
+                local: local.clone(),
+                sql_work: sql_sender,
+                source_work: sender,
+                agent_host: agent_host.clone(),
+                executor: executor.clone(),
+                publications: publications.clone(),
+            })),
+            xet_index::INDEX_BYTES,
+            quorum,
+        )?,
     };
     if let Some(host) = &agent_host {
         application = host.install(&mut services, &mut graph, application).await?;
@@ -393,6 +413,7 @@ pub(crate) async fn start_with_buckets(
             )
             .await?;
     }
+    let raft = raft_store.map(|store| (store, application.clone()));
     let applications = CompiledApplications::default()
         .register(application::SCRIPT, application::VERSION, move || {
             Ok(application.clone())
@@ -401,6 +422,24 @@ pub(crate) async fn start_with_buckets(
     let (node, ingress) = Node::start_external(node_config, services, graph, applications)
         .await
         .map_err(Error::sdk)?;
+    let quorum = if let Some(((manifest, store), app)) = raft {
+        match Box::pin(super::quorum::start(config, manifest, &node, app, store)).await {
+            Ok(service) => Some(service),
+            Err(error) => {
+                let stopped = node
+                    .shutdown(cellule::sdk::ShutdownMode::Preserve)
+                    .await
+                    .map_err(Error::sdk)
+                    .and_then(finish_shutdown);
+                if let Err(failure) = stopped {
+                    tracing::error!(%failure, "Cell shutdown after failed Raft startup");
+                }
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
     Ok(RunningCells {
         agent_host,
         executor,
@@ -408,7 +447,13 @@ pub(crate) async fn start_with_buckets(
         source_work,
         fleet,
         node,
-        client: Arc::new(CellClient::new(ingress, local, publications)),
+        client: Arc::new(CellClient::new(
+            ingress,
+            local,
+            publications,
+            config.cells.durability,
+            quorum,
+        )),
         owner,
     })
 }
@@ -431,7 +476,7 @@ pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (package_registry::NAMESPACE, package_registry::CLASS),
 ];
 
-fn graph() -> DeploymentGraph {
+pub(super) fn graph() -> DeploymentGraph {
     DeploymentGraph::single(LoadedDeployment {
         event_streams: Vec::new(),
         native: None,
@@ -532,6 +577,7 @@ pub(super) async fn start_test_node(
             peer_certificate: directory.join("peer.crt"),
             peer_private_key: directory.join("peer.key"),
             peer_ca: directory.join("ca.crt"),
+            quorum: None,
             durability: CellDurabilityMode::Bucket,
         },
         import: Default::default(),

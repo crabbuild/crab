@@ -68,6 +68,8 @@ impl Arguments {
 enum Command {
     /// Run the public application and private management listeners.
     Serve,
+    /// Provision initial Raft groups and archive identities before voter startup.
+    QuorumProvision,
     /// Run a private Actions executor with the management and Cellar peer listener.
     Runner,
     /// Supervise a standalone serving process and replace it after lease fencing.
@@ -655,6 +657,7 @@ pub(super) async fn run() -> crab_server::Result<()> {
     }
     config.set_cell_failure_zone(arguments.cell_failure_zone.as_deref())?;
     match arguments.command.unwrap_or(Command::Serve) {
+        Command::QuorumProvision => crab_server::provision_quorum(&config).await,
         Command::Serve => {
             let observe = |consumer| {
                 observe_service_build(

@@ -1,6 +1,10 @@
 // Adapter for Cellule's tools/perf native hosts, built only for this experiment.
+#[path = "authority.rs"]
+mod authority;
 #[path = "fixture.rs"]
 mod fixture;
+#[path = "git.rs"]
+mod git;
 pub use fixture::{class, entities, family, graph, identity, SCRIPT, VERSION};
 
 use cellule::engine_api::{HttpResponse, RpcData};
@@ -9,11 +13,24 @@ use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use std::{io::Error, sync::Arc};
 
-struct Repository;
+struct Repository {
+    activation: String,
+}
+
+impl Repository {
+    fn activate() -> Arc<Self> {
+        Arc::new(Self {
+            activation: format!("{:032x}", rand::random::<u128>()),
+        })
+    }
+}
 
 impl Cell for Repository {
     fn invoke(self: Arc<Self>, context: Context, invocation: Invocation) -> HandlerFuture<Output> {
         Box::pin(async move {
+            if let Invocation::Fetch(request) = invocation {
+                return git::fetch(context, request, &self.activation).await;
+            }
             let Invocation::CellRpc {
                 method,
                 args: RpcData::Json(raw),
@@ -77,7 +94,7 @@ impl Cell for Repository {
 
 fn handle(context: Context, invocation: Invocation, token: String) -> HandlerFuture<Output> {
     Box::pin(async move {
-        let Invocation::Fetch(request) = invocation else {
+        let Invocation::Fetch(mut request) = invocation else {
             return Err(Error::other("expected HTTP").into());
         };
         if !request
@@ -93,6 +110,12 @@ fn handle(context: Context, invocation: Invocation, token: String) -> HandlerFut
             .await
             .map_err(Error::other)?;
         let body = match request.url.rsplit('/').next() {
+            Some("git") => {
+                request.headers.clear();
+                request.body = cellule::engine_api::RequestBody::Bytes(raw.into());
+                let repo = context.exported_namespace(class("cell"))?.get_by_name("c0");
+                return Ok(Output::Http(repo.fetch(&context, request).await?));
+            }
             Some("ready") => json!({"entities":1}).to_string(),
             Some(operation @ ("write" | "read")) => {
                 let method = if operation == "write" {
@@ -132,13 +155,15 @@ pub fn application(raft: bool) -> super::Result<Arc<dyn Application>> {
     let registry = Registry::new(move |ctx, invocation| handle(ctx, invocation, token.clone()));
     let name = class("cell");
     let registry = if raft {
-        let schema = RaftClass::new(name, 1, [101; 32])?
+        let schema = RaftClass::new(name, 1, [111; 32])?
             .initializer([102; 32], |_, _| Ok(()))?
+            .durable_callbacks()?
+            .cell_fetch([113; 32])?
             .cell_rpc("Append", [105; 32])?
             .cell_rpc("Read", [104; 32])?;
-        registry.raft_cell(schema, |_, _| Ok(Arc::new(Repository)))?
+        registry.raft_cell(schema, |_, _| Ok(Repository::activate()))?
     } else {
-        registry.cell(name, |_, _| Ok(Arc::new(Repository)))?
+        registry.cell(name, |_, _| Ok(Repository::activate()))?
     };
     registry.validate_configuration(&fixture::options()?)?;
     Ok(Arc::new(registry))

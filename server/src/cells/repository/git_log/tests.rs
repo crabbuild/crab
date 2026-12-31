@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
@@ -9,6 +10,7 @@ use crab_storage::{Store, StoreLayout};
 use serde_json::json;
 
 use super::{
+    authority::GROUP_TIME,
     record::{RECEIPT_LEAST_MS, RECEIPT_TTL_MS, RECEIPTS_KEPT, position},
     *,
 };
@@ -790,6 +792,43 @@ async fn an_entry_must_describe_exactly_its_own_refs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn recovery_admission_counts_the_whole_logged_tuple() {
+    let owner = Owner::start().await;
+    let (mut group, _) = owner.prepare(1, 64).await;
+    let push = group.pushes.pop().unwrap();
+    for leaf in [Some(push.leaf.unwrap()), None] {
+        let logged = (u64::MAX, &push.entry, &leaf);
+        let size = serde_json::to_vec(&logged).unwrap().len();
+        assert!(push.entry.fits_recovery(leaf.as_ref(), size));
+        assert!(!push.entry.fits_recovery(leaf.as_ref(), size - 1));
+    }
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn quorum_recovery_splits_before_crossing_the_native_receipt_limit() {
+    let owner = Owner::start().await;
+    let entry = async |plan, padding| {
+        let (mut group, _) = owner.prepare(plan, padding).await;
+        let push = group.pushes.pop().unwrap();
+        (u64::from(plan), push.entry, push.leaf)
+    };
+    let first = entry(1, 340 * 1024).await;
+    let second = entry(2, 500 * 1024).await;
+    let limit = crate::cells::quorum::RESULT_BYTES;
+    let size = |entry: &Logged| serde_json::to_vec(entry).unwrap().len();
+    assert!(size(&first) < PAGE && size(&first) + size(&second) > limit);
+    let entries = [Ok(first), Ok(second.clone())];
+    let loaded = page(entries.into_iter(), limit).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].0, 1);
+    let next = page(std::iter::once(Ok(second.clone())), limit).unwrap();
+    assert_eq!(next[0].0, 2);
+    assert!(page(std::iter::once(Ok(second)), PAGE).is_err());
+    fixtures::close(&owner._server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_page_holds_the_largest_entries_that_the_log_takes() {
     let owner = Owner::start().await;
     // A push that moves as many refs as it can, with every field of an entry in use.
@@ -1120,18 +1159,6 @@ async fn a_policy_change_rejects_an_append() {
     command.await.unwrap();
     assert_eq!(owner.append(archived).await, Outcome::Policy);
     fixtures::close(&owner._server).await;
-}
-
-#[test]
-fn an_authority_ends_on_either_clock() {
-    let current = Authority::begin();
-    let suspended = Authority { wall: 0, ..current };
-    let set_back = Authority {
-        steady: 0,
-        ..current
-    };
-    let is_current = [current, suspended, set_back].map(Authority::is_current);
-    assert_eq!(is_current, [true, false, false]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

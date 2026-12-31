@@ -438,11 +438,17 @@ impl Session {
         push: Submission,
         alone: bool,
     ) -> cells::Result<Option<Outcome>> {
+        let queued = Instant::now();
         let send = async |pushes: Vec<Submission>| {
+            let queue_ms = queued.elapsed().as_secs_f64() * 1000.0;
             // Queueing can outlast every grant. A mixed group still goes to
             // the Cell, which checks each grant again before accepting it.
             if !pushes.iter().any(|push| push.authority.can_append()) {
-                tracing::debug!(count = pushes.len(), "Git push grants expired in queue");
+                tracing::debug!(
+                    count = pushes.len(),
+                    queue_ms,
+                    "Git push grants expired in queue"
+                );
                 return Ok(vec![Outcome::Expired; pushes.len()]);
             }
             let (policy, auto_merge) = self.policy();
@@ -463,14 +469,16 @@ impl Session {
             let identity = crate::app::mutation_identity().map_err(cells::Error::sdk)?;
             let asked = owner::Moment::now();
             let command = client.command::<Append>(repository, identity, group);
+            let sent = Instant::now();
             let outcomes = command.await?.output;
+            let command_ms = sent.elapsed().as_secs_f64() * 1000.0;
             // A committed group can still contain expired or busy submissions.
             let count = outcomes
                 .iter()
                 .filter(|outcome| matches!(outcome, Outcome::Accepted { .. }))
                 .count();
             if count > 0 {
-                tracing::debug!(count, "Git push log append committed");
+                tracing::debug!(count, queue_ms, command_ms, "Git push log append committed");
                 if let Some(routing) = &server.owner_routing {
                     routing.renew(repository, self.epoch, asked);
                 }
@@ -1127,7 +1135,7 @@ impl PushLog {
             view: Mutex::new(Arc::clone(&opened.refs)),
             swap: tokio::sync::Mutex::default(),
             git_view: tokio::sync::Mutex::new(Some(opened)),
-            appends: Appends::default(),
+            appends: Appends::new(client.durability),
             progress: watch::Sender::new(progress),
             closed: CancellationToken::new(),
         });

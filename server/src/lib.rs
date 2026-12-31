@@ -33,7 +33,6 @@ mod transfer_admission;
 mod ui_build_tests;
 
 pub use billing::BillingConfig;
-pub use cells::CELLAR_VERSION;
 #[doc(hidden)]
 pub use cells::actions_guard;
 pub use cells::directory::DirectoryState;
@@ -43,6 +42,7 @@ pub use cells::repository::collaboration::lifecycle::LifecycleStatus;
 pub use cells::repository::search::index::{
     RebuildSearchInput, SearchIndexPhase, SearchIndexProgress, SearchIndexStatus,
 };
+pub use cells::{CELLAR_VERSION, provision_quorum};
 pub use config::{
     ActionsExecutorConfig, ActionsPlacement, AgentExecution, AgentExecutorConfig,
     AgentOrganizationBudget, AgentProfile, AgentProvider, AuthProvider, BranchProtection,

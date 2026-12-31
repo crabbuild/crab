@@ -140,31 +140,32 @@ async fn layered_git_reads_verify_final_oid_before_accepting_edge_bytes() {
         let transport = CdnTransport::loopback_fixture(listener.local_addr().unwrap()).unwrap();
         let request_key = path.clone();
         let denied = edge_bytes.is_none();
-        let response = if let Some(bytes) = edge_bytes {
-            let body = if coalesced {
-                [base_entry.as_slice(), bytes].concat()
-            } else {
-                bytes.clone()
-            };
+        let partial = |start, end, body: &[u8]| {
             let headers = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len(),
             );
-            [headers.as_bytes(), body.as_slice()].concat()
-        } else {
-            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_vec()
+            [headers.as_bytes(), body].concat()
+        };
+        let response = match edge_bytes {
+            Some(bytes) if coalesced => {
+                partial(start, end, &[base_entry.as_slice(), bytes].concat())
+            }
+            Some(bytes) => partial(start, end, bytes),
+            None => {
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
         };
         let mut responses = vec![(start, end, response)];
         if matches!(read, Read::Dependency) {
             let start = object_offset + base_offset;
             let end = start + base_entry.len() as u64 - 1;
-            let headers = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{size}\r\nContent-Length: {}\r\n\r\n",
-                base_entry.len(),
-            );
-            responses.push((start, end, [headers.as_bytes(), &base_entry].concat()));
+            responses.push((start, end, partial(start, end, &base_entry)));
         }
         let edge = tokio::spawn(async move {
+            // Hold sockets until all ranges arrive so reuse cannot depend on
+            // whether the client has already observed the previous TCP close.
+            let mut sockets = Vec::new();
             for (start, end, response) in responses {
                 let (socket, _) = listener.accept().await.unwrap();
                 let mut socket = BufReader::new(socket);
@@ -179,6 +180,7 @@ async fn layered_git_reads_verify_final_oid_before_accepting_edge_bytes() {
                         .contains(&format!("range: bytes={start}-{end}\r\n"))
                 );
                 socket.write_all(&response).await.unwrap();
+                sockets.push(socket);
             }
         });
         let store = layout

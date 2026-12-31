@@ -307,7 +307,7 @@ impl Connected<axum::serve::IncomingStream<'_, PeerTlsListener>> for PeerTlsIden
     }
 }
 
-fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
+pub(crate) fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let file = File::open(path)?;
     let certificates = rustls_pemfile::certs(&mut BufReader::new(file))
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -317,7 +317,7 @@ fn load_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(certificates)
 }
 
-fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
+pub(crate) fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     rustls_pemfile::private_key(&mut BufReader::new(File::open(path)?))?
         .ok_or(Error::Config("Cell peer PEM contains no private key"))
 }

@@ -45,19 +45,23 @@ struct Member<T> {
     answer: oneshot::Sender<Option<Outcome>>,
 }
 
-impl<T> Default for Appends<T> {
-    fn default() -> Self {
+impl<T> Appends<T> {
+    pub(super) fn new(mode: crate::CellDurabilityMode) -> Self {
+        // A Raft Cell serializes commands. Keep the backlog here so the
+        // next command carries the whole waiting group through consensus.
+        let requests = match mode {
+            crate::CellDurabilityMode::Quorum => 1,
+            _ => REQUESTS,
+        };
         Self {
-            requests: Semaphore::new(REQUESTS),
+            requests: Semaphore::new(requests),
             waiting: Mutex::new(Waiting {
                 next: 0,
                 pushes: Vec::new(),
             }),
         }
     }
-}
 
-impl<T> Appends<T> {
     /// Commit a push of `bytes` with `send`, or let another push take it along.
     ///
     /// `send` commits all of its pushes or none, and answers in their order. Returns
@@ -112,7 +116,10 @@ impl<T> Appends<T> {
 impl<T> Appends<T> {
     /// Let `count` pushes arrive and then `change` end before any of them is sent.
     pub(super) async fn gather(&self, count: usize, change: impl Future<Output = ()>) {
-        let requests = self.requests.acquire_many(REQUESTS as u32).await;
+        let requests = self
+            .requests
+            .acquire_many(self.requests.available_permits() as u32)
+            .await;
         while lock(&self.waiting).pushes.len() < count {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
@@ -165,10 +172,11 @@ mod tests {
     /// Commit pushes that all arrive while the first requests are on their way.
     /// Returns their answers with the pushes of each request.
     async fn commit(
+        mode: crate::CellDurabilityMode,
         pushes: Vec<(u64, usize)>,
         send: impl Fn(&[u64]) -> Result<()>,
     ) -> (Vec<Result<Option<Outcome>>>, Vec<Vec<u64>>) {
-        let appends = Appends::default();
+        let appends = Appends::new(mode);
         let (replies, groups) = (Semaphore::new(0), Mutex::new(Vec::new()));
         let commits = pushes.into_iter().map(|(push, bytes)| {
             appends.commit(push, bytes, async |pushes: Vec<u64>| {
@@ -184,10 +192,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn quorum_waiters_share_the_next_commit_in_order() {
+        let pushes = (0..12).map(|push| (push, 1)).collect();
+        let (answers, groups) = commit(crate::CellDurabilityMode::Quorum, pushes, |_| Ok(())).await;
+        assert_eq!(groups.iter().map(Vec::len).collect::<Vec<_>>(), [1, 11]);
+        for (sequence, answer) in (0..).zip(answers) {
+            assert_eq!(answer.unwrap(), Some(accepted(sequence)));
+        }
+    }
+
+    #[tokio::test]
     async fn pushes_that_wait_share_the_next_request() {
         let pushes = REQUESTS as u64 + MAX_GROUP as u64 + 3;
-        let (answers, groups) =
-            commit((0..pushes).map(|push| (push, 1)).collect(), |_| Ok(())).await;
+        let (answers, groups) = commit(
+            crate::CellDurabilityMode::Fleet,
+            (0..pushes).map(|push| (push, 1)).collect(),
+            |_| Ok(()),
+        )
+        .await;
         for (sequence, answer) in (0..).zip(answers) {
             assert_eq!(answer.unwrap(), Some(accepted(sequence)));
         }
@@ -199,7 +221,12 @@ mod tests {
     async fn a_large_push_goes_without_those_that_do_not_fit() {
         let small = (0..REQUESTS as u64).map(|push| (push, 1));
         let large = [(10, GROUP_BYTES), (11, 1), (12, GROUP_BYTES - 1), (13, 1)];
-        let (answers, groups) = commit(small.chain(large).collect(), |_| Ok(())).await;
+        let (answers, groups) = commit(
+            crate::CellDurabilityMode::Fleet,
+            small.chain(large).collect(),
+            |_| Ok(()),
+        )
+        .await;
         assert!(answers.iter().all(Result::is_ok));
         assert_eq!(groups[REQUESTS..], [vec![10], vec![11, 12], vec![13]]);
     }
@@ -210,7 +237,12 @@ mod tests {
             true => Err(Error::Invalid("a push is wrong")),
             false => Ok(()),
         };
-        let (answers, groups) = commit((0..7).map(|push| (push, 1)).collect(), invalid).await;
+        let (answers, groups) = commit(
+            crate::CellDurabilityMode::Fleet,
+            (0..7).map(|push| (push, 1)).collect(),
+            invalid,
+        )
+        .await;
         assert_eq!(groups.last().unwrap(), &[4, 5, 6]);
         // A push that went alone learns its own error.
         assert!(matches!(answers[0], Err(Error::Invalid(_))));
@@ -225,7 +257,12 @@ mod tests {
             }),
             false => Ok(()),
         };
-        let (answers, _) = commit((0..7).map(|push| (push, 1)).collect(), lost).await;
+        let (answers, _) = commit(
+            crate::CellDurabilityMode::Fleet,
+            (0..7).map(|push| (push, 1)).collect(),
+            lost,
+        )
+        .await;
         assert!(answers[..4].iter().all(Result::is_ok));
         let pending = |answer: &Result<_>| matches!(answer, Err(Error::Pending { .. }));
         assert!(answers[4..].iter().all(pending));

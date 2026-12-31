@@ -21,6 +21,10 @@ def prepare(source, dest):
     app = perf / "primitive_app.rs"
     app.rename(perf / "fixture.rs")
     shutil.copyfile(Path(__file__).with_name("ref_cell.rs"), app)
+    cells = Path(__file__).resolve().parents[3] / "server/src/cells"
+    shutil.copyfile(cells / "repository/git_log/authority.rs", perf / "authority.rs")
+    shutil.copyfile(cells / "schema.sql", perf / "schema.sql")
+    shutil.copyfile(Path(__file__).with_name("git.rs"), perf / "git.rs")
     host = perf / "raft_node.rs"
     original = host.read_text()
     # Retain the three-voter placement and TLS transport from the lab.
@@ -46,6 +50,10 @@ def prepare(source, dest):
     raft = perf / "primitive_raft.rs"
     text = (
         raft.read_text()
+        .replace(
+            "LogOpenMode::Create",
+            'if std::env::var_os("CRAB_RESUME").is_some() {LogOpenMode::Resume} else {LogOpenMode::Create}',
+        )
         .replace('"/config/', '"config/')
         .replace(
             'PathBuf::from("/data")',

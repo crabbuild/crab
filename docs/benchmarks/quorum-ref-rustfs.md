@@ -4,8 +4,7 @@ This experiment runs [one repository cell](../../scripts/e2e/quorum/ref_cell.rs)
 on Cellule 0.5.0 at the [Crab workspace pin](../../Cargo.toml).
 It isolates ref admission and receipts. It omits Git transport, pack storage,
 authorization, owner fencing, publication and other Crab cells. Its rates
-count synthetic ref updates. Crab Server does not yet accept
-`cells.durability = "quorum"`.
+count synthetic ref updates. See the separate [Crab Server qualification guide](../../server/docs/quorum.md) for native Git traffic.
 
 ## What survives
 
@@ -118,6 +117,53 @@ Crab allows up to 32 pushes and 2 MiB of leaf text per group. Size admission
 against the encoded command and its resulting page changes before reusing
 that limit with Raft.
 
+## Git recovery drill
+
+The [Git drill](../../scripts/e2e/quorum/qualify_git.py) uses stock Git
+and a local pre-receive hook. The [test cell](../../scripts/e2e/quorum/git.rs)
+loads Crab's [repository schema](../../server/src/cells/schema.sql)
+and uses the same [grant checks](../../server/src/cells/repository/git_log/authority.rs)
+as the server. Its buffered fetch command stores a small Git pack, a receipt
+and the ref changes together. This is a single-repository fixture with
+an 8 KiB inline pack limit. It bypasses Crab's HTTP listener, identity
+provider, publication worker and pack storage.
+
+1. Submit a branch and annotated tag with `git push --atomic`. Stop the
+   elected leader after Git reports success.
+2. Check receipt replay through a survivor. Reject conflicting reuse of the
+   receipt, an old owner, a grant from another process and a stale tag
+   comparison. Verify that the rejected group left the branch untouched.
+3. Push another commit. Kill both survivors immediately after acknowledgement.
+   Rotate the three process generations and reopen each original voter disk
+   with `LogOpenMode::Resume`. Never bootstrap a new history on this path.
+4. Fetch both receipts through all three frontends. Rebuild a new bare
+   repository from the receipts alone. Check both refs, run `git fsck --strict`,
+   clone without local optimizations and compare the exact branch and tag bytes.
+5. Push through the restarted cluster. Stop the followers, require the next
+   push to fail and verify that the reachable receiver's refs did not advance.
+
+The [SDK assigns the routing epoch](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/application/consensus/native_cell.rs#L792-L797)
+to `CellIdentity.epoch`. A leader replacement left that value unchanged in the
+drill. [Crab retires sessions by epoch order](../../server/src/git/receive/push_log/mod.rs).
+The fixture therefore persists a separate increasing owner epoch when
+a new activation opens the repository. The process check alone cannot
+distinguish two activations in the same process.
+
+### Local qualification result
+
+The three-process run passed all five steps. The owner epoch advanced from
+1 to 2 after leader loss and to 3 after all processes restarted. The routing
+epoch stayed at 1 across leader loss. The last voter still answered HTTP
+readiness while Git refused a new push. The server must check majority
+availability separately from process health.
+
+The host used the pinned SDK release library and Rust 1.100.1 with
+optimization level 1. Its SHA-256 was
+`42af00cea1f9e32ed5268f34abd13b6e619b0f725e84e1f7a9573b03dace5ef3`.
+This qualifies a retained-disk restart on one machine. The test did not
+replace a disk, restore a lost majority from the archive, or exercise
+independent failure zones.
+
 ## Reproduce
 
 Use Python 3, Git, tar, Docker, the AWS CLI and the Cellule build toolchain.
@@ -135,6 +181,7 @@ bench=scripts/e2e/quorum
 python3 "$bench/prepare.py" "$CELLULE" "$work/lab"
 (cd "$work/lab" && cargo build --locked --profile lab -p cellule --bin cellule-perf-raft)
 python3 "$bench/compare.py" "$work/lab" "$work/results"
+python3 "$bench/qualify_git.py" "$work/lab" "$work/git"
 ```
 
 Use `--quick` for three requests per writer and one trial per mode. The
@@ -142,19 +189,18 @@ Use `--quick` for three requests per writer and one trial per mode. The
 Each trial directory retains node logs, disks and sorted request times in
 `<writers>x<group size>.json`. The bucket disappears when the trial ends.
 
-The measured binary used `rustc 1.100.1` with optimization level 2 and 16
+The original throughput benchmark predates the Git drill. Its binary used `rustc 1.100.1` with optimization level 2 and 16
 codegen units, linked directly against the cached release build of the pinned
 Cellule SDK. Its SHA-256 was
 `5891396b7f3acf476f7e9f2316d252fa8532767415e191bb404c3a9922c7c6ec`.
 The normal Cargo lab profile above can produce different timings. Use
 `--binary` to select an already built host.
 
-## Before enabling Quorum in Crab Server
+## Release gates for Crab Server Quorum
 
-1. Add a Raft class for the repository with versioned methods, durable
-   callbacks, stable placement and a bootstrap and recovery procedure.
-   [Crab's runtime](../../server/src/cells/runtime.rs) currently
-   selects a boolean Fleet policy. Disabling it selects the bucket proof.
+1. Exercise the [native voter runtime](../../server/src/cells/quorum/mod.rs)
+   with dynamically created names and retained disks. Keep existing deployments
+   on their current authority until a fenced migration verifies the destination.
 2. Bind the [push session and authorization deadline](../../server/src/cells/repository/git_log/mod.rs)
    to the active authority. A deadline measured since one process started
    cannot be compared on another process. Test a leader change while the old
