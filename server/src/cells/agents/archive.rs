@@ -1,7 +1,7 @@
 //! The Cell authenticates a committed prefix before any object write. A seal
 //! moves that prefix and appends its successor in the same transaction.
 use super::*;
-use crate::{repository::Repository, server::Server};
+use crate::repository::{Repository, catalog::CleanupRepositories};
 use cellule::sdk::Context;
 
 pub(crate) const PAGE_TARGET: usize = 12 * 1024;
@@ -138,7 +138,10 @@ pub(super) fn after_command(ctx: &Transaction<'_>) -> Result<()> {
     ctx.set_alarm(ctx.document::<Retirement>(TRASH)?.map(|r| r.after))
 }
 
-pub(in crate::cells) async fn collect(context: &Context, server: Option<&Server>) -> Result<bool> {
+pub(in crate::cells) async fn collect(
+    context: &Context,
+    repositories: Option<CleanupRepositories<'_>>,
+) -> Result<bool> {
     let storage = context.storage().map_err(Error::sdk)?;
     let now = crate::cells::unix_now_ms()?;
     let tx = Transaction::alarm(&storage, now);
@@ -151,11 +154,11 @@ pub(in crate::cells) async fn collect(context: &Context, server: Option<&Server>
     }
     tx.set_alarm(Some(now.saturating_add(30_000)))?;
     storage.sync().await.map_err(Error::sdk)?;
-    let Some(server) = server else {
+    let Some(repositories) = repositories else {
         return Ok(true);
     };
     let remaining = work.starts.len();
-    remove_pages(server, &mut work).await?;
+    remove_pages(repositories, &mut work).await?;
     if work.starts.len() == remaining {
         return Ok(true);
     }
@@ -186,18 +189,13 @@ pub(in crate::cells) async fn collect(context: &Context, server: Option<&Server>
     Ok(true)
 }
 
-async fn remove_pages(server: &Server, work: &mut Retirement) -> Result<()> {
-    // Deletion keeps storage but removes the repository from request routing.
-    // Only retirement may follow the catalog tombstone to private pages.
-    let repo = match server.repositories.by_id(work.key.repository) {
-        Some(repo) => repo,
-        None => {
-            let deleted = server.deleted_repository(work.key.repository).await;
-            let Some(repo) = deleted.map_err(Error::sdk)? else {
-                return Ok(());
-            };
-            repo.into()
-        }
+async fn remove_pages(repositories: CleanupRepositories<'_>, work: &mut Retirement) -> Result<()> {
+    let Some(repo) = repositories
+        .find(work.key.repository)
+        .await
+        .map_err(Error::sdk)?
+    else {
+        return Ok(());
     };
     if work.develop
         && !matches!(
@@ -252,7 +250,13 @@ mod tests {
             after: 0,
             develop: false,
         };
-        remove_pages(&h.server, &mut work).await.unwrap();
+        let repositories = h.server.cleanup_repositories();
+        assert!(repositories.live.by_id(repo.id).is_none());
+        remove_pages(repositories, &mut work).await.unwrap();
+        assert!(work.starts.is_empty());
+        // A lost acknowledgement leaves the previous locator durable.
+        work.starts.push(0);
+        remove_pages(repositories, &mut work).await.unwrap();
         assert!(work.starts.is_empty());
         assert!(matches!(
             repo.store.head(&page).await,

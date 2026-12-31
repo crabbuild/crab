@@ -438,22 +438,13 @@ impl Server {
             .await
     }
 
-    /// Finds a repository that the current catalog lists as deleted. It keeps
-    /// its storage, but this server never installs it for requests.
-    pub(crate) async fn deleted_repository(
+    pub(crate) fn cleanup_repositories(
         &self,
-        id: Uuid,
-    ) -> Result<Option<crate::repository::Repository>> {
-        let Some(catalog) = self.catalog() else {
-            return Ok(None);
-        };
-        let (document, _) = catalog.load_snapshot().await?;
-        document
-            .deleted_repository(id)
-            .map(|deleted| {
-                crate::repository::catalog::describe_record(&catalog, &deleted.repository)
-            })
-            .transpose()
+    ) -> crate::repository::catalog::CleanupRepositories<'_> {
+        crate::repository::catalog::CleanupRepositories {
+            live: &self.repositories,
+            catalog: self.catalog.as_ref(),
+        }
     }
 
     fn native_is_alive(&self) -> bool {

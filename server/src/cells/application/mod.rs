@@ -303,7 +303,8 @@ impl Cell for ApplicationCell {
                         .as_ref()
                         .and_then(|h| h.local.agent_server.get())
                         .and_then(std::sync::Weak::upgrade);
-                    if agents::collect(&context, server.as_deref()).await? {
+                    let cleanup = server.as_ref().map(|server| server.cleanup_repositories());
+                    if agents::collect(&context, cleanup).await? {
                         return Ok(Output::Done);
                     }
                     let now = super::unix_now_ms()?;

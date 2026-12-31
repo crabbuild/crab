@@ -42,15 +42,12 @@ impl Delete {
 // owner can delete and release what a former one left. A deletion keeps both,
 // so outputs still expire while nobody owns them.
 pub(crate) async fn remove(server: &Server, key: Key, output: Target) -> Result<()> {
-    let repo = match server.repositories.by_id(key.repository) {
-        Some(repo) => repo,
-        None => server
-            .deleted_repository(key.repository)
-            .await
-            .map_err(Error::sdk)?
-            .ok_or(Error::AccessDenied)?
-            .into(),
-    };
+    let repo = server
+        .cleanup_repositories()
+        .find(key.repository)
+        .await
+        .map_err(Error::sdk)?
+        .ok_or(Error::AccessDenied)?;
     let paths = match output {
         Target::Artifact(id) => vec![action_artifacts::path(&repo, key, id)],
         Target::Logs { job, start, end } => (start..end)

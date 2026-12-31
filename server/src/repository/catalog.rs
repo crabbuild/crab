@@ -21,6 +21,33 @@ pub(crate) struct RepositorySet {
     install: tokio::sync::Mutex<()>,
 }
 
+/// Cleanup alone may follow a tombstone to storage outside request routing.
+#[derive(Clone, Copy)]
+pub(crate) struct CleanupRepositories<'a> {
+    pub(crate) live: &'a RepositorySet,
+    pub(crate) catalog: Option<&'a CatalogStore>,
+}
+
+impl CleanupRepositories<'_> {
+    pub(crate) async fn find(self, id: Uuid) -> Result<Option<Arc<Repository>>> {
+        if let Some(repo) = self.live.by_id(id) {
+            return Ok(Some(repo));
+        }
+        Ok(self.deleted(id).await?.map(Arc::new))
+    }
+
+    pub(crate) async fn deleted(self, id: Uuid) -> Result<Option<Repository>> {
+        let Some(catalog) = self.catalog else {
+            return Ok(None);
+        };
+        let (document, _) = catalog.load_snapshot().await?;
+        document
+            .deleted_repository(id)
+            .map(|deleted| describe_record(catalog, &deleted.repository))
+            .transpose()
+    }
+}
+
 pub(crate) struct RepositoryIndex {
     version: u64,
     pub(super) by_name: BTreeMap<(String, String), Arc<Repository>>,
