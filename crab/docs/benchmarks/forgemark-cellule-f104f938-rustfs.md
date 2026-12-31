@@ -185,6 +185,6 @@ sets and the measured binary digests.
    client checks its tip and each pull also checks worktree bytes.
 5. Check exit statuses, mirrors, client counts and sample durations
    before comparing scores. The broader
-   [qualification script](../../scripts/e2e/qualify_forgemark.py)
+   [qualification script](../../../scripts/e2e/qualify_forgemark.py)
    also accepts `--strategy sustained` and includes two additional
    controls, Git with explicit fsync and single-node Enroute.

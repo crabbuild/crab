@@ -146,7 +146,7 @@ ready-to-apply production stack. Before applying them:
 6. Match probe scheme and port to the point where TLS terminates.
 7. Keep one replica per cache volume and the `Recreate` rollout strategy.
 
-Validate the bundled manifests from `crab/`:
+Validate the bundled manifests from the repository root:
 
 ```bash
 make cache-service-validate-manifests

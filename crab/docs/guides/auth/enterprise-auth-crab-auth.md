@@ -19,7 +19,7 @@ and requested operation before issuing temporary cloud credentials.
 
 ## Prerequisites
 
-- Crab installed (`make -C crab install`)
+- Crab installed (`make install`)
 - An OIDC-compliant corporate IdP
 - A Crab Auth HTTP service (you build and host this)
 - Cloud storage buckets for crab repositories

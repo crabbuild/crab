@@ -190,7 +190,6 @@ If you use Prometheus Operator, apply the bundled scrape and alert manifests
 after adjusting your selectors:
 
 ```bash
-cd crab
 make cache-service-validate-manifests
 cd ..
 kubectl apply -f crab/deploy/cache-service/kubernetes/service-monitor.yaml

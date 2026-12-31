@@ -376,7 +376,7 @@ async fn exercise_release(
         .arg("-B")
         .arg(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../crab/scripts/e2e")
+                .join("../scripts/e2e")
                 .join(script),
         )
         .current_dir(scratch.path())

@@ -120,7 +120,7 @@ integrity failures cannot qualify. Cold readers bind final bytes to Git blob
 identities authenticated by strict Git fsck.
 
 ```bash
-python3 crab/scripts/e2e/run_existing_ref_push_rustfs.py \
+python3 scripts/e2e/run_existing_ref_push_rustfs.py \
   --crab-bin /path/to/release/crab --source /path/to/read-only/curl \
   --root "$HOME/Workspace/CrabBuild/crabbuild-qualification/push-latency" \
   --run-id fifty-existing-refs --bucket crab \

@@ -125,7 +125,7 @@ jobs:
           WEB_SELECTED: ${{ steps.filter.outputs.web }}
           DOCS_SELECTED: ${{ steps.filter.outputs.docs }}
           REPO_DOCS_SELECTED: ${{ steps.filter.outputs.repo_docs }}
-        run: python3 crab/scripts/ci-inputs.py
+        run: python3 scripts/ci-inputs.py
 
       - uses: actions/upload-artifact@v4
         with:
@@ -192,7 +192,7 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust
-        run: bash crab/scripts/ci-rust.sh
+        run: bash scripts/ci-rust.sh
 
       - name: Check Rust module layout and formatting
         run: |
@@ -212,15 +212,15 @@ jobs:
         run: |
           npm ci --prefix packages/ui
           npm run format:check --prefix packages/ui
-          python3 crab/scripts/ci-test.py ui npm test --prefix packages/ui
+          python3 scripts/ci-test.py ui npm test --prefix packages/ui
           npm run build --prefix packages/ui
 
       - name: Verify offline Actions catalog and runner probes
         run: |
-          python3 crab/scripts/ci-test.py catalog python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+          python3 scripts/ci-test.py catalog python3 -B -m unittest scripts.tests.test_verify_actions_catalog
           cd server/tests/actions
-          python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" probes python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog test_qualify_linux_ci
-          python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" collector node --test workspace.test.cjs
+          python3 "$GITHUB_WORKSPACE/scripts/ci-test.py" probes python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog test_qualify_linux_ci
+          python3 "$GITHUB_WORKSPACE/scripts/ci-test.py" collector node --test workspace.test.cjs
 
       # A hard sandbox stop cannot run even an always() step. Seal the
       # completed suites before entering the memory-intensive server build.
@@ -234,12 +234,12 @@ jobs:
       - name: Check HTTP server
         run: |
           cargo clippy -p crab-server --all-targets --locked -- -D warnings
-          python3 crab/scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
+          python3 scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
 
       - name: Compare native planning with GitHub Actions language services
         run: |
           npm ci --prefix server/tests/actions/language --ignore-scripts
-          python3 crab/scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+          python3 scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-
@@ -267,7 +267,7 @@ jobs:
           # Desktop worktree integration tests invoke the real CLI. Cargo's
           # binary test harness is not the executable required by that contract.
           cargo build -p crab-cli --locked
-          python3 crab/scripts/ci-test.py workspace /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
+          python3 scripts/ci-test.py workspace /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
 
       - name: Check managed OpenAPI contract
         run: cargo run -p crab-auth --example generate_managed_openapi --locked -- --check
@@ -308,11 +308,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Set up Rust
-        run: bash crab/scripts/ci-rust.sh
+        run: bash scripts/ci-rust.sh
       - name: Run VFS tests with live diagnostics
         # Each fixture can start concurrent workers. Isolate them from the
         # workspace run and stream panic output before a runner can shut down.
-        run: python3 crab/scripts/ci-test.py vfs /usr/bin/time -v cargo test -p crab-vfs --locked --features fuse,nfs --no-fail-fast -- --test-threads=1 --nocapture
+        run: python3 scripts/ci-test.py vfs /usr/bin/time -v cargo test -p crab-vfs --locked --features fuse,nfs --no-fail-fast -- --test-threads=1 --nocapture
 
       - name: Retain test counts
         if: always()
@@ -357,7 +357,7 @@ jobs:
           await browser.close();
           JS
       # The required embedded frontend build typechecks the browser specs too.
-      - run: python3 ../../crab/scripts/ci-test.py browser-${{ matrix.shard }} npm run test:browser -- --fully-parallel --global-timeout=1560000
+      - run: python3 ../../scripts/ci-test.py browser-${{ matrix.shard }} npm run test:browser -- --fully-parallel --global-timeout=1560000
       - name: Retain failed browser traces
         if: failure()
         uses: actions/upload-artifact@v4
@@ -408,7 +408,7 @@ jobs:
 
       - name: Test
         if: needs.changes.outputs.web == 'true'
-        run: python3 ../../crab/scripts/ci-test.py web npm run test
+        run: python3 ../../scripts/ci-test.py web npm run test
 
       - name: Build
         run: npm run build

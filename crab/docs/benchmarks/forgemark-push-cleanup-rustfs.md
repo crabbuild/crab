@@ -154,7 +154,7 @@ estimate of additional payload traffic for large repositories.
 | 83b9e63 | 2 × 180 s | 4 | 77.7 | 16.7 | 6.1 | 13.7 | 42.8 | 2.0 | 0.0 | 121,483 | 235,523 | 159.1 |
 | Updated | 2 × 180 s | 4 | 80.8 | 17.3 | 4.8 | 15.8 | 44.6 | 2.0 | 0.0 | 120,024 | 196,676 | 165.4 |
 
-The [proxy](../../scripts/e2e/benchmark_hosted_git.py) retains numeric
+The [proxy](../../../scripts/e2e/benchmark_hosted_git.py) retains numeric
 counters. Clock probes overlap GC and other categories. Marker and terminal
 columns count PUT attempts, including branch creation. GC, Cellar and
 clock columns count requests per receive.
@@ -199,7 +199,7 @@ symbol-stripping warnings. The instrumented pilots and short smoke test
 are included separately in the raw file.
 
 ```sh
-bench=crab/scripts/e2e/benchmark_forgemark.py
+bench=scripts/e2e/benchmark_forgemark.py
 for target in git enroute; do
   python3 -B "$bench" --targets "$target" --writers 1 4 --seconds 60 --warmup 10
 done

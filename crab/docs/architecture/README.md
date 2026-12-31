@@ -4,7 +4,7 @@ Start with [Crab Server](../../../server/docs/architecture.md)
 for managed repositories and [Crab CLI](system-overview.md) for direct object
 storage. The [workspace manifest](../../../Cargo.toml) lists the Rust packages.
 The [crate map](../../../crates/AGENTS.md#code-map) describes which crate owns
-each operation and the [architecture checks](../../scripts/check-architecture-gates.py)
+each operation and the [architecture checks](../../../scripts/check-architecture-gates.py)
 enforce dependency boundaries.
 
 ## Trace a repository read

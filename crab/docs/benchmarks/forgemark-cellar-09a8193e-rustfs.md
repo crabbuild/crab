@@ -231,7 +231,7 @@ exit status. The second order reverses the first.
 ```sh
 cargo build -p crab-server -p crab-cli --release --locked --bin crab --bin crab-server
 export PATH="$(git --exec-path):$PATH"
-bench=crab/scripts/e2e/benchmark_forgemark.py
+bench=scripts/e2e/benchmark_forgemark.py
 measure_crab_git() {
     python3 -B "$bench" --bin target/release --nodes 3 --writers 1 4 "$@"
 }
@@ -262,7 +262,7 @@ must pass `git fsck --strict` and tip checks. A win requires higher
 throughput and lower p50, p95 and p99 against each control at each
 concurrency in both orders. This three-target study omits the extra
 Git fsync and single-node Enroute controls in the
-[full qualification](../../scripts/e2e/qualify_forgemark.py).
+[full qualification](../../../scripts/e2e/qualify_forgemark.py).
 
 ### Use the VM store
 
@@ -307,6 +307,6 @@ settings. Replace `fetch` with `pull`, `clone`, `branch` or `session`
 and choose a separate output file for each.
 
 ```sh
-python3 -B crab/scripts/e2e/qualify_forgemark.py --bin target/release \
+python3 -B scripts/e2e/qualify_forgemark.py --bin target/release \
     --strategy fetch --node-workers 2 --cellar-disk-gib 20 --out "$TMPDIR/fetch.json"
 ```

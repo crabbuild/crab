@@ -274,7 +274,7 @@ export function HealthView() {
                 </p>
                 <div className="rounded border border-border bg-background p-3 font-mono text-[11px] text-foreground">
                   <div className="mb-1 text-muted-foreground"># Install from source (recommended):</div>
-                  <div>cd crab && make install</div>
+                  <div>make install</div>
                   <div className="mt-2 mb-1 text-muted-foreground"># Verify installation:</div>
                   <div>which crab</div>
                   <div>crab --version</div>

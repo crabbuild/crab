@@ -36,9 +36,9 @@ repository, embedding service, separate database daemon or new CLI is required.
 | [External reads](../../../server/src/api/datasets/external.rs) | Ordered, paginated Parquet inventory and commit-pinned content URLs, including ready conversions | Start with a local Arrow import. Keep this endpoint's Parquet contract |
 | [Preparation jobs](../../../server/src/cells/repository/dataset_jobs.rs) | Repository Cell owns job state, leases and publication receipts. Workers store derived bytes separately | Share admission and recovery. Give each search specification a distinct job identity |
 | [Server SQL](../../../server/src/api/datasets/sharded/sql.rs) | Isolated DataFusion execution for Parquet and [native Lance](../../../server/lance-reader/src/sql.rs) | Both enforce the same read-only SQL policy. Browser DuckDB remains Parquet-only |
-| [S3 ecosystem test](../../scripts/e2e/s3_gateway_ecosystem.py) | `_test_lancedb` creates a table, appends, searches three vectors and reopens it through the configured gateway | See the separate [account listener results](#account-s3-results) for indexed retrieval and concurrent writers |
+| [S3 ecosystem test](../../../scripts/e2e/s3_gateway_ecosystem.py) | `_test_lancedb` creates a table, appends, searches three vectors and reopens it through the configured gateway | See the separate [account listener results](#account-s3-results) for indexed retrieval and concurrent writers |
 
-The [fixture pins LanceDB 0.38.0](../../scripts/e2e/s3_gateway_ecosystem_requirements.txt).
+The [fixture pins LanceDB 0.38.0](../../../scripts/e2e/s3_gateway_ecosystem_requirements.txt).
 Keep its results separate from tests of newer clients. The
 [account listener and configured gateway](../../../server/docs/s3.md)
 have different namespaces, credentials and publication policy. Never point a
@@ -52,7 +52,7 @@ catalog routes. The following choices narrow the initial implementation.
 
 | Area | Development implementation | Production gate |
 | --- | --- | --- |
-| Account S3 | [Client matrix](../../../crab/scripts/e2e/qualify_lancedb_s3.py) counts requests and commits per operation | Keep tables read-only for other clients until the write and recovery cases pass |
+| Account S3 | [Client matrix](../../../scripts/e2e/qualify_lancedb_s3.py) counts requests and commits per operation | Keep tables read-only for other clients until the write and recovery cases pass |
 | Native tables | [Parent broker](../../../server/src/api/datasets/lance/worker.rs) mediates reads, Arrow IPC crosses the process boundary | The server image packages the worker. Check seccomp support and aggregate quotas on each host |
 | SQL and profiles | One process per bounded request, common SQL policy and a complete small-table profile | Limit logical scan and allocation amplification under hostile input, measure admission under concurrency |
 | Exact retrieval | [Preparation](../../../server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
@@ -82,7 +82,7 @@ alongside the chosen index segment keeps unindexed additions searchable.
 An explicit comparison additionally reads every live key on each side.
 Opening the comparison adds no search requests until the reviewer runs it.
 
-| [Sandbox qualification](../../scripts/e2e/test_lance_ranges.py) | Worker range reads | Bytes in one macOS run | Test ceiling |
+| [Sandbox qualification](../../../scripts/e2e/test_lance_ranges.py) | Worker range reads | Bytes in one macOS run | Test ceiling |
 | --- | ---: | ---: | --- |
 | 32,768 rows × 128 float32, 32 partitions, top two by vector | 24 | 2,705,982 | 64 ranges, below 4 MiB |
 | Same index, held-out top ten | 75 | 15,368,750 | 96 ranges, below 16 MiB |
@@ -96,8 +96,8 @@ using a base row. At most 16 MiB of range payload per worker, zero index
 LIST, PUT or DELETE operations and zero retained artifacts. Measure origin
 GETs, HEADs, metadata traffic, retries and latency separately for each store.
 
-Run `python -B crab/scripts/e2e/qualify_lance_retrieval.py` from the root with
-the debug worker on PATH. The [recall probe](../../scripts/e2e/qualify_lance_retrieval.py)
+Run `python -B scripts/e2e/qualify_lance_retrieval.py` from the root with
+the debug worker on PATH. The [recall probe](../../../scripts/e2e/qualify_lance_retrieval.py)
 compares local LanceDB at four probes with the sandboxed adaptive reader on
 the **same trained index**. The reference is exhaustive float64 squared L2
 over 32,768 float32 vectors of dimension 128 with 32 held-out queries per
@@ -162,7 +162,7 @@ the small Git, LFS, native storage, search and browser checks.
 
 ```sh
 export CRAB_DATASET_QUALIFICATION_DIR="$HOME/Workspace/lance-small"
-python -B crab/scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION_DIR"
+python -B scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION_DIR"
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib lance_reads_crab_fragments_with_git_metadata -- --ignored
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_qualification -- --ignored --nocapture
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_catalog -- --ignored --nocapture
@@ -212,7 +212,7 @@ pass.
 
 ### Private native and search results
 
-The [private test](../../scripts/e2e/qualify_dataset_lance_private.py)
+The [private test](../../../scripts/e2e/qualify_dataset_lance_private.py)
 opened a five-row snapshot through Data Studio, followed a nearest-row link
 and prepared a new index from the inspector on a second split. It checked
 filtered projections, deletion handling, column backfill, profiles and SQL.
@@ -242,7 +242,7 @@ cosine distance and negative inner product. A Cell test covers checkpoint
 recovery and expired lease fencing. Terminating a live replica mid-build,
 reopening a tag after cleanup and larger concurrent search remain release gates.
 
-The [catalog test](../../scripts/e2e/qualify_lance_catalog.py) opened two
+The [catalog test](../../../scripts/e2e/qualify_lance_catalog.py) opened two
 private splits on the same directory through the unmodified Python namespace
 client with separate read-only Git and S3 credentials. Implicit and explicit
 lookups returned three rows at version 1 and four at version 2. A mismatched
@@ -318,7 +318,7 @@ targeted the next row. The new row included a full embedding.
 
 These are worker requests before broker reuse. Both append reads were
 manifest bytes. Counts exclude page loads, Git metadata, publication and
-retries. The [private qualification](../../scripts/e2e/qualify_dataset_lance_private.py)
+retries. The [private qualification](../../../scripts/e2e/qualify_dataset_lance_private.py)
 separately bounds cold LFS payload reads on a small table with prior deletions
 and a column stored separately. An update and deletion read 2,868 payload
 bytes in four ranges with four payload HEADs and no full payload GET.
@@ -331,7 +331,7 @@ payload reads at eight ranges and 256 KiB.
 On Linux ARM64 the release worker ran as UID 10001 on the server's Debian Bookworm
 Slim base with a read-only root, no capabilities or network, 8 MiB of
 temporary storage and a 1 GiB container memory limit. Missing sandbox
-handshakes failed before the first request. The [protocol tests](../../scripts/e2e/test_lance_ranges.py)
+handshakes failed before the first request. The [protocol tests](../../../scripts/e2e/test_lance_ranges.py)
 cover an indexed edit and bound validation of a fragment larger than
 900 KiB to 24 ranges and less than 128 KiB of worker traffic.
 
@@ -343,7 +343,7 @@ data fragment in another indexed table requested 15,902 bytes in ten ranges.
 These counts cover worker reads only. Uploading or hydrating a new fragment
 still transfers the entire object.
 
-In a separate [private Chromium run](../../scripts/e2e/qualify_dataset_lance_private.py)
+In a separate [private Chromium run](../../../scripts/e2e/qualify_dataset_lance_private.py)
 an append to a B-tree indexed split generated a 1,124,943-byte fragment.
 Preview left the branch unchanged. Git fetch confirmed the sole parent and
 the rows API returned the complete text from the receipt commit.
@@ -362,7 +362,7 @@ estimating provider bills.
 
 ### Private transaction results
 
-The [transaction qualification](../../scripts/e2e/qualify_lance_commit.py)
+The [transaction qualification](../../../scripts/e2e/qualify_lance_commit.py)
 pushed a three-row table over Git and raced two appends from the same
 parent. Only the winner appeared in history. For each accepted operation,
 the test fetched the branch, compared the sole parent and exact changed
@@ -449,12 +449,12 @@ Python broker ── verified bytes ──► sandboxed Lance reader
 The [server test](../../../server/src/api/datasets/qualification/lance.rs)
 links immutable fixture files into the existing physical Git LFS test store.
 Crab verifies their size and SHA-256 before publication. Stock Git pushes
-the corresponding pointers. The [broker](../../scripts/e2e/lance_ranges.py)
+the corresponding pointers. The [broker](../../../scripts/e2e/lance_ranges.py)
 binds a fixed inventory and exact revision per scan. Only declared names
 map to Crab requests. Each response must have the requested range and
 length. The broker checks the bytes against the independent input before
 passing them over a private pipe. No repository credentials enter the worker.
-The [protocol tests](../../scripts/e2e/test_lance_ranges.py) reject foreign
+The [protocol tests](../../../scripts/e2e/test_lance_ranges.py) reject foreign
 paths, oversized or truncated messages, ignored ranges, mismatched offsets
 and incorrect content.
 
@@ -485,7 +485,7 @@ the sandbox test runs without a skip.
 
 ```sh
 export PATH="$PWD/server/lance-reader/target/debug:$PATH"
-python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py -v
+python -B -m unittest discover -s scripts/e2e -p test_lance_ranges.py -v
 ```
 
 ### Reproduce the measurements
@@ -503,9 +503,9 @@ python -m pip install lancedb==0.38.0 pylance==11.0.0 pyarrow==25.0.1 'fsspec[ht
 python -m playwright install chromium
 cargo build --locked --manifest-path server/lance-reader/Cargo.toml
 export PATH="$PWD/server/lance-reader/target/debug:$PATH"
-python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py
+python -B -m unittest discover -s scripts/e2e -p test_lance_ranges.py
 export CRAB_DATASET_QUALIFICATION_DIR="$HOME/Workspace/lance-100k"
-python -B crab/scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION_DIR" --rows 100000
+python -B scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION_DIR" --rows 100000
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_qualification -- --ignored --nocapture
 cargo test -p crab-server --locked --lib lancedb_reopens_a_private_paginated_split_in_source_order -- --ignored
 ```
@@ -513,9 +513,9 @@ cargo test -p crab-server --locked --lib lancedb_reopens_a_private_paginated_spl
 Repeat the generation and private qualification commands with a new directory
 and `--rows 10000000` for the large fixture. Omit `--rows` to check just the
 versioned table and private browser import. The
-[generator](../../scripts/e2e/qualify_dataset_lance.py) writes `report.json`
+[generator](../../../scripts/e2e/qualify_dataset_lance.py) writes `report.json`
 with package versions, reference rows, exact neighbors and HTTP traces.
-The [private client](../../scripts/e2e/qualify_dataset_lance_private.py)
+The [private client](../../../scripts/e2e/qualify_dataset_lance_private.py)
 writes `private.json` with separate worker, HTTP and object-store measurements.
 In each trace, offsets are zero-based with an exclusive end. `native` records
 individual worker reads and `http` records the requests after suffix reuse.
@@ -969,7 +969,7 @@ can preserve the binding. Test direct lookup and paginated listing separately.
 Ordinary [S3 writes](../../../server/docs/s3.md#write-objects)
 can publish a commit per object. A Lance transaction can write many objects.
 The separate coordinator accepts a frozen proposal from Data Studio or
-the optional [Python writer](../../scripts/lance_commit.py). The REST
+the optional [Python writer](../../../scripts/lance_commit.py). The REST
 catalog continues to serve reads.
 
 1. Resolve the exact Git parent and split under current write access. Record
@@ -1142,7 +1142,7 @@ snapshot after compaction and cleanup.
 - **6a.** After phases 2 and 3, pin the REST specification and publish a
   supported-operation matrix. Open a private split with an unmodified client
   and prove it sees the declared version even when later manifests exist.
-- **6b.** Exercise the [bounded writer](../../scripts/e2e/qualify_lance_commit.py)
+- **6b.** Exercise the [bounded writer](../../../scripts/e2e/qualify_lance_commit.py)
   with competing writers, replay, protected branches and private reads.
   Review mixed changes against the same Git parent in Data Studio. Reopen
   scalar and vector indexes and verify the next edit after an LFS upload.

@@ -138,7 +138,7 @@ crab mirror --force-lfs-check https://github.com/org/repo.git crab://my-bucket/o
 
 - `git` must be installed.
 - Git needs `git-remote-crab` on `PATH`. From the Crab source checkout,
-  run `make -C crab install` to install the CLI and helper.
+  run `make install` to install the CLI and helper.
 - `git-lfs` must be installed unless `--skip-lfs` is used.
 
 ## Related Commands

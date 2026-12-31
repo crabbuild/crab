@@ -76,7 +76,7 @@ and LIST are separate from GET. Bytes in and out are relative to RustFS.
 
 ### Locate the savings
 
-The [proxy](../../scripts/e2e/benchmark_hosted_git.py) classifies requests
+The [proxy](../../../scripts/e2e/benchmark_hosted_git.py) classifies requests
 by key or LIST prefix and retains only counters. The following selected
 categories are disjoint. Policy covers branch ruleset locks. Transfer
 covers deployment-wide tickets. Cellar covers storage paths with that name.
@@ -135,7 +135,7 @@ From the updated checkout set `OLD_BIN` to the prior release directory
 and put the tools on PATH. Use a fresh disposable service per invocation.
 
 ```sh
-bench=crab/scripts/e2e/benchmark_forgemark.py
+bench=scripts/e2e/benchmark_forgemark.py
 for server in git enroute; do
   python3 -B "$bench" --targets "$server" --writers 1 4 --seconds 60 --warmup 10
 done

@@ -8,8 +8,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
-      - "crab/scripts/*sdk*"
-      - "crab/scripts/tests/test_*sdk*"
+      - "scripts/*sdk*"
+      - "scripts/tests/test_*sdk*"
       - "crab/docs/architecture/crab-sdk*"
       - "crab/docs/architecture/sdk-*"
       - "cli/src/cmd/gc/**"
@@ -33,8 +33,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
-      - "crab/scripts/*sdk*"
-      - "crab/scripts/tests/test_*sdk*"
+      - "scripts/*sdk*"
+      - "scripts/tests/test_*sdk*"
       - "crab/docs/architecture/crab-sdk*"
       - "crab/docs/architecture/sdk-*"
       - "cli/src/cmd/gc/**"
@@ -109,9 +109,9 @@ jobs:
       - name: Check source and evidence contracts
         run: |
           cargo "+${SDK_MSRV}" fmt --all -- --check
-          python3 -m unittest discover -s crab/scripts/tests -p 'test_*sdk*.py'
-          python3 crab/scripts/verify_sdk_capabilities.py
-          python3 crab/scripts/check-sdk-features.py
+          python3 -m unittest discover -s scripts/tests -p 'test_*sdk*.py'
+          python3 scripts/verify_sdk_capabilities.py
+          python3 scripts/check-sdk-features.py
 
       - name: Test supported feature profiles
         run: |
@@ -167,7 +167,7 @@ jobs:
 
       - name: Package and compile external consumers
         run: >-
-          python3 crab/scripts/package_sdk.py
+          python3 scripts/package_sdk.py
           --output "$RUNNER_TEMP/sdk-package"
           --target-dir "$RUNNER_TEMP/sdk-package-target"
           --toolchain "${SDK_MSRV}"
@@ -222,7 +222,7 @@ jobs:
         run: |
           while read -r label expected target_kind target fixture_source; do
             fixture_digest="$(sha256sum "$fixture_source" | cut -d' ' -f1)"
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-metadata-evidence/${label}.json" \
               --backend in-memory --features storage --fixture-digest "$fixture_digest" \
               --expected-tests "$expected" --toolchain "$SDK_MSRV" --timeout-seconds 1200 -- \
@@ -328,7 +328,7 @@ jobs:
         run: |
           crab_binary="$CARGO_TARGET_DIR/debug/crab"
           if [ "$RUNNER_OS" = Windows ]; then crab_binary="$crab_binary.exe"; fi
-          python crab/scripts/qualify_sdk_native_rustfs.py \
+          python scripts/qualify_sdk_native_rustfs.py \
             --output "$RUNNER_TEMP/sdk-native-rustfs" \
             --toolchain "$SDK_MSRV" --crab "$crab_binary"
       - name: Upload native platform transfer evidence
@@ -438,12 +438,12 @@ jobs:
             echo "CRAB_SDK_TEST_EXAMPLES=$CARGO_TARGET_DIR/debug/examples"
             echo "CRAB_SDK_TEST_CRAB_BIN=$CARGO_TARGET_DIR/debug/crab"
             echo "CRAB_SDK_TEST_GIT_BIN=$(command -v git)"
-            echo "CRAB_SDK_TEST_READ_GUARD=$GITHUB_WORKSPACE/crab/scripts/verify-sdk-read-only.py"
+            echo "CRAB_SDK_TEST_READ_GUARD=$GITHUB_WORKSPACE/scripts/verify-sdk-read-only.py"
             echo "CRAB_SDK_TEST_READ_GUARD_REPORT=$RUNNER_TEMP/sdk-evidence/read-transport.json"
           } >> "$GITHUB_ENV"
       - name: Qualify read-only transport
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-evidence/read.json"
           --backend rustfs --features remote,files
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -457,7 +457,7 @@ jobs:
           -- --exact --ignored --nocapture
       - name: Qualify large ordinary trees
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-evidence/large-tree.json"
           --backend rustfs --features remote,files
           --fixture-digest "$(sha256sum crates/crab-sdk/tests/remote_blob/large_tree.rs | cut -d' ' -f1)"
@@ -473,7 +473,7 @@ jobs:
         run: |
           set -euo pipefail
           for test in remote_edit_round_trip_without_git stale_ref_batch_changes_no_refs initialization_preserves_foreign_content; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-evidence/${test}.json" \
               --backend rustfs --features remote,files,publish \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -486,7 +486,7 @@ jobs:
           done
           QUALIFICATION_BUCKET="$CRAB_SDK_TEST_S3_BUCKET" \
           QUALIFICATION_PREFIX="qualification/sdk-ref-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-evidence/ref_batches_rustfs_recover_without_git_after_restart.json" \
               --backend rustfs --features remote,files,publish \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -506,7 +506,7 @@ jobs:
           QUALIFICATION_BUCKET: ${{ env.CRAB_SDK_TEST_S3_BUCKET }}
           QUALIFICATION_PREFIX: qualification/http-receive-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-evidence/http-publication-faults.json"
           --backend rustfs --features publication
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -520,7 +520,7 @@ jobs:
           QUALIFICATION_BUCKET: ${{ env.CRAB_SDK_TEST_S3_BUCKET }}
           QUALIFICATION_PREFIX: qualification/http-push-sdk-${{ github.run_id }}-${{ github.run_attempt }}
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-evidence/native-http-sdk.json"
           --backend rustfs --features local
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -535,7 +535,7 @@ jobs:
         run: |
           set -euo pipefail
           for test in stage_commit_push_round_trip fetch_checkout_and_pull_round_trip conflict_continue_and_abort_round_trip; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-evidence/${test}.json" \
               --backend rustfs --features local \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -567,13 +567,13 @@ jobs:
         shell: bash
         run: |
           fixture_digest="$(sha256sum crates/crab-remote/src/local.rs | cut -d' ' -f1)"
-          python3 crab/scripts/qualify_sdk.py run \
+          python3 scripts/qualify_sdk.py run \
             --output "$RUNNER_TEMP/sdk-evidence/minimum-git-tools.json" \
             --backend filesystem --features local,publication --fixture-digest "$fixture_digest" \
             --expected-tests 8 --toolchain "$SDK_MSRV" \
             --git "$CRAB_SDK_TEST_GIT_BIN" --timeout-seconds 1200 -- \
             cargo "+${SDK_MSRV}" test -p crab-remote --locked --all-features --lib local::tests::
-          python3 crab/scripts/qualify_sdk.py run \
+          python3 scripts/qualify_sdk.py run \
             --output "$RUNNER_TEMP/sdk-evidence/minimum-git-local.json" \
             --backend filesystem --features remote,files,publish,local,service --fixture-digest "$fixture_digest" \
             --expected-tests 45 --toolchain "$SDK_MSRV" \
@@ -586,7 +586,7 @@ jobs:
         shell: bash
         run: |
           for test in stage_commit_push_round_trip fetch_checkout_and_pull_round_trip conflict_continue_and_abort_round_trip; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-evidence/minimum-git-${test}.json" \
               --backend rustfs --features local \
               --fixture-digest "$(sha256sum crates/crab-sdk/tests/local_round_trip.rs | cut -d' ' -f1)" \
@@ -597,7 +597,7 @@ jobs:
           done
           QUALIFICATION_BUCKET="$CRAB_SDK_TEST_S3_BUCKET" \
           QUALIFICATION_PREFIX="qualification/http-push-sdk-minimum-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-evidence/minimum-git-native-http.json" \
               --backend rustfs --features local \
               --fixture-digest "$(sha256sum crates/crab-sdk/tests/http_git/native_crab.rs | cut -d' ' -f1)" \
@@ -668,7 +668,7 @@ jobs:
           curl -fsS http://127.0.0.1:9000/health/ready >/dev/null
           aws --endpoint-url "$AWS_ENDPOINT_URL" s3api create-bucket --bucket "$CRAB_SDK_LARGE_BUCKET"
           mkdir -p "$RUNNER_TEMP/sdk-large-inputs" "$RUNNER_TEMP/sdk-read-cache"
-          python3 crab/scripts/generate-sdk-fixtures.py "$RUNNER_TEMP/sdk-large-inputs"
+          python3 scripts/generate-sdk-fixtures.py "$RUNNER_TEMP/sdk-large-inputs"
           echo "CRAB_SDK_LARGE_INPUTS=$RUNNER_TEMP/sdk-large-inputs" >> "$GITHUB_ENV"
       - name: Publish deterministic 1 GiB fixture
         run: |
@@ -692,7 +692,7 @@ jobs:
           --example core_crab_read --example remote_read
       - name: Run five cold and warm pairs
         run: >-
-          python3 crab/scripts/qualify_sdk.py benchmark-read
+          python3 scripts/qualify_sdk.py benchmark-read
           --output "$RUNNER_TEMP/sdk-read-performance"
           --cache-root "$RUNNER_TEMP/sdk-read-cache"
           --core "$CARGO_TARGET_DIR/release/examples/core_crab_read"
@@ -789,7 +789,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Qualify native S3 content reads
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-s3-evidence/read.json"
           --backend s3 --features remote,files
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -803,7 +803,7 @@ jobs:
         run: |
           set -euo pipefail
           fixture_digest="$(sha256sum crates/crab-sdk/tests/results.rs | cut -d' ' -f1)"
-          python3 crab/scripts/qualify_sdk.py run \
+          python3 scripts/qualify_sdk.py run \
             --output "$RUNNER_TEMP/sdk-s3-evidence/results.json" \
             --backend s3 --features results --fixture-digest "$fixture_digest" \
             --expected-tests 1 --toolchain "$SDK_MSRV" --timeout-seconds 1200 -- \
@@ -816,7 +816,7 @@ jobs:
         run: |
           set -euo pipefail
           for test in remote_edit_round_trip_without_git stale_ref_batch_changes_no_refs initialization_preserves_foreign_content; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-s3-evidence/${test}.json" \
               --backend s3 --features remote,files,publish \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -825,7 +825,7 @@ jobs:
               --features remote,files,publish --test remote_write "$test" \
               -- --exact --ignored --nocapture
           done
-          python3 crab/scripts/qualify_sdk.py run \
+          python3 scripts/qualify_sdk.py run \
             --output "$RUNNER_TEMP/sdk-s3-evidence/restart.json" \
             --backend s3 --features remote,files,publish \
             --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -839,7 +839,7 @@ jobs:
         run: |
           set -euo pipefail
           for test in stage_commit_push_round_trip fetch_checkout_and_pull_round_trip conflict_continue_and_abort_round_trip; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-s3-evidence/${test}.json" \
               --backend s3 --features local \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \
@@ -935,7 +935,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sdk-cloud-evidence"
       - name: Qualify GCS
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-cloud-evidence/gcs.json"
           --backend gcs --features remote,publish
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -945,7 +945,7 @@ jobs:
           -- --exact --ignored --nocapture
       - name: Qualify Azure
         run: >-
-          python3 crab/scripts/qualify_sdk.py run
+          python3 scripts/qualify_sdk.py run
           --output "$RUNNER_TEMP/sdk-cloud-evidence/azure.json"
           --backend azure --features remote,publish
           --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15
@@ -959,7 +959,7 @@ jobs:
           set -euo pipefail
           fixture_digest="$(sha256sum crates/crab-sdk/tests/results.rs | cut -d' ' -f1)"
           for provider in gcs azure; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-cloud-evidence/results-${provider}.json" \
               --backend "$provider" --features results --fixture-digest "$fixture_digest" \
               --expected-tests 1 --toolchain "$SDK_MSRV" --timeout-seconds 1200 -- \
@@ -1021,7 +1021,7 @@ jobs:
             expired_grant_succeeds_on_a_new_operation \
             denied_principal_cannot_reuse_another_clients_cache \
             managed_local_matrix_contract; do
-            python3 crab/scripts/qualify_sdk.py run \
+            python3 scripts/qualify_sdk.py run \
               --output "$RUNNER_TEMP/sdk-managed-evidence/${test}.json" \
               --backend managed --features local,service \
               --fixture-digest 38f0f2ca3cd8afbb9d29853c2f8cfd77ceac0caa37b23f1b43d5153041266b15 \

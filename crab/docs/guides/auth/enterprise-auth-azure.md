@@ -18,7 +18,7 @@ scope. Use Crab Auth when the service must restrict access with a SAS.
 
 ## Prerequisites
 
-- Crab installed (`make -C crab install`)
+- Crab installed (`make install`)
 - An Azure subscription with a storage account
 - Entra ID (Azure AD) tenant with admin access (platform admin)
 

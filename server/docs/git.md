@@ -109,7 +109,7 @@ and xorb reads. Native reads also publish temporary retention metadata
 to protect against concurrent garbage collection. Downloads create no
 additional permanent copy of the payload.
 
-Run the [interoperability scenario](../../crab/scripts/e2e/hosted_interop.py)
+Run the [interoperability scenario](../../scripts/e2e/hosted_interop.py)
 on isolated RustFS with the [development prerequisites](development.md#meet-the-prerequisites),
 Git, Git LFS, the AWS CLI, Caddy and OpenSSL. The fixture publishes directly,
 stages HTTPS reads, switches writers in both directions and rejects retired
@@ -121,7 +121,7 @@ CLI clone can access only the destination bucket. The scenario also checks
 an unrelated xorb, missing content, retries and stale snapshots.
 
 ```sh
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py \
+python3 -B scripts/e2e/run_serverless_git_rustfs.py \
   target/debug/crab target/debug/crab-server --interop
 ```
 

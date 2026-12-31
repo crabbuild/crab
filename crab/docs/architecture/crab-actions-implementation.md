@@ -148,7 +148,7 @@ also compares the matrix and each expanded dependency with GitHub's parser.
 
 | Input | GitHub-hosted runner | Crab image requirement |
 | --- | --- | --- |
-| Rust | [Bootstrap](../../scripts/ci-rust.sh) installs Rust 1.101.0, rustfmt and Clippy | Preinstall the same toolchain. Both paths check Rust and Cargo versions and invoke both components |
+| Rust | [Bootstrap](../../../scripts/ci-rust.sh) installs Rust 1.101.0, rustfmt and Clippy | Preinstall the same toolchain. Both paths check Rust and Cargo versions and invoke both components |
 | Workflow lint | Go runs actionlint 1.7.11 | Put actionlint 1.7.11 and ShellCheck on the image path. The workflow verifies the actionlint version before linting |
 | Browser | Playwright installs Chromium with OS dependencies | Preinstall the lockfile's Chromium headless shell and libraries. Set `PLAYWRIGHT_BROWSERS_PATH` to the image directory so the fresh job home can find it |
 
@@ -180,14 +180,14 @@ This path needs neither `jobs.container` syntax nor a Docker socket in a job.
 
 The [staging workflow](../../../.github/workflows/actions-media.yml) builds
 the [Ubuntu AMD64 CI image](../../../server/examples/actions/ci.Dockerfile)
-alongside the ARM64 smoke image. The [builder](../../scripts/release/build-actions-media.sh)
-uses [verified tool archives](../../scripts/release/ci-amd64.sha256) and
-[fresh dependency stores](../../scripts/release/prepare-actions-ci.sh).
+alongside the ARM64 smoke image. The [builder](../../../scripts/release/build-actions-media.sh)
+uses [verified tool archives](../../../scripts/release/ci-amd64.sha256) and
+[fresh dependency stores](../../../scripts/release/prepare-actions-ci.sh).
 Only registry data, the Cargo Git database and npm content cache enter the
 image. Every job can write to its own copy without persisting changes.
 
 1. Follow [build and signing](../../../RELEASING.md#crab-actions-staging-media).
-   The [offline check](../../scripts/release/check-actions-ci.sh) uses the
+   The [offline check](../../../scripts/release/check-actions-ci.sh) uses the
    exported image with UID/GID 65534, a fresh home and no external network.
    It runs the pinned setup-node action under the executor's 400-process
    limit, checks Rust and actionlint against the workflow, fetches the locked
@@ -199,7 +199,7 @@ image. Every job can write to its own copy without persisting changes.
    uses Google Fonts. Test `fonts.googleapis.com` and `fonts.gstatic.com`
    through [approved HTTPS](../../../server/CELLAR.md#network-access-for-jobs)
    before enabling web builds. No repository credentials or GitHub egress.
-3. Verify the [catalog](../../scripts/release/verify_actions_catalog.py).
+3. Verify the [catalog](../../../scripts/release/verify_actions_catalog.py).
    Pin the signed image in executor configuration and approvals. Record
    server source, SDK, platform, engine, `runsc`, image and fence IDs,
    catalog digest and tool versions. Reject mismatched builds. Drain and
@@ -246,7 +246,7 @@ collector rejects shallow history and checks Git connectivity. At
 162,972 objects in 197,747,081 bytes. Measure the server-generated pack
 separately against 400,000 objects and 256 MiB.
 
-[Record inputs](../../scripts/ci-inputs.py) after classification. The
+[Record inputs](../../../scripts/ci-inputs.py) after classification. The
 `linux-ci-inputs` artifact records the run, attempt, tested commit, tree,
 ordered parents, comparison and four flags. Documentation checks consume
 the recorded diff base. Rust consumes the baseline job output and fails if
@@ -264,7 +264,7 @@ the contract with itself, preserving the main checkout at the event SHA.
 Advance main between jobs and before a rerun. Require the same inputs for
 each attempt of a run. Start a new run to test a newer baseline.
 
-[Suite reports](../../scripts/ci-test.py) retain aggregate counts and exits
+[Suite reports](../../../scripts/ci-test.py) retain aggregate counts and exits
 in `linux-ci-tests-*`. The self-hosted wrapper keeps the first 256 KiB
 through the current read and up to 64 KiB of trailing diagnostics. Log
 visibility still follows the signed policy. Playwright lists every test and distributes consecutive tests round-robin

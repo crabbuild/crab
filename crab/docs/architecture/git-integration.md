@@ -136,10 +136,10 @@ and ETag evidence before Crab claims provider parity.
 | `packfile-uris`, `object-info`, `ref-in-want`, date/ref shallow selectors | Unsupported and rejected explicitly | parser/option contract tests | expected-failure cases |
 
 The manual evidence owner for the protocol-v2 and partial-clone rows is
-`crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py`. It uses one
+`scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py`. It uses one
 unique remote prefix per run, verifies expected failures as non-zero commands,
 and never performs bucket-wide cleanup. The complete-pack rows remain owned by
-`crab/scripts/e2e/run_add_commit_push_rustfs_smoke.py`.
+`scripts/e2e/run_add_commit_push_rustfs_smoke.py`.
 
 The protocol-v2 and partial-clone rows describe the implemented development-
 line profile. RustFS is qualified; provider and released-artifact evidence is

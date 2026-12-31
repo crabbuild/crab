@@ -2733,7 +2733,7 @@ still completes while Actions work is due.
 
 #### Offline release catalog verification
 
-Run the [media verifier](../../scripts/release/verify_actions_catalog.py)
+Run the [media verifier](../../../scripts/release/verify_actions_catalog.py)
 from the trusted release checkout. Supply the PEM verification key,
 expected server commit and target platform independently of the media.
 The detached Ed25519 signature covers the exact JSON bytes (at most 16 KiB).
@@ -2758,7 +2758,7 @@ Use Python 3.14 or later for zstd layers. Each image can expand to at most
 4 GiB. Put `TMPDIR` on a volume with space for the largest expanded runner
 layer and both selected images when installing.
 
-The [image check](../../scripts/release/actions_image.py) compares the installed
+The [image check](../../../scripts/release/actions_image.py) compares the installed
 checkout and setup-node trees, Node 20 binary and Node 22 tool cache with the
 verified inputs. It checks regular file contents, modes, npm links and the
 completion marker without extracting files to the host. Build with the
@@ -2788,7 +2788,7 @@ On the installation host run only the verification command with the
 independently trusted Ed25519 PEM public key.
 
 ```sh
-python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+python3 -B scripts/release/verify_actions_catalog.py "$media" \
   --prepare --source "$(git rev-parse HEAD)" --platform linux/arm64 \
   --runner-manifest "$runner_manifest" --fence-manifest "$fence_manifest" \
   --image "$runner_id" --fence-image "$fence_id" \
@@ -2796,9 +2796,9 @@ python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
 openssl pkeyutl -sign -rawin -inkey "$offline_release_key" \
   -in "$media/catalog.json" -out "$media/catalog.sig"
 
-python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+python3 -B scripts/release/verify_actions_catalog.py "$media" \
   --key "$trusted_key" --source "$(git rev-parse HEAD)" --platform linux/arm64
-python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+python3 -B -m unittest scripts.tests.test_verify_actions_catalog
 ```
 
 Verification alone prints a receipt and leaves Docker untouched. To load
@@ -2807,7 +2807,7 @@ local Docker socket. Check the daemon's `runsc` registration after any
 restart. Use `--overlay2=root:self,size=68719476736` for the CI runner.
 
 ```sh
-python3 -B crab/scripts/release/verify_actions_catalog.py "$media" \
+python3 -B scripts/release/verify_actions_catalog.py "$media" \
   --key "$trusted_key" --source "$source" --platform linux/arm64 \
   --install-socket /var/run/docker.sock
 ```
@@ -2861,14 +2861,14 @@ and keep `receipt` outside it. Run from the repository root.
 
 ```sh
 set -eu
-python3 -B crab/scripts/release/package_actions.py "$media" \
+python3 -B scripts/release/package_actions.py "$media" \
   --output "$release" --key "$trusted_key" --source "$source" \
   --platform linux/arm64 > "$receipt"
 openssl pkeyutl -sign -rawin -inkey "$installer_signing_key" \
   -in "$release/crab-actions.pyz" -out "$release/installer.sig"
 ```
 
-The [packager](../../scripts/release/package_actions.py) checks the finished
+The [packager](../../../scripts/release/package_actions.py) checks the finished
 archive with the packaged verifier before publishing the directory. The
 receipt includes both SHA-256 digests. The installer carries the verifier
 and input pins. The archive contains only the catalog, signature, two OCI

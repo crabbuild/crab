@@ -2540,7 +2540,7 @@ measurements, read-only request auditing, and later delivery phases remain open.
 
 ### Reproducible large-file qualification inputs
 
-`crab/scripts/generate-sdk-fixtures.py OUTPUT_DIRECTORY` now generates the exact
+`scripts/generate-sdk-fixtures.py OUTPUT_DIRECTORY` now generates the exact
 version-one fixture manifest with 1 MiB SHAKE-256 blocks, checks each declared
 SHA-256, and publishes without replacing existing files. The output directory
 must already exist on the external qualification volume. Memory use during
@@ -2791,7 +2791,7 @@ RustFS is reachable at `host.docker.internal:9000`.
 The release SDK example build is in progress (`sdk-linux-release-build.log`).
 Do not count it as a completed Linux build until its terminal result is checked.
 
-`crab/scripts/measure-sdk-read.py` prepares one fresh-process Linux measurement:
+`scripts/measure-sdk-read.py` prepares one fresh-process Linux measurement:
 it launches only the SDK reader, checks exact expected stdout/exit status, and
 reports child peak RSS, CPU and elapsed time. CLI help runs inside the container.
 No Linux SDK read or memory result is claimed by this setup checkpoint.
@@ -2912,7 +2912,7 @@ Dependency-wide clippy stops on `nonminimal_bool` in unchanged
 
 ### Independent read-only HTTP guard
 
-`crab/scripts/verify-sdk-read-only.py` runs the real read example through a local
+`scripts/verify-sdk-read-only.py` runs the real read example through a local
 HTTP proxy that forwards GET/HEAD and rejects/counts mutation methods. Unknown
 verbs also invalidate qualification. It verifies exact expected example output,
 requires observed read traffic for each case, records per-case request counts,
@@ -3044,7 +3044,7 @@ comparison, cross-OS matrix, or completion of the write/local/managed phases.
 
 ### Automated SDK dependency boundaries
 
-`crab/scripts/check-sdk-features.py` checks Cargo normal dependency trees for
+`scripts/check-sdk-features.py` checks Cargo normal dependency trees for
 all target platforms. It uses actual defaults for the default profile, and
 explicit features with defaults disabled for remote and remote/content. The
 gate rejects runtime/storage owners in the default profile, hydration owners

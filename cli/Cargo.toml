@@ -116,7 +116,7 @@ watch = ["crab-workflow/watch"]
 #
 # The `gix-all` meta-flag activates every per-requirement adoption
 # at once. The checked combined surface is exercised by the
-# `nfs-feature-gate` target in `crab/Makefile` and by the release
+# `nfs-feature-gate` target in `Makefile` and by the release
 # archive checks in `.github/workflows/release.yml`.
 
 gix-transport    = []  # Deprecated released transport compatibility API; v2 uses local wire

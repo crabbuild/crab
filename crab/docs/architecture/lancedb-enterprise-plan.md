@@ -32,9 +32,9 @@ and the production rollout gates below remain open.
 | 01 reconciles the staged JSONL editor with the Lance grid and preserves large IDs in ranked results. | Reproduce two adjacent IDs in Chromium. Review the exact value after following a result. Exercise both editors. |
 | 02–04 verify the packaged sibling reader, negotiate a protocol, bound worker concurrency and record admission and decoding time. | Build and launch the release image. Qualify both sandboxes, cancellation and the full scale matrix. |
 | 05 adds repository read-token access and opt-in whole-split key validation to exact retrieval. | Run the new Rust rank and private routing tests. Verify denial outside the repository and after revocation. |
-| 06 adds the [trusted runner](../../../server/examples/ci/retrieval_checks.py), [HTTP tests](../../../server/examples/ci/test_retrieval_checks.py) and a [private integration scenario](../../scripts/e2e/qualify_dataset_lance_private.py). | Run both the standalone tests and the live fixture. A simulated HTTP response alone cannot clear this gate. |
+| 06 adds the [trusted runner](../../../server/examples/ci/retrieval_checks.py), [HTTP tests](../../../server/examples/ci/test_retrieval_checks.py) and a [private integration scenario](../../../scripts/e2e/qualify_dataset_lance_private.py). | Run both the standalone tests and the live fixture. A simulated HTTP response alone cannot clear this gate. |
 | 07–08 bind [confirmation](../../../server/docs/checks.md#require-retrieval-evidence) to a trusted pipeline and display per-query scores and pinned hits in check details. | Demonstrate blocked merge, repair, queue promotion, revocation and policy rotation on the running service. |
-| 09–12 add [managed snapshots](../../../server/docs/managed-lance.md), verified multipart uploads and one append over a Git parent. | Use the [two-writer fixture](../../scripts/e2e/managed_lance.py). Confirm receipt recovery, exact pins and no grant through a Git marker. |
+| 09–12 add [managed snapshots](../../../server/docs/managed-lance.md), verified multipart uploads and one append over a Git parent. | Use the [two-writer fixture](../../../scripts/e2e/managed_lance.py). Confirm receipt recovery, exact pins and no grant through a Git marker. |
 | 13 keeps in-flight publication pinned and exposes bounded pre-publication reclamation. | Kill the owner at each transition. Restore the ledger, retry lost receipts and compare dry-run counts before deleting any bytes. |
 | 14 adds [local inventory](../../../server/examples/lance_inventory.py) and exact read-only attachment. | Recheck source identity and the approved pin, then compare source and attached results under both principals. |
 
@@ -122,8 +122,8 @@ on independent hosts before sending traffic to a new generation.
 
 The following checks used the compiled `crab-server` library test harness,
 its embedded UI, disposable private repositories and the isolated reader.
-The [prepared release fixture](../../scripts/e2e/qualify_lance_releases.py)
-and [native Git fixture](../../scripts/e2e/qualify_lance_release.py) used
+The [prepared release fixture](../../../scripts/e2e/qualify_lance_releases.py)
+and [native Git fixture](../../../scripts/e2e/qualify_lance_release.py) used
 the trusted runner with a local CI transport.
 
 | Server test | Observed result |
@@ -165,7 +165,7 @@ Its seccomp probe passed, a missing handshake failed and two pinned versions
 matched the reference rows. Indexed search covered a deletion and an unindexed
 append with a key above the JavaScript safe integer range.
 
-Both production phase gates remain open. Run the [image probe](../../scripts/e2e/check_lance_image.sh)
+Both production phase gates remain open. Run the [image probe](../../../scripts/e2e/check_lance_image.sh)
 in the deployment image, repeat the private suite with the packaged reader,
 and qualify independent hosts, owner loss during publication, grant revocation
 during reads and the full scale matrix. Local results do not establish
@@ -530,7 +530,7 @@ python -B -m unittest discover -s server/examples/ci -p 'test_retrieval_checks.p
 python -B -m unittest discover -s server/examples/ci -p 'test_lance_release.py'
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_release_requires_verified_promotion_and_rollback -- --ignored --nocapture
 python -B -m unittest discover -s server/examples -p 'test_lance_inventory.py'
-python -B -m unittest discover -s crab/scripts/e2e -p 'test_lance_ranges.py'
+python -B -m unittest discover -s scripts/e2e -p 'test_lance_ranges.py'
 cargo nextest run -p crab-server --locked dataset_read_token_can_query search::tests retrieval_ lance::tests lance::worker::tests
 cargo build --locked --manifest-path server/lance-reader/Cargo.toml
 ```

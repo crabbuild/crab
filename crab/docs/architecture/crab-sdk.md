@@ -623,7 +623,7 @@ Work:
 1. Create `crab/docs/architecture/sdk-capabilities.json` from section 8 with
    operation, backend, status, phase, and required test-name fields; generate its
    Markdown view. This is a new SDK matrix, not a change to the Git baseline.
-2. Add `crab/scripts/verify_sdk_capabilities.py` to reject missing/duplicate
+2. Add `scripts/verify_sdk_capabilities.py` to reject missing/duplicate
    cells, unresolved test references, and unsupported statuses. Tests must be
    discoverable once their phase activates; future phases remain `planned`.
 3. Record the exact Rust toolchain used by current CI. Compute the highest
@@ -901,7 +901,7 @@ user-visible contracts and are the initial matrix validator references.
 | 5 | `crates/crab-sdk/tests/local_pull.rs` | `ff_only_preserves_diverged_head`, `merge_and_rebase_resume_conflicts`, `hydration_failure_reports_new_head`, `abort_preserves_later_user_edits` |
 | 6 | `crates/crab-sdk/tests/managed.rs` | `managed_lifecycle_round_trip`, `revoked_push_never_commits`, `lost_finalize_reuses_push_id`, `placement_change_invalidates_cached_access` |
 | 6 | `crates/crab-sdk/tests/http_git/main.rs` | `native_http_round_trip`, `server_force_rejection_is_typed`, `lost_acknowledgement_is_indeterminate` |
-| 7 | `crab/scripts/qualify_sdk.py` | Runs real-backend targets and independent Git/byte checks; emits the required report fields |
+| 7 | `scripts/qualify_sdk.py` | Runs real-backend targets and independent Git/byte checks; emits the required report fields |
 | 8 | `crates/crab-sdk/tests/package-consumer/` | Separate workspace for minimal, remote/files, Results, local and service published-package consumers; package closure follows Cargo's declared workspace runtime/build dependencies |
 
 Live-backend tests may be opt-in locally. The qualification runner must select
@@ -925,8 +925,8 @@ CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-2485-sdk" cargo test -p 
 CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-2485-sdk" cargo test -p crab-sdk --locked --no-default-features --features local,service
 CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-2485-sdk" cargo clippy -p crab-sdk -p crab-remote --locked --all-targets --all-features -- -D warnings
 CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-2485-sdk" cargo doc -p crab-sdk --locked --all-features --no-deps
-python3 crab/scripts/verify_sdk_capabilities.py
-python3 crab/scripts/check-sdk-features.py
+python3 scripts/verify_sdk_capabilities.py
+python3 scripts/check-sdk-features.py
 ```
 
 Feature CI additionally builds `service` alone and with `remote`, `remote,files`

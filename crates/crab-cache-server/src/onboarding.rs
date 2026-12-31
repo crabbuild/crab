@@ -1302,7 +1302,6 @@ crab doctor --cache-service-active-probe --json
 ## 4. Prove Object-Store Traffic Reduction
 
 ```bash
-cd crab
 make cache-service-onboarding-rustfs-smoke
 make cache-service-release-gate \
   CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \

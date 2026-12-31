@@ -176,7 +176,7 @@ passed in isolation, including on the build with the Git publication drain fix.
 
 ## Hosted creation on RustFS
 
-The hosted [CLI round trip](../../crab/scripts/e2e/run_serverless_git_rustfs.py)
+The hosted [CLI round trip](../../scripts/e2e/run_serverless_git_rustfs.py)
 starts a standalone server with Cellar bucket durability and a fresh local
 RustFS bucket. The first private `crab repo create demo --private --clone`
 used to prepare all 17 row partitions during reservation, audit acknowledgement

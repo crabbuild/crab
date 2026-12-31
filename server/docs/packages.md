@@ -309,7 +309,7 @@ on the surviving node, resumes and replays a lost response. The backup drill
 also checks the pause, short-lived writer policy, quota, charged bytes,
 revocations, receipts, tags and payload bytes after restore.
 
-The [RustFS meter](../../crab/scripts/e2e/qualify_registry_storage.py)
+The [RustFS meter](../../scripts/e2e/qualify_registry_storage.py)
 accepts the compiled `crab-server` library test executable. It counts payload
 traffic for two tenants publishing one 17 MiB Xet layer each, then serving
 32 cold and 32 warm 64 KiB ranges at concurrency eight. The combined budget

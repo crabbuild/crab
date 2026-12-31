@@ -923,7 +923,7 @@ verified, followed by application-state and Git-ref checks. This remains prior
 image evidence. Current-source image/recovery CI and combined performance
 acceptance remain open.
 
-The verified relay is `crab/scripts/e2e/native_provider_meter.mjs`. It requires
+The verified relay is `scripts/e2e/native_provider_meter.mjs`. It requires
 Node 22 and an existing output directory. It accepts only a local HTTP upstream;
 its service file supplies `meter_url` and `provider_url` for the qualification
 observer. It streams without caching, retrying, or fault injection. The Python
@@ -938,9 +938,9 @@ fault fixture remains the owner of corruption/authorization fault tests.
 }
 ```
 
-Run `node crab/scripts/e2e/native_provider_meter.mjs qualification/meter.json`;
+Run `node scripts/e2e/native_provider_meter.mjs qualification/meter.json`;
 stop it with SIGTERM in its own process/container namespace after callers
-drain. `python3 -B -m unittest discover -s crab/scripts/e2e -p
+drain. `python3 -B -m unittest discover -s scripts/e2e -p
 test_native_provider_meter.py` verifies canonical counter parity. The current
 server, worker quotas, fixed sample counts and engineering thresholds are
 unchanged.

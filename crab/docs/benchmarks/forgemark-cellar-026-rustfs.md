@@ -42,7 +42,7 @@ successful release versions, scoped to the store client and key. A stale
 version loses the provider CAS and requires an authoritative holder check.
 A cold claim and a unique plan still need the normal acquisition path.
 
-The [proxy](../../scripts/e2e/benchmark_hosted_git.py) classifies lock
+The [proxy](../../../scripts/e2e/benchmark_hosted_git.py) classifies lock
 traffic by path, including transfer admission, LFS, policy, plans and
 other locks. Creates and updates count PUTs with If-None-Match and
 If-Match respectively. Each column is per HTTP 200 receive-pack response.
@@ -217,7 +217,7 @@ native Xet and Git LFS history. The initial 502 remains unexplained.
 ## Reproduce
 
 Use the [pinned tools](forgemark-group-release-rustfs.md#reproduce) and
-the updated [harness](../../scripts/e2e/benchmark_forgemark.py) for both
+the updated [harness](../../../scripts/e2e/benchmark_forgemark.py) for both
 builds. Run from the repository root, setting `BIN` to each release
 directory. The baseline was the previous PR release build at `7d0125d`
 with Cellar 0.2.4. Both builds include the same group commit protocol.
@@ -225,9 +225,9 @@ The comparison measures the SDK upgrade and Crab changes together.
 Use the updated proxy for both builds so conditional write counts match.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
 ```
 
 Keep the whole storage root, including shared Xet objects. Pending

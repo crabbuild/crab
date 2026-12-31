@@ -50,7 +50,7 @@ Apple M2 Max.
 
 ## Storage costs per receive
 
-The [proxy](../../scripts/e2e/benchmark_hosted_git.py) counts all completed
+The [proxy](../../../scripts/e2e/benchmark_hosted_git.py) counts all completed
 RustFS calls during a level, including discovery, warmup, retries, cleanup
 and overlapping maintenance. Sampling ends 300 ms after ForgeMark exits.
 Later work and restart verification are outside the window. A receive is
@@ -135,13 +135,13 @@ mirror comparison against advertised heads. Crab restarted before each
 mirror clone. The final rebase changed only desktop and CLI terminal code
 relative to the tested sources.
 
-The [interoperability run](../../scripts/e2e/hosted_interop.py) passed
+The [interoperability run](../../../scripts/e2e/hosted_interop.py) passed
 direct and hosted Git, native Xet and historical LFS recovery on RustFS.
 
 ## Reproduce
 
 Follow the [build and tool instructions](forgemark-group-release-rustfs.md#reproduce).
-Run the [harness](../../scripts/e2e/benchmark_forgemark.py) from the repository
+Run the [harness](../../../scripts/e2e/benchmark_forgemark.py) from the repository
 root with `BIN` set to each release directory. The baseline used the
 previous PR binaries built at `5e6aa667c57`, corresponding to `76f67bb`
 before its desktop and CLI terminal rebase. The updated build includes
@@ -149,9 +149,9 @@ the standalone CLI ref grants from `077b0c4c3d8`. The server benchmark
 uses neither direct CLI pushes nor those grants.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
 ```
 
 Preserve the whole storage root, including shared Xet objects. Pending

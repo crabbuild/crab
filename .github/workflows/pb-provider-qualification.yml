@@ -8,54 +8,54 @@ on:
       - ".github/workflows/provider-cdn-qualification.yml"
       - "cli/tests/provider_qualification.rs"
       - "cli/Cargo.toml"
-      - "crab/scripts/verify-provider-qualification-report.py"
-      - "crab/scripts/cdn_qualification.py"
-      - "crab/scripts/release_cli_features.py"
-      - "crab/scripts/release/verify-cdn-release-evidence.py"
-      - "crab/scripts/e2e/test_cdn_qualification.py"
-      - "crab/scripts/e2e/test_cdn_release_qualification.py"
-      - "crab/scripts/e2e/run_cdn_transport_checks.py"
-      - "crab/scripts/e2e/cdn_viewer_issuer.py"
-      - "crab/scripts/e2e/test_cdn_viewer_issuer_qualification.py"
-      - "crab/scripts/e2e/collect_private_cdn_binding.py"
-      - "crab/scripts/e2e/test_cdn_private_binding_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_key_rotation.py"
-      - "crab/scripts/e2e/collect_cdn_cache_reuse.py"
-      - "crab/scripts/e2e/collect_cdn_managed_issuer.py"
-      - "crab/scripts/e2e/test_cdn_managed_issuer_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_scoped_view.py"
-      - "crab/scripts/e2e/collect_cdn_historical_origin.py"
-      - "crab/scripts/e2e/test_cdn_historical_origin_qualification.py"
-      - "crab/scripts/e2e/test_cdn_transport_qualification.py"
-      - "crab/scripts/e2e/collect_cloudfront_deployment_policy.py"
-      - "crab/scripts/e2e/collect_cdn_viewer_requests.py"
-      - "crab/scripts/e2e/collect_cloudfront_access_logs.py"
-      - "crab/scripts/e2e/collect_azure_access_logs.py"
-      - "crab/scripts/e2e/test_cdn_viewer_requests_qualification.py"
-      - "crab/scripts/e2e/test_cdn_cloudfront_deployment_qualification.py"
-      - "crab/scripts/e2e/cdn_deployment_policy_cli.py"
-      - "crab/scripts/e2e/collect_cloud_cdn_deployment_policy.py"
-      - "crab/scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
-      - "crab/scripts/e2e/collect_front_door_deployment_policy.py"
-      - "crab/scripts/e2e/test_cdn_front_door_deployment_qualification.py"
+      - "scripts/verify-provider-qualification-report.py"
+      - "scripts/cdn_qualification.py"
+      - "scripts/release_cli_features.py"
+      - "scripts/release/verify-cdn-release-evidence.py"
+      - "scripts/e2e/test_cdn_qualification.py"
+      - "scripts/e2e/test_cdn_release_qualification.py"
+      - "scripts/e2e/run_cdn_transport_checks.py"
+      - "scripts/e2e/cdn_viewer_issuer.py"
+      - "scripts/e2e/test_cdn_viewer_issuer_qualification.py"
+      - "scripts/e2e/collect_private_cdn_binding.py"
+      - "scripts/e2e/test_cdn_private_binding_qualification.py"
+      - "scripts/e2e/collect_cdn_key_rotation.py"
+      - "scripts/e2e/collect_cdn_cache_reuse.py"
+      - "scripts/e2e/collect_cdn_managed_issuer.py"
+      - "scripts/e2e/test_cdn_managed_issuer_qualification.py"
+      - "scripts/e2e/collect_cdn_scoped_view.py"
+      - "scripts/e2e/collect_cdn_historical_origin.py"
+      - "scripts/e2e/test_cdn_historical_origin_qualification.py"
+      - "scripts/e2e/test_cdn_transport_qualification.py"
+      - "scripts/e2e/collect_cloudfront_deployment_policy.py"
+      - "scripts/e2e/collect_cdn_viewer_requests.py"
+      - "scripts/e2e/collect_cloudfront_access_logs.py"
+      - "scripts/e2e/collect_azure_access_logs.py"
+      - "scripts/e2e/test_cdn_viewer_requests_qualification.py"
+      - "scripts/e2e/test_cdn_cloudfront_deployment_qualification.py"
+      - "scripts/e2e/cdn_deployment_policy_cli.py"
+      - "scripts/e2e/collect_cloud_cdn_deployment_policy.py"
+      - "scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
+      - "scripts/e2e/collect_front_door_deployment_policy.py"
+      - "scripts/e2e/test_cdn_front_door_deployment_qualification.py"
       - "crab/deploy/cdn/**"
-      - "crab/scripts/e2e/collect_cdn_fixture_cleanup.py"
-      - "crab/scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
-      - "crab/scripts/e2e/assemble_cdn_qualification.py"
-      - "crab/scripts/e2e/test_cdn_assembly_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_product_metrics.py"
-      - "crab/scripts/e2e/test_cdn_product_qualification.py"
-      - "crab/scripts/e2e/run_cdn_git_workload.py"
-      - "crab/scripts/e2e/run_cdn_sdk_workload.py"
-      - "crab/scripts/e2e/run_cdn_desktop_workload.py"
-      - "crab/scripts/e2e/test_cdn_desktop_workload_qualification.py"
-      - "crab/scripts/e2e/run_cdn_sdk_hydration.py"
-      - "crab/scripts/e2e/run_cdn_mount_workload.py"
-      - "crab/scripts/e2e/test_cdn_sdk_workload_qualification.py"
-      - "crab/scripts/e2e/test_cdn_sdk_hydration_qualification.py"
-      - "crab/scripts/e2e/run_cdn_service_read.py"
-      - "crab/scripts/e2e/verify_cdn_service_lifecycle.py"
-      - "crab/scripts/e2e/test_cdn_service_read_qualification.py"
+      - "scripts/e2e/collect_cdn_fixture_cleanup.py"
+      - "scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
+      - "scripts/e2e/assemble_cdn_qualification.py"
+      - "scripts/e2e/test_cdn_assembly_qualification.py"
+      - "scripts/e2e/collect_cdn_product_metrics.py"
+      - "scripts/e2e/test_cdn_product_qualification.py"
+      - "scripts/e2e/run_cdn_git_workload.py"
+      - "scripts/e2e/run_cdn_sdk_workload.py"
+      - "scripts/e2e/run_cdn_desktop_workload.py"
+      - "scripts/e2e/test_cdn_desktop_workload_qualification.py"
+      - "scripts/e2e/run_cdn_sdk_hydration.py"
+      - "scripts/e2e/run_cdn_mount_workload.py"
+      - "scripts/e2e/test_cdn_sdk_workload_qualification.py"
+      - "scripts/e2e/test_cdn_sdk_hydration_qualification.py"
+      - "scripts/e2e/run_cdn_service_read.py"
+      - "scripts/e2e/verify_cdn_service_lifecycle.py"
+      - "scripts/e2e/test_cdn_service_read_qualification.py"
       - "crates/crab-sdk/examples/cdn-sdk-read/**"
       - "crates/crab-sdk/build.rs"
       - "crates/crab-remote-git/src/reader/edge_entry.rs"
@@ -66,14 +66,14 @@ on:
       - "crates/crab-read/src/read_retention.rs"
       - "crates/crab-read/src/store_client/mod.rs"
       - "crates/crab-read/src/store_client/**"
-      - "crab/scripts/e2e/collect_cdn_git_native_ref.py"
+      - "scripts/e2e/collect_cdn_git_native_ref.py"
       - "cli/examples/cdn-native-ref.rs"
-      - "crab/scripts/e2e/test_cdn_git_workload_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_git_performance.py"
-      - "crab/scripts/e2e/test_cdn_git_performance_qualification.py"
-      - "crab/scripts/e2e/test_verify_provider_qualification_report.py"
-      - "crab/scripts/e2e/run_add_commit_push_rustfs_smoke.py"
-      - "crab/scripts/e2e/test_add_commit_push_source.py"
+      - "scripts/e2e/test_cdn_git_workload_qualification.py"
+      - "scripts/e2e/collect_cdn_git_performance.py"
+      - "scripts/e2e/test_cdn_git_performance_qualification.py"
+      - "scripts/e2e/test_verify_provider_qualification_report.py"
+      - "scripts/e2e/run_add_commit_push_rustfs_smoke.py"
+      - "scripts/e2e/test_add_commit_push_source.py"
       - "crates/crab-storage/**"
       - "crates/crab-lfs/src/object_store/mod.rs"
       - "crates/crab-lfs/src/object_store/stream_tests.rs"
@@ -118,54 +118,54 @@ on:
       - ".github/workflows/provider-cdn-qualification.yml"
       - "cli/tests/provider_qualification.rs"
       - "cli/Cargo.toml"
-      - "crab/scripts/verify-provider-qualification-report.py"
-      - "crab/scripts/cdn_qualification.py"
-      - "crab/scripts/release_cli_features.py"
-      - "crab/scripts/release/verify-cdn-release-evidence.py"
-      - "crab/scripts/e2e/test_cdn_qualification.py"
-      - "crab/scripts/e2e/test_cdn_release_qualification.py"
-      - "crab/scripts/e2e/run_cdn_transport_checks.py"
-      - "crab/scripts/e2e/cdn_viewer_issuer.py"
-      - "crab/scripts/e2e/test_cdn_viewer_issuer_qualification.py"
-      - "crab/scripts/e2e/collect_private_cdn_binding.py"
-      - "crab/scripts/e2e/test_cdn_private_binding_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_key_rotation.py"
-      - "crab/scripts/e2e/collect_cdn_cache_reuse.py"
-      - "crab/scripts/e2e/collect_cdn_managed_issuer.py"
-      - "crab/scripts/e2e/test_cdn_managed_issuer_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_scoped_view.py"
-      - "crab/scripts/e2e/collect_cdn_historical_origin.py"
-      - "crab/scripts/e2e/test_cdn_historical_origin_qualification.py"
-      - "crab/scripts/e2e/test_cdn_transport_qualification.py"
-      - "crab/scripts/e2e/collect_cloudfront_deployment_policy.py"
-      - "crab/scripts/e2e/collect_cdn_viewer_requests.py"
-      - "crab/scripts/e2e/collect_cloudfront_access_logs.py"
-      - "crab/scripts/e2e/collect_azure_access_logs.py"
-      - "crab/scripts/e2e/test_cdn_viewer_requests_qualification.py"
-      - "crab/scripts/e2e/test_cdn_cloudfront_deployment_qualification.py"
-      - "crab/scripts/e2e/cdn_deployment_policy_cli.py"
-      - "crab/scripts/e2e/collect_cloud_cdn_deployment_policy.py"
-      - "crab/scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
-      - "crab/scripts/e2e/collect_front_door_deployment_policy.py"
-      - "crab/scripts/e2e/test_cdn_front_door_deployment_qualification.py"
+      - "scripts/verify-provider-qualification-report.py"
+      - "scripts/cdn_qualification.py"
+      - "scripts/release_cli_features.py"
+      - "scripts/release/verify-cdn-release-evidence.py"
+      - "scripts/e2e/test_cdn_qualification.py"
+      - "scripts/e2e/test_cdn_release_qualification.py"
+      - "scripts/e2e/run_cdn_transport_checks.py"
+      - "scripts/e2e/cdn_viewer_issuer.py"
+      - "scripts/e2e/test_cdn_viewer_issuer_qualification.py"
+      - "scripts/e2e/collect_private_cdn_binding.py"
+      - "scripts/e2e/test_cdn_private_binding_qualification.py"
+      - "scripts/e2e/collect_cdn_key_rotation.py"
+      - "scripts/e2e/collect_cdn_cache_reuse.py"
+      - "scripts/e2e/collect_cdn_managed_issuer.py"
+      - "scripts/e2e/test_cdn_managed_issuer_qualification.py"
+      - "scripts/e2e/collect_cdn_scoped_view.py"
+      - "scripts/e2e/collect_cdn_historical_origin.py"
+      - "scripts/e2e/test_cdn_historical_origin_qualification.py"
+      - "scripts/e2e/test_cdn_transport_qualification.py"
+      - "scripts/e2e/collect_cloudfront_deployment_policy.py"
+      - "scripts/e2e/collect_cdn_viewer_requests.py"
+      - "scripts/e2e/collect_cloudfront_access_logs.py"
+      - "scripts/e2e/collect_azure_access_logs.py"
+      - "scripts/e2e/test_cdn_viewer_requests_qualification.py"
+      - "scripts/e2e/test_cdn_cloudfront_deployment_qualification.py"
+      - "scripts/e2e/cdn_deployment_policy_cli.py"
+      - "scripts/e2e/collect_cloud_cdn_deployment_policy.py"
+      - "scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
+      - "scripts/e2e/collect_front_door_deployment_policy.py"
+      - "scripts/e2e/test_cdn_front_door_deployment_qualification.py"
       - "crab/deploy/cdn/**"
-      - "crab/scripts/e2e/collect_cdn_fixture_cleanup.py"
-      - "crab/scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
-      - "crab/scripts/e2e/assemble_cdn_qualification.py"
-      - "crab/scripts/e2e/test_cdn_assembly_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_product_metrics.py"
-      - "crab/scripts/e2e/test_cdn_product_qualification.py"
-      - "crab/scripts/e2e/run_cdn_git_workload.py"
-      - "crab/scripts/e2e/run_cdn_sdk_workload.py"
-      - "crab/scripts/e2e/run_cdn_desktop_workload.py"
-      - "crab/scripts/e2e/test_cdn_desktop_workload_qualification.py"
-      - "crab/scripts/e2e/run_cdn_sdk_hydration.py"
-      - "crab/scripts/e2e/run_cdn_mount_workload.py"
-      - "crab/scripts/e2e/test_cdn_sdk_workload_qualification.py"
-      - "crab/scripts/e2e/test_cdn_sdk_hydration_qualification.py"
-      - "crab/scripts/e2e/run_cdn_service_read.py"
-      - "crab/scripts/e2e/verify_cdn_service_lifecycle.py"
-      - "crab/scripts/e2e/test_cdn_service_read_qualification.py"
+      - "scripts/e2e/collect_cdn_fixture_cleanup.py"
+      - "scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
+      - "scripts/e2e/assemble_cdn_qualification.py"
+      - "scripts/e2e/test_cdn_assembly_qualification.py"
+      - "scripts/e2e/collect_cdn_product_metrics.py"
+      - "scripts/e2e/test_cdn_product_qualification.py"
+      - "scripts/e2e/run_cdn_git_workload.py"
+      - "scripts/e2e/run_cdn_sdk_workload.py"
+      - "scripts/e2e/run_cdn_desktop_workload.py"
+      - "scripts/e2e/test_cdn_desktop_workload_qualification.py"
+      - "scripts/e2e/run_cdn_sdk_hydration.py"
+      - "scripts/e2e/run_cdn_mount_workload.py"
+      - "scripts/e2e/test_cdn_sdk_workload_qualification.py"
+      - "scripts/e2e/test_cdn_sdk_hydration_qualification.py"
+      - "scripts/e2e/run_cdn_service_read.py"
+      - "scripts/e2e/verify_cdn_service_lifecycle.py"
+      - "scripts/e2e/test_cdn_service_read_qualification.py"
       - "crates/crab-sdk/examples/cdn-sdk-read/**"
       - "crates/crab-sdk/build.rs"
       - "crates/crab-remote-git/src/reader/edge_entry.rs"
@@ -176,14 +176,14 @@ on:
       - "crates/crab-read/src/read_retention.rs"
       - "crates/crab-read/src/store_client/mod.rs"
       - "crates/crab-read/src/store_client/**"
-      - "crab/scripts/e2e/collect_cdn_git_native_ref.py"
+      - "scripts/e2e/collect_cdn_git_native_ref.py"
       - "cli/examples/cdn-native-ref.rs"
-      - "crab/scripts/e2e/test_cdn_git_workload_qualification.py"
-      - "crab/scripts/e2e/collect_cdn_git_performance.py"
-      - "crab/scripts/e2e/test_cdn_git_performance_qualification.py"
-      - "crab/scripts/e2e/test_verify_provider_qualification_report.py"
-      - "crab/scripts/e2e/run_add_commit_push_rustfs_smoke.py"
-      - "crab/scripts/e2e/test_add_commit_push_source.py"
+      - "scripts/e2e/test_cdn_git_workload_qualification.py"
+      - "scripts/e2e/collect_cdn_git_performance.py"
+      - "scripts/e2e/test_cdn_git_performance_qualification.py"
+      - "scripts/e2e/test_verify_provider_qualification_report.py"
+      - "scripts/e2e/run_add_commit_push_rustfs_smoke.py"
+      - "scripts/e2e/test_add_commit_push_source.py"
       - "crates/crab-storage/**"
       - "crates/crab-lfs/src/object_store/mod.rs"
       - "crates/crab-lfs/src/object_store/stream_tests.rs"
@@ -276,12 +276,12 @@ jobs:
 
       - name: Verify evidence schema tests
         run: |
-          python3 -m unittest crab/scripts/e2e/test_verify_provider_qualification_report.py
-          python3 -m unittest discover -s crab/scripts/e2e -p 'test_cdn*qualification.py'
-          python3 -m unittest discover -s crab/scripts/e2e -p test_add_commit_push_source.py
+          python3 -m unittest scripts/e2e/test_verify_provider_qualification_report.py
+          python3 -m unittest discover -s scripts/e2e -p 'test_cdn*qualification.py'
+          python3 -m unittest discover -s scripts/e2e -p test_add_commit_push_source.py
           python3 -m py_compile \
-            crab/scripts/verify-provider-qualification-report.py \
-            crab/scripts/e2e/test_verify_provider_qualification_report.py
+            scripts/verify-provider-qualification-report.py \
+            scripts/e2e/test_verify_provider_qualification_report.py
 
       - name: Verify CDN fixture policy and public publishers
         run: |
@@ -478,7 +478,7 @@ jobs:
       - name: Run canonical v1 cutover and add-push-clone canary
         id: canary
         run: |
-          python3 crab/scripts/e2e/run_add_commit_push_rustfs_smoke.py \
+          python3 scripts/e2e/run_add_commit_push_rustfs_smoke.py \
             --bucket "$CRAB_PROVIDER_QUALIFICATION_BUCKET" \
             --endpoint-url "$AWS_ENDPOINT_URL" \
             --crab-bin "$CARGO_TARGET_DIR/release/crab" \
@@ -488,7 +488,7 @@ jobs:
 
       - name: Verify retained evidence
         run: |
-          python3 crab/scripts/verify-provider-qualification-report.py \
+          python3 scripts/verify-provider-qualification-report.py \
             "$CRAB_PROVIDER_QUALIFICATION_REPORT" \
             --provider s3 \
             --source-sha "$GITHUB_SHA" \
@@ -584,7 +584,7 @@ jobs:
 
       - name: Verify retained evidence
         run: |
-          python3 crab/scripts/verify-provider-qualification-report.py \
+          python3 scripts/verify-provider-qualification-report.py \
             "$CRAB_PROVIDER_QUALIFICATION_REPORT" \
             --provider s3 \
             --source-sha "$GITHUB_SHA" \
@@ -635,7 +635,7 @@ jobs:
 
       - name: Verify retained evidence
         run: |
-          python3 crab/scripts/verify-provider-qualification-report.py \
+          python3 scripts/verify-provider-qualification-report.py \
             "$CRAB_PROVIDER_QUALIFICATION_REPORT" \
             --provider gcs \
             --source-sha "$GITHUB_SHA" \
@@ -689,7 +689,7 @@ jobs:
 
       - name: Verify retained evidence
         run: |
-          python3 crab/scripts/verify-provider-qualification-report.py \
+          python3 scripts/verify-provider-qualification-report.py \
             "$CRAB_PROVIDER_QUALIFICATION_REPORT" \
             --provider azure \
             --source-sha "$GITHUB_SHA" \
@@ -847,7 +847,7 @@ jobs:
           if [[ -d "$SCRATCH/transport" ]]; then
             args+=(--transport-traces "$SCRATCH/transport")
           fi
-          python3 -B crab/scripts/e2e/assemble_cdn_qualification.py "${args[@]}" \
+          python3 -B scripts/e2e/assemble_cdn_qualification.py "${args[@]}" \
             --benchmarks-sha256 "$BENCHMARKS_SHA256" --source-sha "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --wait-for-inputs-seconds 21600

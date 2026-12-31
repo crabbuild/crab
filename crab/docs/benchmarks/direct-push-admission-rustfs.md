@@ -9,10 +9,10 @@ describe the rollout requirements.
 
 Use the published Apple Silicon binary for `v2.0.0-alpha.1` (`7e8aa458cc5`).
 Build the two checkouts separately with the same no-FUSE release features
-from [the Makefile](../../Makefile). Run this at each checkout root.
+from [the Makefile](../../../Makefile). Run this at each checkout root.
 
 ```sh
-features=$(awk '/^CRAB_CLI_FEATURES_NO_FUSE := /{print $3}' crab/Makefile)
+features=$(awk '/^CRAB_CLI_FEATURES_NO_FUSE := /{print $3}' Makefile)
 cargo build --locked --release -p crab-cli --bin crab \
   --no-default-features --features "$features"
 target/release/crab version
@@ -444,7 +444,7 @@ reach 100 ms at those storage latencies.
 
 ### Recovery checks
 
-The [RustFS smoke test](../../scripts/e2e/run_serverless_git_rustfs.py)
+The [RustFS smoke test](../../../scripts/e2e/run_serverless_git_rustfs.py)
 meters the second ordinary `crab push origin main` through exit and
 confirms the published tip with Git. A separate live trial repeated
 the 17 edits and cache corruption probe with grants enabled. Forward

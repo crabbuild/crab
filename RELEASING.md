@@ -36,7 +36,7 @@ release publication disabled during qualification. Choose the matching platform.
 
 | Platform | Candidate | Build inputs |
 | --- | --- | --- |
-| `linux/amd64` | [Ubuntu 24.04 CI runner](server/examples/actions/ci.Dockerfile) | [Pinned tools](crab/scripts/release/ci-amd64.sha256), Cargo and npm lockfiles, action archives |
+| `linux/amd64` | [Ubuntu 24.04 CI runner](server/examples/actions/ci.Dockerfile) | [Pinned tools](scripts/release/ci-amd64.sha256), Cargo and npm lockfiles, action archives |
 | `linux/arm64` | [Debian smoke runner](server/examples/actions/Dockerfile) | Action archives |
 
 1. Run **Crab Actions staging media** on the reviewed server revision.
@@ -48,11 +48,11 @@ release publication disabled during qualification. Choose the matching platform.
 
    ```sh
    platform=linux/amd64
-   crab/scripts/release/build-actions-media.sh "$(git rev-parse HEAD)" \
+   scripts/release/build-actions-media.sh "$(git rev-parse HEAD)" \
      "$(date -d '+14 days' +%s)" candidate --linux-ci
    ```
 
-   The [offline check](crab/scripts/release/check-actions-ci.sh) loads the exported
+   The [offline check](scripts/release/check-actions-ci.sh) loads the exported
    runner and tests the toolchain, dependency installs and browser loopback as
    UID 65534. Expect a Chromium version and `candidate/media/catalog.json`.
    Rebuild on a lockfile or tool change. For the ARM64 smoke image, set
@@ -67,7 +67,7 @@ release publication disabled during qualification. Choose the matching platform.
    Use a new output directory.
 
    ```sh
-   python3 -B crab/scripts/release/sign_actions.py "$media" \
+   python3 -B scripts/release/sign_actions.py "$media" \
      --source "$(git rev-parse HEAD)" --platform "$platform" --sha256 "$digest" \
      --release-key "$release_key" --installer-key "$installer_key" \
      --output dist-actions > receipt.json
@@ -108,7 +108,6 @@ The steps below apply to the CLI. Local release tooling only builds artifacts.
 Create a release branch from current `main`, then run:
 
 ```bash
-cd crab
 make bump-set VERSION=1.2.3
 ```
 
@@ -116,7 +115,6 @@ Move the `CHANGELOG.md` entries from `Unreleased` into a dated `1.2.3` section.
 Validate the metadata and release contracts:
 
 ```bash
-cd crab
 make release-metadata-check
 make release-archive-contents-check
 ```

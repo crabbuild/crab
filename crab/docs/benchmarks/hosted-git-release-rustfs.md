@@ -3,7 +3,7 @@
 Measured 2026-12-18. The [original debug comparison](hosted-git-rustfs.md)
 found slower first calls and higher CLI p99 alongside a warm UI gain.
 This run uses three server binaries and one unchanged release CLI.
-[Window measurements](hosted-git-release-rustfs.json) · [Harness](../../scripts/e2e/benchmark_hosted_git.py)
+[Window measurements](hosted-git-release-rustfs.json) · [Harness](../../../scripts/e2e/benchmark_hosted_git.py)
 
 ```text
 Compare the same release CLI across three server builds
@@ -249,11 +249,11 @@ cargo build --locked --release -p crab-server --bin crab-server -p crab-cli --bi
 ```sh
 jwt="$HOME/Workspace/Github/golang-jwt/jwt"
 chi="$HOME/Workspace/Github/go-chi/chi:middleware"
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$jwt" "$chi" \
+python3 -B scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$jwt" "$chi" \
   --control "$MAIN" --compare "$FIX" --tree-only --cold-runs 3 --requests 400 --workers 1 4
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$chi" "$jwt" \
+python3 -B scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$chi" "$jwt" \
   --control "$MAIN" --compare "$FIX" --tree-only --cold-runs 3 --requests 400 --workers 1 4
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$jwt" "$chi" \
+python3 -B scripts/e2e/benchmark_hosted_git.py "$CLI" "$P0" "$jwt" "$chi" \
   --compare "$FIX" --tree-only --requests 2000 --workers 4
 ```
 
@@ -294,5 +294,5 @@ run passed, including pinned pagination across a push, byte comparisons
 against Git, and denial of tree and blob reads after access removal.
 
 ```sh
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py "$CLI" "$FIX" --discovery
+python3 -B scripts/e2e/run_serverless_git_rustfs.py "$CLI" "$FIX" --discovery
 ```

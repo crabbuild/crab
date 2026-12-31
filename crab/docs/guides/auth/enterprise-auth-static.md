@@ -20,7 +20,7 @@ This guide covers how to use static credentials with each cloud backend.
 
 ## Prerequisites
 
-- Crab installed (`make -C crab install` from the repo root)
+- Crab installed (`make install` from the repo root)
 - A cloud storage bucket (S3, GCS, or Azure) with appropriate permissions
 
 ## Step 1: Choose your storage provider

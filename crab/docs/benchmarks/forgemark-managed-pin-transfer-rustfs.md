@@ -206,9 +206,9 @@ and includes intervening upstream work. VM2 and VM3 used the harness
 from `70b1e6fede3`. Native runs and VM1 used its parent.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 60 --warmup 10 --settle-seconds 20
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 60 --warmup 10 --settle-seconds 20
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
 ```
 
 For the Linux runs the local launch wrapper replaced the native

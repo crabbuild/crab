@@ -252,16 +252,16 @@ to registration before lease claims.
 
 Use the [pinned tools and build commands](forgemark-group-release-rustfs.md#reproduce).
 Set `BIN` to the release directory for the old PR head `76e6c413a0c`
-or the updated server at `fb59029903c`. Both used the same [harness](../../scripts/e2e/benchmark_forgemark.py).
+or the updated server at `fb59029903c`. Both used the same [harness](../../../scripts/e2e/benchmark_forgemark.py).
 Run from the repository root, reversing the order for E. The updated
 build included intervening main changes. Subsequent desktop-only rebases
 did not change the benchmarked server code.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --failover
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --failover
 ```
 
 Keep the full storage root including shared Xet objects and durable Cellar

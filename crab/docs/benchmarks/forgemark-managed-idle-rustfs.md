@@ -83,7 +83,7 @@ durable objects are required.
 
 ## Storage accounting
 
-The [proxy](../../scripts/e2e/benchmark_hosted_git.py) counts completed storage
+The [proxy](../../../scripts/e2e/benchmark_hosted_git.py) counts completed storage
 requests from warmup through 300 ms after ForgeMark exits, including discovery,
 background work, retries and cleanup. The denominator is HTTP 200 receive-pack
 responses over that window. A response can contain a Git rejection. Throughput
@@ -211,7 +211,7 @@ Each sweep compared advertised tips with a mirror and ran `git fsck --strict`.
 Crab restarted before verification. A separate RustFS interoperability run
 verified Git, native Xet and LFS history through direct and hosted recovery.
 
-The [owner-loss scenario](../../scripts/e2e/hosted_team.py) started a second
+The [owner-loss scenario](../../../scripts/e2e/hosted_team.py) started a second
 server on the same storage root and killed the first after the initial push.
 The first matching Git read returned after 11.91 seconds. Four independent
 checkouts then verified pushes, pulls, fetches, clean worktrees and strict
@@ -231,16 +231,16 @@ on a different root. It is outside the ForgeMark comparison.
 ## Reproduce
 
 Use the [pinned tools](forgemark-group-release-rustfs.md#reproduce) with the
-same updated [harness](../../scripts/e2e/benchmark_forgemark.py) for both
+same updated [harness](../../../scripts/e2e/benchmark_forgemark.py) for both
 builds. Set `BIN` to each release directory, first at `60a111a` and then
 at the updated revision. Run three pairs and reverse the order for the second pair.
 
 ```sh
 cargo build --release --locked -p crab-server -p crab-cli --bin crab --bin crab-server
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --failover
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15 --settle-seconds 40
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --failover
 ```
 
 Preserve the full root including shared Xet objects and durable Cellar

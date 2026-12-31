@@ -1717,11 +1717,11 @@ matching protocol handshake. From the repository root set `IMAGE` to
 the candidate image and test it under its deployment restrictions.
 
 ```sh
-docker run --rm -i --entrypoint /bin/sh "$IMAGE" -s < crab/scripts/e2e/check_lance_image.sh
+docker run --rm -i --entrypoint /bin/sh "$IMAGE" -s < scripts/e2e/check_lance_image.sh
 ```
 
 For a native installation with both binaries in `/usr/local/bin`, run
-`sh crab/scripts/e2e/check_lance_image.sh` as the service user.
+`sh scripts/e2e/check_lance_image.sh` as the service user.
 
 Expect both binary digests, a nonzero UID and `crab-lance/1`. Keep
 isolation enabled if the probe fails. Deploy the server and reader
@@ -1959,7 +1959,7 @@ Crab S3 endpoint. Remote queries only need a repository read token.
 Use the dollar delimiter and ASCII letters, digits, dots, hyphens and
 underscores in exposed names and path components. The client must honor
 managed versioning. Directly opening the S3 location can select a different
-manifest. The [private catalog test](../../crab/scripts/e2e/qualify_lance_catalog.py)
+manifest. The [private catalog test](../../scripts/e2e/qualify_lance_catalog.py)
 exercises both implicit and explicit lookup with the standard client.
 
 For remote queries, set `header.x-crab-search-spec` to the prepared job ID.
@@ -1968,7 +1968,7 @@ Optional fields include `columns.column_names`, `version`, `vector_column`,
 `distance_type`, `offset`, `nprobes` and `bypass_vector_index`. The offset
 skips ranked hits before taking k at the same pin. The filter subset
 accepts one space-separated scalar comparison such as `id >= 2`. Decode
-the reply using `pyarrow.ipc.open_file`. The [private release fixture](../../crab/scripts/e2e/qualify_lance_releases.py)
+the reply using `pyarrow.ipc.open_file`. The [private release fixture](../../scripts/e2e/qualify_lance_releases.py)
 shows the client and server requests.
 
 ### Protected Lance releases
@@ -2094,7 +2094,7 @@ Run from the repository root with Python and `requests`. Replace the
 repository name and origins with your own.
 
 ```sh
-python crab/scripts/e2e/verify_lance_replicas.py team/private receipt.json canary.json \
+python scripts/e2e/verify_lance_replicas.py team/private receipt.json canary.json \
   https://replica-a.example.org https://replica-b.example.org https://replica-c.example.org
 ```
 
@@ -2226,13 +2226,13 @@ a branch or waive publication checks.
 
 #### Stage an update in Python
 
-The optional [Python coordinator](../../crab/scripts/lance_commit.py)
+The optional [Python coordinator](../../scripts/lance_commit.py)
 requires Git, LanceDB 0.38.0, requests, a repository Git **write** token
 and a table in regular Git blobs or Git LFS. Fetch its branch into a trusted
 local checkout. The helper reads the exact commit, ignores working-tree
 changes and verifies the size and SHA-256 of each downloaded LFS object.
 
-Run Python with `crab/scripts` on `PYTHONPATH`. Substitute the API address,
+Run Python with `scripts` on `PYTHONPATH`. Substitute the API address,
 checkout, existing branch, fetched commit and a private recovery path outside
 the checkout. This example assumes an integer `id` column.
 
@@ -2864,10 +2864,10 @@ under the mounted workspace's `crabbuild-target` directory. Set
 `TAXI_DIR`, `SERVER_TEST_BINARY` and `REPORT_DIR` to the respective paths.
 
 ```sh
-CARGO_TARGET_DIR="$REPORT_DIR" python3 -B crab/scripts/e2e/run_dataset_scale.py \
+CARGO_TARGET_DIR="$REPORT_DIR" python3 -B scripts/e2e/run_dataset_scale.py \
   --tier taxi --taxi-dir "$TAXI_DIR" --binary "$SERVER_TEST_BINARY" \
   --run-id taxi-a --report "$REPORT_DIR/taxi-a.json"
-python3 -B crab/scripts/verify-dataset-scale-report.py \
+python3 -B scripts/verify-dataset-scale-report.py \
   --require-tier taxi "$REPORT_DIR/taxi-a.json"
 ```
 
@@ -2910,7 +2910,7 @@ installed. `--gib 1` is a two-file smoke test. The larger tiers use
 in disjoint ID ranges. The generator checks space before writing.
 
 ```sh
-python3 -B crab/scripts/e2e/generate_dataset_shards.py "$CRAB_TEST_PHYSICAL_DIR" --gib 100
+python3 -B scripts/e2e/generate_dataset_shards.py "$CRAB_TEST_PHYSICAL_DIR" --gib 100
 CRAB_TEST_PHYSICAL_DIR="$CRAB_TEST_PHYSICAL_DIR" RUST_MIN_STACK=8388608 \
   "$SERVER_TEST_BINARY" distinct_physical_shards --ignored --nocapture
 ```

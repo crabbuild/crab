@@ -6,15 +6,15 @@ fn repo_root() -> PathBuf {
 }
 
 fn script() -> PathBuf {
-    repo_root().join("crab/scripts/check-replica-live-env.sh")
+    repo_root().join("scripts/check-replica-live-env.sh")
 }
 
 fn release_evidence_script() -> PathBuf {
-    repo_root().join("crab/scripts/release/verify-replica-release-evidence.sh")
+    repo_root().join("scripts/release/verify-replica-release-evidence.sh")
 }
 
 fn cross_region_matrix_script() -> PathBuf {
-    repo_root().join("crab/scripts/run-replica-cross-region-matrix.sh")
+    repo_root().join("scripts/run-replica-cross-region-matrix.sh")
 }
 
 fn workflow_body(path: &str) -> String {

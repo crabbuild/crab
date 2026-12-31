@@ -8,7 +8,7 @@ Both used the **same baseline CLI executable**. A result here describes the serv
 change with that client. Production capacity requires a release build,
 a dedicated host and representative network latency.
 
-[Raw measurements](hosted-git-rustfs.json) · [Workload](../../scripts/e2e/benchmark_hosted_git.py) · [Design](../architecture/crab-server-git-performance.md)
+[Raw measurements](hosted-git-rustfs.json) · [Workload](../../../scripts/e2e/benchmark_hosted_git.py) · [Design](../architecture/crab-server-git-performance.md)
 
 The [release follow-up](hosted-git-release-rustfs.md) investigates the
 first-call and hosted CLI regressions with separate process, proxy,
@@ -168,9 +168,9 @@ cargo build --locked -p crab-server --bin crab-server -p crab-cli --bin crab
 ```sh
 jwt="$HOME/Workspace/Github/golang-jwt/jwt"
 chi="$HOME/Workspace/Github/go-chi/chi:middleware"
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$BEFORE" "$jwt" "$chi" \
+python3 -B scripts/e2e/benchmark_hosted_git.py "$CLI" "$BEFORE" "$jwt" "$chi" \
   --compare "$AFTER" --requests 100 --workers 1 4
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py "$CLI" "$BEFORE" "$chi" "$jwt" \
+python3 -B scripts/e2e/benchmark_hosted_git.py "$CLI" "$BEFORE" "$chi" "$jwt" \
   --compare "$AFTER" --requests 100 --workers 1 4
 ```
 

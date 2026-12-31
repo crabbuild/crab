@@ -136,7 +136,7 @@ Allow time for both CloudFront and S3 delivery. Confirm both feeds arrive
 before collecting benchmark samples. Pass decompressed objects from the
 `ViewerLogPrefix` output as `--log` and plain-text objects from
 `OriginLogPrefix` as `--s3-origin-log` to
-`crab/scripts/e2e/collect_cdn_viewer_requests.py`. Keep these raw files on
+`scripts/e2e/collect_cdn_viewer_requests.py`. Keep these raw files on
 the protected worker. Only the collector's redacted output belongs in the
 bundle. The log bucket expires raw logs after 14 days.
 [S3 access logging](https://docs.aws.amazon.com/AmazonS3/latest/userguide/enable-server-access-logging.html)

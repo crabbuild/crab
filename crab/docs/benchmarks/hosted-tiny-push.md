@@ -1,6 +1,6 @@
 # One-byte pushes to Crab Server
 
-[Measurements](hosted-tiny-push.json) · [Original comparison](hosted-push.md) · [Fixture](../../scripts/e2e/benchmark_hosted_transfers.py)
+[Measurements](hosted-tiny-push.json) · [Original comparison](hosted-push.md) · [Fixture](../../../scripts/e2e/benchmark_hosted_transfers.py)
 
 ## Why the first result needed a repeat
 
@@ -117,7 +117,7 @@ the respective binary pairs. Run from the updated checkout.
 
 ```sh
 export TMPDIR="$HOME/Workspace"
-python3 -B crab/scripts/e2e/benchmark_hosted_transfers.py \
+python3 -B scripts/e2e/benchmark_hosted_transfers.py \
   "$BASE/crab" "$BASE/crab-server" --tiny \
   --compare "$PR/crab" "$PR/crab-server" \
   --compare "$UPDATED/crab" "$UPDATED/crab-server"

@@ -73,7 +73,7 @@ export CRAB_PROVIDER_QUALIFICATION_REPORT=/Volumes/Workspace/CrabBuild/provider-
 cargo test -p crab-cli --test provider_qualification --locked -- \
   --ignored --exact provider_contracts --nocapture
 
-python3 crab/scripts/verify-provider-qualification-report.py \
+python3 scripts/verify-provider-qualification-report.py \
   "$CRAB_PROVIDER_QUALIFICATION_REPORT" \
   --provider s3 \
   --source-sha "$CRAB_PROVIDER_QUALIFICATION_SOURCE_SHA" \
@@ -149,7 +149,7 @@ separate inputs. Verify the row by passing those expected values from the
 release job.
 
 ```bash
-python3 crab/scripts/verify-provider-qualification-report.py "$origin_report" \
+python3 scripts/verify-provider-qualification-report.py "$origin_report" \
   --provider s3 --source-sha "$GITHUB_SHA" \
   --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
   --cdn-report "$cdn_report" \
@@ -180,7 +180,7 @@ URLs, cookies, tokens and headers out of retained traces. For warm-hit denial,
 record the authorized warm hit before the denial for the same key. Keep the
 approved benchmark registration separate from the artifacts it evaluates.
 
-The v1 contract lives in `crab/scripts/cdn_qualification.py`. Retain at least
+The v1 contract lives in `scripts/cdn_qualification.py`. Retain at least
 30 paired measurements in each of two different client regions, covering
 origin-only, cold edge, warm edge and warm local. The verifier applies the
 registered warm-edge p95 and per-action cost budgets and computes a conservative
@@ -194,7 +194,7 @@ the production managed issuer.
 
 ### Collect transport traces
 
-Run `crab/scripts/e2e/run_cdn_transport_checks.py` against an existing dedicated
+Run `scripts/e2e/run_cdn_transport_checks.py` against an existing dedicated
 CloudFront, Cloud CDN, or Front Door fixture after publishing a known immutable
 object. The approved fixture JSON includes `scope`, `base_url`, `native_origin`,
 `fixture_prefix`, `neighbor_prefix`, `view_suffix`, `object_path`, `size`,
@@ -214,7 +214,7 @@ the same relative object key. Set `native_origin` to the live repository's
 native endpoint.
 
 ```bash
-python3 crab/scripts/e2e/run_cdn_transport_checks.py \
+python3 scripts/e2e/run_cdn_transport_checks.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --trace-directory "$transport_trace_directory" \
@@ -338,7 +338,7 @@ other reader warms the fixture object. Pass each principal's short-lived
 OIDC ID token in its own protected file.
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_cache_reuse.py \
+python3 -B scripts/e2e/collect_cdn_cache_reuse.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --principals "$approved_principals_json" \
@@ -437,7 +437,7 @@ native GET URL for the sibling's exact physical object. The native URL uses
 the same provider signing requirements described above.
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_scoped_view.py \
+python3 -B scripts/e2e/collect_cdn_scoped_view.py \
   --fixture "$approved_protected_fixture_json" \
   --configuration-sha256 "$approved_protected_fixture_sha256" \
   --sibling "$sibling_descriptor_json" \
@@ -561,7 +561,7 @@ create-only writer policy. It emits component hashes and a policy digest.
 [CloudFront configuration reads](https://docs.aws.amazon.com/cli/latest/reference/cloudfront/get-distribution.html) · [S3 bucket policy reads](https://docs.aws.amazon.com/cli/latest/reference/s3api/get-bucket-policy.html)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cloudfront_deployment_policy.py \
+python3 -B scripts/e2e/collect_cloudfront_deployment_policy.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$configuration_sha256" \
   --profile crab --region "$bucket_region" --distribution-id "$distribution_id"
@@ -578,7 +578,7 @@ and bucket IAM. Review inherited access to the test project and bucket as
 part of deployment approval. [Compute Engine resources](https://docs.cloud.google.com/compute/docs/reference/rest/v1) · [Cloud Storage conditional IAM](https://docs.cloud.google.com/storage/docs/json_api/v1/buckets/getIamPolicy)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cloud_cdn_deployment_policy.py \
+python3 -B scripts/e2e/collect_cloud_cdn_deployment_policy.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$configuration_sha256" \
   --project "$test_project" --forwarding-rule "$forwarding_rule" \
@@ -597,7 +597,7 @@ observed egress and direct Front Door denial during live qualification.
 [APIM policy read](https://learn.microsoft.com/en-us/rest/api/apimanagement/api-policy/get?view=rest-apimanagement-2024-05-01) · [Front Door security policies](https://learn.microsoft.com/en-us/rest/api/frontdoor/azurefrontdoorstandardpremium/security-policies/list-by-profile) · [Azure role assignment scope](https://learn.microsoft.com/en-us/rest/api/authorization/role-assignments/list-for-scope?view=rest-authorization-2022-04-01)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_front_door_deployment_policy.py \
+python3 -B scripts/e2e/collect_front_door_deployment_policy.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$configuration_sha256" \
   --subscription "$subscription_id" --resource-group "$resource_group" \
@@ -618,7 +618,7 @@ Run the provider's collector on the protected measurement worker.
 
 The aggregate is the SHA-256 of compact sorted-key JSON containing `edge`,
 `access`, and `components`, as computed by `deployment_policy_digest` in
-`crab/scripts/cdn_qualification.py`. The release verifier recomputes it and
+`scripts/cdn_qualification.py`. The release verifier recomputes it and
 compares it to the registered digest. Run the transport probe against the
 same fixture for independent data-plane evidence.
 
@@ -630,7 +630,7 @@ location, the repository and view prefixes, and the HTTPS viewer URL.
 Recompute existing private fixture digests and benchmark registrations before
 running canaries with this policy component.
 
-Run `crab/scripts/e2e/run_cdn_transport_checks.py` with
+Run `scripts/e2e/run_cdn_transport_checks.py` with
 `--attest-deployment --native-identity-read --private-binding-candidate <file>`
 and the normal private fixture, viewer and run inputs. The candidate file must
 be new and outside the trace directory. This collector takes fixtures in the
@@ -647,7 +647,7 @@ credential file. [Crab Auth approval and required permissions](../../deploy/auth
 
 ### Collect approval for a customer repository
 
-Use `crab/scripts/e2e/collect_private_cdn_binding.py` on an operator
+Use `scripts/e2e/collect_private_cdn_binding.py` on an operator
 workstation to attest a private deployment using the reviewed provider
 policies. The operator can supply the logical repository prefix that the
 deployment actually serves. Choose a separate, unused
@@ -687,7 +687,7 @@ First record the SHA-256 of the reviewed binding JSON. With the AWS profile
 repository and viewer URL and retain `deployment_policy_sha256`.
 
 ```sh
-AWS_PROFILE=crab python3 crab/scripts/e2e/collect_private_cdn_binding.py \
+AWS_PROFILE=crab python3 scripts/e2e/collect_private_cdn_binding.py \
   --binding operator-binding.json --configuration-sha256 "$binding_sha256"
 ```
 
@@ -701,7 +701,7 @@ read the exact native object, or accepts a signed native URL from
 `--native-read-url-file`.
 
 ```sh
-AWS_PROFILE=crab python3 crab/scripts/e2e/collect_private_cdn_binding.py \
+AWS_PROFILE=crab python3 scripts/e2e/collect_private_cdn_binding.py \
   --binding operator-binding.json --configuration-sha256 "$binding_sha256" \
   --deployment-policy-sha256 "$policy_sha256" \
   --signing-key-file "$viewer_key_file" --signing-key-id "$viewer_key_id" \
@@ -809,7 +809,7 @@ git_workload_args=(
   --scratch "$scratch_directory" --helper "$qualification_helper"
   --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
 )
-python3 -B crab/scripts/e2e/run_cdn_git_workload.py fetch-origin "${git_workload_args[@]}" \
+python3 -B scripts/e2e/run_cdn_git_workload.py fetch-origin "${git_workload_args[@]}" \
   --transition-object "$new_object_path" --export-approval "$row_directory/public-export/before" \
   > "$row_directory/git-product/before-export.json"
 ```
@@ -820,7 +820,7 @@ to verify and seal it. Re-enable the dedicated export, activate the new
 receipt in the trusted Crab configuration and repeat the normal fetch.
 
 ```bash
-python3 -B crab/scripts/e2e/run_cdn_git_workload.py fetch "${git_workload_args[@]}" \
+python3 -B scripts/e2e/run_cdn_git_workload.py fetch "${git_workload_args[@]}" \
   --transition-object "$new_object_path" --export-approval "$row_directory/public-export" \
   > "$row_directory/git-product/fetch.json"
 ```
@@ -861,7 +861,7 @@ the protected measurement worker and retain the trace with the other
 same-attempt observations.
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_historical_origin.py \
+python3 -B scripts/e2e/collect_cdn_historical_origin.py \
   --fixture "$approved_fixture_json" --configuration-sha256 "$configuration_sha256" \
   --history "$approved_history_json" --historical-origin-sha256 "$historical_origin_sha256" \
   --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
@@ -897,7 +897,7 @@ profile stays unqualified if the edge probes cannot finish within both
 signed lifetimes. [CloudFront active trusted keys](https://docs.aws.amazon.com/cloudfront/latest/APIReference/API_ActiveTrustedKeyGroups.html)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_key_rotation.py \
+python3 -B scripts/e2e/collect_cdn_key_rotation.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$configuration_sha256" \
   --overlap-policy-sha256 "$overlap_policy_sha256" \
@@ -975,7 +975,7 @@ capture those same files from its normal product operation with
 `CRAB_LOG=crab_auth::managed::cdn=debug,crab_storage::cdn::transfer=debug,crab_storage::native_read=debug`.
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_managed_issuer.py \
+python3 -B scripts/e2e/collect_cdn_managed_issuer.py \
   --fixture "$approved_fixture_json" --configuration-sha256 "$configuration_sha256" \
   --benchmarks "$registration_file" --benchmarks-sha256 "$benchmarks_sha256" \
   --observations "$row_directory/observations.json" \
@@ -1010,7 +1010,7 @@ request used a range. Standalone doctor probes do not produce these events.
 
 ```bash
 CRAB_LOG=crab_storage::cdn::transfer=debug git fetch origin 2>"$fetch_stderr"
-python3 -B crab/scripts/e2e/collect_cdn_product_metrics.py \
+python3 -B scripts/e2e/collect_cdn_product_metrics.py \
   --stderr "$fetch_stderr" --scope cloudfront/private/cli/git/direct
 ```
 
@@ -1143,7 +1143,7 @@ Start a fresh service with the new receipt and pass the same
 delivery of that exact object.
 
 ```bash
-python3 -B crab/scripts/e2e/run_cdn_service_read.py edge \
+python3 -B scripts/e2e/run_cdn_service_read.py edge \
   --fixture "$fixture" --configuration-sha256 "$configuration_sha256" \
   --workload "$workload" --workload-sha256 "$workload_sha256" \
   --publication "$publication_receipt" --native-published "$native_published" \
@@ -1171,7 +1171,7 @@ isolated fixture and retain the cleanup inventory. Bind the records with
 `verify_cdn_service_lifecycle.py`:
 
 ```bash
-python3 -B crab/scripts/e2e/verify_cdn_service_lifecycle.py \
+python3 -B scripts/e2e/verify_cdn_service_lifecycle.py \
   --fixture "$fixture" --configuration-sha256 "$configuration_sha256" \
   --workload "$workload" --workload-sha256 "$workload_sha256" \
   --publication "$publication_receipt" --retirement "$retirement" \
@@ -1239,7 +1239,7 @@ rollback and prior-export read bypass the LFS cache and report no cache root.
 
 ### Verify native publication and CDN Git fetch
 
-Use `crab/scripts/e2e/run_cdn_git_workload.py` for direct CLI Git, capsule, and
+Use `scripts/e2e/run_cdn_git_workload.py` for direct CLI Git, capsule, and
 LFS scopes on an initialized test-only repository. Use the candidate's
 `git-remote-crab` and the same approved fixture JSON as the transport
 collector. `native_origin` identifies the S3 bucket, GCS bucket, or Azure
@@ -1282,7 +1282,7 @@ arm uses the registered binary for its platform. [Cargo build-script environment
 Promotion requires the packaged target triple, the ordinary release profile,
 the packaged CLI's Cargo features for that platform, the qualification feature
 disabled, and the exact release checkout's policy embedded. Build each CLI
-archive from that checkout with `crab/scripts/release/release.sh --target <platform>`.
+archive from that checkout with `scripts/release/release.sh --target <platform>`.
 Use the archive's main `crab` executable for inspection and measurement.
 
 Use native writer credentials restricted to the approved origin and prefix.
@@ -1293,7 +1293,7 @@ Retain provider observations for the publication and retirement in addition
 to the Git records.
 
 ```bash
-python3 -B crab/scripts/e2e/run_cdn_git_workload.py publish \
+python3 -B scripts/e2e/run_cdn_git_workload.py publish \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --receipt "$publication_receipt" --scratch "$scratch" --helper "$git_remote_crab" \
@@ -1330,7 +1330,7 @@ region = us-east-1
 cargo build --locked -p crab-cli --example cdn-native-ref
 native_ref_probe="$PWD/target/debug/examples/cdn-native-ref"
 phase=published
-python3 -B crab/scripts/e2e/collect_cdn_git_native_ref.py "$phase" \
+python3 -B scripts/e2e/collect_cdn_git_native_ref.py "$phase" \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --publication "$publication_receipt" --probe "$native_ref_probe" \
   --output "$row_directory/git-product/provider-$phase.json" \
@@ -1435,7 +1435,7 @@ sdk_read_probe="$PWD/target/debug/examples/cdn-sdk-read"
 
 "$sdk_read_probe" --build-info
 
-python3 -B crab/scripts/e2e/run_cdn_sdk_workload.py edge \
+python3 -B scripts/e2e/run_cdn_sdk_workload.py edge \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --receipt "$publication_receipt" --probe "$sdk_read_probe" \
   --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
@@ -1566,7 +1566,7 @@ qualification feature state, and compiled policy digest.
 [Cargo build-script environment](https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-build-scripts)
 
 ```sh
-python3 -B crab/scripts/e2e/run_cdn_desktop_workload.py edge \
+python3 -B scripts/e2e/run_cdn_desktop_workload.py edge \
   --fixture "$fixture" --configuration-sha256 "$configuration_sha256" \
   --receipt "$receipt" --sidecar "$sidecar" --sidecar-sha256 "$sidecar_sha256" \
   --scratch "$scratch" --source-sha "$source_sha" \
@@ -1662,7 +1662,7 @@ probe using the approved xorb fixture before either hydration arm. Use the
 same Crab executable for publication and hydration.
 
 ```bash
-python3 -B crab/scripts/e2e/run_cdn_sdk_hydration.py edge \
+python3 -B scripts/e2e/run_cdn_sdk_hydration.py edge \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --workload "$hydration_workload" --workload-sha256 "$approved_workload_sha256" \
   --pointer "$fixture_pointer" --probe "$sdk_read_probe" --git "$git_executable" --crab "$crab_executable" \
@@ -1772,7 +1772,7 @@ Pass the issuer and absolute token cache path in the same format as
 repository. On Windows, pass `--drive X:` with an unused measurement drive.
 
 ```bash
-python3 -B crab/scripts/e2e/run_cdn_mount_workload.py edge \
+python3 -B scripts/e2e/run_cdn_mount_workload.py edge \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --workload "$mount_workload" --workload-sha256 "$approved_workload_sha256" \
   --receipt "$native_publication" --helper "$git_remote_crab" --scratch "$scratch" \
@@ -1829,7 +1829,7 @@ listing access. Azure uses
 the active Azure CLI identity with Blob account information and listing access.
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_fixture_cleanup.py \
+python3 -B scripts/e2e/collect_cdn_fixture_cleanup.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --output "$row_directory/traces/cleanup.json" \
@@ -1968,7 +1968,7 @@ disabled and keep raw exports on the protected worker.
 [CloudFront standard logging](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/standard-logs-reference.html) · [S3 server access log format](https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_viewer_requests.py \
+python3 -B scripts/e2e/collect_cdn_viewer_requests.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --client "$arm_directory/client.json" --log "$decompressed_cloudfront_log" \
@@ -2034,7 +2034,7 @@ responses still count toward the reported byte floor.
 [Cloud CDN logging](https://docs.cloud.google.com/cdn/docs/logging) · [Backend bucket cache keys](https://docs.cloud.google.com/cdn/docs/caching#cache_keys)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_viewer_requests.py \
+python3 -B scripts/e2e/collect_cdn_viewer_requests.py \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --client "$arm_directory/client.json" --gcp-logging --require-origin-fill \
   --log-wait-seconds 300 \
@@ -2078,7 +2078,7 @@ service-tags file through `--azure-origin-authority`.
 [Diagnostic settings API](https://learn.microsoft.com/en-us/rest/api/monitor/diagnostic-settings/list?view=rest-monitor-2021-05-01-preview) · [Azure Monitor archive layout](https://learn.microsoft.com/en-us/azure/azure-monitor/logs/resource-logs)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_viewer_requests.py \
+python3 -B scripts/e2e/collect_cdn_viewer_requests.py \
   --fixture "$approved_fixture_json" --configuration-sha256 "$approved_configuration_sha256" \
   --client "$arm_directory/client.json" --azure-monitor --require-origin-fill \
   --log-wait-seconds 300 \
@@ -2104,7 +2104,7 @@ credit. Keep the authority and both raw archives on the protected worker.
 [Azure Front Door managed identity](https://learn.microsoft.com/en-us/azure/frontdoor/origin-authentication-with-managed-identities) · [Azure Public service tags](https://www.microsoft.com/en-us/download/details.aspx?id=56519)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_viewer_requests.py \
+python3 -B scripts/e2e/collect_cdn_viewer_requests.py \
   --fixture "$approved_fixture_json" \
   --configuration-sha256 "$approved_configuration_sha256" \
   --client "$arm_directory/client.json" --log "$front_door_access_archive" \
@@ -2125,7 +2125,7 @@ body bytes as minimums. Corroborate zero-origin and cost claims with
 independent provider measurements. [S3 server access logging](https://docs.aws.amazon.com/AmazonS3/latest/userguide/ServerLogs.html)
 
 ```bash
-python3 -B crab/scripts/e2e/collect_cdn_git_performance.py \
+python3 -B scripts/e2e/collect_cdn_git_performance.py \
   --inputs "$paired_measurements" --benchmarks "$approved_benchmarks_json" \
   --benchmarks-sha256 "$approved_benchmarks_sha256" --row "$scope/$platform" \
   --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
@@ -2192,7 +2192,7 @@ also supplies a trace for the same check, its bytes must match the canary.
 Supply the remaining required checks through the measured inputs.
 
 ```bash
-python3 -B crab/scripts/e2e/assemble_cdn_qualification.py \
+python3 -B scripts/e2e/assemble_cdn_qualification.py \
   --inputs "$measured_inputs" --output "$artifact_directory" \
   --benchmarks-sha256 "$approved_benchmarks_sha256" \
   --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \

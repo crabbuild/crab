@@ -104,7 +104,7 @@ the agents. Incomplete, duplicated, rejected or wrong-base setup receipts fail
 before they can be reported as a successful bootstrap.
 
 ```bash
-python3 crab/scripts/e2e/run_existing_ref_push_rustfs.py \
+python3 scripts/e2e/run_existing_ref_push_rustfs.py \
   --crab-bin /path/to/tested/crab --source /path/to/read-only/curl \
   --root /path/to/evidence --run-id fifty-existing-refs \
   --endpoint-url http://127.0.0.1:9000 --bucket crab \

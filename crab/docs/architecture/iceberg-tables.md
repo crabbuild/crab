@@ -1611,7 +1611,7 @@ after scheduled compaction and repository GC.
 
 The standalone gateway's ecosystem matrix already round-trips PyIceberg with
 a SQLite catalog through branch paths
-(`crab/scripts/e2e/s3_gateway_ecosystem.py:570`). That qualifies object
+(`scripts/e2e/s3_gateway_ecosystem.py:570`). That qualifies object
 semantics only. Milestone 1 repeats it against table storage.
 
 ## Risks and open questions

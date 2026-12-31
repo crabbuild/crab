@@ -194,7 +194,7 @@ The clients ran 100 measured bursts after warmup. Full clones used
 windows of 30 seconds after five seconds of warmup.
 
 For the read follow-up, add `--public-reads` to the
-[benchmark](../../scripts/e2e/benchmark_forgemark.py) for Git, replicated
+[benchmark](../../../scripts/e2e/benchmark_forgemark.py) for Git, replicated
 Enroute and public Crab. Omit the flag for the additional private Crab
 trial. Use the same branch and clone commands for the remaining 12 trials.
 The JSON records the arguments for every trial.

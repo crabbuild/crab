@@ -328,8 +328,8 @@ Use an isolated test deployment. Check [the cache service workflow](../../../.gi
 for binary paths and prerequisites.
 
 ```sh
-python3 crab/scripts/e2e/run_cache_service_mtls_smoke.py
-python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py
+python3 scripts/e2e/run_cache_service_mtls_smoke.py
+python3 scripts/e2e/run_cache_service_rustfs_smoke.py
 ```
 
 ### Check a saved report
@@ -337,8 +337,8 @@ python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py
 Set `REPORT` to the absolute path of the RustFS report.
 
 ```sh
-python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report "$REPORT"
-CACHE_SERVICE_RUSTFS_REPORT="$REPORT" make -C crab cache-service-verify-smoke-report
+python3 scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report "$REPORT"
+CACHE_SERVICE_RUSTFS_REPORT="$REPORT" make cache-service-verify-smoke-report
 crab-cache-server evidence verify --report "$REPORT" --json
 crab-cache-server evidence summarize --report "$REPORT" --json
 ```

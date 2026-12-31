@@ -1,7 +1,7 @@
 # Git capability matrix
 
 This file is generated from `git-capability-matrix.json`. Run
-`python3 crab/scripts/verify_git_capability_matrix.py --write` after editing the matrix.
+`python3 scripts/verify_git_capability_matrix.py --write` after editing the matrix.
 
 | Profile | Git | OS | Provider | Operations | Status | Evidence |
 | --- | --- | --- | --- | ---: | --- | --- |

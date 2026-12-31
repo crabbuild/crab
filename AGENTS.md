@@ -23,7 +23,9 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 
 ```text
 .
-├── crab/              Workspace Makefile, scripts, deployment, and engineering docs
+├── Makefile           Workspace commands
+├── scripts/           CI, release and qualification tooling
+├── crab/              Deployment and engineering docs
 ├── server/            Crab Server, embedded UI integration and deployment
 ├── cli/               Crab CLI and Git remote helper
 ├── crates/            Shared Rust crates, other services and workspace tools
@@ -208,15 +210,15 @@ See the [server README](server/README.md) for source builds and local Compose se
 
 ### Rust (crab-cli)
 
-Choose the relevant [Makefile](crab/Makefile) target from the repository root.
+Choose the relevant [Makefile](Makefile) target from the repository root.
 Always use the install target to install the CLI and Git helper.
 
 ```sh
-make -C crab check    # fast CLI compile check
-make -C crab clippy   # strict CLI lint
-make -C crab fmt      # workspace formatting
-make -C crab test     # CLI suite and error_codes test
-make -C crab install  # release binaries and git-remote-crab symlink
+make check    # fast CLI compile check
+make clippy   # strict CLI lint
+make fmt      # workspace formatting
+make test     # CLI suite and error_codes test
+make install  # release binaries and git-remote-crab symlink
 ```
 
 ### packages/web

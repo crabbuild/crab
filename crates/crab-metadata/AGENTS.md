@@ -111,8 +111,8 @@ cargo test -p crab-metadata --locked --lib --features local-index persistent_chu
 
 These are focused checks, not full runtime qualification. Use affected-consumer
 checks and dedicated CI for broader behavior; existing interface/behavior slices
-are in `crab/scripts/check-crate-interface-builds.py` and
-`crab/scripts/check-crate-behavior.py`.
+are in `scripts/check-crate-interface-builds.py` and
+`scripts/check-crate-behavior.py`.
 
 ## Related documentation
 

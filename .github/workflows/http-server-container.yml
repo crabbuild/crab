@@ -33,6 +33,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crab/**"
+      - "scripts/**"
+      - "Makefile"
       - "crates/**"
       - "server/**"
       - "cli/**"

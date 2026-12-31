@@ -149,9 +149,9 @@ and [background maintenance](docs/configuration.md#background-maintenance).
 - [Operations runbook](deploy/operations.md) — production alerts and procedures
 - [Example configuration](deploy/gateway.example.toml) — complete annotated
   configuration
-- [Boto3 qualification client](../../crab/scripts/e2e/s3_gateway_boto3.py) —
+- [Boto3 qualification client](../../scripts/e2e/s3_gateway_boto3.py) —
   executable official-SDK coverage
-- [Ecosystem qualification client](../../crab/scripts/e2e/s3_gateway_ecosystem.py) —
+- [Ecosystem qualification client](../../scripts/e2e/s3_gateway_ecosystem.py) —
   executable data-tool, table-format, CLI, and SDK interoperability coverage
-- [Sustained-write qualification](../../crab/scripts/e2e/s3_gateway_workload.py) —
+- [Sustained-write qualification](../../scripts/e2e/s3_gateway_workload.py) —
   signed concurrent writes with integrity and time-window degradation gates

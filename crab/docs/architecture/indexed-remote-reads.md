@@ -149,7 +149,7 @@ The server's existing private management metrics include:
   classes. These are cache-map estimates, excluding caller-held values, active
   buffers, serializer allocations and other process memory.
 
-`crab/scripts/e2e/qualify_v2_read_service.py --help` describes the HTTP driver's
+`scripts/e2e/qualify_v2_read_service.py --help` describes the HTTP driver's
 CLI. It uses native Git from an explicitly supplied read-only fixture to verify
 file/preview bodies, raw blob hashes, first-parent history and every blame line.
 Each offered client has one bounded synchronous connection per replica; excess
@@ -240,7 +240,7 @@ all compiling invocations. No local `target/` or external-source mutation.
 CARGO_TARGET_DIR="$HOME/Workspace/crabbuild-target/crab-ios-abf8fc00-push-audit" \
   cargo build -p crab-remote --features publication --release --examples --locked
 
-python3 crab/scripts/e2e/run_remote_read_scaling_rustfs.py \
+python3 scripts/e2e/run_remote_read_scaling_rustfs.py \
   --root "$HOME/Workspace/CrabData/indexed-read-abf8fc00" \
   --endpoint-url http://127.0.0.1:19090 \
   --bucket <dedicated-development-bucket> --run-id <fresh-run-id> \
@@ -3300,7 +3300,7 @@ Default shared-global hints remain owned by bucket maintenance.
 
 ## Release-mode mixed payload qualification
 
-`crab/scripts/e2e/run_large_file_edits_rustfs.py` accepts `--distinct-files`,
+`scripts/e2e/run_large_file_edits_rustfs.py` accepts `--distinct-files`,
 `--lfs-mib`, `--versions`, `--lifecycle` and `--timeout` for mixed repositories.
 Use a default-feature release binary and a fresh dedicated RustFS bucket.
 Distinct entropy files exercise unique payload storage; ordinary code and text

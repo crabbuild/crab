@@ -38,7 +38,7 @@ already pushed through Git LFS or native Crab. See the
 root, pass file page URLs from the same local origin.
 
 ```sh
-node crab/scripts/e2e/verify_asset_previews.mjs \
+node scripts/e2e/verify_asset_previews.mjs \
   "$origin/team/files/blob/main/assets/fabrication.stl" \
   "$origin/team/files/blob/main/assets/linked.gltf" \
   "$origin/team/native/blob/main/assets/big.glb"

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 
-const bumpScript = fileURLToPath(new URL('../../../crab/scripts/release/bump-version.sh', import.meta.url));
+const bumpScript = fileURLToPath(new URL('../../../scripts/release/bump-version.sh', import.meta.url));
 const manifests = [
   ['cli', 'crab-cli'],
   ['crates/crab-auth-server', 'crab-auth-server'],
@@ -17,8 +17,8 @@ const manifests = [
 function fixture(t) {
   const root = mkdtempSync(path.join(tmpdir(), 'crab-version-bump-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  mkdirSync(path.join(root, 'crab/scripts/release'), { recursive: true });
-  copyFileSync(bumpScript, path.join(root, 'crab/scripts/release/bump-version.sh'));
+  mkdirSync(path.join(root, 'scripts/release'), { recursive: true });
+  copyFileSync(bumpScript, path.join(root, 'scripts/release/bump-version.sh'));
   const members = [...manifests, ['server', 'crab-server']];
   writeFileSync(path.join(root, 'Cargo.toml'), `[workspace]\nresolver = "3"\nmembers = ${JSON.stringify(members.map(([dir]) => dir))}\n\n[workspace.dependencies]\ncrab-auth-server = { version = "=2.0.0", path = "crates/crab-auth-server" }\ncrab-cache-server = { version = "=2.0.0", path = "crates/crab-cache-server" }\n`);
   for (const [dir, name] of members) {
@@ -33,7 +33,7 @@ function fixture(t) {
   const lock = spawnSync('cargo', ['generate-lockfile', '--offline'], { cwd: root, env, encoding: 'utf8' });
   assert.equal(lock.status, 0, lock.stderr);
   const files = ['Cargo.toml', 'Cargo.lock', ...manifests.map(([dir]) => `${dir}/Cargo.toml`), 'packages/desktop/package.json', 'packages/desktop/package-lock.json'];
-  return { root, env, files, bump: (environment = env, args = ['patch']) => spawnSync('bash', ['crab/scripts/release/bump-version.sh', ...args], { cwd: root, env: environment, encoding: 'utf8' }) };
+  return { root, env, files, bump: (environment = env, args = ['patch']) => spawnSync('bash', ['scripts/release/bump-version.sh', ...args], { cwd: root, env: environment, encoding: 'utf8' }) };
 }
 
 test('keeps Rust and npm versions aligned for an alpha release', { skip: process.platform === 'win32' }, (t) => {

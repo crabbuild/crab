@@ -551,7 +551,7 @@ workflow Results objects and control roots. CLI Results transfers currently
 require direct repository storage and refuse installed managed authorities before
 direct credential resolution.
 
-`crab/scripts/check-sdk-features.py` checks cross-target dependency graphs for
+`scripts/check-sdk-features.py` checks cross-target dependency graphs for
 Results alone, with files, with service, and with the desktop's local/service
 combination. The workflow owner is required only when Results is enabled;
 Results alone cannot pull hydration or product/server dependencies. Native

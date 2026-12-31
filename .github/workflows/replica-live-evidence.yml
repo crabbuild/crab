@@ -232,7 +232,6 @@ jobs:
           fi
 
       - name: Preflight selected live evidence inputs
-        working-directory: crab
         shell: bash
         run: |
           args=(
@@ -260,7 +259,7 @@ jobs:
 
       - name: Run active-active cross-region evidence
         if: inputs.suite == 'cross-region' || inputs.suite == 'enterprise'
-        run: crab/scripts/run-replica-cross-region-matrix.sh
+        run: scripts/run-replica-cross-region-matrix.sh
 
       - name: Verify retained evidence
         shell: bash

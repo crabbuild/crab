@@ -547,7 +547,7 @@ configured as described in the [local development guide](../../crab/docs/guides/
 
 ```console
 /path/to/qualify_browse <bucket> <repository-prefix> <text-path> > browse.jsonl
-python3 crab/scripts/e2e/verify_remote_browse.py \
+python3 scripts/e2e/verify_remote_browse.py \
   /path/to/read-only/source-repository browse.jsonl --output report.json
 ```
 

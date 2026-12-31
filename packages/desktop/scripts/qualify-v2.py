@@ -17,7 +17,7 @@ ROOT = DESKTOP.parents[1]
 
 def main() -> None:
     target = Path(os.environ["CARGO_TARGET_DIR"]).resolve(strict=True)
-    spec = importlib.util.spec_from_file_location("sdk_fixture", ROOT / "crab/scripts/qualify_sdk_native_rustfs.py")
+    spec = importlib.util.spec_from_file_location("sdk_fixture", ROOT / "scripts/qualify_sdk_native_rustfs.py")
     fixture = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(fixture)
     server_binary, _, _ = fixture.install_rustfs(target / "desktop-fixture-tools")

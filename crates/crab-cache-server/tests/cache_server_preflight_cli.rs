@@ -89,7 +89,7 @@ fn cache_service_workflow_gates_client_cache_integration_surfaces() {
 
 #[test]
 fn makefile_exposes_cache_service_release_gate_and_hosted_dispatch() {
-    let body = workflow_body("crab/Makefile");
+    let body = workflow_body("Makefile");
 
     for needle in [
         "make cache-service-release-gate",

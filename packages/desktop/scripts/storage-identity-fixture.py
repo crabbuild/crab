@@ -23,7 +23,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 PARQUET_FIXTURES = ROOT / "packages/desktop/tests/fixtures"
-spec = importlib.util.spec_from_file_location("sdk_fixture", ROOT / "crab/scripts/qualify_sdk_native_rustfs.py")
+spec = importlib.util.spec_from_file_location("sdk_fixture", ROOT / "scripts/qualify_sdk_native_rustfs.py")
 sdk_fixture = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sdk_fixture)
 

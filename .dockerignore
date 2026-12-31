@@ -10,6 +10,9 @@
 !.cargo/
 !.cargo/**
 
+!Makefile
+!scripts/
+!scripts/**
 !crab/
 !crab/**
 !server/
@@ -54,7 +57,7 @@ packages/desktop/*
 .tmp-cache-e2e/
 target/
 **/target/
-crab/dist/
+dist/
 node_modules/
 **/node_modules/
 **/.terraform/
