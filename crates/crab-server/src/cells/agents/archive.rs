@@ -151,34 +151,13 @@ pub(in crate::cells) async fn collect(context: &Context, server: Option<&Server>
     }
     tx.set_alarm(Some(now.saturating_add(30_000)))?;
     storage.sync().await.map_err(Error::sdk)?;
-    let Some(repo) = server.and_then(|s| s.repositories.by_id(work.key.repository)) else {
+    let Some(server) = server else {
         return Ok(true);
     };
-    if work.develop
-        && !matches!(
-            repo.ref_oid(&crate::git::agent_root(work.key.session))
-                .await,
-            Ok(None)
-        )
-    {
+    let remaining = work.starts.len();
+    remove_pages(server, &mut work).await?;
+    if work.starts.len() == remaining {
         return Ok(true);
-    }
-    // Persist a retry before I/O. Only a confirmed delete or absence removes
-    // a locator. A lost commit can only repeat deletion of this immutable key.
-    for _ in 0..8 {
-        let Some(&start) = work.starts.last() else {
-            break;
-        };
-        match repo
-            .store
-            .delete(&path(&repo, work.key.session, start))
-            .await
-        {
-            Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {
-                work.starts.pop();
-            }
-            Err(_) => break,
-        }
     }
     if work.starts.is_empty() {
         use crate::cells::{
@@ -205,4 +184,80 @@ pub(in crate::cells) async fn collect(context: &Context, server: Option<&Server>
         })
         .map_err(Error::sdk)?;
     Ok(true)
+}
+
+async fn remove_pages(server: &Server, work: &mut Retirement) -> Result<()> {
+    // Deletion keeps storage but removes the repository from request routing.
+    // Only retirement may follow the catalog tombstone to private pages.
+    let repo = match server.repositories.by_id(work.key.repository) {
+        Some(repo) => repo,
+        None => {
+            let deleted = server.deleted_repository(work.key.repository).await;
+            let Some(repo) = deleted.map_err(Error::sdk)? else {
+                return Ok(());
+            };
+            repo.into()
+        }
+    };
+    if work.develop
+        && !matches!(
+            repo.ref_oid(&crate::git::agent_root(work.key.session))
+                .await,
+            Ok(None)
+        )
+    {
+        return Ok(());
+    }
+    // Only a confirmed delete or absence removes a locator. A lost commit
+    // can only repeat deletion of this immutable key.
+    for _ in 0..8 {
+        let Some(&start) = work.starts.last() else {
+            break;
+        };
+        match repo
+            .store
+            .delete(&path(&repo, work.key.session, start))
+            .await
+        {
+            Ok(()) | Err(crab_storage::StorageError::NotFound { .. }) => {
+                work.starts.pop();
+            }
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::http::{Harness, organizations};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retired_ask_pages_expire_after_repository_deletion() {
+        let h = Harness::new(false).await;
+        let (org, _, _) = organizations::bootstrap(&h).await;
+        let cookie = h.login().await;
+        let repo = organizations::repository(&h, org, &cookie, "history").await;
+        let key = Key {
+            repository: repo.id,
+            session: Uuid::now_v7(),
+        };
+        let page = path(&repo, key.session, 0);
+        repo.store.put(&page, vec![1].into()).await.unwrap();
+        organizations::delete(&h, &cookie, &repo).await;
+        let mut work = Retirement {
+            key,
+            starts: vec![0],
+            after: 0,
+            develop: false,
+        };
+        remove_pages(&h.server, &mut work).await.unwrap();
+        assert!(work.starts.is_empty());
+        assert!(matches!(
+            repo.store.head(&page).await,
+            Err(crab_storage::StorageError::NotFound { .. })
+        ));
+        h.close().await;
+    }
 }
