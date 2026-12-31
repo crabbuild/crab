@@ -49,6 +49,6 @@ If the tree is current but a dataset is absent, check its expected layout in [Da
 
 ## Operator follow-up
 
-Check [repository status and service readiness](/docs/server/operations/health) and record whether the failure follows one revision or many repositories. Consult the [browse indexing contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/browser.md#browse-indexing) before scheduling maintenance. Preserve the original Git data while investigating derived indexes.
+Check [repository status and service readiness](/docs/server/operations/health) and record whether the failure follows one revision or many repositories. Consult the [browse indexing contract](https://github.com/crabbuild/crab/blob/main/server/docs/browser.md#browse-indexing) before scheduling maintenance. Preserve the original Git data while investigating derived indexes.
 
 After repair, revisit the same commit and compare the linked line or directory entry with the local tree. Record whether the new view survives a reload.

@@ -1,6 +1,6 @@
 # Managed Git admission and cleanup on RustFS
 
-[Raw ForgeMark runs](forgemark-managed-admission-cleanup-rustfs.json) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes) · [Previous comparison](forgemark-managed-batches-rustfs.md)
+[Raw ForgeMark runs](forgemark-managed-admission-cleanup-rustfs.json) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes) · [Previous comparison](forgemark-managed-batches-rustfs.md)
 
 **One writer completed 19.2% more pushes with 12.2% fewer storage calls
 per receive. Four writers completed 94.3% more pushes with 23.0% fewer
@@ -39,12 +39,12 @@ Apple M2 Max.
    a sweep can require two history CAS writes plus contention retries.
    This cost is independent of repository size. Immutable content, ref
    discovery, locks and Cellar persistence add separate storage costs.
-3. [Cellar](../../../crates/crab-server/src/cells/repository/git_publication.rs)
+3. [Cellar](../../../server/src/cells/repository/git_publication.rs)
    persists a decision, then records completion and the exact cleanup
    identity together. This saves one command per eligible batch, including
    singletons. The object-store activation CAS still commits the refs.
    The server waits for the marker and verifies the ref epoch before
-   returning success. [Recovery](../../../crates/crab-server/src/git/receive/fence.rs)
+   returning success. [Recovery](../../../server/src/git/receive/fence.rs)
    can replay pending work or retry a completed decision's deletes.
    A failed upload cleanup can hold GC until owner replacement.
 

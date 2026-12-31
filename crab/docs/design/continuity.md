@@ -4,8 +4,8 @@ This proposal explores a managed Git fleet with an object-store commit log,
 local NVMe caches, and replication. It draws on Cursor's
 [Git at any scale](https://cursor.com/blog/git-at-any-scale).
 For deployed components and operational guidance, see
-[Crab Server architecture](../../../crates/crab-server/docs/architecture.md)
-and [deployment](../../../crates/crab-server/deploy/README.md).
+[Crab Server architecture](../../../server/docs/architecture.md)
+and [deployment](../../../server/deploy/README.md).
 
 For a first pass, follow a [push](#7-push-path) through the
 [ref transaction](#8-reference-transactions), then compare the

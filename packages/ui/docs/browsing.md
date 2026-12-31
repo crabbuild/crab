@@ -122,7 +122,7 @@ UTF-16 changes update viewport decorations. WebAssembly requires `wasm-unsafe-ev
 Choose **Add file → Upload files**. Select or drop a folder and review
 the paths and Git LFS badges. The [upload command](../src/features/repository/files/commands.tsx)
 saves the ordered manifest, uploads each distinct LFS object once per
-attempt and sends one commit request. See the [limits and tracking rules](../../../crates/crab-server/docs/browser.md#upload-files-and-folders)
+attempt and sends one commit request. See the [limits and tracking rules](../../../server/docs/browser.md#upload-files-and-folders)
 and [recovery steps](recovery.md#upload-workers).
 
 To check a retry after an interrupted transfer, run the
@@ -252,8 +252,8 @@ npm run test:browser -- --grep \
   'repository tabs|open items|tab pinning|tab actions|tab menu|tab dragging|file tree'
 ```
 
-For a live check, start a [local server](../../../crates/crab-server/docs/development.md)
-with the [S3 listener](../../../crates/crab-server/docs/s3.md#enable-the-s3-listener).
+For a live check, start a [local server](../../../server/docs/development.md)
+with the [S3 listener](../../../server/docs/s3.md#enable-the-s3-listener).
 
 1. Open two files at different lines, filtered issues, pull requests on
    **Files changed**, dataset splits and tables. Enter distinct drafts and SQL.
@@ -369,10 +369,10 @@ for duplicate records before **Commit merge** updates the branch.
 In a PR, expand **Iceberg table changes** to check field IDs, renames and
 snapshot totals. Choose **Check impact** to inspect the team library. Choose
 **Quality** to check row count, null rate and non-null uniqueness on a pinned
-target. The [server guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+target. The [server guide](../../../server/docs/browser.md#iceberg-sql-workbench)
 describes Git rules and CI setup. **Schedule checks** prepares rules and a
-cron entry for a [trusted runner](../../../crates/crab-server/docs/checks.md#schedule-a-table-monitor).
-See the [server limits](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
+cron entry for a [trusted runner](../../../server/docs/checks.md#schedule-a-table-monitor).
+See the [server limits](../../../server/docs/browser.md#iceberg-sql-workbench).
 
 **Browser** downloads both snapshots, including deleted records still
 in the files. The browser applies deletes before comparing. Each version
@@ -463,7 +463,7 @@ opens shared queries and dashboards without starting compute. Review SQL
 before running any shared definition. Profile scans and dashboard refreshes
 use the same compute limits and history slots as interactive queries.
 
-Run the mocked [Tables](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+Run the mocked [Tables](../../../server/docs/browser.md#iceberg-sql-workbench)
 suite with Arrow results and local DuckDB from `packages/ui/`.
 
 ```sh
@@ -473,7 +473,7 @@ npm run test:browser -- iceberg-tables.e2e.ts
 For a live comparison, build the UI, then run
 `cargo build -p crab-server --locked --bins` from the repository root.
 
-1. Follow the [PyIceberg demo](../../../crates/crab-server/tests/demo_iceberg.py).
+1. Follow the [PyIceberg demo](../../../server/tests/demo_iceberg.py).
 2. Open `team/private` on `iceberg-demo` and inspect `demo.events`.
 3. Compare the server sample and local rows with PyIceberg before and after
    selecting the first snapshot.

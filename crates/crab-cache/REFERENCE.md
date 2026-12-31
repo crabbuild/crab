@@ -483,4 +483,4 @@ SQLite 3.53.2 includes the upstream
 SQLite dependency blocker. Historical combined-suite evidence above does not
 qualify the new dependency: matching cache, private-VFS, affected-consumer and
 native workflow gates remain required before release. See the
-[native runtime contract](../crab-server/CELLAR.md).
+[native runtime contract](../../server/CELLAR.md).

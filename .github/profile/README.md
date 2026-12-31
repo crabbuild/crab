@@ -23,11 +23,11 @@ From the root of a [Crab checkout](https://github.com/crabbuild/crab),
 start the local demo with Docker Compose v2.
 
 ```sh
-docker compose --file crates/crab-server/deploy/compose.yaml up --detach --build --wait
+docker compose --file server/deploy/compose.yaml up --detach --build --wait
 ```
 
 Open [crab/hello](http://127.0.0.1:8788/crab/hello) and select a file.
-The demo trusts the local operator. Read the [deployment guide](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md)
+The demo trusts the local operator. Read the [deployment guide](https://github.com/crabbuild/crab/blob/main/server/deploy/README.md)
 before giving other people access.
 
 ## Explore the project

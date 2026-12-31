@@ -8,7 +8,7 @@ fi
 revision=$1
 expires=$2
 root=$(cd "$(dirname "$0")/../../.." && pwd)
-server=$root/crates/crab-server
+server=$root/server
 example=$server/examples/actions
 verify=$root/crab/scripts/release/verify_actions_catalog.py
 platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')

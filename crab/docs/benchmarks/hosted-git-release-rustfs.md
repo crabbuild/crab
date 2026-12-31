@@ -37,7 +37,7 @@ Compare the same release CLI across three server builds
 
 ## What the traces identified
 
-- [Hosted browse](../../../crates/crab-server/src/github/discovery.rs)
+- [Hosted browse](../../../server/src/github/discovery.rs)
   previously used two full catalog responses to get and recheck one UUID.
   The native listing enumerates loaded repositories and reads branch and
   lifecycle settings. For a private personal repository, each authenticated
@@ -229,8 +229,8 @@ and build the fix. Both patches reproduce the measured Rust source
 trees for the server and reader byte for byte.
 
 ```sh
-git diff 352e2d3bd0c d8e9b2e93ef -- crates/crab-remote-git/src crates/crab-server/src | git apply
-git diff d8e9b2e93ef 8c8ed6e23b6 -- crates/crab-remote-git/src crates/crab-server/src | git apply
+git diff 352e2d3bd0c d8e9b2e93ef -- crates/crab-remote-git/src server/src | git apply
+git diff d8e9b2e93ef 8c8ed6e23b6 -- crates/crab-remote-git/src server/src | git apply
 ```
 
 Build each on the workspace volume, saving the executables separately.

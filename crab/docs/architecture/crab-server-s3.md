@@ -4,7 +4,7 @@ Any S3 client can read and write the repositories a `crab-server` hosts, using
 an account's own S3 access key, without a Crab-specific adapter. This document
 records the design, the reasons behind each decision, and the delivery phases.
 The operator and client contract is in
-[the server reference](../../../crates/crab-server/docs/s3.md#serve-s3-to-accounts).
+[the server reference](../../../server/docs/s3.md#serve-s3-to-accounts).
 
 ![Crab Server account keys use the catalog listener. Gateway keys use a separate listener with configured buckets.](../../../diagram/crab-server/s3-listeners.svg)
 

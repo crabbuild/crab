@@ -70,7 +70,7 @@ export default async function ProductPage({ params }: Props) {
             </p>
             <a
               className="mt-6 inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
-              href={`https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/${item.reference}`}
+              href={`https://github.com/crabbuild/crab/blob/main/server/docs/${item.reference}`}
             >
               {item.referenceLabel} <ArrowUpRight size={16} />
             </a>

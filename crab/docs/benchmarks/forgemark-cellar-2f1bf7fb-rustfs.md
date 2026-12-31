@@ -56,7 +56,7 @@ upgrade or establish performance on dedicated machines.
   348 ms. Owner confirmation p95 reached 111 and 108 ms. These phases
   have different populations and their percentiles cannot be added.
   Five expired grants triggered retries. No push was lost. Success still
-  requires [durability on the followers](../../../crates/crab-server/CELLAR.md).
+  requires [durability on the followers](../../../server/CELLAR.md).
 - **Fetch and pull.** Each timed Crab command made two successful
   upload-pack POSTs. For four readers, the p95 across these requests
   was 9.8 and 50.7 ms for fetch, 50.7 and 61.4 ms for pull. Git command

@@ -545,7 +545,7 @@ upgraded to format 3.
 All 18 captured canonical collaboration resources compared
 unchanged; the operator remained unenrolled and self filtering still worked.
 This does not qualify full GitHub parity or remove the Cellar 0.1.0 release
-limitations documented in `crates/crab-server/CELLAR.md`.
+limitations documented in `server/CELLAR.md`.
 
 The Triage slice passed 344 isolated server tests (five existing ignored),
 107 UI unit tests and all 89 browser tests. Native/HTTP proof covers role/scope
@@ -1612,7 +1612,7 @@ This remains a foundation slice. Parent/child teams, inherited membership,
 username autocomplete, team repository/project grants, review requests,
 notification mentions, owner registry/cutover and full Issues/PR/Projects/
 Milestones parity remain unfinished. The SQLite WAL-reset release blocker is
-unchanged. See `crates/crab-server/CELLAR.md#organization-teams` for operator and
+unchanged. See `server/CELLAR.md#organization-teams` for operator and
 wire contracts; current verification evidence follows below.
 
 Verification for this slice: 476 native checks pass with six existing opt-in

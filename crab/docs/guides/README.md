@@ -1,6 +1,6 @@
 # Crab CLI command reference
 
-For team hosting, start with the [Crab Server guides](../../../crates/crab-server/docs/README.md).
+For team hosting, start with the [Crab Server guides](../../../server/docs/README.md).
 These commands cover the [serverless CLI](../../../crates/crab-cli/README.md)
 and its Git remote helper.
 

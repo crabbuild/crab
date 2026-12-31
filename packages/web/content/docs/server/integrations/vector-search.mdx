@@ -31,4 +31,4 @@ Use **Find similar** in the Data Studio row inspector when a dataset already con
 
 A row position can refer to another document after an upstream reorder. For paired retrieval checks, set `unique_key` to a projected identifier such as `id`. Each row needs a distinct non-null signed 64-bit integer or nonempty string of one consistent type across the split.
 
-Record the commit, split, search specification and returned keys for both runs. A repository read token can query prepared retrieval data but cannot start preparation. See the [exact search contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#exact-vector-search) and [quality checks](/docs/server/automation/quality).
+Record the commit, split, search specification and returned keys for both runs. A repository read token can query prepared retrieval data but cannot start preparation. See the [exact search contract](https://github.com/crabbuild/crab/blob/main/server/docs/repository-apis.md#exact-vector-search) and [quality checks](/docs/server/automation/quality).

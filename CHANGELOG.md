@@ -17,7 +17,7 @@ integration surfaces should be recorded here before release.
   busy Cells and removes superseded files after checking ownership.
   `crab-server cells runtime` reports `0.5.0+f104f9385`. The peer protocol and
   follower state checksum changed. Use a fresh fleet and review the
-  [runtime and upgrade notes](crates/crab-server/CELLAR.md#dependency-pins)
+  [runtime and upgrade notes](server/CELLAR.md#dependency-pins)
   before changing an existing installation.
 - Clones of the same commit share one pack on Crab Server whatever client makes
   them. Until now only clients that request `sideband-all`, such as stock Git,
@@ -52,10 +52,10 @@ integration surfaces should be recorded here before release.
   Crab Server.
 - Each node of Crab Server keeps copies of checkpoints and packs on its local disk. They
   take up to an eighth of the staging volume. Give that volume at least
-  [four times the packed size](crates/crab-server/docs/limits.md#disk-and-shutdown) of
+  [four times the packed size](server/docs/limits.md#disk-and-shutdown) of
   your largest repository.
 - The push log of Crab Server has a new format that earlier versions cannot read.
-  [Upgrade all nodes at once](crates/crab-server/DESIGN.md#upgrade-all-nodes-at-once).
+  [Upgrade all nodes at once](server/DESIGN.md#upgrade-all-nodes-at-once).
 - Blame, file history and the last commit of each file open much faster on Crab
   Server the first time. They used to read the browse index and the versions of a
   file from object storage one after the other. A server now keeps a bounded copy

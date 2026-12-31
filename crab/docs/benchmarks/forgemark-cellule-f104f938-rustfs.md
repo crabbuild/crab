@@ -9,7 +9,7 @@ remains open.
 [Trial data, failures and binary hashes](forgemark-cellule-f104f938-rustfs.json)
 · [Cellule revision](https://github.com/crabbuild/cellar/commit/f104f93858d2877ca4ff40c5dee4701af2e67c56)
 · [Earlier comparison](forgemark-cellar-4d3a9340-rustfs.md)
-· [Git serving paths](../../../crates/crab-server/docs/git.md)
+· [Git serving paths](../../../server/docs/git.md)
 
 ## Results
 
@@ -117,7 +117,7 @@ trial checked a mirror with `git fsck --strict` and verified its tips.
 Crab restarted all three nodes before verification. Each recovered
 repository reported `cellar` and `0.5.0+f104f9385`. The tests cover
 fresh fleets and same-version restarts. Review the
-[upgrade limits](../../../crates/crab-server/CELLAR.md#dependency-pins)
+[upgrade limits](../../../server/CELLAR.md#dependency-pins)
 before changing an existing fleet.
 
 The proxy counted Crab object-store operations and response and

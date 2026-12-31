@@ -6,7 +6,7 @@
 [implementation limits](#implementation-and-production-considerations)
 and [qualification results](#initial-qualification). The [delivery plan](#delivery-plan)
 records the release gates. The REST catalog remains read-only.
-The [coordinator](../../../crates/crab-server/docs/repository-apis.md#publish-one-lancedb-transaction)
+The [coordinator](../../../server/docs/repository-apis.md#publish-one-lancedb-transaction)
 publishes a batch of up to 100 row changes as one Lance version and one Git commit.
 
 Git selects the published repository state. [Lance](https://lance.org/format/table/)
@@ -31,40 +31,40 @@ repository, embedding service, separate database daemon or new CLI is required.
 
 | Entry point | Current contract | Consequence |
 | --- | --- | --- |
-| [Data Studio](../../../crates/crab-server/docs/browser.md#data-studio) | Configuration and split at a Git commit, row inspector, profiles, SQL and PR comparison | Reuse the revision picker, row links and comparison view |
-| [Manifest resolver](../../../crates/crab-server/src/api/datasets/mod.rs) | Version 1 inline files, version 2 [Parquet inventory](../../../crates/crab-server/src/api/datasets/sharded/inventory.rs), version 3 mixed inline and Lance splits | Each Lance split names a complete table directory and exact version |
-| [External reads](../../../crates/crab-server/src/api/datasets/external.rs) | Ordered, paginated Parquet inventory and commit-pinned content URLs, including ready conversions | Start with a local Arrow import. Keep this endpoint's Parquet contract |
-| [Preparation jobs](../../../crates/crab-server/src/cells/repository/dataset_jobs.rs) | Repository Cell owns job state, leases and publication receipts. Workers store derived bytes separately | Share admission and recovery. Give each search specification a distinct job identity |
-| [Server SQL](../../../crates/crab-server/src/api/datasets/sharded/sql.rs) | Isolated DataFusion execution for Parquet and [native Lance](../../../crates/crab-server/lance-reader/src/sql.rs) | Both enforce the same read-only SQL policy. Browser DuckDB remains Parquet-only |
+| [Data Studio](../../../server/docs/browser.md#data-studio) | Configuration and split at a Git commit, row inspector, profiles, SQL and PR comparison | Reuse the revision picker, row links and comparison view |
+| [Manifest resolver](../../../server/src/api/datasets/mod.rs) | Version 1 inline files, version 2 [Parquet inventory](../../../server/src/api/datasets/sharded/inventory.rs), version 3 mixed inline and Lance splits | Each Lance split names a complete table directory and exact version |
+| [External reads](../../../server/src/api/datasets/external.rs) | Ordered, paginated Parquet inventory and commit-pinned content URLs, including ready conversions | Start with a local Arrow import. Keep this endpoint's Parquet contract |
+| [Preparation jobs](../../../server/src/cells/repository/dataset_jobs.rs) | Repository Cell owns job state, leases and publication receipts. Workers store derived bytes separately | Share admission and recovery. Give each search specification a distinct job identity |
+| [Server SQL](../../../server/src/api/datasets/sharded/sql.rs) | Isolated DataFusion execution for Parquet and [native Lance](../../../server/lance-reader/src/sql.rs) | Both enforce the same read-only SQL policy. Browser DuckDB remains Parquet-only |
 | [S3 ecosystem test](../../scripts/e2e/s3_gateway_ecosystem.py) | `_test_lancedb` creates a table, appends, searches three vectors and reopens it through the configured gateway | See the separate [account listener results](#account-s3-results) for indexed retrieval and concurrent writers |
 
 The [fixture pins LanceDB 0.38.0](../../scripts/e2e/s3_gateway_ecosystem_requirements.txt).
 Keep its results separate from tests of newer clients. The
-[account listener and configured gateway](../../../crates/crab-server/docs/s3.md)
+[account listener and configured gateway](../../../server/docs/s3.md)
 have different namespaces, credentials and publication policy. Never point a
 configured gateway at storage managed by the server catalog.
 
 ## Implementation and production considerations
 
-The [dataset API guide](../../../crates/crab-server/docs/repository-apis.md#native-lance-splits)
+The [dataset API guide](../../../server/docs/repository-apis.md#native-lance-splits)
 covers worker installation, the version 3 manifest, limits, retrieval and
 catalog routes. The following choices narrow the initial implementation.
 
 | Area | Development implementation | Production gate |
 | --- | --- | --- |
 | Account S3 | [Client matrix](../../../crab/scripts/e2e/qualify_lancedb_s3.py) counts requests and commits per operation | Keep tables read-only for other clients until the write and recovery cases pass |
-| Native tables | [Parent broker](../../../crates/crab-server/src/api/datasets/lance/worker.rs) mediates reads, Arrow IPC crosses the process boundary | The server image packages the worker. Check seccomp support and aggregate quotas on each host |
+| Native tables | [Parent broker](../../../server/src/api/datasets/lance/worker.rs) mediates reads, Arrow IPC crosses the process boundary | The server image packages the worker. Check seccomp support and aggregate quotas on each host |
 | SQL and profiles | One process per bounded request, common SQL policy and a complete small-table profile | Limit logical scan and allocation amplification under hostile input, measure admission under concurrency |
-| Exact retrieval | [Preparation](../../../crates/crab-server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../crates/crab-server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
+| Exact retrieval | [Preparation](../../../server/src/api/datasets/search/build.rs) seals a self-describing Lance 2.0 file per partition. [Retrieval](../../../server/src/api/datasets/search/mod.rs) scores verified vectors in float64 | Qualify larger partitions, approximate indexes, full-text and hybrid ranking separately |
 | Review and reuse | Compare schema, table versions, model, metric and indexed row counts. Reuse verified partitions within one ownership and placement scope | Require a declared, verified unique key for per-record comparison and a judged evaluation set for relevance metrics |
-| REST catalog | [Read routes](../../../crates/crab-server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
-| Coordinated writes | [Transaction coordinator](../../../crates/crab-server/src/api/datasets/lance/commit.rs) and [native writer](../../../crates/crab-server/lance-reader/src/edit.rs) for mixed row edits | Existing local indexes and staged LFS fragments share the file publisher. Qualify failure recovery on each deployment |
+| REST catalog | [Read routes](../../../server/src/api/datasets/lance/catalog.rs) expose one version per binding | Require catalog-managed version support and separately authorized S3. Reject write operations |
+| Coordinated writes | [Transaction coordinator](../../../server/src/api/datasets/lance/commit.rs) and [native writer](../../../server/lance-reader/src/edit.rs) for mixed row edits | Existing local indexes and staged LFS fragments share the file publisher. Qualify failure recovery on each deployment |
 
 ### Native indexed retrieval
 
 The first [enterprise roadmap](crab-datasets-lance-enterprise.md) change
-adds a [retrieval comparison](../../../crates/crab-server/docs/browser.md#compare-retrieval-before-merging)
-to same-repository pull requests and Data Studio. [The endpoint](../../../crates/crab-server/docs/repository-apis.md#native-indexed-vector-retrieval)
+adds a [retrieval comparison](../../../server/docs/browser.md#compare-retrieval-before-merging)
+to same-repository pull requests and Data Studio. [The endpoint](../../../server/docs/repository-apis.md#native-indexed-vector-retrieval)
 uses a local IVF_FLAT index at the selected Git tree and Lance version.
 The separate prepared exact path below stays available. Neither path
 silently switches to the other.
@@ -118,7 +118,7 @@ index sizes within one scan avoids a second handshake for each range.
 
 Higher recall costs more reads. The uniform run approached the 16 MiB cap.
 Training varies across builds. These synthetic results do not establish
-production recall. Gate real workloads with [versioned judgments](../../../crates/crab-server/docs/checks.md#evaluate-a-version-controlled-native-suite)
+production recall. Gate real workloads with [versioned judgments](../../../server/docs/checks.md#evaluate-a-version-controlled-native-suite)
 and compare against exact results before rollout. A rank change can reflect
 index training even when the underlying row is unchanged.
 
@@ -218,7 +218,7 @@ and prepared a new index from the inspector on a second split. It checked
 filtered projections, deletion handling, column backfill, profiles and SQL.
 A missing fragment failed at the new revision. The old
 link still opened. Logout denied both rows and retrieval. A separate
-[Crab reconstruction test](../../../crates/crab-server/src/api/datasets/qualification/lance.rs)
+[Crab reconstruction test](../../../server/src/api/datasets/qualification/lance.rs)
 read a native Crab fragment alongside Git metadata.
 
 | Action | Full GET | Range GET | HEAD | Dataset PUT | LFS payload bytes |
@@ -251,7 +251,7 @@ returned 401.
 
 ### Review and publish in Data Studio
 
-The [browser workflow](../../../crates/crab-server/docs/browser.md#review-a-lancedb-update)
+The [browser workflow](../../../server/docs/browser.md#review-a-lancedb-update)
 connects an exact table version to a Git parent and an accepted commit.
 These captures use a disposable private Crab repository and synthetic
 24-dimensional embeddings. The fixture exercises ranking and navigation.
@@ -393,13 +393,13 @@ the accepted commit confirmed the pointer and attributes. Reading through
 the private catalog reproduced the full value. Another append hydrated
 that LFS-backed parent and reopened the table at 514 rows.
 
-The [ownership test](../../../crates/crab-server/src/api/repository_transfer/tests.rs)
+The [ownership test](../../../server/src/api/repository_transfer/tests.rs)
 interrupted receipt reads after publication. Once reads recovered, the same
 request returned the original commit. After ownership changed, the new
 owner could read both versions. Publishing the other draft from the prior
 ownership epoch failed with HTTP 409 even though the Git parent still
-matched. Separate [publication](../../../crates/crab-server/src/server/peer_e2e_tests/git_publication.rs)
-and [push-log tests](../../../crates/crab-server/src/server/peer_e2e_tests/push_log.rs)
+matched. Separate [publication](../../../server/src/server/peer_e2e_tests/git_publication.rs)
+and [push-log tests](../../../server/src/server/peer_e2e_tests/push_log.rs)
 cover handoff and crash recovery in shared Git infrastructure. They do not
 simulate killing a replica during a Lance commit or measure billed requests.
 
@@ -411,7 +411,7 @@ native feature sets. Only native browsing and search require the separate reader
 
 | Component | Arrow | DataFusion | Object store |
 | --- | --- | --- | --- |
-| [Crab Server](../../../crates/crab-server/Cargo.toml) direct dependencies | arrow-array 59.3.3, Parquet 59.3.1 | 54.2.0 | 0.14.2 |
+| [Crab Server](../../../server/Cargo.toml) direct dependencies | arrow-array 59.3.3, Parquet 59.3.1 | 54.2.0 | 0.14.2 |
 | [SQL engine](https://crates.io/crates/datafusion/54.2.0/dependencies) | 58.4.2 | 54.2.0 | 0.13.2 |
 | [Lance 11.0.0](https://crates.io/crates/lance/11.0.0/dependencies) and [LanceDB 0.38.0](https://crates.io/crates/lancedb/0.38.0/dependencies) | 58.4.2 | 54.2.0 | 0.13.2 |
 
@@ -429,9 +429,9 @@ Requalify the native LanceDB dependency before adopting its index engine.
 
 ### Native read boundary
 
-The [standalone Rust reader](../../../crates/crab-server/lance-reader/src/main.rs)
+The [standalone Rust reader](../../../server/lance-reader/src/main.rs)
 uses Lance 11.0.0 with default features disabled. Its
-[lockfile](../../../crates/crab-server/lance-reader/Cargo.lock) resolves one Arrow
+[lockfile](../../../server/lance-reader/Cargo.lock) resolves one Arrow
 version. The initial debug build occupied 402,291,424 bytes. With SQL and
 partition support it occupied 431,401,440 bytes, with debug symbols disabled. The dependency tree still
 includes an HTTP client through Lance Namespace. Restrict network access
@@ -446,7 +446,7 @@ Python broker ── verified bytes ──► sandboxed Lance reader
               ◄───────── Arrow IPC ──────────┘
 ```
 
-The [server test](../../../crates/crab-server/src/api/datasets/qualification/lance.rs)
+The [server test](../../../server/src/api/datasets/qualification/lance.rs)
 links immutable fixture files into the existing physical Git LFS test store.
 Crab verifies their size and SHA-256 before publication. Stock Git pushes
 the corresponding pointers. The [broker](../../scripts/e2e/lance_ranges.py)
@@ -467,7 +467,7 @@ combines adjacent reads without carrying authority into another request.
 
 The macOS launcher denies access by default and allows loader support,
 the executable, randomness and private scratch directory creation and removal.
-The [Linux worker](../../../crates/crab-server/lance-reader/src/linux.rs)
+The [Linux worker](../../../server/lance-reader/src/linux.rs)
 sets a 1 GiB address-space ceiling. It initializes the
 [default spill store](https://docs.rs/crate/lance-io/11.0.0/source/src/spill.rs)
 in private scratch, then applies a [seccomp](https://docs.rs/seccompiler/0.5.0/seccompiler/)
@@ -479,12 +479,12 @@ of wall time. The server broker allows 20 seconds after admission and accepts up
 for a draft containing both the diff and base64 files.
 
 To exercise the worker from the repository root, build it as described in
-the [server guide](../../../crates/crab-server/docs/repository-apis.md#native-lance-splits).
+the [server guide](../../../server/docs/repository-apis.md#native-lance-splits).
 Use a Python environment with PyArrow and LanceDB 0.38.0. Confirm that
 the sandbox test runs without a skip.
 
 ```sh
-export PATH="$PWD/crates/crab-server/lance-reader/target/debug:$PATH"
+export PATH="$PWD/server/lance-reader/target/debug:$PATH"
 python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py -v
 ```
 
@@ -501,8 +501,8 @@ test on a local filesystem that supports hard links.
 ```sh
 python -m pip install lancedb==0.38.0 pylance==11.0.0 pyarrow==25.0.1 'fsspec[http]==2026.7.0' requests==2.34.2 playwright
 python -m playwright install chromium
-cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
-export PATH="$PWD/crates/crab-server/lance-reader/target/debug:$PATH"
+cargo build --locked --manifest-path server/lance-reader/Cargo.toml
+export PATH="$PWD/server/lance-reader/target/debug:$PATH"
 python -B -m unittest discover -s crab/scripts/e2e -p test_lance_ranges.py
 export CRAB_DATASET_QUALIFICATION_DIR="$HOME/Workspace/lance-100k"
 python -B crab/scripts/e2e/qualify_dataset_lance.py "$CRAB_DATASET_QUALIFICATION_DIR" --rows 100000
@@ -547,7 +547,7 @@ in order, matched the saved selection and ranked ID 32 first for its vector.
 Anonymous requests failed. After revocation, both inventory and content
 returned 401. A pending JSONL conversion returned 409.
 
-The [private source tests](../../../crates/crab-server/src/api/datasets/tests.rs)
+The [private source tests](../../../server/src/api/datasets/tests.rs)
 also reopened Crab-native and Git shards in order and loaded a Git and LFS
 split through Hugging Face Datasets. The native reader separately reopened
 both Lance versions through the private LFS endpoint. The Arrow batches
@@ -709,7 +709,7 @@ Data Studio → repository access → Git commit + configuration + split
                          recheck access → row links
 ```
 
-1. Resolve the branch once with the existing [snapshot path](../../../crates/crab-server/src/api/datasets/mod.rs).
+1. Resolve the branch once with the existing [snapshot path](../../../server/src/api/datasets/mod.rs).
    Return its full commit ID. Bind the selection, index lookup and row links
    to that ID even if the branch moves during the request.
 2. Resolve the exact index receipt. Missing preparation leaves the ordinary
@@ -788,8 +788,8 @@ for each snapshot. Never reuse across grants by treating a receipt as authority.
 ### Read only the pinned tree
 
 Keep repository policy in `crab-server`. Start beside the
-[sharded source reader](../../../crates/crab-server/src/api/datasets/sharded/source.rs)
-and [artifact cache](../../../crates/crab-server/src/api/datasets/sharded/store.rs).
+[sharded source reader](../../../server/src/api/datasets/sharded/source.rs)
+and [artifact cache](../../../server/src/api/datasets/sharded/store.rs).
 Use the existing Git, Git LFS and Crab content readers. Never construct
 physical bucket paths from client strings or pass origin credentials to Lance.
 
@@ -824,7 +824,7 @@ information to seek. If the reader cannot establish that mapping cheaply,
 require an explicit preparation job for a compact ordinal map before random
 seeks. Never expose a fragment address or search index offset as a row link.
 
-Keep [row page limits and continuations](../../../crates/crab-server/docs/repository-apis.md#discover-and-query-datasets).
+Keep [row page limits and continuations](../../../server/docs/repository-apis.md#discover-and-query-datasets).
 Project columns before decoding. Summarize vectors and binary fields in
 the grid, with bounded detail on request. Record schema and live row count
 separately from full profiles. Missing statistics mean unknown, never zero.
@@ -832,9 +832,9 @@ Only expose filters whose null, type and ordering semantics match Crab.
 
 For server SQL, reuse the planner's read-only subset. Pass projection and
 supported predicates to the Lance scan. Send bounded Arrow batches to the
-[worker](../../../crates/crab-server/src/sql_worker/mod.rs) under a distinct
+[worker](../../../server/src/sql_worker/mod.rs) under a distinct
 input type. Apply residual predicates in DataFusion before limits or aggregation.
-The current [Parquet range reader](../../../crates/crab-server/src/sql_worker/ranges.rs)
+The current [Parquet range reader](../../../server/src/sql_worker/ranges.rs)
 decodes column chunks and cannot consume Lance files. Compare the
 [upstream DataFusion integration](https://lance.org/integrations/datafusion/)
 against the same admission and isolation requirements before adopting it.
@@ -857,14 +857,14 @@ hits. Require the existing browser mutation headers for authenticated POSTs.
 | `POST /retrieve` | New read operation for ranked results. Preserve current text `GET /search` and typed `GET /filter` |
 
 Separate browse capability from automatic preparation. Today
-[`discover_head`](../../../crates/crab-server/src/api/datasets/index/worker.rs)
+[`discover_head`](../../../server/src/api/datasets/index/worker.rs)
 queues default-branch splits with `viewer` set. Retain that behavior for
 existing eligible sources only. Opening a Lance split must never enqueue
 a conversion or search build. Have the [panel selector](../../../packages/ui/src/features/repository/datasets/index.tsx)
 use the advertised actions instead of inferring SQL or edit support from
 an empty file list.
 
-Use the existing [job status contract](../../../crates/crab-server/docs/repository-apis.md#prepare-a-split)
+Use the existing [job status contract](../../../server/docs/repository-apis.md#prepare-a-split)
 for accepted jobs, retries and backpressure. For retrieval, return 400 for
 invalid inputs, 409 for an absent or stale build, 422 for unsupported source
 features and 429 for exhausted admission. Reuse repository denial and missing
@@ -885,11 +885,11 @@ filters or full-text search in a derived Lance table. Leave media in place.
    identity and revision, filter fields and optional text field. Include the
    tokenizer, index algorithm, parameters, format revision and engine version
    in the canonical specification. Check quotas before accepting the job.
-2. Extend [job admission](../../../crates/crab-server/src/api/datasets/jobs.rs)
+2. Extend [job admission](../../../server/src/api/datasets/jobs.rs)
    and the Cell command together. Include operation and specification in a
    versioned search job key. Ordinary `prepare` receipts cannot satisfy it.
    Retrying the same UUID and body recovers the job. Changed inputs conflict.
-3. The [preparation worker](../../../crates/crab-server/src/api/datasets/index/worker.rs)
+3. The [preparation worker](../../../server/src/api/datasets/index/worker.rs)
    claims a renewable lease under the existing tenant limits. Stream bounded
    Arrow batches in source order. Reject null, non-finite, wrong-width or
    incompatible vectors, including zero norms for cosine distance. Report
@@ -966,7 +966,7 @@ can preserve the binding. Test direct lookup and paginated listing separately.
 
 ### One publication per accepted table update
 
-Ordinary [S3 writes](../../../crates/crab-server/docs/s3.md#write-objects)
+Ordinary [S3 writes](../../../server/docs/s3.md#write-objects)
 can publish a commit per object. A Lance transaction can write many objects.
 The separate coordinator accepts a frozen proposal from Data Studio or
 the optional [Python writer](../../scripts/lance_commit.py). The REST
@@ -974,7 +974,7 @@ catalog continues to serve reads.
 
 1. Resolve the exact Git parent and split under current write access. Record
    repository UUID, ownership epoch, placement generation and table version.
-   In Data Studio the [preview endpoint](../../../crates/crab-server/src/api/datasets/lance/commit.rs)
+   In Data Studio the [preview endpoint](../../../server/src/api/datasets/lance/commit.rs)
    sends up to 100 changes to the isolated Rust worker over a private pipe.
    The worker reads selected live rows through Crab, validates the Arrow
    values and maps live ordinals through existing deletion vectors.
@@ -989,7 +989,7 @@ catalog continues to serve reads.
    endpoint. Keep small files inline. Replace each uploaded file in the
    request with its SHA-256 and length. Require repository-local verified
    ranges for every such reference. Reject both forms of a pre-existing
-   successor manifest. The isolated [validator](../../../crates/crab-server/lance-reader/src/transaction.rs)
+   successor manifest. The isolated [validator](../../../server/lance-reader/src/transaction.rs)
    replays the transaction against its predecessor and checks the proposed
    manifest and fragments. Only the exact new dependency set can pass.
    The range broker serves staged bytes and authorized parent reads.
@@ -999,7 +999,7 @@ catalog continues to serve reads.
    outside the old index coverage until maintenance. Standard Lance queries
    scan these rows alongside index results. Index-only queries can miss them.
 4. Submit create-only files and the declaration with its expected blob to
-   the [file publisher](../../../crates/crab-server/src/api/contents/mod.rs).
+   the [file publisher](../../../server/src/api/contents/mod.rs).
    The server changes only the selected split's version. The existing command
    binds the actor, repository, branch, parent and change digest to the UUID.
    Normal branch rules, grants, ref serialization and expected-head checks
@@ -1044,7 +1044,7 @@ after phase 0. Native Lance search also needs phase 3.
 
 - Record client, Lance file and table versions, index types, Rust toolchain,
   platform, license, build size and dependency graph. Compare against the
-  [server manifest](../../../crates/crab-server/Cargo.toml) and
+  [server manifest](../../../server/Cargo.toml) and
   [workspace storage dependency](../../../Cargo.toml). Test minimal features
   and affected consumers. No dependency overrides.
 - Prove the native reader consumes only Crab-mediated bytes. Deny direct
@@ -1076,12 +1076,12 @@ import runs independently.
 exercised the copied example across a branch update, reopening, neighbor
 lookup, pending conversion and token revocation. The [reference run](#reference-results)
 checked conflicting destinations. See the [browser test](../../../packages/ui/tests/browser/repository.e2e.ts)
-and [private source tests](../../../crates/crab-server/src/api/datasets/tests.rs).
+and [private source tests](../../../server/src/api/datasets/tests.rs).
 
 ### Phase 2 — Qualify the account S3 listener
 
 - Run the configured gateway fixture unchanged. Add a separate account test
-  under [server S3 tests](../../../crates/crab-server/src/s3/tests/) using
+  under [server S3 tests](../../../server/src/s3/tests/) using
   `s3://<owner>/<repository>/<ref>/<path>`. Exercise create, append, reopen,
   indexed search and exact commit reads from a fresh process.
 - Count commits per operation, conditional writes, multipart requests and
@@ -1112,8 +1112,8 @@ Run the existing version 1, version 2 and Hugging Face suites unchanged.
 - Implement the Cell operation, isolated build and retrieval contract.
   Ship exact **Find similar** first. Add approximate indexes, full-text
   and hybrid search behind separate quality and cost gates.
-- Update [worker recovery tests](../../../crates/crab-server/src/cells/repository/dataset_jobs_tests.rs)
-  and [multi-replica tests](../../../crates/crab-server/src/server/peer_e2e_tests/datasets.rs).
+- Update [worker recovery tests](../../../server/src/cells/repository/dataset_jobs_tests.rs)
+  and [multi-replica tests](../../../server/src/server/peer_e2e_tests/datasets.rs).
   Test incompatible models, partial coverage, corrupt blocks and queue limits.
 
 **Exit evidence.** A writer prepares an index, a reader opens a matching
@@ -1161,7 +1161,7 @@ writes disabled if an unmodified client cannot isolate staged objects.
 The [initial qualification](#initial-qualification) compares the same rows
 and three scalar columns with Crab's sharded Parquet path. Count all
 operations and separate the LFS payload subset. When a new search artifact
-prefix is introduced, extend [dataset qualification](../../../crates/crab-server/src/api/datasets/qualification/mod.rs)
+prefix is introduced, extend [dataset qualification](../../../server/src/api/datasets/qualification/mod.rs)
 to count it explicitly.
 
 Measure two fixtures, 100,000 and 10 million rows. Use one 768-component
@@ -1216,14 +1216,14 @@ same request charges.
    Hugging Face reads before inviting a pilot repository.
 2. Enable capabilities in order for the pilot. Monitor admission waits,
    range and verification failures, lease losses, build time, index age,
-   search latency and storage growth through [dataset metrics](../../../crates/crab-server/src/metrics/datasets.rs).
+   search latency and storage growth through [dataset metrics](../../../server/src/metrics/datasets.rs).
    Use bounded labels for operation, source type and outcome. Keep repository
    names, prompts, vectors, tokens and literal predicates out of telemetry.
 3. Require end-to-end evidence for every advertised action and failure
    behavior for denied, corrupt and stale inputs. Record exact client and
-   server revisions with the results. Update the [Data Studio guide](../../../crates/crab-server/docs/browser.md#data-studio),
-   [API reference](../../../crates/crab-server/docs/repository-apis.md#discover-and-query-datasets)
-   and [website dataset guide](../../../packages/web/content/docs/server/datasets.mdx)
+   server revisions with the results. Update the [Data Studio guide](../../../server/docs/browser.md#data-studio),
+   [API reference](../../../server/docs/repository-apis.md#discover-and-query-datasets)
+   and [website dataset guide](../../../packages/web/content/docs/server/datasets/index.mdx)
    only for qualified capabilities.
 4. To roll back, stop new writes and builds, reconcile accepted publications,
    drain or cancel leases, then hide affected actions. Keep version 3 readers

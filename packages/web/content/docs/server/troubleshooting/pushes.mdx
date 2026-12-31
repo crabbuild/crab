@@ -49,6 +49,6 @@ For an LFS path, run `git lfs status` and `git lfs fsck` to check the local chec
 
 For a definite rejection, resolve the reported cause and repeat the intended push. An atomic batch fails as a unit, so inspect all target refs when several were involved. Compare the final branch ID and open a changed path from another clone.
 
-For an unresolved HTTP 503 after a disconnect, preserve the original operation details for the operator. Follow the [publication recovery contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#handle-rejection-and-uncertain-outcomes) before changing the request or forcing a ref update.
+For an unresolved HTTP 503 after a disconnect, preserve the original operation details for the operator. Follow the [publication recovery contract](https://github.com/crabbuild/crab/blob/main/server/docs/git.md#handle-rejection-and-uncertain-outcomes) before changing the request or forcing a ref update.
 
 If you need to escalate, include the target branch, commit ID, server time and redacted client output.

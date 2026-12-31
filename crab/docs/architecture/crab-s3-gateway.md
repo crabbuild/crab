@@ -452,7 +452,7 @@ re-preparation policy that preserves unrelated file edits and conditions.
 
 **Source map.** `crates/crab-sdk/src/client/mod.rs`, `crates/crab-remote/src/prepare/mod.rs`,
 `publication.rs`, `crates/crab-write/src/journal.rs`, metadata receipts,
-`crates/crab-server/src/git/receive/publish.rs` and repository settings.
+`server/src/git/receive/publish.rs` and repository settings.
 
 **Acceptance criteria.** Real SDK create/update/delete/copy-equivalent edits are
 visible through independent Git and SDK reads. Metadata and content never expose

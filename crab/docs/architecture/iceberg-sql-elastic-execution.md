@@ -37,12 +37,12 @@ manual resize, resource accounting and failover pass. Keep the initial
 
 | Boundary at #1145 | Consequence for implementation |
 | --- | --- |
-| [Placement](../../../crates/crab-server/src/iceberg/scheduler/placement.rs) chooses up to 16 slots including the coordinator. [Scan planning](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs) can split one dominant file. | A fast peer can take pending work on takeover. A slow running slot still determines stage latency. More peers cannot divide an already assigned bucket. |
-| [Exchange](../../../crates/crab-server/src/sql_worker/exchange.rs) has 32 MiB across a mapper's buckets. Equal keys go to one reducer. | A frequent join key can dominate after perfectly balanced reads. Grouped partial counts and sums already reduce some skew. |
-| [Ordered merge](../../../crates/crab-server/src/sql_worker/ordered.rs) reads one disk stream per slot. Each run gets eight 8 MiB chunks. | A two-slot job can fail on one 65 MiB run with most of the total 1 GiB checkpoint envelope unused. |
-| [Query ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs) stores a bounded slot vector and supports a scan plus optional exchange. | Increasing the slot constant enlarges receipts, retries and shuffle fan-out together. Page task state first. |
-| [Admission](../../../crates/crab-server/src/cells/directory/sql_quota.rs) limits concurrent coordinators to two per account and three per organization. Each repository allows four active jobs. | A 16-way job and a local job can each hold one coordinator reservation. Add task and byte accounting before growing the fleet. |
-| [Result storage](../../../crates/crab-server/src/cells/repository/iceberg_outputs.rs) charges 1 GiB per repository including incomplete uploads and pending deletion. [Streaming](../../../crates/crab-server/src/iceberg/query/streaming.rs) caps results at 4,096 pages of up to 1,000 rows. | More scan or sort capacity does not increase deliverable result size. A full 1 GiB plaintext export needs separate quota and page-index work. |
+| [Placement](../../../server/src/iceberg/scheduler/placement.rs) chooses up to 16 slots including the coordinator. [Scan planning](../../../server/src/iceberg/dependencies/scan/mod.rs) can split one dominant file. | A fast peer can take pending work on takeover. A slow running slot still determines stage latency. More peers cannot divide an already assigned bucket. |
+| [Exchange](../../../server/src/sql_worker/exchange.rs) has 32 MiB across a mapper's buckets. Equal keys go to one reducer. | A frequent join key can dominate after perfectly balanced reads. Grouped partial counts and sums already reduce some skew. |
+| [Ordered merge](../../../server/src/sql_worker/ordered.rs) reads one disk stream per slot. Each run gets eight 8 MiB chunks. | A two-slot job can fail on one 65 MiB run with most of the total 1 GiB checkpoint envelope unused. |
+| [Query ledger](../../../server/src/cells/repository/iceberg_query.rs) stores a bounded slot vector and supports a scan plus optional exchange. | Increasing the slot constant enlarges receipts, retries and shuffle fan-out together. Page task state first. |
+| [Admission](../../../server/src/cells/directory/sql_quota.rs) limits concurrent coordinators to two per account and three per organization. Each repository allows four active jobs. | A 16-way job and a local job can each hold one coordinator reservation. Add task and byte accounting before growing the fleet. |
+| [Result storage](../../../server/src/cells/repository/iceberg_outputs.rs) charges 1 GiB per repository including incomplete uploads and pending deletion. [Streaming](../../../server/src/iceberg/query/streaming.rs) caps results at 4,096 pages of up to 1,000 rows. | More scan or sort capacity does not increase deliverable result size. A full 1 GiB plaintext export needs separate quota and page-index work. |
 
 ## Execution contract
 
@@ -66,7 +66,7 @@ Client -> repository owner -> Repository Cell (job, pin, tasks, result)
 Client <- authorized pages <- sealed result <- final Arrow stream
 ```
 
-1. The [submission handler](../../../crates/crab-server/src/iceberg/query/queued.rs)
+1. The [submission handler](../../../server/src/iceberg/query/queued.rs)
    checks access and persists the request, retained Git capture and queue
    entry before HTTP 202. A matching retry returns the original ID. Moving
    the branch cannot change the input. Record the client request UUID and
@@ -84,7 +84,7 @@ Client <- authorized pages <- sealed result <- final Arrow stream
    Download through `GET /api/repos/{owner}/{name}/tables/queries?result={id}`.
 5. Repeat with a process kill during the second result PUT. Expect no
    partial download, the same ID and commit, all committed runs reused and
-   every ID in descending order. Extend the [real process drill](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
+   every ID in descending order. Extend the [real process drill](../../../server/src/server/peer_e2e_tests/iceberg.rs).
 
 ### Invariants shared by all phases
 
@@ -111,9 +111,9 @@ Client <- authorized pages <- sealed result <- final Arrow stream
 
 ### P0.1 Measure and version the work
 
-**Change first.** Extend [timing](../../../crates/crab-server/src/iceberg/query/timing.rs),
-[scan metrics](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs)
-and [worker frames](../../../crates/crab-server/src/iceberg/scan_plan.rs).
+**Change first.** Extend [timing](../../../server/src/iceberg/query/timing.rs),
+[scan metrics](../../../server/src/iceberg/dependencies/scan/mod.rs)
+and [worker frames](../../../server/src/iceberg/scan_plan.rs).
 Reuse the phase and error names from [SQL-G](iceberg-sql-production.md#sql-g-diagnostics-and-operations).
 
 1. Attribute planning, queue, read, decode, shuffle, spill, merge and
@@ -144,9 +144,9 @@ contain no SQL, key values, user identifiers, paths or per-task labels.
 
 ### P0.2 Split hot join work safely
 
-**Owners.** [Mapper and reducer](../../../crates/crab-server/src/sql_worker/exchange.rs),
-[placement](../../../crates/crab-server/src/iceberg/scheduler/placement.rs)
-and [dispatch](../../../crates/crab-server/src/iceberg/scheduler/mod.rs).
+**Owners.** [Mapper and reducer](../../../server/src/sql_worker/exchange.rs),
+[placement](../../../server/src/iceberg/scheduler/placement.rs)
+and [dispatch](../../../server/src/iceberg/scheduler/mod.rs).
 
 1. Start with plain inner equijoins and additive scalar results. Include
    per-side row counts and encoded sizes per bucket in the accepted map
@@ -193,12 +193,12 @@ the busiest half to process at most half the probe rows rounded up.
 
 ### P0.3 Merge external sorts in bounded passes
 
-**Owners.** [Ordered worker](../../../crates/crab-server/src/sql_worker/ordered.rs),
-[checkpoint streaming](../../../crates/crab-server/src/iceberg/query/streaming.rs)
-and [disk reservations](../../../crates/crab-server/src/local_disk.rs).
+**Owners.** [Ordered worker](../../../server/src/sql_worker/ordered.rs),
+[checkpoint streaming](../../../server/src/iceberg/query/streaming.rs)
+and [disk reservations](../../../server/src/local_disk.rs).
 
 1. Preserve the eligible single-table background ORDER BY subset and the
-   separate [top-N path](../../../crates/crab-server/src/sql_worker/top_n.rs).
+   separate [top-N path](../../../server/src/sql_worker/top_n.rs).
    Pool the current 128 checkpoint chunks across the selected width. For
    width W, initially cap each slot at `floor(128 / W)` chunks of 8 MiB
    including framing. Two slots can each use 512 MiB and sixteen retain
@@ -236,9 +236,9 @@ final upload. Local passes add zero object requests on a successful attempt.
 
 ### P0.4 Separate logical tasks from worker slots
 
-**Owners.** Extend the [Repository ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs),
-[reader](../../../crates/crab-server/src/iceberg/snapshot.rs) and
-[scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs).
+**Owners.** Extend the [Repository ledger](../../../server/src/cells/repository/iceberg_query.rs),
+[reader](../../../server/src/iceberg/snapshot.rs) and
+[scheduler](../../../server/src/iceberg/scheduler/mod.rs).
 A task is a logical unit of work. A slot is temporary capacity for one
 attempt. Start with 256 tasks on four slots, then 4,096 on sixteen.
 
@@ -308,7 +308,7 @@ replication delay and peak page reads during takeover.
 ### P0.5 Dispatch by available capacity
 
 1. Start with coordinator push over the existing private mTLS route.
-   Feed a bounded window of runnable tasks into [peer dispatch](../../../crates/crab-server/src/iceberg/scheduler/mod.rs).
+   Feed a bounded window of runnable tasks into [peer dispatch](../../../server/src/iceberg/scheduler/mod.rs).
    A free worker can take an unclaimed task from another worker's preferred
    queue. Only the owner can grant it. Keep slot zero optional for a future
    coordinator with no local scan capacity.
@@ -341,11 +341,11 @@ static placement on the same workload.
 
 ### P0.6 Bound shuffle, recovery and cleanup
 
-**Owners.** [Shuffle storage](../../../crates/crab-server/src/iceberg/scheduler/shuffle.rs),
-[worker exchange](../../../crates/crab-server/src/sql_worker/exchange.rs),
-[reader renewal](../../../crates/crab-server/src/iceberg/query/retention.rs),
-[wake index](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
-and [result publication](../../../crates/crab-server/src/iceberg/query/output.rs).
+**Owners.** [Shuffle storage](../../../server/src/iceberg/scheduler/shuffle.rs),
+[worker exchange](../../../server/src/sql_worker/exchange.rs),
+[reader renewal](../../../server/src/iceberg/query/retention.rs),
+[wake index](../../../server/src/cells/repository/iceberg_wakes.rs)
+and [result publication](../../../server/src/iceberg/query/output.rs).
 
 - Keep tiny replies inline within a fixed stage budget. Pack larger map
   blocks into immutable attempt-specific objects. Store a sparse index of
@@ -389,9 +389,9 @@ referenced generation. Compare retained bytes and requests with the
 
 ### P1.1 Separate service roles
 
-Keep [Crab Server](../../../crates/crab-server/src/server/mod.rs) as the
+Keep [Crab Server](../../../server/src/server/mod.rs) as the
 public entry point. Introduce a compute-only supervisor in the same
-package. Reuse the [isolated child](../../../crates/crab-server/src/sql_worker/mod.rs)
+package. Reuse the [isolated child](../../../server/src/sql_worker/mod.rs)
 and server-owned range reader in both deployment modes.
 
 | Role | Responsibilities | Boundary |
@@ -422,8 +422,8 @@ and server-owned range reader in both deployment modes.
 4. On Linux isolate CPU, memory, process count and scratch by supervised
    job. Budget the DataFusion pool, decode, IPC, compression, shuffle and
    other allocations together. Test forced termination and restart cleanup.
-   Preserve [dataset SQL](../../../crates/crab-server/src/api/datasets/sharded/sql.rs)
-   and [row comparison](../../../crates/crab-server/src/sql_worker/compare.rs)
+   Preserve [dataset SQL](../../../server/src/api/datasets/sharded/sql.rs)
+   and [row comparison](../../../server/src/sql_worker/compare.rs)
    behavior as shared protocol consumers.
 
 **Gate.** Run the same corpus embedded and on dedicated workers. Verify
@@ -434,13 +434,13 @@ and a protocol mismatch before the first data GET.
 
 ### P1.2 Reserve resources per tenant and task
 
-1. Extend [fleet quotas](../../../crates/crab-server/src/iceberg/query/quota.rs)
-   and [node capacity](../../../crates/crab-server/src/server/capacity.rs).
+1. Extend [fleet quotas](../../../server/src/iceberg/query/quota.rs)
+   and [node capacity](../../../server/src/server/capacity.rs).
    Keep the current coordinator ceilings. Grant a small renewable batch of
    task credits per job under account and organization ceilings. Spend
    them through the Repository Cell so unrelated task completions do not
    serialize on the Directory's shared fairness record.
-2. Account for concurrent slots, peak memory, [scratch](../../../crates/crab-server/src/local_disk.rs),
+2. Account for concurrent slots, peak memory, [scratch](../../../server/src/local_disk.rs),
    CPU time, scan and shuffle bytes, object requests, egress and retained
    output. Separate instantaneous reservations from cumulative usage.
    Acquire tenant, repository and host reservations in order, undo in
@@ -471,7 +471,7 @@ inactive. Test aging separately. Publish oldest wait and all refusals.
 
 ### P1.3 Add and remove workers safely
 
-Implement manual resize first in the [Helm deployment](../../../crates/crab-server/deploy/helm/crab-server/README.md).
+Implement manual resize first in the [Helm deployment](../../../server/deploy/helm/crab-server/README.md).
 The existing server CPU autoscaler changes application replicas. Give
 each compute pool a separate deployment, desired count and single scaling
 authority. Keep minimum and maximum capacity, target drain time and cost
@@ -525,7 +525,7 @@ the worker timeout or result constant alone.
    Keep per-task CPU and RPC bounds. Schedule another task only if it
    can safely finish or checkpoint before expiry. Exercise an owner loss
    on each side of the old 15-minute boundary.
-3. Page the [result index](../../../crates/crab-server/src/iceberg/query/result_pages.rs)
+3. Page the [result index](../../../server/src/iceberg/query/result_pages.rs)
    under an immutable root. Reserve projected ciphertext, per-page
    overhead, index bytes and retry overlap before dispatch. Enforce actual
    charges incrementally. Add independent job, repository and tenant
@@ -569,7 +569,7 @@ would need at least 128 claim mutations for 4,096 tasks. Measure actual
 fill and completion traffic. Reject designs that rewrite the full graph
 on each completion, introduce per-file HEAD requests or make idle work
 proportional to repository count. Add request-count assertions at the
-[storage observer](../../../crates/crab-server/src/iceberg/dependencies/versions.rs)
+[storage observer](../../../server/src/iceberg/dependencies/versions.rs)
 and command-count assertions at the Cell boundary.
 
 ## P2 Production qualification
@@ -583,14 +583,14 @@ and physically separate machines.
 
 | Level | Extend | Required evidence |
 | --- | --- | --- |
-| State machines | [Ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs), [scheduler](../../../crates/crab-server/src/iceberg/scheduler/tests.rs) and [worker tests](../../../crates/crab-server/src/sql_worker/tests.rs) | Randomized state transitions, exact pair and range coverage, deterministic retries and bounded readers |
-| Authenticated HTTP | [Native query fixtures](../../../crates/crab-server/src/iceberg/tests/preview/query.rs) and browser workbench | Real children, remote task counts, visible job state, downloads, fresh and revoked grants, no fallback masking a test |
-| Process failures | [Recovery suite](../../../crates/crab-server/tests/qualify_iceberg_recovery.py) and [peer tests](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs) | Kill real processes at each commit boundary, verify storage request counts, cleanup, restore and the original Git revision |
-| Physical input | [Corpus generator](../../../crates/crab-server/tests/iceberg_physical.py) and [scale tests](../../../crates/crab-server/src/iceberg/tests/preview/scale.rs) | Independent data files, full decoded checksums, measured range bytes, tenant and Git controls |
-| Release fleet | [Deployment qualification](../../../crates/crab-server/tests/qualify_cellar_kubernetes.py) and [architecture workflow](../../../.github/workflows/architecture.yml) | Release builds, production TLS, durable Cell storage, separate workers, isolated S3, both versioning modes and retained machine-readable reports |
+| State machines | [Ledger](../../../server/src/cells/repository/iceberg_query.rs), [scheduler](../../../server/src/iceberg/scheduler/tests.rs) and [worker tests](../../../server/src/sql_worker/tests.rs) | Randomized state transitions, exact pair and range coverage, deterministic retries and bounded readers |
+| Authenticated HTTP | [Native query fixtures](../../../server/src/iceberg/tests/preview/query.rs) and browser workbench | Real children, remote task counts, visible job state, downloads, fresh and revoked grants, no fallback masking a test |
+| Process failures | [Recovery suite](../../../server/tests/qualify_iceberg_recovery.py) and [peer tests](../../../server/src/server/peer_e2e_tests/iceberg.rs) | Kill real processes at each commit boundary, verify storage request counts, cleanup, restore and the original Git revision |
+| Physical input | [Corpus generator](../../../server/tests/iceberg_physical.py) and [scale tests](../../../server/src/iceberg/tests/preview/scale.rs) | Independent data files, full decoded checksums, measured range bytes, tenant and Git controls |
+| Release fleet | [Deployment qualification](../../../server/tests/qualify_cellar_kubernetes.py) and [architecture workflow](../../../.github/workflows/architecture.yml) | Release builds, production TLS, durable Cell storage, separate workers, isolated S3, both versioning modes and retained machine-readable reports |
 
 For a baseline smoke test, run from the repository root with the
-[server build prerequisites](../../../crates/crab-server/README.md#from-source).
+[server build prerequisites](../../../server/README.md#from-source).
 These commands select existing tests at #1145. They do not exercise
 dedicated worker deployment.
 
@@ -683,9 +683,9 @@ and timeouts separately. Dropping slow clients invalidates a trial.
 | Scaling | On a compute-bound 100 GiB control, target at least 2.5× throughput at four workers versus one. Enable larger widths only with a recorded benefit and accepted cost ceiling |
 | Fairness | No quota overshoot, starvation or expired eligible waiters inside advertised capacity. Check weighted shares and oldest age by class |
 | Cleanup | No outstanding child, reader or permit after drain and lease expiry. Reconcile failed deletes within one hour of becoming eligible with healthy storage. Verify retained versions separately |
-| Durability | Pass the applicable [Cellar fleet recovery requirements](../../../crates/crab-server/CELLAR.md#fleet-durability) and restore drill for the exact deployment |
+| Durability | Pass the applicable [Cellar fleet recovery requirements](../../../server/CELLAR.md#fleet-durability) and restore drill for the exact deployment |
 
-Expose bounded counters and histograms through [server metrics](../../../crates/crab-server/src/metrics/mod.rs).
+Expose bounded counters and histograms through [server metrics](../../../server/src/metrics/mod.rs).
 Record queue age, ready versus leased tasks, reservation failures, worker
 starts, exit classifications, p95 stage latency, read amplification, spill,
 wasted attempts, renewal margin, drain age and cleanup bytes. Keep task
@@ -718,7 +718,7 @@ quotas with each run.
 | 11 | Deployment evidence and recovery runbook | Reviews 1–9 and 10 for the larger tier. P2 matrix, 24-hour soak and restore |
 
 **Cutover.** Use a coordinated fleet upgrade for any change to the
-[private Cellar envelope](../../../crates/crab-server/CELLAR.md#private-peer-envelope).
+[private Cellar envelope](../../../server/CELLAR.md#private-peer-envelope).
 Worker capability negotiation alone cannot make mixed Cellar versions
 safe. Deploy compatible record readers and cleanup first. Canary one
 repository and operator at a time. Compare the same pinned inputs before

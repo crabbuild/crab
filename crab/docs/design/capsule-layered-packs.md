@@ -2,7 +2,7 @@
 
 Runtime-specific recipes and measurements below describe their recorded source
 revisions. Current server ownership and release gates live in the
-[native Cellar contract](../../../crates/crab-server/CELLAR.md); retired
+[native Cellar contract](../../../server/CELLAR.md); retired
 framework APIs and qualification scripts are no longer available.
 
 **Format scope.** Checkpoint format 1 (`CRBCKP01`) supports bounded ref-head

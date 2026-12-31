@@ -45,7 +45,7 @@ Open `releases` and inspect `tool` at version `1.0.0`. Compare the displayed SHA
 curl -fsS -H "Authorization: Bearer $CRAB_PKG_TOKEN" "$url" | cmp tool.tar.gz -
 ```
 
-An exit status of zero from `cmp` confirms matching bytes. A published file cannot be replaced with different bytes at the same coordinate. Use a new version for a changed build. See the [registry reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/packages.md) for limits and recovery.
+An exit status of zero from `cmp` confirms matching bytes. A published file cannot be replaced with different bytes at the same coordinate. Use a new version for a changed build. See the [registry reference](https://github.com/crabbuild/crab/blob/main/server/docs/packages.md) for limits and recovery.
 
 ## Recover a deleted package version
 

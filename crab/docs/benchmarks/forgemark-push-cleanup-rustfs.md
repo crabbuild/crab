@@ -1,6 +1,6 @@
 # Git push cleanup and single-writer latency
 
-[Raw ForgeMark results](forgemark-push-cleanup-rustfs.json) · [Managed admission](../../../crates/crab-server/DESIGN.md#admit-managed-git-pushes) · [Previous comparison](forgemark-owner-release-rustfs.md)
+[Raw ForgeMark results](forgemark-push-cleanup-rustfs.json) · [Managed admission](../../../server/DESIGN.md#admit-managed-git-pushes) · [Previous comparison](forgemark-owner-release-rustfs.md)
 
 **One writer completed 22 pushes versus 12 on the previous PR revision.**
 Provider requests per receive fell 19.1% from 306.5 to 247.9. With four

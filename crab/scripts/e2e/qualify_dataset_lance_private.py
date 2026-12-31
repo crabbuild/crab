@@ -524,7 +524,7 @@ def verify_search(browser, endpoint, selector, headers, writer, reader, repo_id)
     # v1 includes the distractor at [5, 1]. Reinstating v3 restores the
     # judged nearest document even though the candidate commit has changed.
     params["split"] = "train"
-    examples = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
+    examples = Path(__file__).resolve().parents[3] / "server/examples/ci"
     comparisons = []
     for version, expected in [("1", 2), ("3", 0)]:
         doc["configurations"][0]["splits"][0]["table_version"] = version

@@ -1,6 +1,6 @@
 # Git LFS in the Crab CLI
 
-For Git LFS over HTTP, see [Crab Server Git access](../../../crates/crab-server/docs/git.md).
+For Git LFS over HTTP, see [Crab Server Git access](../../../server/docs/git.md).
 This guide describes direct object storage through the CLI. See the
 [Git LFS commands](../guides/lfs.md) for configuration and usage.
 

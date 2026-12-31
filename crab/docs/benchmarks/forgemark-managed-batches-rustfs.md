@@ -1,6 +1,6 @@
 # Managed Git push batches on RustFS
 
-[Raw ForgeMark runs](forgemark-managed-batches-rustfs.json) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes) · [Previous comparison](forgemark-push-cleanup-rustfs.md)
+[Raw ForgeMark runs](forgemark-managed-batches-rustfs.json) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes) · [Previous comparison](forgemark-push-cleanup-rustfs.md)
 
 **Four writers used 11.6% fewer storage requests per receive and completed
 17.6% more pushes. One writer used 1.5% fewer requests and completed 19.4%
@@ -35,7 +35,7 @@ multi-push decisions. All comparison windows passed mirror verification.
   Two pin PUTs, four ownership GETs and a PUT/HEAD clock probe protect the
   decision. Retirement also deletes two pins instead of eight. A singleton
   still needs eight pinning calls. Separate slots require separate checks.
-- [Cellar](../../../crates/crab-server/src/cells/repository/git_publication.rs)
+- [Cellar](../../../server/src/cells/repository/git_publication.rs)
   applies recent push and attribution data with the accepted decision.
   This removes up to two extra commands per eligible writer. The number of
   RustFS calls per Cellar command varies.

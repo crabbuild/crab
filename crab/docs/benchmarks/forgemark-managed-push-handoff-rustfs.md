@@ -1,6 +1,6 @@
 # Managed Git push batching and transfer handoff
 
-[Raw measurements](forgemark-managed-push-handoff-rustfs.json) · [Previous comparison](forgemark-managed-idle-rustfs.md) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw measurements](forgemark-managed-push-handoff-rustfs.json) · [Previous comparison](forgemark-managed-idle-rustfs.md) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **Four-writer throughput was effectively flat across all attempts.**
 Successful pushes rose from 0.750 to 0.758 per second, with two timed
@@ -88,13 +88,13 @@ decisions. The mean counts each ungrouped receive as one publication.
 In an initial trace, writers were still acquiring plan and ref leases
 when the leader took its last queue snapshot. Registering after ref
 capture missed them. Both builds formed five triples and no fours in C.
-The updated [queue](../../../crates/crab-server/src/git/receive/batch.rs)
+The updated [queue](../../../server/src/git/receive/batch.rs)
 tracks candidates after admission, before the plan claim. Only validated
 ref holders can join. When peers are preparing, the leader waits once,
 at most its own preparation time capped at two seconds. A lone writer
 adds no delay. Slow or conflicting writers can consume that budget.
 
-A [receive handoff](../../../crates/crab-server/src/transfer_admission.rs)
+A [receive handoff](../../../server/src/transfer_admission.rs)
 lets one subsequent transfer reuse a deployment ticket on the same
 replica. The slot remains reserved for up to 500 ms of idle time and
 never beyond its original renewal deadline while parked. The next
@@ -228,9 +228,9 @@ The release recovered Git, native Xet and LFS through direct and hosted
 access after a rebuild. In a separate two-node test, Git reads recovered
 13.68 seconds after killing the owner. Git and Crab transfers then passed.
 
-The [GC test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
+The [GC test](../../../server/src/server/peer_e2e_tests/fence_requests.rs)
 checks one gate read and distinct upload and decision pins, with exact
-retirement in each domain. The [admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs)
+retirement in each domain. The [admission tests](../../../server/src/transfer_admission_tests.rs)
 check that two receives can share one claim and release. All 66 focused
 server tests and two benchmark accounting tests passed.
 

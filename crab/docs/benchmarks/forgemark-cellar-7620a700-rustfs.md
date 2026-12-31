@@ -11,7 +11,7 @@ to push admission and receipt cleanup, and the updated Crab credential helper.
 
 [Results, failed comparisons and binary hashes](forgemark-cellar-7620a700-rustfs.json)
 · [Cellar revision](https://github.com/crabbuild/cellar/commit/7620a70074545468ee85bfbe72d739de92cdcaa2)
-· [Git transport](../../../crates/crab-server/docs/git.md)
+· [Git transport](../../../server/docs/git.md)
 
 ## Throughput and latency
 

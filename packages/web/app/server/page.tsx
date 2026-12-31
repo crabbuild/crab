@@ -152,7 +152,7 @@ export default function ServerPage() {
           <strong className="text-foreground">Evaluating the alpha?</strong> Use
           only local test data in Playground. Production use still requires{" "}
           <a
-            href="https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md"
+            href="https://github.com/crabbuild/crab/blob/main/server/CELLAR.md"
             className="text-primary underline underline-offset-4"
           >
             Cellar qualification

@@ -10,7 +10,7 @@ import { chromium } from "@playwright/test";
 
 const origin = "http://127.0.0.1:8788";
 const realm = new URL(
-  "../../../crates/crab-server/deploy/oidc/crab-dev-realm.json",
+  "../../../server/deploy/oidc/crab-dev-realm.json",
   import.meta.url,
 );
 const { users } = JSON.parse(await readFile(realm, "utf8"));

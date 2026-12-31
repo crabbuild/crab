@@ -427,7 +427,7 @@ required pages are corruption, while absent readiness retains indexing status.
 
 Crab Server later stopped copying attribution into its Cells and answers it from
 these pages alone. See [Git browse
-projection](../../../crates/crab-server/docs/browse-projection.md). The record of
+projection](../../../server/docs/browse-projection.md). The record of
 that copy and its scan follows.
 
 Projection ingestion had a streaming implementation. Its full
@@ -1288,7 +1288,7 @@ The paged reader shares visible attribution and candidate lookup through
 one interpreter. A missing/corrupt advertised page remains an error. Complete
 loads, compaction, resumable prefixes and maintenance scans retain the markers.
 HTTP projection keeps visible-node attribution: its sole caller supplies paths
-from the captured raw directory listing (`crates/crab-server/src/api/mod.rs`).
+from the captured raw directory listing (`server/src/api/mod.rs`).
 
 Upstream release tags were rechecked at their peeled commits: v1.0.1 and v1.2.0
 through v1.2.4 contain no path-state source. Unreleased version 5 is rejected;
@@ -1328,7 +1328,7 @@ CLI link build passes before publication.
 Both walks later began to read [several changes
 ahead](../../../crates/crab-remote-git/REFERENCE.md#trees-and-history), and a server
 keeps [local copies of these
-indexes](../../../crates/crab-server/docs/browse-projection.md#what-does-a-server-keep-of-the-index).
+indexes](../../../server/docs/browse-projection.md#what-does-a-server-keep-of-the-index).
 
 This is not complete stage-5
 proof: comparison caching and the complete parity matrix remain outstanding,
@@ -2067,7 +2067,7 @@ rerun.
 
 The pinned SQLite 3.49.1 is also affected by the upstream WAL-reset
 race. The server now uses published Cellar 0.1.0; its linked SQLite dependency
-and required fix are recorded in the [native runtime contract](../../../crates/crab-server/CELLAR.md). Remaining consumer, lifecycle and 10 GiB gates still apply.
+and required fix are recorded in the [native runtime contract](../../../server/CELLAR.md). Remaining consumer, lifecycle and 10 GiB gates still apply.
 
 ## Prepared reuse retains payloads before recipe sealing
 

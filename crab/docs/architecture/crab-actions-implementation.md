@@ -23,7 +23,7 @@ on the signed Linux image is still open.
 | [5. Control delivery](#5-control-delivery) | Protected promotions, verified artifacts and rollback from Crab | Release and platform owners |
 
 Advance on evidence. Fleet design and corpus tests can start alongside the pilot.
-Keep GitHub or [connected CI](../../../crates/crab-server/docs/checks.md#connect-a-ci-pipeline)
+Keep GitHub or [connected CI](../../../server/docs/checks.md#connect-a-ci-pipeline)
 for unqualified workloads. Never switch providers automatically on failure.
 
 ## 1. Run Linux CI
@@ -55,9 +55,9 @@ Preserve the Rust job's order and resource settings.
 
 1. Build the embedded UI after its format check and tests, before compiling
    `crab-server`. Run the Python catalog and qualification tests and the
-   [Node collector suite](../../../crates/crab-server/tests/actions/workspace.test.cjs).
+   [Node collector suite](../../../server/tests/actions/workspace.test.cjs).
 2. Run server Clippy, the `qualify_http_load` example tests, the explicitly
-   selected [language comparison](../../../crates/crab-server/src/actions/plan/language_tests.rs)
+   selected [language comparison](../../../server/src/actions/plan/language_tests.rs)
    and CLI Clippy with the existing flags.
 3. Build the real CLI for `CRAB_BIN`. Keep the lean profiles, one Cargo build job, LLD,
    8 MiB worker stack and timed, locked workspace suite excluding only
@@ -75,8 +75,8 @@ paired rehearsal succeeds.
 
 | Order | Owner and change | Proof before proceeding |
 | --- | --- | --- |
-| 1A | CI maintainers add a fixture and comparison report under [Actions tests](../../../crates/crab-server/tests/actions) | Capture a GitHub full run and filtered runs. Exercise the real planner against `rust.yml` and record the first unsupported action, graph and effective limits |
-| 1B | Actions owners make the shared workflow portable and test each trigger in [planning](../../../crates/crab-server/src/actions/plan) | No unresolved action, unexpected unset input, changed test selection or lost matrix leg. Keep the long limits as explicit failing acceptance cases until 1D |
+| 1A | CI maintainers add a fixture and comparison report under [Actions tests](../../../server/tests/actions) | Capture a GitHub full run and filtered runs. Exercise the real planner against `rust.yml` and record the first unsupported action, graph and effective limits |
+| 1B | Actions owners make the shared workflow portable and test each trigger in [planning](../../../server/src/actions/plan) | No unresolved action, unexpected unset input, changed test selection or lost matrix leg. Keep the long limits as explicit failing acceptance cases until 1D |
 | 1C | Release owners build and verify Linux CI media and dependency inputs | Clean non-root sandbox runs each tool offline or through its approved endpoint. Missing or mismatched inputs fail preflight |
 | 1D | Runtime owners bind resource and time limits across planning, enrollment and execution | Both long jobs retain their requested limits. A real step crosses minute 60. One-slot and two-slot pressure tests pass |
 | 1E | Server owners verify checkout, outputs, browser evidence and final status | Moving refs, mixed diffs, a failed shard and a rerun produce the expected evidence |
@@ -84,8 +84,8 @@ paired rehearsal succeeds.
 
 #### 1A. Replay the Linux CI baseline
 
-Run from the repository root after the [server build prerequisites](../../../crates/crab-server/README.md).
-The [offline tests](../../../crates/crab-server/src/actions/plan/linux_ci_tests.rs)
+Run from the repository root after the [server build prerequisites](../../../server/README.md).
+The [offline tests](../../../server/src/actions/plan/linux_ci_tests.rs)
 run with the ordinary server library suite. To print the comparison, use
 
 ```sh
@@ -98,7 +98,7 @@ current file directly. They check planner admission and replay the recorded
 job outcomes through the scheduler, web step conditions and final gate.
 The signed v8 profile preserves the Rust and VFS limits of 150 and 35 minutes.
 
-The [GitHub fixture](../../../crates/crab-server/tests/actions/linux-ci.json)
+The [GitHub fixture](../../../server/tests/actions/linux-ci.json)
 records first attempts with the same workflow blob as the audited commit.
 These are historical comparisons across different code revisions. No
 successful full run or native execution is established here.
@@ -120,13 +120,13 @@ tests before failing. The [web PR job](https://github.com/crabbuild/crab/actions
 passed 19 tests. Missing logs and failed jobs leave the complete workspace
 inventory and paired cold and warm build timings open.
 
-**Refresh only from a trusted checkout.** The [capture script](../../../crates/crab-server/tests/actions/capture_linux_ci.py)
+**Refresh only from a trusted checkout.** The [capture script](../../../server/tests/actions/capture_linux_ci.py)
 runs the local classifier in Bash with filenames from GitHub. It requires
 Python 3.11+, PyYAML and authenticated `gh` read access. Review its JSON
 output separately. Keep the original fixture when changing the workflow.
 
 ```sh
-python3 -B crates/crab-server/tests/actions/capture_linux_ci.py --replay
+python3 -B server/tests/actions/capture_linux_ci.py --replay
 ```
 
 Replay requires the original Git blob in the local object database and
@@ -143,7 +143,7 @@ waiting to start. Never infer cache state from duration alone.
 [Linux CI](../../../.github/workflows/rust.yml) uses the built-in action
 catalog on dispatch, push, PR and merge group. The planner checks nine
 instances with no imported actions or unset inputs. The
-[language comparison](../../../crates/crab-server/src/actions/plan/language_tests.rs)
+[language comparison](../../../server/src/actions/plan/language_tests.rs)
 also compares the matrix and each expanded dependency with GitHub's parser.
 
 | Input | GitHub-hosted runner | Crab image requirement |
@@ -152,7 +152,7 @@ also compares the matrix and each expanded dependency with GitHub's parser.
 | Workflow lint | Go runs actionlint 1.7.11 | Put actionlint 1.7.11 and ShellCheck on the image path. The workflow verifies the actionlint version before linting |
 | Browser | Playwright installs Chromium with OS dependencies | Preinstall the lockfile's Chromium headless shell and libraries. Set `PLAYWRIGHT_BROWSERS_PATH` to the image directory so the fresh job home can find it |
 
-Crab [reports](../../../crates/crab-server/src/cells/application/action_dispatch.rs)
+Crab [reports](../../../server/src/cells/application/action_dispatch.rs)
 `self-hosted` in the [runner environment](https://docs.github.com/en/actions/reference/workflows-and-actions/variables).
 [Rustup automatic installation](https://rust-lang.github.io/rustup/environment-variables.html)
 is disabled. Both providers launch [Chromium](https://playwright.dev/docs/browsers)
@@ -160,7 +160,7 @@ before the existing four shards. The rehearsal omits the third-party Rust
 cache so builds start without a restored target directory.
 
 **Before promotion**, push the identical reviewed revision to both test
-repositories. Repeat the four [previews](../../../crates/crab-server/docs/checks.md#preview-a-push-or-pull-request).
+repositories. Repeat the four [previews](../../../server/docs/checks.md#preview-a-push-or-pull-request).
 Measure cold build duration and GitHub cost against the cached reference.
 Require all tests and successful full runs inside budget before changing
 the protected branch. Qualify a bounded compiler cache if needed.
@@ -170,16 +170,16 @@ Do not credit npm cache hints as measured reuse.
 
 Use [Cellule and cellule-container 0.5.0](../../../Cargo.lock) together at
 `95b8b82e7283dbf3a7becde918b23ac7f24891fb`. Follow the
-[fresh fleet rule](../../../crates/crab-server/CELLAR.md#dependency-pins).
+[fresh fleet rule](../../../server/CELLAR.md#dependency-pins).
 Crab owns the plan, grant, lease and result. Reuse the
-[managed child executor](../../../crates/crab-server/src/cells/watchdog.rs),
-[child lifecycle](../../../crates/crab-server/src/cells/executor.rs)
-and [ActionSandbox](../../../crates/crab-server/src/cells/sandbox.rs).
+[managed child executor](../../../server/src/cells/watchdog.rs),
+[child lifecycle](../../../server/src/cells/executor.rs)
+and [ActionSandbox](../../../server/src/cells/sandbox.rs).
 Each job gets a fresh `runsc` container and steps share its workspace.
 This path needs neither `jobs.container` syntax nor a Docker socket in a job.
 
 The [staging workflow](../../../.github/workflows/actions-media.yml) builds
-the [Ubuntu AMD64 CI image](../../../crates/crab-server/examples/actions/ci.Dockerfile)
+the [Ubuntu AMD64 CI image](../../../server/examples/actions/ci.Dockerfile)
 alongside the ARM64 smoke image. The [builder](../../scripts/release/build-actions-media.sh)
 uses [verified tool archives](../../scripts/release/ci-amd64.sha256) and
 [fresh dependency stores](../../scripts/release/prepare-actions-ci.sh).
@@ -197,7 +197,7 @@ image. Every job can write to its own copy without persisting changes.
 2. Keep GitHub gates until the same checks, VFS fixtures and full jobs pass
    under Cellule and gVisor. The [web layout](../../../packages/web/app/layout.tsx)
    uses Google Fonts. Test `fonts.googleapis.com` and `fonts.gstatic.com`
-   through [approved HTTPS](../../../crates/crab-server/CELLAR.md#network-access-for-jobs)
+   through [approved HTTPS](../../../server/CELLAR.md#network-access-for-jobs)
    before enabling web builds. No repository credentials or GitHub egress.
 3. Verify the [catalog](../../scripts/release/verify_actions_catalog.py).
    Pin the signed image in executor configuration and approvals. Record
@@ -207,16 +207,16 @@ image. Every job can write to its own copy without persisting changes.
 
 #### 1D. Make long builds predictable
 
-The [v8 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+The [v8 profile](../../../server/CELLAR.md#concurrent-jobs)
 requires a drained fleet and fresh signatures. Earlier approvals cannot grant
 more CPU, memory, disk or time. The following checks precede native rehearsal.
 
 | Boundary | Implemented contract | Qualification |
 | --- | --- | --- |
-| [Planner](../../../crates/crab-server/src/actions/plan/mod.rs) | 30-minute default, 1–150 minutes when specified | Preview all nine limits and reject invalid job or step values at the source line |
-| [Collector](../../../crates/crab-server/src/cells/shell.cjs) | Steps share remaining job time. Explicit shorter limits fail the step. Sandbox lifetime is 160 minutes | Exercise a long command, step cleanup and job expiry |
-| [Renewal](../../../crates/crab-server/src/cells/repository/actions/reports.rs) and [watchdog](../../../crates/crab-server/src/cells/watchdog.rs) | Renew 60-second tickets at half life. Keep the original job, run and approval deadlines. Cancellation fences reports immediately | Interrupt renewal and verify host stop, deletion and slot recovery |
-| [Enrollment](../../../crates/crab-server/src/cells/enrollment.rs) and [capacity](../../../crates/crab-server/src/server/capacity.rs) | Cellule `memory-4`, 4 CPUs, 20 GiB RAM and at least 64 GiB of overlay per slot | Reject undersized hosts. Measure concurrent Rust and VFS peak bytes, memory, tasks and I/O |
+| [Planner](../../../server/src/actions/plan/mod.rs) | 30-minute default, 1–150 minutes when specified | Preview all nine limits and reject invalid job or step values at the source line |
+| [Collector](../../../server/src/cells/shell.cjs) | Steps share remaining job time. Explicit shorter limits fail the step. Sandbox lifetime is 160 minutes | Exercise a long command, step cleanup and job expiry |
+| [Renewal](../../../server/src/cells/repository/actions/reports.rs) and [watchdog](../../../server/src/cells/watchdog.rs) | Renew 60-second tickets at half life. Keep the original job, run and approval deadlines. Cancellation fences reports immediately | Interrupt renewal and verify host stop, deletion and slot recovery |
+| [Enrollment](../../../server/src/cells/enrollment.rs) and [capacity](../../../server/src/server/capacity.rs) | Cellule `memory-4`, 4 CPUs, 20 GiB RAM and at least 64 GiB of overlay per slot | Reject undersized hosts. Measure concurrent Rust and VFS peak bytes, memory, tasks and I/O |
 
 Use the [signed process trial](crab-actions-runner.md#signed-media-through-process-restart)
 with `--long-job` for the one-hour boundary. Repeat with `--parallel` on
@@ -239,7 +239,7 @@ parallel traffic. Do not infer seven-way execution from the matrix.
 
 #### 1E. Prove inputs and results
 
-Both [full checkouts](../../../crates/crab-server/src/cells/checkout.rs)
+Both [full checkouts](../../../server/src/cells/checkout.rs)
 request the retained comparison commit, public branches and tags. The
 collector rejects shallow history and checks Git connectivity. At
 `3bd60a935ab` a local Git pack with branch, remote and tag tips held
@@ -276,11 +276,11 @@ Playwright directory. Missing evidence blocks qualification.
 1. From the repository root, set `RUN_URL` to the HTTPS API detail URL
    ending in `/api/repos/{owner}/{name}/actions/runs/{uuid}`. Set
    `COOKIE_JAR` to a private writer cookie file. Wait for retirement.
-2. Run the [verifier](../../../crates/crab-server/tests/actions/qualify_linux_ci.py)
+2. Run the [verifier](../../../server/tests/actions/qualify_linux_ci.py)
    with a fresh output directory for each attempt.
 
    ```sh
-   python3 crates/crab-server/tests/actions/qualify_linux_ci.py "$RUN_URL" \
+   python3 server/tests/actions/qualify_linux_ci.py "$RUN_URL" \
      --attempt 1 --cookies "$COOKIE_JAR" --output evidence-1
    ```
 
@@ -291,7 +291,7 @@ Playwright directory. Missing evidence blocks qualification.
    inspect `diagnostics.json` and the surviving sealed ZIPs, including
    `linux-ci-rust-preflight.zip`. These cannot certify a run. Treat downloads
    as private. After a selective retry, check the producing attempts of
-   reused jobs. [Regression tests](../../../crates/crab-server/tests/actions/test_qualify_linux_ci.py)
+   reused jobs. [Regression tests](../../../server/tests/actions/test_qualify_linux_ci.py)
    exercise both attempts.
 
 Budget one detail request, up to 64 log pages per job and at most 13
@@ -307,12 +307,12 @@ require bounded multipart retention and proof of completeness.
 
 #### 1F. Rehearse on Linux
 
-1. Run the [pinned adapter tests](../../../crates/crab-server/tests/actions/qualify_cellar.py)
-   and [live smoke](../../../crates/crab-server/examples/actions/README.md).
+1. Run the [pinned adapter tests](../../../server/tests/actions/qualify_cellar.py)
+   and [live smoke](../../../server/examples/actions/README.md).
    Check the ZIP, logs, worker inventory and empty `executor_jobs` after
    retirement. Save the evidence with the build record.
 2. Prepare Actions state on the writable test repository. Use a real Git
-   push. Preview the portable file and [sign a manual approval](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+   push. Preview the portable file and [sign a manual approval](../../../server/CELLAR.md#actions-executor-enrollment)
    for the exact commit and plan. Dispatch and require
    `execution_enabled: true`, real job logs, signed completions and cleanup.
    A preview or HTTP 202 alone is insufficient.
@@ -364,9 +364,9 @@ approvals and results from the qualification repository separate.
 **Dependency** — milestone 1, reviewed portable workflow on the target
 branch, an identified merge authority and a tested alternative check.
 
-1. **Operator rehearsal.** Qualify [process recovery](../../../crates/crab-server/tests/actions/qualify_process.py),
-   [renewal](../../../crates/crab-server/tests/actions/qualify_renewal.py)
-   and [pressure](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+1. **Operator rehearsal.** Qualify [process recovery](../../../server/tests/actions/qualify_process.py),
+   [renewal](../../../server/tests/actions/qualify_renewal.py)
+   and [pressure](../../../server/tests/actions/qualify_pressure.py)
    on the exact release. Interrupt create, submission, reporting, log writes
    and retirement. Restart API and runner independently. Reconcile executor
    inventory before reallocating. Never repeat an uncertain submission.
@@ -377,7 +377,7 @@ branch, an identified merge authority and a tested alternative check.
    Test approval rotation with open PRs and budget the resulting fan-out.
 3. **Canary requirement.** On a Crab-hosted repository, save the complete
    versioned branch policy and keep an independently qualified external
-   check required. Add the [native workflow UUID](../../../crates/crab-server/docs/checks.md#require-a-crab-actions-workflow).
+   check required. Add the [native workflow UUID](../../../server/docs/checks.md#require-a-crab-actions-workflow).
    Confirm the tested merge, both parents, current approval, latest attempt,
    queue candidate and retired executor. Test a missing approval and a stale
    attempt. Both must block. Rehearse the rollback before expanding.
@@ -404,7 +404,7 @@ jobs. Keep merges blocked if the external check cannot be verified.
 ## 3. Scale across teams
 
 **Dependency** — measured milestone 1 job costs and the recovery tests
-from milestone 2. Current [turns](../../../crates/crab-server/src/cells/turns.rs)
+from milestone 2. Current [turns](../../../server/src/cells/turns.rs)
 are local to an API. Two APIs can compete for the same remote capacity.
 
 1. **Shared admission.** Assign one durable admission authority per runner
@@ -413,8 +413,8 @@ are local to an API. Two APIs can compete for the same remote capacity.
    the Repository Cell. Store one reservation per repository, run, attempt
    and expanded job with an owner generation. Reject stale generations.
 2. **Dispatch and reconciliation.** Queue demand before starting a short
-   execution lease. Integrate [dispatch](../../../crates/crab-server/src/cells/application/action_dispatch.rs)
-   and [recovery](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+   execution lease. Integrate [dispatch](../../../server/src/cells/application/action_dispatch.rs)
+   and [recovery](../../../server/src/cells/application/action_recovery.rs)
    with [Cellule allocation semantics](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule-container/allocations.md).
    Retry a definite pre-submit capacity refusal. Inspect ambiguous starts,
    fence stale owners and release only after confirmed retirement.
@@ -446,7 +446,7 @@ Replace them with measured occupancy and actual host charges before rollout.
 
 | Measure | Proposed decision rule |
 | --- | --- |
-| Object storage | Count GET including ranges, HEAD, LIST pages, PUT, DELETE, retries, transferred bytes and retained byte-days. Keep the [unchanged-workflow push test](../../../crates/crab-server/src/api/actions_tests.rs) at ≤15 extra counted requests |
+| Object storage | Count GET including ranges, HEAD, LIST pages, PUT, DELETE, retries, transferred bytes and retained byte-days. Keep the [unchanged-workflow push test](../../../server/src/api/actions_tests.rs) at ≤15 extra counted requests |
 | Background traffic | Separate three-second alarms, PR refreshes, log viewers and idle peers. No repository-wide idle scans. Measure idle hours with zero and many enrolled repositories |
 | Execution | Record slot-minutes, image pulls, peak disk and memory, dependency egress and failed-attempt overhead. Cost per green run includes failed attempts and idle reserve |
 | Fleet gate | Price measured operations and storage at deployment rates. Compare equal arrivals and workload mixes. Investigate >10% increase in requests per job or Git p95 against the single-pool baseline before expansion |

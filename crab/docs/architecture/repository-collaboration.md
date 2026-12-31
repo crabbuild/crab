@@ -3,7 +3,7 @@
 Status: all six capabilities implemented with native, HTTP, browser, and RustFS
 recovery proof. Broad runtime and cross-platform gates run in CI.
 
-Try [a draft pull request](../../../crates/crab-server/docs/collaboration.md#draft-pull-requests)
+Try [a draft pull request](../../../server/docs/collaboration.md#draft-pull-requests)
 to see where collaboration ends and Git publication begins.
 
 ```text

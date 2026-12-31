@@ -16,6 +16,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY vendor/nfs3_server/ vendor/nfs3_server/
 COPY crates/ crates/
+COPY server/ server/
 COPY crab/ crab/
 COPY packages/desktop/agent/ packages/desktop/agent/
 RUN cargo build --release --locked -p crab-auth-server \

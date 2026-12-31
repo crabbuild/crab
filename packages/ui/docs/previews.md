@@ -14,7 +14,7 @@ Use the toolbar to download the stored file or its raw pointer.
 3. Change mip levels. Check that the content requests keep the same commit.
    Otherwise the header and pixels could come from different versions.
 
-Compare [server response tests](../../../crates/crab-server/src/api/tests/preview.rs)
+Compare [server response tests](../../../server/src/api/tests/preview.rs)
 with the [format viewers](../src/features/repository/files/previews/).
 
 ## Inline text and downloads
@@ -40,7 +40,7 @@ Displayed commit
 ```
 
 Parquet, models, textures, media, Photoshop and binary inspection can use ranges.
-Limits below measure browser transfers. See [server verification costs](../../../crates/crab-server/docs/repository-apis.md#asset-previews).
+Limits below measure browser transfers. See [server verification costs](../../../server/docs/repository-apis.md#asset-previews).
 
 ## Models and cameras
 

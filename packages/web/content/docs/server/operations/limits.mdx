@@ -31,4 +31,4 @@ crab-server --config /etc/crab/server.toml cells capacity --json
 
 This reports the startup resource budget. Measure throughput under representative load before choosing a fleet size. Account for simultaneous clones, ongoing uploads, local Actions slots and data queries.
 
-The `cells.local_disk_limit_bytes` setting bounds staging. The filesystem also needs free space, and a hard cache bound requires a volume quota. Consult the [current resource limits](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/limits.md) for the server revision you deploy.
+The `cells.local_disk_limit_bytes` setting bounds staging. The filesystem also needs free space, and a hard cache bound requires a volume quota. Consult the [current resource limits](https://github.com/crabbuild/crab/blob/main/server/docs/limits.md) for the server revision you deploy.

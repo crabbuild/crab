@@ -24,7 +24,7 @@ cannot isolate the cause of any one stall.
 
 ## What changed
 
-[Receive publication](../../../crates/crab-server/src/git/receive/publish.rs)
+[Receive publication](../../../server/src/git/receive/publish.rs)
 used ordinary garbage collection (GC) lease cleanup after every response.
 That path checks provider time to keep expired, potentially unreferenced
 writes quarantined. Once the committed capsule durably references the

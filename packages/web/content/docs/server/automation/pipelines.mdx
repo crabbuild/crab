@@ -13,7 +13,7 @@ A CI connection asks a provider to start a configured build for a ready pull req
 
 ## Plan the connection
 
-1. Choose the upstream repository for fork contributions. Select a supported adapter and provider job using the [connection reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#connect-a-ci-pipeline).
+1. Choose the upstream repository for fork contributions. Select a supported adapter and provider job using the [connection reference](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#connect-a-ci-pipeline).
 2. Pin the trusted revision containing the job definition. Keep provider credentials separate from untrusted build steps. Review the permissions needed to fetch private inputs.
 3. Inspect open pull requests before enabling the connection. Existing ready requests can trigger builds immediately and consume provider minutes.
 

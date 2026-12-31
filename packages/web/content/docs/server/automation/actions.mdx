@@ -33,7 +33,7 @@ Crab reads direct YAML children of `.github/workflows/` on the default branch. C
 
 ## Verify execution
 
-Preview the plan and review the [supported actions and approval process](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#inspect-native-workflow-sources) with your operator. Enable pull request updates only where all same-repository branch writers are trusted.
+Preview the plan and review the [supported actions and approval process](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#inspect-native-workflow-sources) with your operator. Enable pull request updates only where all same-repository branch writers are trusted.
 
 Open **Actions** and check the skipped events above the run list. A `filtered` event missed a trigger condition. An `unsupported` event identifies a construct the runner cannot execute.
 

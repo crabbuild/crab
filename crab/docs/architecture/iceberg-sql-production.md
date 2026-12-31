@@ -43,7 +43,7 @@ result caching outside this release. A compute grant conveys no write access.
 The [native worker preview](iceberg-query.md#native-worker-preview) tracks
 the implemented subset. SQL-G adds bounded exit reasons and phase timings.
 SQL-A covers opt-in local restart, owner-scoped receipt lookup and
-cancellation. The [SQL wake index](../../../crates/crab-server/src/cells/repository/iceberg_wakes.rs)
+cancellation. The [SQL wake index](../../../server/src/cells/repository/iceberg_wakes.rs)
 shares the Repository alarm with issue transfers and Actions. A bounded
 dispatcher handles due work independently of table maintenance. The Cell fences late publication and
 the workbench refreshes the winning state. Per-attempt progress, immediate
@@ -92,13 +92,13 @@ All release gates below remain open.
 
 | Path | Existing behavior | User-visible consequence |
 | --- | --- | --- |
-| [Submission](../../../crates/crab-server/src/iceberg/query/mod.rs) | Recoverable SQL commits the queue entry and binding before worker admission. Other modes acquire capacity first. | Git capture and queue limits can still reject a request before HTTP 202. |
-| [Recovery](../../../crates/crab-server/src/cells/repository/iceberg_query.rs) | A registered distributed plan can resume. Local execution and the period before plan registration lack that checkpoint. The lease is 90 seconds and request retry window is 15 minutes. | Repeating a lost acknowledgement can return the original run ID even when the job is interrupted. |
-| [History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | SQL exports survive rollover by ID. Comparison results can rotate early. Ordinary history expires after seven days. |
-| [Worker](../../../crates/crab-server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground results buffer up to 10,000 rows and 4 MiB. Local and disjoint exchange background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
-| [Admission](../../../crates/crab-server/src/iceberg/query/admission.rs) | Four active runs and eight queued per repository. Two executing per account and three per organization across the fleet. | Waiting limits are per repository. Fleet scores share one bounded Directory document. |
-| [Scheduler](../../../crates/crab-server/src/iceberg/scheduler/mod.rs) | Up to 16 partitions for selected scalar reductions and hash exchanges. Other plans can stay local. | A large input or skewed key can overload one task. |
-| [SQL validation](../../../crates/crab-server/src/sql_worker/mod.rs) | One read-only statement, one or two inputs, 8 KiB of SQL, restricted expressions and joins. | Dataset SQL and Iceberg SQL expose different subsets through the shared worker. |
+| [Submission](../../../server/src/iceberg/query/mod.rs) | Recoverable SQL commits the queue entry and binding before worker admission. Other modes acquire capacity first. | Git capture and queue limits can still reject a request before HTTP 202. |
+| [Recovery](../../../server/src/cells/repository/iceberg_query.rs) | A registered distributed plan can resume. Local execution and the period before plan registration lack that checkpoint. The lease is 90 seconds and request retry window is 15 minutes. | Repeating a lost acknowledgement can return the original run ID even when the job is interrupted. |
+| [History](../../../server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | SQL exports survive rollover by ID. Comparison results can rotate early. Ordinary history expires after seven days. |
+| [Worker](../../../server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground results buffer up to 10,000 rows and 4 MiB. Local and disjoint exchange background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
+| [Admission](../../../server/src/iceberg/query/admission.rs) | Four active runs and eight queued per repository. Two executing per account and three per organization across the fleet. | Waiting limits are per repository. Fleet scores share one bounded Directory document. |
+| [Scheduler](../../../server/src/iceberg/scheduler/mod.rs) | Up to 16 partitions for selected scalar reductions and hash exchanges. Other plans can stay local. | A large input or skewed key can overload one task. |
+| [SQL validation](../../../server/src/sql_worker/mod.rs) | One read-only statement, one or two inputs, 8 KiB of SQL, restricted expressions and joins. | Dataset SQL and Iceberg SQL expose different subsets through the shared worker. |
 
 The [scale trials](iceberg-scale-qualification.md#wide-shuffle-and-physical-scan-qualification)
 recorded 102.45 GiB of distinct files and 13,600 range reads on a local
@@ -137,11 +137,11 @@ Browser → SQL API → Repository Cell → queue → coordinator
 
 ## SQL-A Durable jobs and recovery
 
-**Owners.** [Routes](../../../crates/crab-server/src/iceberg/browser.rs),
-[coordinator](../../../crates/crab-server/src/iceberg/query/mod.rs),
-[Cell ledger](../../../crates/crab-server/src/cells/repository/iceberg_query.rs),
-[batching](../../../crates/crab-server/src/iceberg/query/batch.rs) and
-[retained views](../../../crates/crab-server/src/iceberg/snapshot.rs).
+**Owners.** [Routes](../../../server/src/iceberg/browser.rs),
+[coordinator](../../../server/src/iceberg/query/mod.rs),
+[Cell ledger](../../../server/src/cells/repository/iceberg_query.rs),
+[batching](../../../server/src/iceberg/query/batch.rs) and
+[retained views](../../../server/src/iceberg/snapshot.rs).
 
 ### A1. Separate a job from its execution attempts
 
@@ -162,8 +162,8 @@ Keep job summaries small. The current Cell document ceiling is 128 KiB.
 Store large plans, output and shuffle payloads outside the summary. Page
 indexes and inspect only bounded batches. Preserve batched claim and finish
 isolation when a sibling request fails. Register new commands in repository
-[schema](../../../crates/crab-server/src/cells/repository/schema.rs) and
-[dispatch](../../../crates/crab-server/src/cells/repository/dispatch.rs).
+[schema](../../../server/src/cells/repository/schema.rs) and
+[dispatch](../../../server/src/cells/repository/dispatch.rs).
 
 ### A2. Make acceptance recoverable
 
@@ -216,17 +216,17 @@ job lease can leave less than ten seconds for claim takeover.
 
 ### A3. Drive recovery independently
 
-[Maintenance](../../../crates/crab-server/src/iceberg/maintenance/mod.rs)
+[Maintenance](../../../server/src/iceberg/maintenance/mod.rs)
 at the baseline waited ten seconds between batches and requests eight repositories
 at a time. With 1,000 repositories all owned locally, 125 waits alone take
 1,250 seconds. This exceeds the 900-second retry window before any query
 or compaction work.
 
 1. Add the earliest SQL deadline to the minimum in the shared Repository
-   [alarm scheduler](../../../crates/crab-server/src/cells/repository/mod.rs).
+   [alarm scheduler](../../../server/src/cells/repository/mod.rs).
    Preserve issue transfer and Actions deadlines. Recompute after every
    change to due work, including cancellation and empty queues.
-2. Follow [Actions recovery](../../../crates/crab-server/src/cells/application/action_recovery.rs).
+2. Follow [Actions recovery](../../../server/src/cells/application/action_recovery.rs).
    Persist a bounded retry deadline before sending a wake to the host.
    Never await SQL, provider I/O or a command back to the same Cell inside
    its alarm. On a full channel leave a durable retry. Coalesce duplicate
@@ -263,7 +263,7 @@ implementations. Preserve foreground disconnect cancellation.
 | `GET /tables/queries/{id}/results?cursor=…` | Read one immutable page after current authorization. Return a bound next cursor and expiry. |
 | `GET /tables/queries/{id}/export?format=arrow` | Stream the sealed result with bounded buffering. Stop on disconnect, permission loss or expiry. |
 
-Use existing [access checks](../../../crates/crab-server/src/iceberg/query/access.rs),
+Use existing [access checks](../../../server/src/iceberg/query/access.rs),
 repository mutation headers, owner routing and `no-store` responses. Keep
 SQL mutations out of webhook delivery. Hide other actors' jobs. Return
 410 for an expired result only to a caller entitled to see its receipt.
@@ -294,8 +294,8 @@ a 1,000-repository test with compaction stalled.
 
 ## SQL-B Results and history
 
-**Owners.** [Worker encoder](../../../crates/crab-server/src/sql_worker/mod.rs),
-[result delivery](../../../crates/crab-server/src/iceberg/query/history.rs),
+**Owners.** [Worker encoder](../../../server/src/sql_worker/mod.rs),
+[result delivery](../../../server/src/iceberg/query/history.rs),
 [storage keys](../../../crates/crab-storage/src/layout.rs),
 [query client](../../../packages/ui/src/features/repository/table-query.ts)
 and [workbench](../../../packages/ui/src/features/repository/table-workbench.tsx).
@@ -360,10 +360,10 @@ results, cross-account reads or table rescans.
 
 ## SQL-C Admission and isolation
 
-**Owners.** [Coordinator tickets](../../../crates/crab-server/src/iceberg/query/admission.rs),
-[bulk reads](../../../crates/crab-server/src/api/read_admission.rs),
-[coordination pressure](../../../crates/crab-server/src/iceberg/pressure.rs)
-and [local staging](../../../crates/crab-server/src/local_disk.rs).
+**Owners.** [Coordinator tickets](../../../server/src/iceberg/query/admission.rs),
+[bulk reads](../../../server/src/api/read_admission.rs),
+[coordination pressure](../../../server/src/iceberg/pressure.rs)
+and [local staging](../../../server/src/local_disk.rs).
 
 ### C1. Make capacity explicit
 
@@ -408,10 +408,10 @@ than 10% regression in Git push and fetch p95 against a Git-only baseline.
 
 ## SQL-D Independent compute workers
 
-**Owners.** [Worker launch](../../../crates/crab-server/src/iceberg/query/mod.rs),
-[scan protocol](../../../crates/crab-server/src/iceberg/scan_plan.rs),
-[peer execution](../../../crates/crab-server/src/iceberg/scheduler/mod.rs)
-and [dataset consumer](../../../crates/crab-server/src/api/datasets/sharded/sql.rs).
+**Owners.** [Worker launch](../../../server/src/iceberg/query/mod.rs),
+[scan protocol](../../../server/src/iceberg/scan_plan.rs),
+[peer execution](../../../server/src/iceberg/scheduler/mod.rs)
+and [dataset consumer](../../../server/src/api/datasets/sharded/sql.rs).
 
 ### D1. Define one execution protocol
 
@@ -461,11 +461,11 @@ Repeat the dataset and comparison suites against the shared protocol.
 
 ## SQL-E Distributed execution
 
-**Owners.** [Placement](../../../crates/crab-server/src/iceberg/scheduler/placement.rs),
-[scan planning](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs),
-[shuffle](../../../crates/crab-server/src/iceberg/scheduler/shuffle.rs),
-[partial aggregation](../../../crates/crab-server/src/sql_worker/partial.rs)
-and [exchange](../../../crates/crab-server/src/sql_worker/exchange.rs).
+**Owners.** [Placement](../../../server/src/iceberg/scheduler/placement.rs),
+[scan planning](../../../server/src/iceberg/dependencies/scan/mod.rs),
+[shuffle](../../../server/src/iceberg/scheduler/shuffle.rs),
+[partial aggregation](../../../server/src/sql_worker/partial.rs)
+and [exchange](../../../server/src/sql_worker/exchange.rs).
 
 ### E1. Separate task count from worker count
 
@@ -516,11 +516,11 @@ Report speedup, cost and the point where more workers cease to help.
 
 ## SQL-F SQL coverage and correctness
 
-**Owners.** [Logical validation](../../../crates/crab-server/src/sql_worker/mod.rs),
-[planner](../../../crates/crab-server/src/sql_worker/planner.rs),
-[projection](../../../crates/crab-server/src/sql_worker/projection.rs),
-[sum semantics](../../../crates/crab-server/src/sql_worker/sum.rs) and
-[engine qualification](../../../crates/crab-server/tests/qualify_iceberg.py).
+**Owners.** [Logical validation](../../../server/src/sql_worker/mod.rs),
+[planner](../../../server/src/sql_worker/planner.rs),
+[projection](../../../server/src/sql_worker/projection.rs),
+[sum semantics](../../../server/src/sql_worker/sum.rs) and
+[engine qualification](../../../server/tests/qualify_iceberg.py).
 
 ### F1. Establish a semantic baseline
 
@@ -565,11 +565,11 @@ restore and a tagged replay after compaction.
 
 ## SQL-G Diagnostics and operations
 
-**Owners.** [Timing](../../../crates/crab-server/src/iceberg/query/timing.rs),
-[worker boundary](../../../crates/crab-server/src/iceberg/query/mod.rs),
-[metrics](../../../crates/crab-server/src/metrics/mod.rs),
-[API contracts](../../../crates/crab-server/src/api/contracts.rs) and
-[workbench behavior](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench).
+**Owners.** [Timing](../../../server/src/iceberg/query/timing.rs),
+[worker boundary](../../../server/src/iceberg/query/mod.rs),
+[metrics](../../../server/src/metrics/mod.rs),
+[API contracts](../../../server/src/api/contracts.rs) and
+[workbench behavior](../../../server/docs/browser.md#iceberg-sql-workbench).
 
 ### G1. Classify failures before introducing retries
 
@@ -652,14 +652,14 @@ a small dashboard, a broad scan and a failed retry separately.
 
 | Level | Extend existing evidence | Required proof |
 | --- | --- | --- |
-| Unit and state machine | [Ledger tests](../../../crates/crab-server/src/cells/repository/iceberg_query.rs), [worker tests](../../../crates/crab-server/src/sql_worker/tests.rs), [placement tests](../../../crates/crab-server/src/iceberg/scheduler/tests.rs) | Randomized claim, renew, retry, cancel and finish ordering with controlled time. Test malformed frames and resource accounting. |
-| Integrated server | [Query fixtures](../../../crates/crab-server/src/iceberg/tests/preview/query.rs) and [physical scans](../../../crates/crab-server/src/iceberg/tests/preview/scale.rs) | Exercise the real child, authenticated routes, retained reads, object-backed results, stale leases and cleanup. |
-| Multiple processes | [Peer fixtures](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs) and [RustFS recovery drills](../../../crates/crab-server/tests/qualify_iceberg_recovery.py) | Kill owners and workers at durable boundaries. Restore a consistent backup to isolated storage and fence the old deployment. |
+| Unit and state machine | [Ledger tests](../../../server/src/cells/repository/iceberg_query.rs), [worker tests](../../../server/src/sql_worker/tests.rs), [placement tests](../../../server/src/iceberg/scheduler/tests.rs) | Randomized claim, renew, retry, cancel and finish ordering with controlled time. Test malformed frames and resource accounting. |
+| Integrated server | [Query fixtures](../../../server/src/iceberg/tests/preview/query.rs) and [physical scans](../../../server/src/iceberg/tests/preview/scale.rs) | Exercise the real child, authenticated routes, retained reads, object-backed results, stale leases and cleanup. |
+| Multiple processes | [Peer fixtures](../../../server/src/server/peer_e2e_tests/iceberg.rs) and [RustFS recovery drills](../../../server/tests/qualify_iceberg_recovery.py) | Kill owners and workers at durable boundaries. Restore a consistent backup to isolated storage and fence the old deployment. |
 | Browser | [Tables workbench](../../../packages/ui/src/features/repository/table-workbench.tsx) | Submit, close the tab, reconnect, page, cancel and export. Revoke access mid-transfer. Verify no physical table payload reaches the browser through server SQL. |
-| Release deployment | [Physical corpus generator](../../../crates/crab-server/tests/iceberg_physical.py) and [architecture workflow](../../../.github/workflows/architecture.yml) | Use release binaries, production TLS, separate machines and real S3. Test versioned and unversioned storage independently. |
+| Release deployment | [Physical corpus generator](../../../server/tests/iceberg_physical.py) and [architecture workflow](../../../.github/workflows/architecture.yml) | Use release binaries, production TLS, separate machines and real S3. Test versioned and unversioned storage independently. |
 
 For a local development check, run from the repository root after the
-[server build prerequisites](../../../crates/crab-server/README.md). The
+[server build prerequisites](../../../server/README.md). The
 integration fixtures launch the built server executable. These commands
 exercise the existing suites. Run ignored provider tests separately in an
 isolated environment with their documented prerequisites.

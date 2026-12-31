@@ -198,7 +198,7 @@ This builds the CLI, Git remote helper, and platform mount helpers. Filesystem i
 ### Build and verify
 
 Run from the repository root. See [workspace builds](../../AGENTS.md#rust-builds-across-worktrees)
-for shared caches and [server builds](../crab-server/README.md#from-source)
+for shared caches and [server builds](../../server/README.md#from-source)
 for the embedded UI prerequisite.
 
 | Task | Command |

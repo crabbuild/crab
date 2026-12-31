@@ -63,14 +63,14 @@ independent observations. Subtracting them cannot measure merge cost.
 
 ### Why push costs so much
 
-The [receive path](../../../crates/crab-server/src/git/receive/publish.rs)
+The [receive path](../../../server/src/git/receive/publish.rs)
 recovers pending work, takes sorted leases, validates the incoming pack
 and uploads immutable data. A local queue serializes the final checks and
 publication on the loaded repository. Preparation can overlap for distinct
 refs. An eight-client burst exercised separate branches. A competing
 write to the same ref has different conflict semantics.
 
-The [publication fence](../../../crates/crab-server/src/git/receive/fence.rs)
+The [publication fence](../../../server/src/git/receive/fence.rs)
 records pins in both garbage collection domains before the Repository
 Cell decides. After materialization, the server records completion,
 retires pins and records their retirement. Recovery depends on that order.
@@ -135,13 +135,13 @@ can also be expensive. Measure both directions before recommending it.
 uses `wait-for-done` with haves and no wants. At the time of this benchmark,
 Crab's [shared v2 parser](../../../crates/crab-read/src/upload_pack_wire.rs)
 rejected both that argument and a missing want. The follow-up enables
-[push negotiation](../../../crates/crab-server/docs/git.md#negotiate-a-push-from-an-older-branch)
+[push negotiation](../../../server/docs/git.md#negotiate-a-push-from-an-older-branch)
 without fetching the newer branches.
 
 ### Fetch, pull and clone
 
 An unchanged fetch still authenticates and asks for current refs.
-[Discovery](../../../crates/crab-server/src/repository/mod.rs) shares a
+[Discovery](../../../server/src/repository/mod.rs) shares a
 fresh capture among ready waiters, closing the group before reading
 storage. Every hosted Crab invocation also verifies [account and repository
 identity](../../../crates/crab-cli/src/cmd/hosted/repo.rs) and checks
@@ -151,7 +151,7 @@ work. Median time outside the proxy during unchanged fetches was 110
 and 148 ms for Git, 206 and 311 ms for Crab. It cannot all be attributed
 to these checks.
 
-A changed fetch opens a [Git view](../../../crates/crab-server/src/git/mod.rs)
+A changed fetch opens a [Git view](../../../server/src/git/mod.rs)
 and resolves visibility before selecting the pack path. The shared
 [planner](../../../crates/crab-read/src/upload_pack.rs) already has exact
 incremental transitions, catalog filters and a bounded tip path.
@@ -184,8 +184,8 @@ traffic per edit before retries, assuming the same reconstruction path.
 
 This test exercises the hosted `crab-xet` Git LFS upload adapter.
 Standalone native Crab pointers have a separate shard and xorb layout.
-For local staging, the server [streams and chunks a known base](../../../crates/crab-server/src/git/lfs/xet.rs),
-fills missing positions, then [publishes the reconstructed LFS file](../../../crates/crab-server/src/git/lfs/mod.rs).
+For local staging, the server [streams and chunks a known base](../../../server/src/git/lfs/xet.rs),
+fills missing positions, then [publishes the reconstructed LFS file](../../../server/src/git/lfs/mod.rs).
 [Git dependency proof](../../../crates/crab-read/src/dependency_proof.rs)
 checks the authoritative object again through [origin verification](../../../crates/crab-lfs/src/object_store/mod.rs).
 Those steps explain why a small client upload can still cost roughly
@@ -207,12 +207,12 @@ Cellar data for collaboration and outstanding decisions.
 | Priority | Experiment | Acceptance check |
 | --- | --- | --- |
 | 1. Push | Trace wait, prepare, upload, policy recheck, each pin, Cell decision, ref activation and cleanup separately. Share clock samples across paired renewals where safe. | Reduce serialized storage rounds on a warm tiny push. Preserve pin order, expiry checks and conditional release. Replay lost responses and restart after every durable boundary. |
-| 2. Large files | Reuse a verified immutable base locally. Test provider-side range composition or the existing [direct S3 path](../../../crates/crab-server/src/git/lfs/direct.rs). Bind any reusable verification proof to an immutable provider version, repository, size and content digest. | Count client and origin bytes independently. Reject a changed, missing or corrupt object before exposing refs. Git LFS clients must still retrieve the complete file. |
+| 2. Large files | Reuse a verified immutable base locally. Test provider-side range composition or the existing [direct S3 path](../../../server/src/git/lfs/direct.rs). Bind any reusable verification proof to an immutable provider version, repository, size and content digest. | Count client and origin bytes independently. Reject a changed, missing or corrupt object before exposing refs. Git LFS clients must still retrieve the complete file. |
 | 3. Repeated reads | Follow Enroute's [metadata planning and ordered pack reads](https://github.com/enroute-sh/enroute/blob/main/docs/internals/read-path.md). Try exact tip transitions before full visibility materialization for eligible requests. Coalesce identical authorized full-clone work, starting with in-flight fills. | Preserve authorization, snapshot, object format, wants, filters and shallow boundaries. Keep incremental negotiation per client. Compare origin bytes per clone and time to first pack byte. Test cancellation and revocation. |
 | 4. CLI | Trace local Git subprocesses and the extra account check. Batch compatible config queries and reuse one per-command HTTP client. | Reduce unchanged fetch time without dropping the final remote rewrite, login or grant checks. |
 | 5. Fleet | Borrow Enroute's [separation of compute and coordination](https://github.com/enroute-sh/enroute/blob/main/docs/internals/ledger-and-compute.md). Delegate verified pack assembly on pinned snapshots. Budget CPU, disk and network by tenant and operation. | Test 1, 4, 8, 16 and 32 clients across one hot repository and many repositories. Keep short reads responsive during clones and LFS transfers. Include owner loss and client cancellation. |
 
-The current [deployment gate](../../../crates/crab-server/src/transfer_admission.rs)
+The current [deployment gate](../../../server/src/transfer_admission.rs)
 shares four transfer tickets. Adding replicas alone leaves that deployment
 limit in place. Measure queue time, ticket handoffs and rejections before
 raising it. A full-clone cache fill should save repeated work before adding
@@ -229,7 +229,7 @@ or delta bases cannot be proved from the snapshot.
 
 ### Reliability and release criteria
 
-Build on [receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs)
+Build on [receive fault tests](../../../server/src/git/receive/tests/faults.rs)
 and the [migration fixture](../../scripts/e2e/hosted_interop.py). Adapt the
 [Enroute history checks](https://github.com/enroute-sh/enroute/blob/main/docs/internals/jepsen.md)
 to record completed Git operations across owners. Inject a lost reply,
@@ -248,7 +248,7 @@ origin requests, retained bytes and cost per successful operation.
 ## Reproduce
 
 From the repository root, use the [RustFS fixture prerequisites](../../scripts/e2e/run_serverless_git_rustfs.py)
-and the [server build instructions](../../../crates/crab-server/docs/development.md#build-the-embedded-application-and-server).
+and the [server build instructions](../../../server/docs/development.md#build-the-embedded-application-and-server).
 Point both arguments at the builds under test. The example uses dev binaries.
 
 ```sh

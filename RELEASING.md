@@ -12,7 +12,7 @@ The CLI and repository HTTP server have separate release workflows.
   Starting with alpha.3, the prerelease workflow also publishes Crab Playground
   under `ghcr.io/crabbuild/crab-server:playground-<version>` after the server
   manifest is available. It pins the multi-platform digests and runs the
-  [quickstart](crates/crab-server/deploy/README.md#try-a-published-image)
+  [quickstart](server/deploy/README.md#try-a-published-image)
   anonymously from an empty directory. Only the newest numbered alpha can
   advance `:playground` after this check passes. The rolling tag points to
   the same Compose manifest as `:playground-<version>`. Beta, RC and older
@@ -25,7 +25,7 @@ The CLI and repository HTTP server have separate release workflows.
   each rolling manifest against the versioned digest and resolves its images
   from an empty directory.
 - `.github/workflows/http-server-release.yml` handles `crab-server-v*` tags.
-  Qualified server releases are disabled pending [native Cellar qualification](crates/crab-server/CELLAR.md).
+  Qualified server releases are disabled pending [native Cellar qualification](server/CELLAR.md).
   For isolated runner trials, [package and authenticate offline Actions media](crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
   A CLI release does not require a server tag or a server version bump.
 
@@ -36,8 +36,8 @@ release publication disabled during qualification. Choose the matching platform.
 
 | Platform | Candidate | Build inputs |
 | --- | --- | --- |
-| `linux/amd64` | [Ubuntu 24.04 CI runner](crates/crab-server/examples/actions/ci.Dockerfile) | [Pinned tools](crab/scripts/release/ci-amd64.sha256), Cargo and npm lockfiles, action archives |
-| `linux/arm64` | [Debian smoke runner](crates/crab-server/examples/actions/Dockerfile) | Action archives |
+| `linux/amd64` | [Ubuntu 24.04 CI runner](server/examples/actions/ci.Dockerfile) | [Pinned tools](crab/scripts/release/ci-amd64.sha256), Cargo and npm lockfiles, action archives |
+| `linux/arm64` | [Debian smoke runner](server/examples/actions/Dockerfile) | Action archives |
 
 1. Run **Crab Actions staging media** on the reviewed server revision.
    The manual workflow checks the runner, network fence and pinned inputs,

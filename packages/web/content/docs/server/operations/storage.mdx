@@ -16,8 +16,8 @@ Adoption brings an existing Crab repository under the server catalog. It needs c
 | Situation | Procedure |
 | --- | --- |
 | Complete standalone repository, writers can pause | Stop direct writers, verify dependencies and adopt the existing prefix |
-| Serving reads during a same-root handoff | Stage the exact generation using the [live handoff procedure](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#switch-publication-while-serving-reads) |
-| Different provider root or physical prefix | Follow the [offline copy and verification steps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/git.md#recovering-large-files) |
+| Serving reads during a same-root handoff | Stage the exact generation using the [live handoff procedure](https://github.com/crabbuild/crab/blob/main/server/docs/git.md#switch-publication-while-serving-reads) |
+| Different provider root or physical prefix | Follow the [offline copy and verification steps](https://github.com/crabbuild/crab/blob/main/server/docs/git.md#recovering-large-files) |
 
 <PathTrace view="network"
   title="Moving publication to the server"

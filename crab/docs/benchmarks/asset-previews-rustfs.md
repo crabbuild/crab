@@ -34,7 +34,7 @@ latency. The preview changes do not change server coordination.
 Install UI dependencies, build the UI before building Crab Server and install
 Google Chrome. Use a local test server with a readable repository and assets
 already pushed through Git LFS or native Crab. See the
-[server setup](../../../crates/crab-server/README.md). From the repository
+[server setup](../../../server/README.md). From the repository
 root, pass file page URLs from the same local origin.
 
 ```sh
@@ -77,7 +77,7 @@ The contiguous sample shows the beginning of the first primitive. On a model
 ordered by position this can show only part of the shape. The viewer labels
 that limitation and offers a separate scan with the transfer size. A scan
 streams records in a worker and retains at most 300,000 sampled points. The
-[preview limits](../../../crates/crab-server/docs/repository-apis.md#asset-previews)
+[preview limits](../../../server/docs/repository-apis.md#asset-previews)
 describe supported layouts, browser budgets and origin verification costs.
 
 ## Results against the checkout

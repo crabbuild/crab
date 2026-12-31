@@ -8,8 +8,8 @@ shared a Mac and its SSD.
 Measure again with the deployment's bucket and independent follower disks.
 
 [Measurements and binary hashes](git-durability-rustfs.json) ·
-[Commit and recovery protocol](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell) ·
-[Fleet failure boundaries](../../../crates/crab-server/CELLAR.md#fleet-durability)
+[Commit and recovery protocol](../../../server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell) ·
+[Fleet failure boundaries](../../../server/CELLAR.md#fleet-durability)
 
 ## Matched pushes
 
@@ -152,7 +152,7 @@ acknowledged tip, tag and payload, passed strict checks and the issue
 was readable. This drill used a temporary extension of the probe. The
 `fleet_controls` records include the failed startup and lease waits in
 the 89.19 seconds from push success to clone. See
-[fleet recovery](../../../crates/crab-server/CELLAR.md#fleet-durability).
+[fleet recovery](../../../server/CELLAR.md#fleet-durability).
 
 For bucket-only recovery, preserve the Cellule data along with the Git
 objects and bootstrap the server to replay pending work. A CLI-only
@@ -174,7 +174,7 @@ were outside the test.
    time separately. A lone writer must wait for durable storage. Keep
    follower disks available if choosing fleet for faster individual pushes.
 3. **Share the wait under load.** Keep the existing
-   [four concurrent appends and bounded groups](../../../crates/crab-server/DESIGN.md#share-appends)
+   [four concurrent appends and bounded groups](../../../server/DESIGN.md#share-appends)
    as the control. Test combining already queued independent refs before
    dispatch when storage is busy. Send a lone push immediately. Preserve
    ordering, byte and grant limits. Reject changes that worsen p99, grant

@@ -33,9 +33,9 @@ The physical repository prefix can differ from its current name after a rename. 
 
 ## Distinguish restart from replacement
 
-Normal termination drains HTTP and Git work before stopping the native node for restart at the same peer address. Permanent scale-down needs a live successor and a private handoff. Check the [drain instructions](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/operations.md#drain-or-restart-a-node) before changing replica counts. Treat an incomplete drain as a failure to investigate.
+Normal termination drains HTTP and Git work before stopping the native node for restart at the same peer address. Permanent scale-down needs a live successor and a private handoff. Check the [drain instructions](https://github.com/crabbuild/crab/blob/main/server/deploy/operations.md#drain-or-restart-a-node) before changing replica counts. Treat an incomplete drain as a failure to investigate.
 
-For a restored root, follow the version-specific [replacement runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/operations.md#replace-a-version-or-restore-a-deployment) in an isolated environment. Do not initialize empty replacement Cells over missing application state.
+For a restored root, follow the version-specific [replacement runbook](https://github.com/crabbuild/crab/blob/main/server/deploy/operations.md#replace-a-version-or-restore-a-deployment) in an isolated environment. Do not initialize empty replacement Cells over missing application state.
 
 ## Verify the restored service
 
@@ -44,4 +44,4 @@ For a restored root, follow the version-specific [replacement runbook](https://g
 3. Open an older issue and a pull request. Check authors, review decisions and membership from that recovery point.
 4. Confirm a reader can fetch and cannot push. Test a new branch with a writer in the isolated deployment.
 
-Record the build, recovery point and results. Check [Cellar qualification](https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md) for your exact deployment before relying on this procedure in production.
+Record the build, recovery point and results. Check [Cellar qualification](https://github.com/crabbuild/crab/blob/main/server/CELLAR.md) for your exact deployment before relying on this procedure in production.

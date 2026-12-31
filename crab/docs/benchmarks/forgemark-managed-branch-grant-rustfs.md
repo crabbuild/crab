@@ -1,6 +1,6 @@
 # Managed Git push costs with branch lease handoff
 
-[Raw counters](forgemark-managed-branch-grant-rustfs.json) · [Earlier 49.25-call study](forgemark-managed-pin-transfer-rustfs.md) · [Commit and recovery protocol](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw counters](forgemark-managed-branch-grant-rustfs.json) · [Earlier 49.25-call study](forgemark-managed-pin-transfer-rustfs.md) · [Commit and recovery protocol](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **Four writers averaged 42.79 storage calls per receive, down from 49.94
 on the previous PR head.** Including idle cleanup, the total fell from

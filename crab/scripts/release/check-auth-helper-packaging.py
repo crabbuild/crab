@@ -48,6 +48,7 @@ def dockerfile_checks(root: Path) -> list[TextCheck]:
     common_contains = (
         "FROM rust:1-slim-bookworm AS receive-helper",
         "COPY crates/ crates/",
+        "COPY server/ server/",
         "-p crab-auth-server",
         "--bin crab-auth-receive",
         "--bin crab-auth-view",

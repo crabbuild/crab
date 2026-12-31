@@ -9,7 +9,7 @@ Crab lost to Git at p95 and p99 in both sets. The full target remains open.
 [Machine-readable results and binary hashes](forgemark-cellar-4d3a9340-rustfs.json)
 · [Cellar commit](https://github.com/crabbuild/cellar/commit/4d3a9340e0df517e9cb6094f154a30ad3c301a94)
 · [Previous revision](forgemark-cellar-2f1bf7fb-rustfs.md)
-· [Git serving paths](../../../crates/crab-server/docs/git.md)
+· [Git serving paths](../../../server/docs/git.md)
 
 ## Short comparisons
 

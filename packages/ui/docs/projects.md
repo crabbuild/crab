@@ -113,7 +113,7 @@ the item editor. Narrow tables stack labeled fields.
 Draft conversion creates an issue and replaces the draft atomically.
 Pages show exact counts with bounded pagination. Read-only grants and
 archival still restrict edits. Prepare existing Cells with
-[`cells prepare-projects`](../../../crates/crab-server/CELLAR.md).
+[`cells prepare-projects`](../../../server/CELLAR.md).
 
 ### Shared projects
 
@@ -148,7 +148,7 @@ and source editors. Keep editors mounted during refresh. Wait for the
 confirmed version before writing again.
 
 Keep filters available during loading and errors. Reset stale cursors to the
-first page with filters intact. See [server contracts](../../../crates/crab-server/docs/projects.md)
+first page with filters intact. See [server contracts](../../../server/docs/projects.md)
 and [submission recovery](recovery.md#team-project-and-access-changes).
 
 [Back to the UI README](../README.md)

@@ -15,7 +15,7 @@ Choose a pull mirror when another Git service remains authoritative. A one-time 
 
 ## Inspect synchronization
 
-Create the import with `mirror: true` using the [mirror contract](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/repository-apis.md#read-only-pull-mirrors). The server checks for updates every 15 minutes and on request. Compare the advertised default branch and tips after a successful sync. Substitute the actual HTTPS URLs below.
+Create the import with `mirror: true` using the [mirror contract](https://github.com/crabbuild/crab/blob/main/server/docs/repository-apis.md#read-only-pull-mirrors). The server checks for updates every 15 minutes and on request. Compare the advertised default branch and tips after a successful sync. Substitute the actual HTTPS URLs below.
 
 ```sh
 git ls-remote --symref https://source.example.com/team/project.git HEAD

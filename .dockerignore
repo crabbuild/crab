@@ -12,6 +12,8 @@
 
 !crab/
 !crab/**
+!server/
+!server/**
 !crates/
 !crates/**
 !vendor/

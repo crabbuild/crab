@@ -54,7 +54,7 @@ entries. Compare names, versions, target names, features and dependency kinds
 by package name, ignoring checkout paths. Keep the CLI, auth server, cache
 server and desktop agent at the same release version in their manifests and
 lockfile. Check the [release workflow](../../../.github/workflows/release.yml)
-and [server image build](../../../crates/crab-server/deploy/Dockerfile)
+and [server image build](../../../server/deploy/Dockerfile)
 separately.
 
 [Historical CI run 51746992097](https://github.com/crabbuild/crab/actions/runs/51746992097)
@@ -90,7 +90,7 @@ build metadata, Lance source imports, Compose, Docker and Cell runtime scans.
 Carry over applicable rules from `crates/AGENTS.md`.
 
 Build the UI and server. Check default and CDN builds, build the Lance reader,
-then run the [Playground smoke test](../../../crates/crab-server/deploy/smoke-quickstart.sh)
+then run the [Playground smoke test](../../../server/deploy/smoke-quickstart.sh)
 against the local image. Verify Git push, clone, Git LFS and persistence.
 
 ### 3. Move Crab CLI
@@ -143,8 +143,8 @@ in the current guide. Review any change to the serialized identifier separately.
    [architecture checks](../../scripts/check-architecture-gates.py).
    Shared crates cannot depend on product internals. Private crates cannot
    depend on the parent application or the other product.
-2. Pilot the [dataset schema parser](../../../crates/crab-server/src/api/datasets/index/features.rs)
-   with its [existing tests](../../../crates/crab-server/src/api/datasets/index/features_tests.rs).
+2. Pilot the [dataset schema parser](../../../server/src/api/datasets/index/features.rs)
+   with its [existing tests](../../../server/src/api/datasets/index/features_tests.rs).
    Keep HTTP, Cell jobs and storage outside it. Verify both Data Studio and
    Hugging Face consumers. Compare the same edit in the leaf and full server.
 3. Add a focused CI job for changed crates and affected consumers. Include
