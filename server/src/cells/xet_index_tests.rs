@@ -12,6 +12,8 @@ use tokio::{
 
 use super::*;
 use crate::cells::{Address, CellClient, MutationIdentity, runtime, unix_now_ms};
+use crab_metadata::capsule_protocol::XorbCatalogEntry;
+use uuid::Uuid;
 
 const ROOT: &str = "CRAB_TEST_XET_INDEX_COLD_ROOT";
 const REPOSITORY: &str = "CRAB_TEST_XET_INDEX_COLD_REPOSITORY";
@@ -92,22 +94,6 @@ async fn write(client: &CellClient, target: Address, ticket: Ticket, rows: Rows)
         .output
 }
 
-#[test]
-fn routing_uses_the_high_hash_bits_and_repository_identity() {
-    let repository = Uuid::now_v7();
-    let chunk = [0x91; 32];
-    let mut neighbor = chunk;
-    neighbor[0] = 0x9f;
-    assert_eq!(address(repository, &chunk), address(repository, &neighbor));
-    neighbor[0] = 0xaf;
-    assert_ne!(address(repository, &chunk), address(repository, &neighbor));
-    assert_ne!(address(repository, &chunk), address(Uuid::now_v7(), &chunk));
-    let target = address(repository, &chunk);
-    assert_eq!(target, Address::parse(&target.path()).unwrap());
-    let target = directory(repository);
-    assert_eq!(target, Address::parse(&target.path()).unwrap());
-}
-
 #[tokio::test(flavor = "multi_thread")]
 async fn abandoned_incompatible_builds_cannot_publish_or_contribute_placements() {
     let local = tempfile::tempdir().unwrap();
@@ -131,7 +117,7 @@ async fn abandoned_incompatible_builds_cannot_publish_or_contribute_placements()
     let append = position(&['1', '2']);
     let (unfinished, from) = begin(client, repository, append.clone()).await;
     assert_eq!(from, Some(original.clone()));
-    assert_eq!(unfinished.epoch, first.epoch);
+    assert_eq!(unfinished.epoch(), first.epoch());
     assert!(
         write(
             client,
@@ -162,7 +148,7 @@ async fn abandoned_incompatible_builds_cannot_publish_or_contribute_placements()
     let next = position(&['1', '3']);
     let (fenced, from) = begin(client, repository, next.clone()).await;
     assert!(from.is_none());
-    assert!(fenced.epoch > first.epoch);
+    assert!(fenced.epoch() > first.epoch());
     assert!(
         write(
             client,
@@ -285,7 +271,7 @@ async fn durable_xet_projection_child() {
         client
             .command::<RecordFileIdentities>(target, identity(), vec![conflict])
             .await,
-        Err(Error::Invalid(_))
+        Err(CellError::Invalid(_))
     ));
     let shared = Address::XetIndex(Partition::candidates(&CHUNK_KEY));
     client.initialize(shared).await.unwrap();

@@ -3757,6 +3757,7 @@ dependencies = [
  "crab-server-query-placement",
  "crab-server-sql-protocol",
  "crab-server-sql-worker",
+ "crab-server-xet-index",
  "crab-storage",
  "crab-types",
  "crab-workflow",
@@ -3989,6 +3990,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+]
+
+[[package]]
+name = "crab-server-xet-index"
+version = "0.1.0"
+dependencies = [
+ "cellule-native",
+ "crab-metadata",
+ "crab-server-cell-application",
+ "crab-server-cell-protocol",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "uuid",
 ]
 
 [[package]]

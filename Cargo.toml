@@ -26,6 +26,7 @@ members = [
     "server/crates/cell-protocol",
     "server/crates/cell-application",
     "server/crates/cell-client",
+    "server/crates/xet-index",
     "server/crates/dataset-filter",
     "server/crates/dataset-schema",
     "crates/crab-lfs",
@@ -55,6 +56,7 @@ rust-version = "1.97"
 # Pin the SDK and the container adapter to the same revision of Cellar main.
 cellule = { git = "https://github.com/crabbuild/cellar", rev = "95b8b82e7283dbf3a7becde918b23ac7f24891fb" }
 cellule-container = { git = "https://github.com/crabbuild/cellar", rev = "95b8b82e7283dbf3a7becde918b23ac7f24891fb" }
+cellule-native = { git = "https://github.com/crabbuild/cellar", rev = "95b8b82e7283dbf3a7becde918b23ac7f24891fb" }
 crab-auth = { version = "=0.1.0", path = "crates/crab-auth", default-features = false }
 crab-auth-server = { version = "=2.0.0-alpha.4", path = "crates/crab-auth-server", default-features = false }
 crab-auth-store = { version = "=0.1.0", path = "crates/crab-auth-store", default-features = false }
@@ -70,6 +72,7 @@ crab-server-cell-records = { version = "=0.1.0", path = "server/crates/cell-reco
 crab-server-cell-protocol = { version = "=0.1.0", path = "server/crates/cell-protocol", default-features = false }
 crab-server-cell-application = { version = "=0.1.0", path = "server/crates/cell-application", default-features = false }
 crab-server-cell-client = { version = "=0.1.0", path = "server/crates/cell-client", default-features = false }
+crab-server-xet-index = { version = "=0.1.0", path = "server/crates/xet-index", default-features = false }
 crab-server-dataset-filter = { version = "=0.1.0", path = "server/crates/dataset-filter", default-features = false }
 crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
 crab-server-discussion-search = { version = "=0.1.0", path = "server/crates/discussion-search", default-features = false }

@@ -50,10 +50,10 @@ Run `python3 scripts/check_product_sources.py` after moves.
 1. [Hub deduplication](../../../server/src/huggingface/dedup.rs) submits
    `Write` to a partition, retaining mutation identity across initialization.
    The client encodes the command and sends it through Cellule ingress.
-   Application execution checks replay before expiry. [Xet mutation 4](../../../server/src/cells/xet_index/mod.rs)
+   Application execution checks replay before expiry. [Xet Write](../../../server/crates/xet-index/src/lib.rs)
    writes chunks or xorb descriptors with first revisions in `XET_INDEXES`.
    The application records the reply in `xet_index_command_receipts` and
-   returns the result and revision. See [projection recovery tests](../../../server/src/cells/xet_index/tests.rs).
+   returns the result and revision. See [projection recovery tests](../../../server/src/cells/xet_index_tests.rs).
 2. [Issue listing](../../../server/src/api/issues/mod.rs) resolves the principal
    and repository, binds filters and submits `ListDiscussions`. After the
    minimum revision check, [Repository read 3](../../../server/src/cells/repository/dispatch.rs)
@@ -132,7 +132,7 @@ for report in imports state operations; do
   python3 scripts/map_cell_sources.py "$report"
 done
 python3 scripts/measure_rust_edit.py check -p crab-server --lib -j1
-python3 scripts/measure_rust_edit.py --edit server/src/cells/xet_index/mod.rs \
+python3 scripts/measure_rust_edit.py --edit server/crates/xet-index/src/lib.rs \
   'CHUNK_BATCH: usize = 2048' 'CHUNK_BATCH: usize = 2048_usize' \
   check -p crab-server --lib -j1
 ```

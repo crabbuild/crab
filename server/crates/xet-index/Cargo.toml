@@ -1,0 +1,22 @@
+[package]
+name = "crab-server-xet-index"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Durable Xet placement and candidate publication operations."
+publish = false
+
+[dependencies]
+cellule-native = { workspace = true }
+crab-metadata = { workspace = true }
+crab-server-cell-application = { workspace = true }
+crab-server-cell-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }
+tempfile = { workspace = true }

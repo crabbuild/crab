@@ -342,7 +342,7 @@ submissions before HTTP effects.
 | `catalog/mod.rs` | Applies the reserved visibility at the catalog write that makes the repository ready. |
 | `catalog/audit.rs` | Records event-time scope and chain links in the catalog outbox. |
 | `cells/catalog/transaction.rs` | Versions catalog participants and resolves prepared values against durable transaction decisions. |
-| `cells/xet_index/` | Publishes catalog positions and owns durable Xet placement and descriptor partitions. |
+| `cells/xet_index.rs` | Binds the native transaction to `server/crates/xet-index/`, which owns the schema, placement and publication operations. |
 | `catalog/outside_removal.rs` | Commits outside-collaborator revocations across live and deleted repositories with their audit receipt. |
 | `catalog/membership_changes/` | Commits departure and managed projection grant/fork edits and their recovery record together. |
 | `catalog/transfer.rs` | Commits transfer consent, the complete address and grant change, and the membership audit together. |
