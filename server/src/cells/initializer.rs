@@ -11,6 +11,11 @@ pub(crate) async fn with_maintenance<T>(
     config: &Config,
     run: impl AsyncFnOnce(Arc<super::CellClient>) -> Result<T>,
 ) -> Result<T> {
+    if config.cells.durability == crate::CellDurabilityMode::Quorum {
+        return Err(Error::Config(
+            "offline catalog commands cannot join a live quorum",
+        ));
+    }
     std::fs::create_dir_all(&config.cells.data_dir)?;
     let local = tempfile::Builder::new()
         .prefix("crab-cellar-init-")

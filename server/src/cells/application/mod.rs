@@ -70,6 +70,7 @@ pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
     owner_epoch: Option<u64>,
+    pub(super) result_bytes: usize,
     pub(super) executor: Option<&'a super::enrollment::Enrollment>,
 }
 
@@ -79,6 +80,7 @@ impl<'a> Transaction<'a> {
             storage,
             now_ms,
             owner_epoch: None,
+            result_bytes: MAX_RESULT_BYTES,
             executor: None,
         }
     }
@@ -113,6 +115,7 @@ impl<'a> Transaction<'a> {
                     storage,
                     now_ms: self.now_ms,
                     owner_epoch: self.owner_epoch,
+                    result_bytes: self.result_bytes,
                     executor: self.executor,
                 };
                 let result = operation(&mut application)?;
@@ -565,6 +568,7 @@ struct ApplicationCell {
     // A request found the tables of this Cell's repository. They stay, so later
     // requests don't look for them in the whole schema again.
     identified: AtomicBool,
+    raft_activation: Option<Uuid>,
     // Tells this process when Cellar unloads the Cell of a repository.
     loaded: OnceLock<super::loaded::Loaded>,
 }
@@ -667,6 +671,9 @@ impl Cell for ApplicationCell {
             let request = match event {
                 Invocation::Fetch(request) => request,
                 Invocation::Alarm { .. } if self.class == organization::CLASS => {
+                    if self.raft_activation.is_none() {
+                        enforce_foreign_keys(&context.storage()?)?;
+                    }
                     let project = project_issue_recovery::alarm(&context).await;
                     dataset_recovery::alarm(&context).await?;
                     project?;
@@ -733,22 +740,31 @@ impl Cell for ApplicationCell {
                 return Ok(Output::Http(response.into_http(&context)?));
             }
             let request: Request = serde_json::from_slice(&body)?;
-            if let (Address::Repository(id), Some(owner), Some(identity)) =
-                (request.target, &self.owner, context.identity())
+            let identity = context.identity().ok_or(Error::Unavailable)?;
+            if request.target.class() != self.class
+                || identity.name.as_deref() != Some(request.target.name().as_str())
             {
+                return Err(Error::Invalid("Cell route and request authority disagree").into());
+            }
+            let epoch = match (self.raft_activation, request.target) {
+                (Some(activation), Address::Repository(_)) => {
+                    super::quorum::owner_epoch(&context.storage()?, activation)?
+                }
+                _ => identity.epoch,
+            };
+            if let (Address::Repository(id), Some(owner)) = (request.target, &self.owner) {
                 self.loaded
-                    .get_or_init(|| owner.local.loaded.enter(id, identity.epoch));
-                if let Err(error) = owner.publications.keep(id, identity) {
+                    .get_or_init(|| owner.local.loaded.enter(id, epoch));
+                // Ordinary Cell call chains cannot pin a Raft leader.
+                if self.raft_activation.is_none()
+                    && let Err(error) = owner.publications.keep(id, identity)
+                {
                     tracing::warn!(repository = %id, %error, "Repository Cell can be unloaded during a publication");
                 }
             }
             if request.operation == REPOSITORY_OWNER {
                 let owner = self.owner.as_ref().ok_or(Error::Unavailable)?;
-                let identity = context.identity().ok_or(Error::Unavailable)?;
-                if !matches!(request.target, Address::Repository(_))
-                    || request.mutation.is_some()
-                    || identity.name.as_deref() != Some(request.target.name().as_str())
-                {
+                if !matches!(request.target, Address::Repository(_)) || request.mutation.is_some() {
                     return Err(
                         Error::Invalid("repository owner query does not match its Cell").into(),
                     );
@@ -756,16 +772,20 @@ impl Cell for ApplicationCell {
                 context.invocation_authority()?;
                 let proof = OwnerProof {
                     node: owner.local.node.clone(),
-                    epoch: identity.epoch,
+                    epoch,
                 };
                 let reply = Reply {
-                    revision: identity.epoch,
+                    revision: epoch,
                     rejected: false,
                     output: serde_json::to_value(&proof)?,
                 };
                 // A peer's lookup is unknown here and waits for the reply.
                 let lookup: Option<Uuid> = serde_json::from_value(request.input)?;
-                if let Some(waiting) = lookup.and_then(|id| owner.local.lookups().remove(&id)) {
+                // A Raft generation must pass the replicated output gate before
+                // even this process can rely on it to publish.
+                if self.raft_activation.is_none()
+                    && let Some(waiting) = lookup.and_then(|id| owner.local.lookups().remove(&id))
+                {
                     let _ = waiting.send(proof);
                 }
                 return Ok(Output::Http(
@@ -778,7 +798,11 @@ impl Cell for ApplicationCell {
                 ));
             }
             let storage = context.storage()?;
-            enforce_foreign_keys(&storage)?;
+            // Raft commands prohibit PRAGMA. The workspace's bundled SQLite
+            // opens its command connections with SQLITE_DEFAULT_FOREIGN_KEYS=1.
+            if self.raft_activation.is_none() {
+                enforce_foreign_keys(&storage)?;
+            }
             let now_ms = super::unix_now_ms()?;
             let measured = self.class == repository::CLASS
                 && request.operation == repository::iceberg_query::Change::ID
@@ -787,18 +811,15 @@ impl Cell for ApplicationCell {
             let measured = measured || self.class == billing::CLASS && request.mutation.is_some();
             let started = measured.then(timing::mark);
             let reply = storage.transaction_sync(|storage| {
-                if request.target.class() != self.class
-                    || context
-                        .identity()
-                        .and_then(|identity| identity.name.as_deref())
-                        != Some(request.target.name().as_str())
-                {
-                    return Err(Error::Invalid("Cell route and request authority disagree").into());
-                }
                 let mut transaction = Transaction {
                     storage,
                     now_ms,
-                    owner_epoch: context.identity().map(|identity| identity.epoch),
+                    owner_epoch: Some(epoch),
+                    result_bytes: if self.raft_activation.is_some() {
+                        super::quorum::RESULT_BYTES
+                    } else {
+                        MAX_RESULT_BYTES
+                    },
                     executor: self.owner.as_ref().and_then(|h| h.executor.as_deref()),
                 };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
@@ -814,7 +835,8 @@ impl Cell for ApplicationCell {
                         request.operation == agents::Start::ID && request.mutation.is_some(),
                     )?,
                     Address::Repository(id) => {
-                        if !self.identified.load(Ordering::Relaxed)
+                        if (self.raft_activation.is_some()
+                            || !self.identified.load(Ordering::Relaxed))
                             && repository::identify(&transaction, id, create)?
                         {
                             self.identified.store(true, Ordering::Relaxed);
@@ -923,6 +945,18 @@ fn enforce_foreign_keys(storage: &Storage) -> Result<()> {
             .map_err(Error::sdk)?;
     }
     Ok(())
+}
+
+/// Run a declared Raft query against a pinned committed image. The SDK
+/// rejects writes, including implicit initialization or schema migration.
+pub(super) fn read_image(storage: &Storage, request: Request) -> Result<Reply> {
+    let mut tx = Transaction::alarm(storage, super::unix_now_ms()?);
+    match request.target {
+        Address::Catalog(partition) => catalog::initialize(&tx, partition, false, false)?,
+        Address::Organization(id) => organization::initialize(&tx, id, false)?,
+        _ => return Err(Error::Invalid("unsupported quorum query")),
+    }
+    execute(&mut tx, request)
 }
 
 fn execute(context: &mut Transaction<'_>, request: Request) -> Result<Reply> {
@@ -1192,16 +1226,24 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compiled(owner: Option<Arc<RepositoryHost>>) -> Result<Arc<dyn Application>> {
     compiled_with_xet_limit(owner, xet_index::INDEX_BYTES)
 }
 
+#[cfg(test)]
 pub(crate) fn compiled_with_xet_limit(
     owner: Option<Arc<RepositoryHost>>,
     xet_limit: u64,
 ) -> Result<Arc<dyn Application>> {
-    let agent_owner = owner.clone();
-    let run_owner = owner.clone();
+    register(owner, xet_limit, false)
+}
+
+pub(super) fn register(
+    owner: Option<Arc<RepositoryHost>>,
+    xet_limit: u64,
+    quorum: bool,
+) -> Result<Arc<dyn Application>> {
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
             let Invocation::Fetch(mut request) = event else {
@@ -1221,93 +1263,37 @@ pub(crate) fn compiled_with_xet_limit(
             timing::gated(&mut response.headers);
             Ok(Output::Http(response))
         })
-    })
-    .cell(repository::CLASS, move |_, _| {
-        Ok(Arc::new(ApplicationCell {
-            class: repository::CLASS,
-            owner: owner.clone(),
-            ..Default::default()
-        }))
-    })
-    .map_err(Error::sdk)?
-    .cell(directory::CLASS, |_, _| {
-        Ok(Arc::new(ApplicationCell {
-            class: directory::CLASS,
-            ..Default::default()
-        }))
-    })
-    .map_err(Error::sdk)?;
-    let registry = registry
-        .cell(billing::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: billing::CLASS,
+    });
+    let mut registry = registry;
+    for &(_, class) in super::runtime::CELL_BINDINGS {
+        let host = matches!(class, repository::CLASS | actions::CLASS | agents::CLASS)
+            .then(|| owner.clone())
+            .flatten();
+        let factory = move |_: Context, _: &cellule::sdk::CellIdentity| {
+            let mut cell = ApplicationCell {
+                class,
+                owner: host.clone(),
+                raft_activation: quorum.then(Uuid::now_v7),
                 ..Default::default()
-            }))
-        })
+            };
+            match class {
+                xet_index::CLASS => cell.database_budget = Some(xet_limit),
+                actions::CLASS => {
+                    cell.opening = (0..actions::MAX_JOBS)
+                        .map(|_| tokio::sync::Mutex::new(()))
+                        .collect()
+                }
+                _ => {}
+            }
+            Ok(Arc::new(cell) as Arc<dyn Cell>)
+        };
+        registry = if quorum {
+            registry.raft_cell(super::quorum::definition(class)?, factory)
+        } else {
+            registry.cell(class, factory)
+        }
         .map_err(Error::sdk)?;
-    let registry = registry
-        .cell(tenant::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: tenant::CLASS,
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(organization::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: organization::CLASS,
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(catalog::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: catalog::CLASS,
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(xet_index::CLASS, move |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: xet_index::CLASS,
-                database_budget: Some(xet_limit),
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(package_registry_catalog::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: package_registry_catalog::CLASS,
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(agents::CLASS, move |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: agents::CLASS,
-                owner: agent_owner.clone(),
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(actions::CLASS, move |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: actions::CLASS,
-                owner: run_owner.clone(),
-                opening: (0..actions::MAX_JOBS)
-                    .map(|_| tokio::sync::Mutex::new(()))
-                    .collect(),
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?
-        .cell(package_registry::CLASS, |_, _| {
-            Ok(Arc::new(ApplicationCell {
-                class: package_registry::CLASS,
-                ..Default::default()
-            }))
-        })
-        .map_err(Error::sdk)?;
+    }
     Ok(Arc::new(registry))
 }
 

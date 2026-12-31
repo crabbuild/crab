@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::organization::{rulesets::Applicable, tenant::GetBinding};
 use crate::cells::repository::{GetIssue, actions::Lookup};
 use axum::http::Response;
 use bytes::Bytes;
@@ -60,6 +61,8 @@ fn fixture(replies: Vec<IngressResponse>) -> (CellClient, Arc<Script>) {
     let script = Arc::new(Script::default());
     *script.replies.lock().unwrap() = replies.into();
     let client = CellClient {
+        durability: crate::CellDurabilityMode::Bucket,
+        queries: None,
         ingress: script.clone(),
         publications: Arc::default(),
         owner: application::LocalOwner::new(application::OwnerNode {
@@ -95,11 +98,8 @@ async fn catalog_readers_share_only_the_next_undispatched_view() {
             REQUEST_BUDGET,
         )
     };
-    let mut active = Box::pin(
-        client
-            .recent
-            .catalog_view(partition, std::future::pending()),
-    );
+    client.hold(Some(ReadView::ID));
+    let mut active = Box::pin(read(target, None));
     assert!(futures_util::poll!(&mut active).is_pending());
 
     let mut batch = Box::pin(futures_util::future::join_all(
@@ -107,6 +107,7 @@ async fn catalog_readers_share_only_the_next_undispatched_view() {
     ));
     assert!(futures_util::poll!(&mut batch).is_pending());
     assert!(script.bodies.lock().unwrap().is_empty());
+    client.hold(None);
     read(Address::Catalog(Partition::Rows(2)), None)
         .await
         .unwrap();
@@ -140,16 +141,47 @@ async fn catalog_readers_share_only_the_next_undispatched_view() {
     assert_eq!(script.bodies.lock().unwrap().len(), 6);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quorum_policy_and_owner_reads_only_join_identical_waiting_requests() {
+    for (target, operation) in [
+        (Address::Organization(Uuid::now_v7()), Applicable::ID),
+        (Address::Organization(Uuid::now_v7()), GetBinding::ID),
+        (
+            Address::Repository(Uuid::now_v7()),
+            application::REPOSITORY_OWNER,
+        ),
+    ] {
+        let (mut client, script) = fixture((0..4).map(|_| reply(StatusCode::OK, None)).collect());
+        client.durability = crate::CellDurabilityMode::Quorum;
+        let read = |input| {
+            client.call(
+                target,
+                operation,
+                Delivery::Once,
+                input,
+                None,
+                REQUEST_BUDGET,
+            )
+        };
+        client.hold(Some(operation));
+        let mut first = Box::pin(read(1));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        let mut batch = Box::pin(futures_util::future::join_all((0..12).map(|_| read(1))));
+        assert!(futures_util::poll!(&mut batch).is_pending());
+        assert_eq!(client.sent().len(), 1);
+        client.hold(None);
+        read(2).await.unwrap();
+        first.await.unwrap();
+        assert!(batch.await.into_iter().all(|result| result.is_ok()));
+        read(1).await.unwrap();
+        assert_eq!(script.bodies.lock().unwrap().len(), 4);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_catalog_reader_that_times_out_in_queue_sends_nothing() {
     let (client, script) = fixture(vec![reply(StatusCode::OK, None)]);
     let partition = crate::cells::catalog::Partition::Rows(1);
-    let mut active = Box::pin(
-        client
-            .recent
-            .catalog_view(partition, std::future::pending()),
-    );
-    assert!(futures_util::poll!(&mut active).is_pending());
     let read = || {
         client.call(
             Address::Catalog(partition),
@@ -160,9 +192,13 @@ async fn a_catalog_reader_that_times_out_in_queue_sends_nothing() {
             REQUEST_BUDGET,
         )
     };
+    client.hold(Some(ReadView::ID));
+    let mut active = Box::pin(read());
+    assert!(futures_util::poll!(&mut active).is_pending());
     assert!(matches!(read().await, Err(Error::Runtime { .. })));
-    assert!(script.bodies.lock().unwrap().is_empty());
+    assert_eq!(client.sent().len(), 1);
     drop(active);
+    client.hold(None);
     read().await.unwrap();
     assert_eq!(script.bodies.lock().unwrap().len(), 1);
 }

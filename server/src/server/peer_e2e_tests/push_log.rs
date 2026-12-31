@@ -443,6 +443,7 @@ async fn lose_owner(fleet: Fleet) {
     let follower = match fleet.durability {
         CellDurabilityMode::Fleet => Some(fleet.start("follower", &requests.peer()).await),
         CellDurabilityMode::Bucket => None,
+        CellDurabilityMode::Quorum => unreachable!("Quorum needs a provisioned voter set"),
     };
     let (repo, path) = fleet.repository(&first).await;
     requests.hold(LEAVES);
@@ -454,10 +455,11 @@ async fn lose_owner(fleet: Fleet) {
     // This owner never drains its worker, which stays blocked in an upload.
     let other = requests.peer();
     let second = fleet.start("next-owner", &other).await;
-    match fleet.durability {
+    if follower.is_some() {
         // Only the follower can tell what this owner accepted last.
-        CellDurabilityMode::Fleet => first.crash().await,
-        CellDurabilityMode::Bucket => first.stop(ShutdownMode::Handoff).await,
+        first.crash().await;
+    } else {
+        first.stop(ShutdownMode::Handoff).await;
     }
     assert_eq!(tip_after_takeover(&path, &second).await, third);
     // Recovery finished before that read, so the bucket alone proves the push.

@@ -361,8 +361,7 @@ impl Routing {
         request: Request,
         is_checked: bool,
     ) -> Dispatch {
-        let size = http_body::Body::size_hint(request.body()).exact();
-        if size.is_none_or(|size| size > MAX_KEPT_BODY as u64) {
+        if !can_keep(&request) {
             return Dispatch::Local(request);
         }
         let is_read = is_read(binding.surface, &request);
@@ -499,6 +498,12 @@ impl Routing {
 
 fn unreachable(source: impl std::error::Error + Send + Sync + 'static) -> crate::Error {
     crate::Error::RepositoryOwner(Box::new(source))
+}
+
+fn can_keep(request: &Request) -> bool {
+    http_body::Body::size_hint(request.body())
+        .exact()
+        .is_some_and(|size| size <= MAX_KEPT_BODY as u64)
 }
 
 /// Whether a request can run twice.
@@ -653,6 +658,35 @@ pub(crate) async fn dispatch(
             return Dispatch::Response(response);
         }
     };
+    // An election can invalidate even a newly acquired proof before the
+    // peer admits the request. Keep one bounded copy for a fresh lookup.
+    // send() never returns a push on an ambiguous transport failure.
+    let proof = if client.durability == crate::CellDurabilityMode::Quorum
+        && expected.is_none()
+        && !routing.is_local(&proof)
+        && (is_push(surface, &request) || reads_refs(surface, &request))
+        && can_keep(&request)
+    {
+        let binding = Binding {
+            repository: repo,
+            proof,
+            surface,
+        };
+        request = match routing.send(&server.replies, binding, request, true).await {
+            Dispatch::Local(request) => request,
+            response => return response,
+        };
+        tracing::debug!(repository = %repo, "Refreshing refused Git owner proof");
+        match routing.still_owner(&client, repo).await {
+            Ok(proof) => proof,
+            Err(error) => {
+                tracing::warn!(repository = %repo, %error, "Repository owner refresh failed");
+                return Dispatch::Response(unavailable());
+            }
+        }
+    } else {
+        proof
+    };
     let local = routing.is_local(&proof);
     if confirmed {
         tracing::debug!(
@@ -701,7 +735,8 @@ pub(crate) async fn dispatch(
     let response = match forward(routing, &binding, request, None, SERVING_LEASE).await {
         Ok(Some(response)) => response,
         Ok(None) => {
-            tracing::warn!(repository = %repo, "Repository moved while its owner was asked");
+            routing.known().remove(&repo);
+            tracing::warn!(repository = %repo, "Repository owner did not admit the request");
             unavailable()
         }
         Err(error) => {
@@ -1047,10 +1082,10 @@ mod tests {
         (listener, node)
     }
 
-    /// Give every request of a peer this status. Returns the client of that peer.
+    /// Give every request of a peer the same reply.
     fn answer(
         listener: tokio::net::TcpListener,
-        status: StatusCode,
+        reply: impl Fn() -> Response + Clone + Send + Sync + 'static,
     ) -> (
         reqwest::Client,
         tokio::task::JoinHandle<std::io::Result<()>>,
@@ -1059,16 +1094,54 @@ mod tests {
         let config = files.config("https://localhost:8789".parse().unwrap());
         let tls = crate::peer::tls::LoadedPeerTls::load(&config).unwrap();
         let client = crate::peer::PeerTransport::new(&tls).unwrap().stream_http;
-        let app = Router::new().route(PATH, any(move || async move { status }));
+        let app = Router::new().route(PATH, any(move || std::future::ready(reply())));
         let answers = axum::serve(tls.listener(listener), app);
         (client, tokio::spawn(answers.into_future()))
+    }
+
+    #[tokio::test]
+    async fn only_a_pre_admission_refusal_returns_the_push_for_rerouting() {
+        for before_admission in [true, false] {
+            let (listener, node) = listen().await;
+            let (client, answers) = answer(listener, move || {
+                if before_admission {
+                    refused()
+                } else {
+                    unavailable()
+                }
+            });
+            let routing = Routing::new(node.clone(), client);
+            let binding = Binding {
+                repository: Uuid::now_v7(),
+                proof: OwnerProof { node, epoch: 1 },
+                surface: Surface::Public,
+            };
+            let request = Request::post("/git/team/repo.git/git-receive-pack")
+                .body(Body::from("push"))
+                .unwrap();
+            let result = routing.send(&Replies::new(0), binding, request, true).await;
+            match result {
+                Dispatch::Local(request) => {
+                    assert!(before_admission);
+                    assert_eq!(
+                        axum::body::to_bytes(request.into_body(), 8).await.unwrap(),
+                        "push"
+                    );
+                }
+                Dispatch::Response(response) => {
+                    assert!(!before_admission);
+                    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                }
+            }
+            answers.abort();
+        }
     }
 
     /// The name of a repository can have moved, which its last owner does not tell.
     #[tokio::test]
     async fn a_refusal_counts_only_after_this_node_checked_the_request() {
         let (listener, node) = listen().await;
-        let (client, answers) = answer(listener, StatusCode::NOT_FOUND);
+        let (client, answers) = answer(listener, || StatusCode::NOT_FOUND.into_response());
         let routing = Routing::new(node.clone(), client);
         let replies = Replies::new(0);
         let send = async |is_checked| {
@@ -1101,7 +1174,7 @@ mod tests {
     async fn only_a_peer_that_answers_nothing_loses_its_requests() {
         let (busy, busy_node) = listen().await;
         let (_frozen, frozen_node) = listen().await;
-        let (client, answers) = answer(busy, StatusCode::BAD_REQUEST);
+        let (client, answers) = answer(busy, || StatusCode::BAD_REQUEST.into_response());
 
         let routing = Routing::new(busy_node.clone(), client);
         let limit = Duration::from_millis(500);

@@ -662,14 +662,18 @@ fn lfs_read_cache(
     })
 }
 
+pub(crate) fn cell_node_label(address: &url::Url) -> String {
+    format!(
+        "crab-{}",
+        blake3::hash(address.as_str().as_bytes()).to_hex()
+    )
+}
+
 impl Config {
     // A fleet may share a TLS certificate. Only the peer address names
     // the same logical node across process generations.
-    fn cell_node_name(&self) -> String {
-        format!(
-            "crab-{}",
-            blake3::hash(self.cells.peer_advertise.as_str().as_bytes()).to_hex()
-        )
+    pub(crate) fn cell_node_name(&self) -> String {
+        cell_node_label(&self.cells.peer_advertise)
     }
 
     /// Wait for the previous serving lease to expire after a fenced process exits.

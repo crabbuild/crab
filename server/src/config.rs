@@ -387,6 +387,8 @@ pub struct CellsConfig {
     pub peer_ca: PathBuf,
     #[serde(default)]
     pub durability: CellDurabilityMode,
+    /// Path to the local voter manifest for an explicitly provisioned cluster.
+    pub quorum: Option<PathBuf>,
 }
 
 /// Signed offline image pair and the local executor signing identity.
@@ -460,6 +462,8 @@ pub enum CellDurabilityMode {
     Bucket,
     /// Allow Cellule to acknowledge a transaction after follower log flushes.
     Fleet,
+    /// Commit Cell changes to a majority of the three Raft voters.
+    Quorum,
 }
 
 /// One resolved repository from the durable application catalog.
@@ -949,6 +953,19 @@ fn validate_cells(
     management_listen: SocketAddr,
     build_source: &str,
 ) -> Result<()> {
+    match (&cells.quorum, cells.durability) {
+        (Some(path), CellDurabilityMode::Quorum)
+            if path.is_absolute()
+                && cells.actions_executor.is_none()
+                && cells.agent_executor.is_none() => {}
+        (_, CellDurabilityMode::Quorum) => {
+            return Err(Error::Config(
+                "quorum requires an absolute cells.quorum voter manifest and no Actions or Agent executor",
+            ));
+        }
+        (Some(_), _) => return Err(Error::Config("cells.quorum requires quorum durability")),
+        _ => {}
+    }
     // Enrollment independently matches the signed catalog to this pin. A
     // controller without Docker must run the same revision as its runners.
     if let Some(agent) = &cells.agent_executor

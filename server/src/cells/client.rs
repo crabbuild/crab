@@ -24,6 +24,7 @@ use super::{
     application::{self, Mutation, MutationIdentity, Read},
     catalog::transaction::ReadView,
     loaded::{Publications, Publishing},
+    quorum::Queries,
     recent::Recent,
     timing::{self, CommandTiming},
 };
@@ -32,6 +33,8 @@ const OWNER_POLL: Duration = Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct CellClient {
+    pub(crate) durability: crate::CellDurabilityMode,
+    queries: Option<Arc<Queries>>,
     // Keep the SDK's recursive runtime graph inside this transport boundary;
     // HTTP handlers only need its bounded admission and cancellation contract.
     ingress: Arc<dyn Ingress>,
@@ -153,12 +156,16 @@ impl CellClient {
         self.owner.agent_wakes.subscribe()
     }
 
-    pub(crate) fn new(
+    pub(super) fn new(
         ingress: IngressHandle,
         owner: Arc<application::LocalOwner>,
         publications: Arc<Publications>,
+        durability: crate::CellDurabilityMode,
+        queries: Option<Arc<Queries>>,
     ) -> Self {
         Self {
+            durability,
+            queries,
             ingress: Arc::new(ingress),
             publications,
             owner,
@@ -264,23 +271,30 @@ impl CellClient {
 
     /// Prove which node owns a repository now.
     ///
-    /// An owner in this process answers at once. The answer of another node
-    /// also waits until the newest commit of the repository's Cell is durable.
+    /// An ordinary local owner can answer immediately. Raft owners and remote
+    /// owners wait until the newest commit of the repository's Cell is durable.
     pub(crate) async fn repository_owner(&self, id: Uuid) -> Result<application::OwnerProof> {
-        let mut lookup = self.owner.lookup();
+        // Only ordinary Cells can answer through the process-local shortcut.
+        // Quorum lookups share a durable proof with identical waiting requests.
+        let quorum = self.durability == crate::CellDurabilityMode::Quorum;
+        let mut lookup = (!quorum).then(|| self.owner.lookup());
         let reply = self.call(
             Address::Repository(id),
             application::REPOSITORY_OWNER,
             Delivery::Once,
-            lookup.id,
+            lookup.as_ref().map(|lookup| lookup.id),
             None,
             REQUEST_BUDGET,
         );
-        tokio::select! {
-            biased;
-            Ok(proof) = &mut lookup.proof => Ok(proof),
-            reply = reply => Ok(serde_json::from_value(reply?.0.output)?),
-        }
+        let reply = match &mut lookup {
+            Some(lookup) => tokio::select! {
+                biased;
+                Ok(proof) = &mut lookup.proof => return Ok(proof),
+                reply = reply => reply?,
+            },
+            None => reply.await?,
+        };
+        Ok(serde_json::from_value(reply.0.output)?)
     }
 
     /// Requests that this client has sent so far.
@@ -458,17 +472,19 @@ impl CellClient {
         if is_mutation || minimum.is_some() {
             return deliver(self.clone(), bytes).await;
         }
-        let reply = if Recent::applies() {
+        let owner = operation == application::REPOSITORY_OWNER;
+        let quorum = self.durability == crate::CellDurabilityMode::Quorum;
+        let catalog = matches!(target, Address::Catalog(_)) && operation == ReadView::ID;
+        let reply = if !owner && Recent::applies() {
             let ask = || {
                 let delivered = deliver(self.clone(), bytes.clone());
                 async { Ok(delivered.await?.0) }
             };
             self.recent.answer(bytes.clone(), ask).await?
-        } else if let Address::Catalog(partition) = target
-            && operation == ReadView::ID
-        {
-            // Queue time counts against the original request deadline.
-            let read = self.recent.catalog_view(partition, async {
+        } else if catalog || (quorum && (owner || Queries::supports(target, operation))) {
+            // Avoid redundant quorum rounds. Close enrollment before dispatch,
+            // with queue time inside each caller's deadline.
+            let read = self.recent.fresh(bytes.clone(), async {
                 Ok(deliver(self.clone(), bytes).await?.0)
             });
             tokio::time::timeout(budget, read)
@@ -490,6 +506,17 @@ impl CellClient {
         budget: Duration,
     ) -> Result<(application::Reply, CommandTiming)> {
         let result = tokio::time::timeout(budget, async {
+            if !is_mutation
+                && let Some(queries) = &self.queries
+                && Queries::supports(target, operation)
+            {
+                if self.ingress.is_closed() {
+                    return Err(Error::Unavailable);
+                }
+                if let Some(reply) = queries.read(target, &bytes, budget).await? {
+                    return Ok((reply, CommandTiming::default()));
+                }
+            }
             let queue = if is_mutation {
                 None
             } else {

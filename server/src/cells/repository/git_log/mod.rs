@@ -7,13 +7,9 @@
 //! log at a time. A publication that writes the origin directly must find every entry
 //! filed and ends that session.
 
+mod authority;
 mod record;
 mod shipped;
-
-use std::{
-    sync::LazyLock,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
 
 use crab_git::receive_wire::MAX_COMMANDS;
 use crab_metadata::capsule_protocol::{
@@ -32,6 +28,7 @@ use crate::cells::{
     Error, Result,
     application::{MAX_RESULT_BYTES, Mutation, MutationResult, Read, Transaction},
 };
+pub(crate) use authority::Authority;
 pub(crate) use record::Leaf;
 pub(super) use record::unfiled;
 use record::{Header, Names, Record};
@@ -53,75 +50,6 @@ const APPEND_WORK: u64 = 32;
 const SETTLE_WORK: u64 = 256;
 /// Pushes that one [`Append`] can commit. This bounds how long it holds up the Cell.
 pub(crate) const MAX_GROUP: usize = 32;
-/// How long a push may rely on the access and organization policy that it read.
-///
-/// Every host must use the same limit, because a change to either waits for it.
-const AUTHORITY_TTL: Duration = Duration::from_millis(500);
-/// Time that a group of pushes needs from the check of its first one to its commit.
-const GROUP_TIME: Duration = Duration::from_millis(100);
-
-/// Moment until which a push may commit, on the clocks of its owner's process.
-///
-/// Access and organization policy live in other Cells, so an append cannot prove
-/// them itself. It proves instead that they were read a moment ago.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Authority {
-    /// Milliseconds since the process started. This clock can stand still while the
-    /// host is suspended.
-    steady: u64,
-    /// Milliseconds since 1970. This clock can be set back.
-    wall: u64,
-}
-
-impl Authority {
-    fn after(time: Duration) -> Self {
-        static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-        let wall = SystemTime::now().duration_since(UNIX_EPOCH);
-        let end = |clock: Duration| (clock + time).as_millis() as u64;
-        Self {
-            steady: end(START.elapsed()),
-            wall: end(wall.unwrap_or_default()),
-        }
-    }
-
-    /// Take this before the first read that authorizes the push.
-    pub(crate) fn begin() -> Self {
-        Self::after(AUTHORITY_TTL)
-    }
-
-    pub(crate) fn is_current(self) -> bool {
-        self.lasts(Duration::ZERO)
-    }
-
-    /// Whether the Cell has enough time left to start committing this push.
-    pub(crate) fn can_append(self) -> bool {
-        self.lasts(GROUP_TIME)
-    }
-
-    /// Whether another push that relies on the same reads can still commit in time.
-    pub(crate) fn is_shareable(self) -> bool {
-        self.lasts(AUTHORITY_TTL / 2)
-    }
-
-    /// Whether to read again now, so that later pushes need not wait for it.
-    pub(crate) fn is_aging(self) -> bool {
-        !self.lasts(AUTHORITY_TTL * 3 / 4)
-    }
-
-    fn lasts(self, time: Duration) -> bool {
-        let end = Self::after(time);
-        end.steady < self.steady && end.wall < self.wall
-    }
-
-    /// Wait until no push can commit with access or policy that it read earlier.
-    ///
-    /// Call this once a change that can refuse a push is durable, and before
-    /// reporting it. Release any lease first, so that other work does not wait.
-    pub(crate) async fn settled() {
-        // The margin covers clocks that run at slightly different rates.
-        tokio::time::sleep(AUTHORITY_TTL + AUTHORITY_TTL / 10).await;
-    }
-}
 
 /// Position of the log and of the owner session that extends it.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -215,6 +143,14 @@ impl Entry {
     pub(crate) fn fits(&self, leaf: Option<&Leaf>) -> bool {
         let leaf = leaf.map_or(0, Leaf::text_len);
         serde_json::to_vec(self).is_ok_and(|json| json.len() + leaf <= ENTRY_TEXT)
+    }
+
+    fn fits_recovery(&self, leaf: Option<&Leaf>, limit: usize) -> bool {
+        // Load counts the whole Logged tuple. Reserve the widest sequence
+        // before assignment and count base64 without encoding the leaf twice.
+        let logged = (u64::MAX, self, leaf.map(|_| ""));
+        let text = leaf.map_or(0, Leaf::text_len);
+        serde_json::to_vec(&logged).is_ok_and(|json| json.len() + text <= limit)
     }
 }
 
@@ -512,6 +448,17 @@ impl Mutation for Append {
         if context.owner_epoch()? != group.epoch {
             return refuse(Outcome::Stale);
         }
+        // A single entry must be recoverable even when no other entry
+        // shares its page. Oversize pushes take the direct publication path.
+        let limit = context.result_bytes - PAGE_OVERHEAD;
+        if limit < ENTRY_TEXT
+            && group
+                .pushes
+                .iter()
+                .any(|push| !push.entry.fits_recovery(push.leaf.as_ref(), limit))
+        {
+            return refuse(Outcome::Busy);
+        }
         if git_publication::undecided(context)? {
             return refuse(Outcome::Busy);
         }
@@ -645,15 +592,26 @@ pub(crate) struct Load;
 const PAGE: usize = 512 * 1024;
 /// Text of the largest entry with its leaf. A result has to hold it behind the others,
 /// or nobody can recover the log.
-const ENTRY_TEXT: usize = MAX_RESULT_BYTES - PAGE - 32 * 1024;
+const ENTRY_TEXT: usize = MAX_RESULT_BYTES - PAGE - PAGE_OVERHEAD;
+// Reserve framing, position, state, JSON punctuation and the native HTTP reply.
+const PAGE_OVERHEAD: usize = 32 * 1024;
 
 /// Take the first entries that make up a page.
-fn page(entries: impl Iterator<Item = Result<Logged>>) -> Result<Vec<Logged>> {
+fn page(entries: impl Iterator<Item = Result<Logged>>, result_bytes: usize) -> Result<Vec<Logged>> {
     let mut page = Vec::new();
     let mut text = 0;
     for entry in entries {
         let entry = entry?;
-        text += serde_json::to_vec(&entry)?.len();
+        let next = text + serde_json::to_vec(&entry)?.len();
+        // Leave the next sequence for the next Load. An empty page means
+        // caught up, so a lone unreadable entry must fail closed.
+        if next > result_bytes - PAGE_OVERHEAD {
+            if page.is_empty() {
+                return Err(Error::Invalid("Git log entry exceeds recovery budget"));
+            }
+            break;
+        }
+        text = next;
         page.push(entry);
         if text >= PAGE {
             break;
@@ -672,13 +630,16 @@ impl Read for Load {
         let state: State = context.document(STATE)?.unwrap_or_default();
         // Installed entries can wait to be filed.
         let after = after.max(state.applied);
-        let mut entries = page(shipped::after(context, after)?)?;
+        let mut entries = page(shipped::after(context, after)?, context.result_bytes)?;
         if entries.is_empty() {
             let records = record::after(context, after)?;
-            entries = page(records.map(|record| {
-                let (sequence, Record { header, leaf, .. }) = record?;
-                Ok((sequence, header.entry, leaf))
-            }))?;
+            entries = page(
+                records.map(|record| {
+                    let (sequence, Record { header, leaf, .. }) = record?;
+                    Ok((sequence, header.entry, leaf))
+                }),
+                context.result_bytes,
+            )?;
         }
         Ok(Page {
             epoch: context.owner_epoch()?,
