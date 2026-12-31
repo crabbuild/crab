@@ -419,7 +419,10 @@ jobs:
             tests::ordered_scan_spills_and_reclaims_disk_after_streaming_all_rows \
             -- --ignored --exact
           cargo build -p crab-server --locked --bin crab-server
-          run_test cargo test -p crab-server --locked --test peer
+          # Keep the process pilot independently selectable without running it twice.
+          peer_case=peer_advertise_host_is_a_global_option
+          run_test cargo test -p crab-server --locked --test peer "$peer_case" -- --exact
+          run_test cargo test -p crab-server --locked --test peer -- --skip "$peer_case"
           # Exercise the same binary as both SQL child and HTTP server.
           for test in api::datasets::tests::sql_projects_and_prunes_distributed_lfs_shards \
             iceberg::query::quota::tests::fleet_quota_blocks_another_coordinator_and_releases_both_scopes \

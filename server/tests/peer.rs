@@ -2,7 +2,7 @@
 
 use std::process::{Command, Output};
 
-fn runtime(endpoint: &str, tls_name: &str, host: &str) -> Output {
+fn invoke(endpoint: &str, tls_name: &str, args: &[&str]) -> Output {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("server.toml");
     let mut config: toml::Table =
@@ -12,13 +12,52 @@ fn runtime(endpoint: &str, tls_name: &str, host: &str) -> Output {
     cells.insert("peer_tls_server_name".into(), tls_name.into());
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
 
-    // This command applies the same overrides as serve before any storage or peer I/O.
+    // Keep discovery offline even when the test runs inside an ECS task.
     Command::new(env!("CARGO_BIN_EXE_crab-server"))
+        .env_remove("ECS_CONTAINER_METADATA_URI_V4")
         .arg("--config")
         .arg(path)
-        .args(["--peer-advertise-host", host, "cells", "runtime"])
+        .args(args)
         .output()
         .unwrap()
+}
+
+fn runtime(endpoint: &str, tls_name: &str, host: &str) -> Output {
+    invoke(
+        endpoint,
+        tls_name,
+        &["cells", "runtime", "--peer-advertise-host", host],
+    )
+}
+
+#[test]
+fn peer_advertise_host_is_a_global_option() {
+    const ECS: &str = "--peer-advertise-host-from-ecs-metadata";
+    const HOST: &str = "--peer-advertise-host";
+
+    // A bad host must reach the override after subcommand parsing and fail
+    // before healthcheck attempts to contact a listener.
+    for (args, reason) in [
+        (
+            &["healthcheck", HOST, "invalid host"][..],
+            "peer advertise host",
+        ),
+        (
+            &[ECS, "cells", "runtime"],
+            "requires ECS_CONTAINER_METADATA_URI_V4",
+        ),
+        (
+            &[HOST, "10.42.3.17", ECS, "cells", "runtime"],
+            "cannot be used with",
+        ),
+    ] {
+        let output = invoke("https://localhost:8789", "crab-server-peer", args);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && error.contains(reason),
+            "{args:?}: {error}"
+        );
+    }
 }
 
 #[test]

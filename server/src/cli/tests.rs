@@ -298,42 +298,6 @@ fn container_setup_requires_no_config_and_excludes_runtime_commands() {
 }
 
 #[test]
-fn peer_advertise_host_is_a_global_option() {
-    let arguments = Arguments::try_parse_from([
-        "crab-server",
-        "--config",
-        "server.toml",
-        "healthcheck",
-        "--peer-advertise-host",
-        "10.42.3.17",
-    ])
-    .unwrap();
-
-    assert_eq!(arguments.peer_advertise_host.as_deref(), Some("10.42.3.17"));
-
-    let arguments = Arguments::try_parse_from([
-        "crab-server",
-        "--config",
-        "server.toml",
-        "--peer-advertise-host-from-ecs-metadata",
-    ])
-    .unwrap();
-    assert!(arguments.peer_advertise_host_from_ecs_metadata);
-
-    assert!(
-        Arguments::try_parse_from([
-            "crab-server",
-            "--config",
-            "server.toml",
-            "--peer-advertise-host",
-            "10.42.3.17",
-            "--peer-advertise-host-from-ecs-metadata",
-        ])
-        .is_err()
-    );
-}
-
-#[test]
 fn cell_failure_zone_is_a_global_option() {
     let arguments = Arguments::try_parse_from([
         "crab-server",
