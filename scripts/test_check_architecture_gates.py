@@ -406,8 +406,10 @@ class CellarBoundaryTests(unittest.TestCase):
                      relative: str = "server/src/lib.rs") -> bool:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            (root / "server/src").mkdir(parents=True)
+            (root / "server/crates").mkdir()
             path = root / relative
-            path.parent.mkdir(parents=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
             metadata = {"packages": [{
                 "name": "crab-server",
@@ -427,6 +429,9 @@ class CellarBoundaryTests(unittest.TestCase):
         for relative, expected in [
             ("server/src/server/mod.rs", False),
             ("server/src/cells/runtime.rs", True),
+            ("server/crates/sample/src/lib.rs", False),
+            ("server/crates/sample/src/cells/runtime.rs", False),
+            ("server/crates/sample/tests/peer.rs", True),
         ]:
             with self.subTest(relative=relative):
                 self.assertEqual(self.check_source(source, relative=relative), expected)
@@ -447,7 +452,10 @@ class CellarBoundaryTests(unittest.TestCase):
         self.assertFalse(self.check_source("", ("cellule-runtime",)))
 
     def test_removed_import_is_rejected_even_in_tests(self):
-        self.assertFalse(self.check_source("#[cfg(test)] mod tests { use crab_ltx::CellReplica; }\n"))
+        source = "#[cfg(test)] mod tests { use crab_ltx::CellReplica; }\n"
+        for path in ("server/src/lib.rs", "server/crates/sample/tests/peer.rs"):
+            with self.subTest(path=path):
+                self.assertFalse(self.check_source(source, relative=path))
 
 
 class PushOwnershipTests(unittest.TestCase):

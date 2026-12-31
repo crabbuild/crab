@@ -1839,7 +1839,7 @@ ALLOWED_SERVER_DEV_FIXTURES = {
     "crab-cache-server": {"crab-cli", "crab-cache-store"},
     "crab-s3-gateway": set(),
 }
-CELL_RUNTIME_SERVER_SOURCE_PATHS = ("server/src",)
+CELL_RUNTIME_SERVER_SOURCE_PATHS = ("server/src", "server/crates")
 LEGACY_CELL_PACKAGES = frozenset(
     {"crab-cell-runtime", "crab-cell-app", "crab-cell-host", "crab-cell-peer-http", "crab-ltx", "cellule-runtime", "cellule-app", "cellule-host", "cellule-store", "cellule-ltx"}
 )
@@ -2646,7 +2646,7 @@ def check_cell_runtime_server_boundary(root: Path, metadata: dict) -> bool:
             if (
                 candidate.name == "tests.rs"
                 or candidate.name.endswith("_tests.rs")
-                or "tests" in candidate.parts
+                or "tests" in candidate.relative_to(path).parts
             ):
                 allowed_lines.update(range(1, len(text.splitlines()) + 1))
             for number, line in enumerate(text.splitlines(), start=1):
