@@ -13,6 +13,7 @@ import unittest
 from uuid import UUID
 import zipfile
 
+from capture_linux_ci import changed_files
 from collect_linux_ci import WORKFLOW, crab_history, crab_index, github_history, summarize
 from qualify_linux_ci import archive, reader, traces, verify
 from shadow_linux_ci import JOBS, check_inventory, compare
@@ -404,6 +405,30 @@ class ShadowComparison(unittest.TestCase):
 
 
 class LiveInventory(unittest.TestCase):
+    def test_capped_comparison_uses_both_recorded_trees_or_refuses_capture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "commit.gpgsign=false", "-c", "user.name=test",
+                 "-c", "user.email=test@example.invalid", *args], cwd=root, text=True,
+            ).strip()
+
+        git("init", "-q", "--object-format=sha1")
+        git("commit", "-qm", "base", "--allow-empty")
+        base = git("rev-parse", "HEAD")
+        names = [f"doc-{i:03}" for i in range(300)]
+        for name in [*names, "server.rs"]:
+            (root / name).touch()
+        git("add", ".")
+        git("commit", "-qm", "tested")
+        tested = git("rev-parse", "HEAD")
+        git("checkout", "-q", "--detach", base)
+        page = dict(merge_base_commit=dict(sha=base), files=[dict(filename=n) for n in names])
+        self.assertEqual(changed_files(root, base, tested, page), [*names, "server.rs"])
+        with self.assertRaisesRegex(ValueError, "local Git history"):
+            changed_files(root, base, "f"*40, page)
+
     def test_queued_and_cancelled_jobs_without_a_runner_do_not_count_as_starts(self):
         date = "2026-12-01T00:00:00Z"
         run = dict(id=42, path=WORKFLOW, head_sha=SHA, event="push", run_attempt=1, status="queued",

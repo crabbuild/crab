@@ -9,10 +9,6 @@ import re
 import subprocess
 import tempfile
 
-import yaml
-
-from qualify_corpus import Source
-
 WORKFLOW = ".github/workflows/rust.yml"
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -25,9 +21,26 @@ def seconds(start, end):
     return int((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds())
 
 
+def changed_files(root, base, tested, comparison):
+    if comparison["merge_base_commit"]["sha"] != base:
+        raise ValueError("comparison is not based on the recorded diff base")
+    if len(comparison["files"]) < 300:
+        return [item["filename"] for item in comparison["files"]]
+    # Compare caps the file list at 300 even with pagination. Reproduce
+    # the workflow's two-tree diff from the logged SHAs, never moving refs.
+    try:
+        paths = subprocess.check_output(
+            ["git", "--no-replace-objects", "diff", "--no-ext-diff", "--no-textconv",
+             "--name-only", base, tested, "--"], cwd=root, text=True, stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"need local Git history for {base} and {tested} to verify large comparison") from error
+    return paths.splitlines()
+
+
 def classify(script, event, base, tested, files):
     # Supply paths as data. Only run the reviewed local step, never fetched code.
-    if not files or len(files) >= 300 or any("\n" in name for name in files):
+    if not files or any("\n" in name for name in files):
         raise ValueError("expected a complete, line-oriented GitHub comparison")
     with tempfile.TemporaryDirectory() as scratch:
         output = Path(scratch) / "outputs"
@@ -78,9 +91,7 @@ def capture(run_id, blob, script):
     if json.loads(github(f"contents/{WORKFLOW}?ref={tested}"))["sha"] != blob:
         raise ValueError(f"{run_id}: workflow differs from checkout")
     comparison = json.loads(github(f"compare/{base}...{tested}"))
-    if comparison["merge_base_commit"]["sha"] != base:
-        raise ValueError(f"{run_id}: comparison is not based on the recorded diff base")
-    files = [item["filename"] for item in comparison["files"]]
+    files = changed_files(ROOT, base, tested, comparison)
 
     result = {
         "run": run_id, "attempt": 1, "event": run["event"], "conclusion": run["conclusion"],
@@ -102,6 +113,9 @@ def capture(run_id, blob, script):
 
 
 def classifier(source):
+    import yaml
+    from qualify_corpus import Source
+
     steps = yaml.load(source, Loader=Source)["jobs"]["changes"]["steps"]
     step, = [step for step in steps if step.get("id") == "filter"]
     return step

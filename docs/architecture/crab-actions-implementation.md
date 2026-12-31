@@ -121,7 +121,7 @@ passed 19 tests. Missing logs and failed jobs leave the complete workspace
 inventory and paired cold and warm build timings open.
 
 **Refresh only from a trusted checkout.** The [capture script](../../server/tests/actions/capture_linux_ci.py)
-runs the local classifier in Bash with filenames from GitHub. It requires
+runs the local classifier in Bash. It requires
 Python 3.11+, PyYAML and authenticated `gh` read access. Review its JSON
 output separately. Keep the original fixture when changing the workflow.
 
@@ -133,8 +133,10 @@ Replay requires the original Git blob in the local object database and
 an unchanged classifier. To capture new runs of the current file, replace
 `--replay` with their numeric run IDs. Each must match the current blob.
 The script checks the workflow blob, classifier log SHAs, PR parents and
-comparison base. It refuses missing evidence and lists of 300 or more
-paths that might be truncated. `replayed_filter` contains locally derived
+comparison base. When GitHub returns 300 paths, the list may be truncated.
+The script then uses the full local Git diff between the two logged commits.
+If either is missing, fetch the exact commits and repeat the capture.
+Never substitute current branch tips. `replayed_filter` contains locally derived
 outputs. Elapsed seconds include queue time. Job seconds exclude time
 waiting to start. Never infer cache state from duration alone.
 
