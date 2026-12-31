@@ -3737,6 +3737,7 @@ dependencies = [
  "crab-s3-gateway",
  "crab-server-dataset-schema",
  "crab-server-graphql",
+ "crab-server-iceberg-metadata",
  "crab-storage",
  "crab-types",
  "crab-workflow",
@@ -3838,6 +3839,19 @@ dependencies = [
  "futures-util",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "crab-server-iceberg-metadata"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "time",
+ "uuid",
 ]
 
 [[package]]

@@ -8,7 +8,9 @@
 //! the catalog validates field identity, evolution and default values.
 
 mod builder;
-pub(super) mod evolution;
+pub mod evolution;
+pub mod location;
+pub mod primitive;
 mod schema;
 
 use std::collections::BTreeMap;
@@ -18,8 +20,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
 
-use super::{error::CatalogError, tree};
-pub(super) use builder::Builder;
+pub use builder::{Builder, Built};
+
+/// Metadata failures retain their distinction through the REST commit protocol.
+#[derive(Debug, thiserror::Error)]
+pub enum MetadataError {
+    #[error("{0}")]
+    BadRequest(String),
+    #[error("{0}")]
+    CommitFailed(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Internal(String),
+}
 
 const FORMAT_VERSION: u8 = 2;
 const ROW_LINEAGE_VERSION: u8 = 3;
@@ -42,49 +56,49 @@ const RELOCATING_PROPERTIES: [&str; 5] = [
     "write.location-provider.impl",
 ];
 
-fn invalid(message: impl Into<String>) -> CatalogError {
-    CatalogError::BadRequest(message.into())
+fn invalid(message: impl Into<String>) -> MetadataError {
+    MetadataError::BadRequest(message.into())
 }
 
-fn requirement_failed(message: impl std::fmt::Display) -> CatalogError {
-    CatalogError::CommitFailed(format!("Requirement failed: {message}"))
+fn requirement_failed(message: impl std::fmt::Display) -> MetadataError {
+    MetadataError::CommitFailed(format!("Requirement failed: {message}"))
 }
 
 /// Managed table metadata.
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct TableMetadata {
-    pub(super) format_version: u8,
-    pub(super) table_uuid: Uuid,
-    pub(super) location: String,
-    pub(super) last_sequence_number: i64,
-    pub(super) last_updated_ms: i64,
-    pub(super) last_column_id: i32,
-    pub(super) current_schema_id: i32,
-    pub(super) schemas: Vec<Value>,
-    pub(super) default_spec_id: i32,
-    pub(super) partition_specs: Vec<Value>,
-    pub(super) last_partition_id: i32,
-    pub(super) default_sort_order_id: i32,
-    pub(super) sort_orders: Vec<Value>,
+pub struct TableMetadata {
+    pub format_version: u8,
+    pub table_uuid: Uuid,
+    pub location: String,
+    pub last_sequence_number: i64,
+    pub last_updated_ms: i64,
+    pub last_column_id: i32,
+    pub current_schema_id: i32,
+    pub schemas: Vec<Value>,
+    pub default_spec_id: i32,
+    pub partition_specs: Vec<Value>,
+    pub last_partition_id: i32,
+    pub default_sort_order_id: i32,
+    pub sort_orders: Vec<Value>,
     #[serde(default)]
-    pub(super) properties: BTreeMap<String, String>,
+    pub properties: BTreeMap<String, String>,
     #[serde(default, with = "current_snapshot")]
-    pub(super) current_snapshot_id: Option<i64>,
+    pub current_snapshot_id: Option<i64>,
     #[serde(default, deserialize_with = "snapshot_refs")]
-    pub(super) refs: BTreeMap<String, SnapshotRef>,
+    pub refs: BTreeMap<String, SnapshotRef>,
     #[serde(default)]
-    pub(super) snapshots: Vec<Snapshot>,
+    pub snapshots: Vec<Snapshot>,
     #[serde(default)]
-    pub(super) statistics: Vec<Value>,
+    pub statistics: Vec<Value>,
     #[serde(default)]
-    pub(super) partition_statistics: Vec<Value>,
+    pub partition_statistics: Vec<Value>,
     #[serde(default)]
-    pub(super) snapshot_log: Vec<SnapshotLogEntry>,
+    pub snapshot_log: Vec<SnapshotLogEntry>,
     #[serde(default)]
-    pub(super) metadata_log: Vec<MetadataLogEntry>,
+    pub metadata_log: Vec<MetadataLogEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) next_row_id: Option<i64>,
+    pub next_row_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     encryption_keys: Vec<EncryptedKey>,
     #[serde(flatten)]
@@ -98,10 +112,10 @@ fn snapshot_refs<'de, D: serde::Deserializer<'de>>(
 }
 
 impl TableMetadata {
-    pub(super) fn select_snapshot(
+    pub fn select_snapshot(
         &self,
         requested: Option<i64>,
-    ) -> Result<(Option<&Snapshot>, i32), CatalogError> {
+    ) -> Result<(Option<&Snapshot>, i32), MetadataError> {
         let Some(id) = requested.or(self.current_snapshot_id) else {
             return Ok((None, self.current_schema_id));
         };
@@ -110,7 +124,9 @@ impl TableMetadata {
             .iter()
             .find(|snapshot| snapshot.snapshot_id == id)
             .ok_or_else(|| {
-                CatalogError::NotFound(format!("Snapshot {id} is unavailable at this Git revision"))
+                MetadataError::NotFound(format!(
+                    "Snapshot {id} is unavailable at this Git revision"
+                ))
             })?;
         // A schema-only commit does not advance the snapshot. Explicit time travel
         // uses the recorded schema, while ordinary reads see the latest schema.
@@ -126,14 +142,11 @@ impl TableMetadata {
 mod current_snapshot {
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub(super) fn serialize<S: Serializer>(
-        id: &Option<i64>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: Serializer>(id: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_i64(id.unwrap_or(-1))
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+    pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<i64>, D::Error> {
         Ok(Option::<i64>::deserialize(deserializer)?.filter(|id| *id != -1))
@@ -142,21 +155,21 @@ mod current_snapshot {
 
 #[derive(PartialEq, Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct Snapshot {
-    pub(super) snapshot_id: i64,
+pub struct Snapshot {
+    pub snapshot_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) parent_snapshot_id: Option<i64>,
+    pub parent_snapshot_id: Option<i64>,
     #[serde(default)]
-    pub(super) sequence_number: i64,
-    pub(super) timestamp_ms: i64,
-    pub(super) manifest_list: String,
-    pub(super) summary: BTreeMap<String, String>,
+    pub sequence_number: i64,
+    pub timestamp_ms: i64,
+    pub manifest_list: String,
+    pub summary: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) schema_id: Option<i32>,
+    pub schema_id: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) first_row_id: Option<i64>,
+    pub first_row_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) added_rows: Option<i64>,
+    pub added_rows: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key_id: Option<String>,
     /// Fields this catalog does not interpret, kept as the engine wrote them.
@@ -165,7 +178,7 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) fn operation(&self) -> &str {
+    pub fn operation(&self) -> &str {
         self.summary
             .get("operation")
             .map_or("unknown", String::as_str)
@@ -174,42 +187,42 @@ impl Snapshot {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct SnapshotRef {
-    pub(super) snapshot_id: i64,
+pub struct SnapshotRef {
+    pub snapshot_id: i64,
     #[serde(rename = "type")]
-    pub(super) kind: RefKind,
+    pub kind: RefKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) min_snapshots_to_keep: Option<i32>,
+    pub min_snapshots_to_keep: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) max_snapshot_age_ms: Option<i64>,
+    pub max_snapshot_age_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) max_ref_age_ms: Option<i64>,
+    pub max_ref_age_ms: Option<i64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(super) enum RefKind {
+pub enum RefKind {
     Branch,
     Tag,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct SnapshotLogEntry {
-    pub(super) timestamp_ms: i64,
-    pub(super) snapshot_id: i64,
+pub struct SnapshotLogEntry {
+    pub timestamp_ms: i64,
+    pub snapshot_id: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct MetadataLogEntry {
-    pub(super) timestamp_ms: i64,
-    pub(super) metadata_file: String,
+pub struct MetadataLogEntry {
+    pub timestamp_ms: i64,
+    pub metadata_file: String,
 }
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(in crate::iceberg) struct EncryptedKey {
+pub struct EncryptedKey {
     key_id: String,
     encrypted_key_metadata: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,7 +232,7 @@ pub(in crate::iceberg) struct EncryptedKey {
 }
 
 impl EncryptedKey {
-    fn validate(&self) -> Result<(), CatalogError> {
+    fn validate(&self) -> Result<(), MetadataError> {
         if self.key_id.is_empty()
             || self.encrypted_key_metadata.is_empty()
             || STANDARD.decode(&self.encrypted_key_metadata).is_err()
@@ -235,19 +248,19 @@ impl EncryptedKey {
 /// A `CreateTableRequest`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) struct CreateTable {
-    pub(super) name: String,
+pub struct CreateTable {
+    pub name: String,
     #[serde(default)]
-    pub(super) location: Option<String>,
-    pub(super) schema: Value,
+    pub location: Option<String>,
+    pub schema: Value,
     #[serde(default)]
-    pub(super) partition_spec: Option<Value>,
+    pub partition_spec: Option<Value>,
     #[serde(default)]
-    pub(super) write_order: Option<Value>,
+    pub write_order: Option<Value>,
     #[serde(default)]
-    pub(super) stage_create: bool,
+    pub stage_create: bool,
     #[serde(default)]
-    pub(super) properties: BTreeMap<String, String>,
+    pub properties: BTreeMap<String, String>,
 }
 
 /// A `TableRequirement`, checked against the table's current metadata.
@@ -257,11 +270,7 @@ pub(super) struct CreateTable {
     rename_all = "kebab-case",
     rename_all_fields = "kebab-case"
 )]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "variant names derive the REST specification's assert-* type names"
-)]
-pub(super) enum Requirement {
+pub enum Requirement {
     AssertCreate,
     AssertTableUuid {
         uuid: Uuid,
@@ -296,7 +305,7 @@ pub(super) enum Requirement {
     rename_all = "kebab-case",
     rename_all_fields = "kebab-case"
 )]
-pub(super) enum Update {
+pub enum Update {
     AssignUuid {
         uuid: Uuid,
     },
@@ -385,9 +394,9 @@ pub(super) enum Update {
 }
 
 impl TableMetadata {
-    pub(super) fn parse(bytes: &[u8]) -> Result<Self, CatalogError> {
+    pub fn parse(bytes: &[u8]) -> Result<Self, MetadataError> {
         let mut metadata: Self = serde_json::from_slice(bytes).map_err(|error| {
-            CatalogError::Internal(format!("The table metadata file is invalid: {error}"))
+            MetadataError::Internal(format!("The table metadata file is invalid: {error}"))
         })?;
         if !matches!(
             metadata.format_version,
@@ -417,14 +426,14 @@ impl TableMetadata {
         Ok(metadata)
     }
 
-    pub(super) fn to_bytes(&self) -> Result<Vec<u8>, CatalogError> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, MetadataError> {
         serde_json::to_vec(self)
-            .map_err(|error| CatalogError::Internal(format!("Encoding failed: {error}")))
+            .map_err(|error| MetadataError::Internal(format!("Encoding failed: {error}")))
     }
 
-    pub(super) fn validate_managed_storage(&self, repository: Uuid) -> Result<(), CatalogError> {
+    pub fn validate_managed_storage(&self, repository: Uuid) -> Result<(), MetadataError> {
         builder::validate_structure(self)?;
-        if self.location != tree::table_location(repository, self.table_uuid) {
+        if self.location != location::table_location(repository, self.table_uuid) {
             return Err(invalid(
                 "Iceberg metadata names an unexpected table location",
             ));
@@ -436,8 +445,8 @@ impl TableMetadata {
             builder::check_property(key, Some(value))?;
         }
         for previous in &self.metadata_log {
-            if !tree::Pointer::from_location(repository, &previous.metadata_file)
-                .is_some_and(|pointer| pointer.table_uuid == self.table_uuid)
+            if location::table_from_location(repository, &previous.metadata_file)
+                != Some(self.table_uuid)
             {
                 return Err(invalid("The metadata log names a file outside this table"));
             }
@@ -468,7 +477,7 @@ impl TableMetadata {
         Ok(())
     }
 
-    fn validate_snapshots(&self) -> Result<(), CatalogError> {
+    fn validate_snapshots(&self) -> Result<(), MetadataError> {
         let mut snapshots = BTreeMap::new();
         let mut sequences = std::collections::BTreeSet::new();
         if self.last_sequence_number < 0 {
@@ -532,7 +541,7 @@ impl TableMetadata {
         Ok(())
     }
 
-    fn validate_row_lineage(&self) -> Result<(), CatalogError> {
+    fn validate_row_lineage(&self) -> Result<(), MetadataError> {
         let next = self
             .next_row_id
             .filter(|next| *next >= 0)
@@ -559,13 +568,13 @@ impl TableMetadata {
     /// The metadata of a new table as `request` describes it, at the
     /// location the catalog assigns. It runs the updates of a staged
     /// create, so both ways of creating a table agree.
-    pub(super) fn create(
+    pub fn create(
         repository: Uuid,
         table: Uuid,
         request: &CreateTable,
         now_ms: i64,
-    ) -> Result<Self, CatalogError> {
-        let location = tree::table_location(repository, table);
+    ) -> Result<Self, MetadataError> {
+        let location = location::table_location(repository, table);
         if request
             .location
             .as_deref()
@@ -620,12 +629,12 @@ impl TableMetadata {
         builder
             .finish()?
             .map(|built| built.metadata)
-            .ok_or_else(|| CatalogError::Internal("Table creation changed nothing".to_owned()))
+            .ok_or_else(|| MetadataError::Internal("Table creation changed nothing".to_owned()))
     }
 
     /// Records the metadata file this metadata replaces, keeping the
     /// table's `write.metadata.previous-versions-max` newest entries.
-    pub(super) fn record_previous(&mut self, location: String, timestamp_ms: i64) {
+    pub fn record_previous(&mut self, location: String, timestamp_ms: i64) {
         self.metadata_log.push(MetadataLogEntry {
             timestamp_ms,
             metadata_file: location,
@@ -643,17 +652,14 @@ impl TableMetadata {
 
 /// Checks a requirement against the table's metadata, or against `None`
 /// when the table does not exist.
-pub(super) fn check(
-    base: Option<&TableMetadata>,
-    requirement: &Requirement,
-) -> Result<(), CatalogError> {
+pub fn check(base: Option<&TableMetadata>, requirement: &Requirement) -> Result<(), MetadataError> {
     let Some(base) = base else {
         return match requirement {
             Requirement::AssertCreate => Ok(()),
             _ => Err(requirement_failed("the table does not exist")),
         };
     };
-    let mismatch = |name: &str, expected: i64, actual: i64| -> Result<(), CatalogError> {
+    let mismatch = |name: &str, expected: i64, actual: i64| -> Result<(), MetadataError> {
         if expected == actual {
             return Ok(());
         }

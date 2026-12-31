@@ -1,14 +1,14 @@
 //! Iceberg single-value JSON literals. Parse decimals and times exactly,
 //! so equality deletes and replacements agree with physical file values.
 
+use super::ParseResult;
 use super::{Cell, Kind};
 use bytes::Bytes;
-use crab_metadata::iceberg_avro::ParseResult;
 use serde_json::Value;
 use time::{Date, Time, format_description::parse_borrowed};
 
 impl Kind {
-    pub(in crate::iceberg) fn literal(self, value: &Value) -> ParseResult<Cell> {
+    pub fn literal(self, value: &Value) -> ParseResult<Cell> {
         let text = || value.as_str().ok_or("Expected Iceberg string literal");
         let number = || value.as_i64().ok_or("Expected Iceberg integer literal");
         Ok(match self {

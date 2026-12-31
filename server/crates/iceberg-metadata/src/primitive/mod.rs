@@ -3,10 +3,11 @@
 mod literals;
 
 use bytes::Bytes;
-use crab_metadata::iceberg_avro::ParseResult;
+
+type ParseResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Cell {
+pub enum Cell {
     Null,
     Boolean(bool),
     Number(i128),
@@ -14,7 +15,7 @@ pub(super) enum Cell {
 }
 
 impl Cell {
-    pub(super) fn float(value: f64) -> Self {
+    pub fn float(value: f64) -> Self {
         Self::Number(
             if value.is_nan() {
                 f64::NAN.to_bits()
@@ -27,7 +28,7 @@ impl Cell {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Kind {
+pub enum Kind {
     Boolean,
     Float,
     Double,
@@ -44,13 +45,13 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn null_defaults_only(name: &str) -> bool {
+    pub fn null_defaults_only(name: &str) -> bool {
         matches!(name, "variant" | "unknown" | "geometry" | "geography")
             || name.starts_with("geometry(")
             || name.starts_with("geography(")
     }
 
-    pub(super) fn parse(name: &str) -> ParseResult<Self> {
+    pub fn parse(name: &str) -> ParseResult<Self> {
         Ok(match name {
             "boolean" => Self::Boolean,
             "float" => Self::Float,
@@ -91,7 +92,7 @@ impl Kind {
         })
     }
 
-    pub(super) fn int32(self, value: i32) -> ParseResult<Cell> {
+    pub fn int32(self, value: i32) -> ParseResult<Cell> {
         if let Kind::Timestamp { nanos, utc: false } = self {
             let units_per_day = if nanos {
                 86_400_000_000_000
@@ -106,7 +107,7 @@ impl Kind {
         Ok(Cell::Number(value.into()))
     }
 
-    pub(super) fn preserves(self, value: &Cell, to: Self, next: &Cell) -> bool {
+    pub fn preserves(self, value: &Cell, to: Self, next: &Cell) -> bool {
         if let (Self::Date, Self::Timestamp { .. }, Cell::Number(days)) = (self, to, value) {
             return i32::try_from(*days)
                 .ok()
@@ -117,7 +118,7 @@ impl Kind {
         value == next
     }
 
-    pub(super) fn promotes_to(self, other: Self, version: u8) -> bool {
+    pub fn promotes_to(self, other: Self, version: u8) -> bool {
         match (self, other) {
             (Self::Int, Self::Long) | (Self::Float, Self::Double) => true,
             (Self::Decimal(a, s), Self::Decimal(b, t)) => s == t && a <= b,

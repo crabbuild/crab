@@ -439,8 +439,8 @@ submissions before HTTP effects.
 | `src/iceberg/dependencies/scan/` | Native SQL manifest, partition and row-group pruning, ordered range reads, byte budgets and file-relative delete offsets. Keep possible vector targets in scope when pruning manifests. Per-input hints from `src/sql_worker/planner.rs` via `src/iceberg/scan_plan.rs` never replace the SQL filter. |
 | `src/cells/repository/iceberg_history.rs` | Private SQL and comparison receipts, payloads and expiry. Commit expiry with the receipt and manifest. `iceberg_outputs.rs` charges private SQL objects until confirmed deletion. `iceberg_queue.rs` holds recoverable submissions before active leases. Keep the queued reader and statement bound to the accepted commit. Check retention on every read, including cached comparisons. `iceberg_wakes.rs` shares the Repository alarm with SQL recovery, issue transfers and Actions. |
 | `src/iceberg/query/compare.rs` | Foreground comparisons hold two Git pins under one compute lease. `src/sql_worker/compare.rs` merges two sorted streams by unique key. Owner-local progress, cancellation and result pages recheck actor and compute access. |
-| `src/iceberg/metadata/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
-| `src/iceberg/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
+| `server/crates/iceberg-metadata/src/schema.rs` | Schema evolution, nested field identity and default consistency across retained schemas. |
+| `server/crates/iceberg-metadata/src/primitive/` | Shared typed literals and promotions for metadata checks and physical projection. |
 | `src/iceberg/dependencies/scalar.rs` | Avro and Parquet projection and identity partitions for equality deletes and rewrites. |
 | `src/iceberg/dependencies/deletes/rewrite/mod.rs` | Retained v3 replacements compare live values, partitions and row identity before Git publication. |
 | `src/iceberg/manifest_cache.rs` | Disposable manifest, physical verification and replacement index under the Cell data directory. Every publication verifies current object presence and size. |

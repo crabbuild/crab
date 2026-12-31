@@ -10,6 +10,7 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use crab_server_iceberg_metadata::MetadataError;
 use serde_json::json;
 
 #[derive(Debug, serde::Deserialize, serde::Serialize, thiserror::Error)]
@@ -52,6 +53,17 @@ pub(crate) enum CatalogError {
     StateUnknown(String),
     #[error("{0}")]
     Internal(String),
+}
+
+impl From<MetadataError> for CatalogError {
+    fn from(error: MetadataError) -> Self {
+        match error {
+            MetadataError::BadRequest(message) => Self::BadRequest(message),
+            MetadataError::CommitFailed(message) => Self::CommitFailed(message),
+            MetadataError::NotFound(message) => Self::NotFound(message),
+            MetadataError::Internal(message) => Self::Internal(message),
+        }
+    }
 }
 
 impl CatalogError {
@@ -120,5 +132,24 @@ impl IntoResponse for CatalogError {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         }
         response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_errors_preserve_rest_retry_semantics() {
+        use MetadataError::*;
+        for (error, code, kind) in [
+            (BadRequest("input".into()), 400, "BadRequestException"),
+            (NotFound("snapshot".into()), 404, "NotFoundException"),
+            (CommitFailed("stale".into()), 409, "CommitFailedException"),
+            (Internal("encoding".into()), 500, "ServiceFailureException"),
+        ] {
+            let (status, exception) = CatalogError::from(error).status();
+            assert_eq!((status.as_u16(), exception), (code, kind));
+        }
     }
 }

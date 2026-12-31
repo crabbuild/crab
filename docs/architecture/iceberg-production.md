@@ -84,7 +84,7 @@ commits. A multi-table write is atomic only within one repository and branch.
 ## A. Catalog and format correctness
 
 **Owners.** [REST routes](../../server/src/iceberg/mod.rs),
-[metadata builder](../../server/src/iceberg/metadata/builder.rs),
+[metadata builder](../../server/crates/iceberg-metadata/src/builder.rs),
 [dependency verifier](../../server/src/iceberg/dependencies/mod.rs)
 and [architecture workflow](../../.github/workflows/architecture.yml).
 

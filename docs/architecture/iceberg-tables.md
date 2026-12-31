@@ -62,7 +62,7 @@ What runs:
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
   manifest lists, manifests, live data and delete files, and statistics belong
   to the target table and exist at the declared sizes where available.
-- **Metadata rules** (`server/src/iceberg/metadata/`). The default
+- **Metadata rules** (`server/crates/iceberg-metadata/src/`). The default
   table format is v2. V3 accepts row lineage, deletion vector references,
   schema defaults, and wrapped encryption key metadata. Managed tables
   require `gc.enabled=false`.
@@ -1513,15 +1513,11 @@ The first three change written rules and need explicit approval.
 
 ## Implementation ownership
 
-The preview keeps the `crab-iceberg` responsibilities below in
-`server/src/iceberg/` (`names.rs`, `tree.rs`, `metadata/`) until
-the metadata engine decision is made.
-
 | Owner | Responsibility |
 | --- | --- |
 | `crates/crab-storage` | The `tables/` keys in `StoreLayout`, which owns every repository-local path. |
-| `crates/crab-iceberg` (new) | Name rules, the pointer and namespace marker formats, pointer validation, requirement and update application through `iceberg`, the table rules, metadata file naming, and reachability walks. No HTTP, authorization, or publication policy. |
-| `server/src/iceberg/` (new) | REST routes, warehouse and prefix resolution, the commit protocol and its branch turns, idempotency reservations, limits, and error mapping. Publishes only through native receive, with a table-commit publication that carries its plan ID. |
+| `server/crates/iceberg-metadata` | Table requirements, metadata updates, schema evolution, primitive values and storage locations. |
+| `server/src/iceberg/` | Names, Git pointers and markers, REST routes, warehouse and prefix resolution, the commit protocol and its branch turns, idempotency reservations, limits, and error mapping. Publishes only through native receive, with a table-commit publication that carries its plan ID. |
 | `server/src/auth/s3_keys/` | SigV4 verification of catalog requests. |
 | `server/src/server/http/boundary.rs` | The catalog request class: SigV4 only, no cookies, and repository resolution for owner dispatch. |
 | `server/src/s3/` | Table storage buckets: create-only writes, reads, listing, multipart uploads, refused deletes, and their admission pools. |

@@ -14,6 +14,9 @@
 
 use std::collections::BTreeMap;
 
+pub(crate) use crab_server_iceberg_metadata::location::{bucket, bucket_repository};
+use crab_server_iceberg_metadata::location::{metadata_version, table_from_location};
+pub(super) use crab_server_iceberg_metadata::location::{storage_key, table_location};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -30,9 +33,6 @@ const TABLE_SUFFIX: &str = ".json";
 const VIEW_SUFFIX: &str = ".view";
 const POINTER_FORMAT: &str = "iceberg";
 const MARKER_FORMAT: &str = "iceberg-namespace";
-/// Table storage buckets end with this; account and organization handles
-/// never contain `--`.
-pub(crate) const BUCKET_SUFFIX: &str = "--tables";
 
 /// The folder of a namespace.
 pub(super) fn namespace_folder(namespace: &Namespace) -> String {
@@ -68,32 +68,6 @@ pub(super) fn view_file_name(file: &str) -> Option<&str> {
     file.strip_suffix(VIEW_SUFFIX)
 }
 
-/// The table storage bucket of a repository: `<repository id>--tables`.
-pub(crate) fn bucket(repository: Uuid) -> String {
-    format!("{}{BUCKET_SUFFIX}", repository.simple())
-}
-
-/// The repository a table storage bucket belongs to, if `bucket` is one.
-pub(crate) fn bucket_repository(bucket: &str) -> Option<Uuid> {
-    let id = bucket.strip_suffix(BUCKET_SUFFIX)?;
-    let repository = Uuid::try_parse(id).ok()?;
-    (repository.simple().to_string() == id).then_some(repository)
-}
-
-/// The location the catalog assigns a table.
-pub(super) fn table_location(repository: Uuid, table: Uuid) -> String {
-    format!("s3://{}/{table}", bucket(repository))
-}
-
-/// The key a location names inside this repository's table storage.
-pub(super) fn storage_key(repository: Uuid, location: &str) -> Option<String> {
-    let key = location
-        .strip_prefix("s3://")?
-        .strip_prefix(&bucket(repository))?
-        .strip_prefix('/')?;
-    (!key.is_empty()).then(|| key.to_owned())
-}
-
 /// A table pointer: the table and its current metadata file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
@@ -117,15 +91,7 @@ impl Pointer {
     }
 
     pub(super) fn from_location(repository: Uuid, location: &str) -> Option<Self> {
-        let key = storage_key(repository, location)?;
-        let (id, file) = key.split_once("/metadata/")?;
-        let table = Uuid::try_parse(id).ok()?;
-        if table.hyphenated().to_string() != id
-            || metadata_version(file).is_none()
-            || file.contains('/')
-        {
-            return None;
-        }
+        let table = table_from_location(repository, location)?;
         Some(Self::new(table, location.to_owned()))
     }
 
@@ -158,26 +124,6 @@ impl Pointer {
     pub(super) fn metadata_key(&self, repository: Uuid) -> Option<String> {
         storage_key(repository, &self.metadata_location)
     }
-}
-
-/// A metadata file name: `<5+ digit version>-<uuid>.metadata.json`.
-fn metadata_file_name(file: &str) -> bool {
-    file.strip_suffix(".metadata.json")
-        .and_then(|stem| stem.split_once('-'))
-        .is_some_and(|(version, id)| {
-            version.len() >= 5
-                && version.bytes().all(|byte| byte.is_ascii_digit())
-                && Uuid::try_parse(id).is_ok_and(|parsed| parsed.hyphenated().to_string() == id)
-        })
-}
-
-/// The version a metadata location carries, if this catalog wrote it.
-pub(super) fn metadata_version(location: &str) -> Option<u64> {
-    let file = location.rsplit('/').next()?;
-    if !metadata_file_name(file) {
-        return None;
-    }
-    file.split_once('-')?.0.parse().ok()
 }
 
 /// The location of a table's next metadata file.

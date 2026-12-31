@@ -13,6 +13,7 @@ members = [
     "crates/crab-diff",
     "crates/crab-git",
     "server",
+    "server/crates/iceberg-metadata",
     "server/crates/graphql",
     "server/crates/dataset-schema",
     "crates/crab-lfs",
@@ -53,6 +54,7 @@ crab-diff = { version = "=0.1.0", path = "crates/crab-diff", default-features = 
 crab-git = { version = "=0.1.0", path = "crates/crab-git", default-features = false }
 crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
 crab-server-graphql = { version = "=0.1.0", path = "server/crates/graphql", default-features = false }
+crab-server-iceberg-metadata = { version = "=0.1.0", path = "server/crates/iceberg-metadata", default-features = false }
 crab-server = { version = "=0.1.0", path = "server", default-features = false }
 crab-lfs = { version = "=0.1.0", path = "crates/crab-lfs", default-features = false }
 crab-metadata = { version = "=0.1.0", path = "crates/crab-metadata", default-features = false }

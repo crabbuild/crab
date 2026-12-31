@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use super::{CatalogError, TableMetadata, invalid};
-use crate::iceberg::primitive::{Cell, Kind};
+use super::{MetadataError, TableMetadata, invalid};
+use crate::primitive::{Cell, Kind};
 
 type Fields<'a> = BTreeMap<i32, Field<'a>>;
 
@@ -35,7 +35,7 @@ struct Field<'a> {
     has_write: bool,
 }
 
-fn id(value: &Value, key: &str) -> Result<i32, CatalogError> {
+fn id(value: &Value, key: &str) -> Result<i32, MetadataError> {
     value[key]
         .as_i64()
         .and_then(|id| i32::try_from(id).ok())
@@ -43,13 +43,13 @@ fn id(value: &Value, key: &str) -> Result<i32, CatalogError> {
         .ok_or_else(|| invalid(format!("Invalid Iceberg {key}")))
 }
 
-fn required(value: &Value, key: &str) -> Result<bool, CatalogError> {
+fn required(value: &Value, key: &str) -> Result<bool, MetadataError> {
     value[key]
         .as_bool()
         .ok_or_else(|| invalid(format!("Invalid Iceberg {key}")))
 }
 
-fn kind(ty: &Value) -> Result<Type<'_>, CatalogError> {
+fn kind(ty: &Value) -> Result<Type<'_>, MetadataError> {
     if let Some(name) = ty.as_str() {
         if Kind::null_defaults_only(name) {
             return Ok(Type::Other(name));
@@ -66,7 +66,7 @@ fn kind(ty: &Value) -> Result<Type<'_>, CatalogError> {
     }
 }
 
-fn literal(ty: &Value, value: &Value, nullable: bool) -> Result<Cell, CatalogError> {
+fn literal(ty: &Value, value: &Value, nullable: bool) -> Result<Cell, MetadataError> {
     if nullable && value.is_null() {
         return Ok(Cell::Null);
     }
@@ -108,7 +108,7 @@ fn members<'a>(
     fields: &mut Fields<'a>,
     parent: Option<i32>,
     ty: &'a Value,
-) -> Result<(), CatalogError> {
+) -> Result<(), MetadataError> {
     let mut names = BTreeSet::new();
     for child in ty["fields"]
         .as_array()
@@ -139,7 +139,7 @@ fn insert<'a>(
     ty: &'a Value,
     required_field: bool,
     defaults: &Value,
-) -> Result<(), CatalogError> {
+) -> Result<(), MetadataError> {
     // Iceberg reserves the top 200 IDs for reader metadata such as _row_id.
     if id > i32::MAX - 200 || fields.contains_key(&id) {
         return Err(invalid("Reserved or duplicate Iceberg field ID"));
@@ -201,7 +201,7 @@ fn insert<'a>(
     }
 }
 
-fn index(schema: &Value) -> Result<Fields<'_>, CatalogError> {
+fn index(schema: &Value) -> Result<Fields<'_>, MetadataError> {
     if schema["type"] != "struct" {
         return Err(invalid("An Iceberg schema must be a struct"));
     }
@@ -266,7 +266,7 @@ impl Field<'_> {
         }
     }
 
-    fn check_identity(&self, other: &Self) -> Result<(), CatalogError> {
+    fn check_identity(&self, other: &Self) -> Result<(), MetadataError> {
         if self.slot != other.slot {
             return Err(invalid(
                 "Iceberg field ID moved to a different parent or role",
@@ -292,7 +292,7 @@ pub(super) fn assign_ids(
     schema: &mut Value,
     spec: &mut Value,
     order: &mut Value,
-) -> Result<(), CatalogError> {
+) -> Result<(), MetadataError> {
     let mut ids = BTreeMap::new();
     assign_type(schema, &mut ids)?;
     if schema["type"] != "struct" {
@@ -305,7 +305,7 @@ pub(super) fn assign_ids(
             .and_then(|v| ids.get(&v))
             .ok_or_else(|| invalid("Unknown source field ID in table creation"))?;
         *source = (*fresh).into();
-        Ok::<_, CatalogError>(())
+        Ok::<_, MetadataError>(())
     };
     if let Some(identifiers) = schema.get_mut("identifier-field-ids") {
         for source in identifiers
@@ -341,7 +341,7 @@ pub(super) fn assign_ids(
     Ok(())
 }
 
-fn assign_type(ty: &mut Value, ids: &mut BTreeMap<i32, i32>) -> Result<(), CatalogError> {
+fn assign_type(ty: &mut Value, ids: &mut BTreeMap<i32, i32>) -> Result<(), MetadataError> {
     let mut assign = |field: &mut Value, key: &str| {
         let old = id(field, key)?;
         let next = i32::try_from(ids.len() + 1).map_err(|_| invalid("Too many Iceberg fields"))?;
@@ -378,7 +378,7 @@ fn assign_type(ty: &mut Value, ids: &mut BTreeMap<i32, i32>) -> Result<(), Catal
     Ok(())
 }
 
-pub(super) fn columns(schema: &Value) -> Result<Vec<i32>, CatalogError> {
+pub(super) fn columns(schema: &Value) -> Result<Vec<i32>, MetadataError> {
     Ok(index(schema)?.into_keys().collect())
 }
 
@@ -386,7 +386,7 @@ pub(super) fn evolve(
     metadata: &TableMetadata,
     next: &Value,
     adding: bool,
-) -> Result<i32, CatalogError> {
+) -> Result<i32, MetadataError> {
     let fields = index(next)?;
     let highest = fields.keys().next_back().copied().unwrap_or(0);
     let Some(current) = metadata
@@ -442,7 +442,7 @@ pub(super) fn evolve(
     Ok(highest)
 }
 
-pub(super) fn validate(metadata: &TableMetadata) -> Result<(), CatalogError> {
+pub(super) fn validate(metadata: &TableMetadata) -> Result<(), MetadataError> {
     if !(0..=i32::MAX - 200).contains(&metadata.last_column_id) {
         return Err(invalid("Invalid Iceberg last-column-id"));
     }

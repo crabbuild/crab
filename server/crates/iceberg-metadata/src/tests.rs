@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{builder::Built, *};
+use super::*;
 
 struct Table {
     repository: Uuid,
@@ -73,7 +73,7 @@ fn commit(
     table: &Table,
     base: &TableMetadata,
     updates: Value,
-) -> Result<Option<Built>, CatalogError> {
+) -> Result<Option<Built>, MetadataError> {
     let mut builder = Builder::new(base.clone(), table.repository, 9_000);
     for update in serde_json::from_value::<Vec<Update>>(updates).unwrap() {
         builder.apply(update)?;
@@ -105,7 +105,7 @@ fn create_assigns_the_location_and_initial_ids_and_disables_gc() {
             &encoded["properties"],
         ),
         (
-            Some(tree::table_location(table.repository, table.table).as_str()),
+            Some(location::table_location(table.repository, table.table).as_str()),
             Some(0),
             Some(0),
             Some(0),
@@ -189,7 +189,7 @@ fn requirements_fail_when_the_table_moved() {
         assert!(
             matches!(
                 check(base, &requirement(failure.clone())),
-                Err(CatalogError::CommitFailed(_))
+                Err(MetadataError::CommitFailed(_))
             ),
             "{failure}"
         );
@@ -228,7 +228,7 @@ fn updates_cannot_move_files_out_of_table_storage_or_enable_gc() {
         assert!(
             matches!(
                 commit(&table, &table.metadata, json!([update.clone()])),
-                Err(CatalogError::BadRequest(_))
+                Err(MetadataError::BadRequest(_))
             ),
             "{update}"
         );
@@ -321,7 +321,7 @@ fn partition_fields_must_reference_current_columns() {
     ]}}]);
     assert!(matches!(
         commit(&table, &table.metadata, updates),
-        Err(CatalogError::BadRequest(_))
+        Err(MetadataError::BadRequest(_))
     ));
 }
 
@@ -409,7 +409,7 @@ fn v3_upgrade_preserves_old_snapshots_and_checks_new_row_ranges() {
             &metadata,
             json!([{"action": "add-snapshot", "snapshot": stale}])
         ),
-        Err(CatalogError::CommitFailed(_))
+        Err(MetadataError::CommitFailed(_))
     ));
 }
 
@@ -453,7 +453,7 @@ fn new_lineage_snapshot_cannot_lose_its_parent_in_the_same_commit() {
         {"action":"remove-snapshots","snapshot-ids":[1]}
     ]);
     assert!(
-        matches!(commit(&table,&table.metadata,updates),Err(CatalogError::BadRequest(message)) if message.contains("retained parent"))
+        matches!(commit(&table,&table.metadata,updates),Err(MetadataError::BadRequest(message)) if message.contains("retained parent"))
     );
 }
 
@@ -843,7 +843,7 @@ fn browser_edits_preserve_nested_ids_and_reject_incompatible_updates() {
         "type":"struct", "fields":[{"id":5,"name":"count","required":false,"type":"int"}]
     });
     table.metadata.last_column_id = 5;
-    let edit = |patches: Value| -> Result<TableMetadata, CatalogError> {
+    let edit = |patches: Value| -> Result<TableMetadata, MetadataError> {
         let input: Vec<evolution::Patch> = serde_json::from_value(patches).unwrap();
         let mut builder = Builder::new(table.metadata.clone(), table.repository, 9_000);
         for update in evolution::updates(&table.metadata, &input)? {

@@ -2298,7 +2298,7 @@ ordinary read, and its [physical scan][physical] passes projected names to the
 builder. A static provider solves catalog refresh but still needs a projection
 test at this boundary.
 
-Use [Crab's schema selection](../../server/src/iceberg/metadata/mod.rs)
+Use [Crab's schema selection](../../server/crates/iceberg-metadata/src/lib.rs)
 for every binding. Resolve output names to field IDs, map them to the selected
 scan schema, read the required IDs, then reconstruct the requested schema.
 Apply promotions and initial defaults before evaluating SQL.
