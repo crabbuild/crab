@@ -734,7 +734,7 @@ crab replica diagnostics --deep --fix-plan --redact --publish
 crab replica doctor --deep
 crab replica doctor --deep --fix-plan
 crab replica certify --profile enterprise \
-  --evidence-dir ../replica-live-evidence \
+  --evidence-dir replica-live-evidence \
   --expected-run-id replica-live-<run-id>-<attempt> \
   --redact \
   --output replica-certification.json
@@ -957,7 +957,6 @@ Before running live cloud mutations, verify that the enterprise replica
 features compile as independently packaged builds:
 
 ```bash
-cd crab
 make replica-feature-matrix
 ```
 
@@ -982,7 +981,7 @@ retained-evidence recorder contract tests before building release archives.
 
 It then downloads a retained live artifact from
 `.github/workflows/replica-live-evidence.yml` and runs
-`crab/scripts/release/verify-replica-release-evidence.sh` against the artifact's
+`scripts/release/verify-replica-release-evidence.sh` against the artifact's
 `replica-live-evidence/` directory. The enterprise gate passes only when that
 bundle satisfies `crab replica evidence verify --profile enterprise
 --require-redacted --expected-run-id replica-live-<run-id>-<attempt>`.
@@ -1005,8 +1004,7 @@ satisfy the enterprise gate even if its JSON shape looks valid.
 The local dispatcher enforces the same handoff:
 
 ```text
-cd crab
-make -C crab release-ci REPLICA_RELEASE_EVIDENCE_RUN_ID=<live-evidence-github-run-id>
+make release-ci REPLICA_RELEASE_EVIDENCE_RUN_ID=<live-evidence-github-run-id>
 ```
 
 Local archive targets only build artifacts and do not publish releases or
@@ -1024,10 +1022,9 @@ credentials are absent when credential checks are required, or if the selected
 evidence profile cannot certify the selected suite:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_MUTATE=1 \
-CRAB_REPLICA_LIVE_EVIDENCE_DIR=../replica-live-evidence \
+CRAB_REPLICA_LIVE_EVIDENCE_DIR=replica-live-evidence \
 CRAB_REPLICA_LIVE_EVIDENCE_REDACT=1 \
 CRAB_REPLICA_LIVE_RUN_ID=replica-live-123456789-1 \
 CRAB_REPLICA_LIVE_REPAIR_SERVICE_TEMPLATE=kubernetes \
@@ -1152,7 +1149,6 @@ compiles in normal test runs and only talks to cloud providers when explicitly
 enabled. Run it first without mutation to prove live status paths:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_S3=1 \
 CRAB_REPLICA_LIVE_S3_PRIMARY=s3://source-bucket/repo \
@@ -1180,7 +1176,6 @@ docker run --rm --name crab-dynamodb-local \
   amazon/dynamodb-local:latest \
   -jar DynamoDBLocal.jar -inMemory -sharedDb
 
-cd crab
 AWS_ACCESS_KEY_ID=local \
 AWS_SECRET_ACCESS_KEY=local \
 AWS_DEFAULT_REGION=us-east-1 \
@@ -1197,7 +1192,6 @@ writer-region manifest projection, registers the coordinator for GC protection,
 and verifies there are no coordinator repair gaps:
 
 ```bash
-cd crab
 AWS_ACCESS_KEY_ID=local \
 AWS_SECRET_ACCESS_KEY=local \
 AWS_DEFAULT_REGION=us-east-1 \
@@ -1219,7 +1213,6 @@ For binary read-path proof against real object-store clients, use the ignored
 hydrate harness with pre-created disposable buckets or containers. For S3:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_MUTATE=1 \
 CRAB_REPLICA_LIVE_S3_HYDRATE=1 \
@@ -1243,7 +1236,6 @@ For active-active end-to-end proof, use the ignored cross-region smoke harness
 with disposable repo prefixes:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_MUTATE=1 \
 CRAB_REPLICA_LIVE_CROSS_REGION=1 \
@@ -1254,7 +1246,7 @@ CRAB_REPLICA_LIVE_SMOKE_WRITER_B_REGION=us-west-2 \
 CRAB_REPLICA_LIVE_SMOKE_COORDINATOR_URL=dynamodb://crab-coordinator \
 CRAB_REPLICA_LIVE_SMOKE_COORDINATOR_REGION=us-east-1 \
 CRAB_REPLICA_LIVE_SMOKE_COORDINATOR_FAILOVER_REGION=us-west-2 \
-CRAB_REPLICA_LIVE_EVIDENCE_DIR=../replica-live-evidence \
+CRAB_REPLICA_LIVE_EVIDENCE_DIR=replica-live-evidence \
 CRAB_REPLICA_LIVE_EVIDENCE_REDACT=1 \
 cargo test -p crab-cli --test replica_live_cross_region -- --ignored
 ```
@@ -1265,7 +1257,6 @@ coordinator provider and maps the provider-specific smoke variables onto the
 generic harness variables:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_MUTATE=1 \
 CRAB_REPLICA_LIVE_CROSS_REGION=1 \
@@ -1339,11 +1330,10 @@ rejects production-load evidence whose `xorb_count` does not equal that delta.
 Use the same evidence variables for the ignored live control-plane harness:
 
 ```bash
-cd crab
 CRAB_REPLICA_LIVE=1 \
 CRAB_REPLICA_LIVE_S3=1 \
 CRAB_REPLICA_LIVE_DYNAMODB=1 \
-CRAB_REPLICA_LIVE_EVIDENCE_DIR=../replica-live-evidence-control-plane \
+CRAB_REPLICA_LIVE_EVIDENCE_DIR=replica-live-evidence-control-plane \
 CRAB_REPLICA_LIVE_EVIDENCE_REDACT=1 \
 cargo test -p crab-cli --test replica_live_control_plane -- --ignored
 ```
@@ -1375,7 +1365,7 @@ can execute without filename collisions; the verifier scans recursively.
 Verify retained evidence before attaching it to a release or customer audit:
 
 ```bash
-crab replica evidence verify ../replica-live-evidence \
+crab replica evidence verify replica-live-evidence \
   --profile active-active-smoke \
   --require-redacted \
   --json
@@ -1385,9 +1375,8 @@ For the release-grade enterprise bundle, use the same script that release CI
 uses:
 
 ```text
-cd crab
 make replica-release-evidence \
-  REPLICA_RELEASE_EVIDENCE_DIR=../replica-live-evidence \
+  REPLICA_RELEASE_EVIDENCE_DIR=replica-live-evidence \
   REPLICA_RELEASE_EVIDENCE_EXPECTED_RUN_ID=replica-live-<run-id>-<attempt> \
   REPLICA_RELEASE_EVIDENCE_OUTPUT=replica-release-evidence-verify.json
 ```

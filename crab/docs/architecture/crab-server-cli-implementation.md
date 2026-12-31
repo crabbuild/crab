@@ -20,7 +20,7 @@ and removed the obsolete administration client and desktop picker. See the
 [upgrade guide](../../../cli/README.md#upgrade-serverless-commands)
 for the new spellings.
 
-The [RustFS smoke test](../../scripts/e2e/run_serverless_git_rustfs.py)
+The [RustFS smoke test](../../../scripts/e2e/run_serverless_git_rustfs.py)
 covers native and ordinary Git publication, a lazy reader, a cold eager clone,
 file integrity, profile rejection, logout scope and alias migration. Release
 qualification still needs packaged builds, tagged upgrades, failure injection
@@ -51,7 +51,7 @@ Phases C and D now include [Git credentials](../../../cli/src/cmd/hosted/git.rs)
 and [repository commands](../../../cli/src/cmd/hosted/repo.rs).
 The CLI supports explicit Git setup, personal and organization creation,
 `--clone`, owner lists, detail and HTTPS cloning. The
-[hosted scenario](../../scripts/e2e/hosted_git.py) runs a standalone
+[hosted scenario](../../../scripts/e2e/hosted_git.py) runs a standalone
 `crab-server` process with native Cells, a local HTTPS reverse proxy, a
 temporary certificate authority and a test OIDC issuer.
 
@@ -65,7 +65,7 @@ With Git LFS on PATH it also verifies a pointer in Git and the full
 payload on disk. It checks duplicate names and unknown owners, a local checkout
 failure after confirmed creation, logout and server-side revocation.
 
-The [collaboration scenario](../../scripts/e2e/hosted_collaboration.py)
+The [collaboration scenario](../../../scripts/e2e/hosted_collaboration.py)
 uses two enrolled identities on a private organization repository, then a
 public organization repository and a contributor's personal fork. It covers
 `org list`, label definitions and copying, issue triage, repository-scoped
@@ -91,7 +91,7 @@ second time. PR cleanup refuses to delete a fork or retarget stacked branches.
 
 Phase I adds [hosted repository administration](../../../cli/README.md#administer-hosted-repositories)
 and [guarded API operations](../../../server/docs/github-api.md#repository-administration).
-The [administration scenario](../../scripts/e2e/hosted_admin.py) uses two
+The [administration scenario](../../../scripts/e2e/hosted_admin.py) uses two
 accounts, Git and Chromium. It checks initial files, versioned edits,
 rename and name reuse, archived push rejection, fork synchronization,
 private fork deletion, public fork detachment and restoration through
@@ -136,7 +136,7 @@ interrupt the handoff between them.
 
 Phase I-B begins with remote selection, hosted Git push and ship,
 [`repo create --source DIR [--remote NAME] [--push]`](../../../cli/src/cmd/hosted/source.rs) and
-[Git LFS qualification](../../scripts/e2e/hosted_publication.py). Use
+[Git LFS qualification](../../../scripts/e2e/hosted_publication.py). Use
 `--publication` with Git LFS installed. The client receives no bucket
 credentials.
 
@@ -159,7 +159,7 @@ receipts and reconciliation of uncertain Git publication remain open.
 
 Phase J adds [issue and PR operations](../../../cli/README.md#manage-issue-discussions)
 through [guarded discussion endpoints](../../../server/docs/github-api.md#issue-and-pull-request-operations).
-The [two-account scenario](../../scripts/e2e/hosted_discussions.py) checks
+The [two-account scenario](../../../scripts/e2e/hosted_discussions.py) checks
 lock enforcement, pin order, transfers, linked branches, retargeting,
 reviewer races, inline anchors, author-private drafts and publication.
 It changes permissions while a merge waits for the queue and uses Git to
@@ -174,7 +174,7 @@ requires an explicit read from the CLI.
 Phase K adds [snapshot reads](../../../cli/README.md#browse-hosted-files),
 [workspace search and personal work](../../../cli/README.md#search-and-check-personal-work)
 using the [native read routes](../../../server/docs/github-api.md#browsing-search-and-personal-work).
-The [discovery scenario](../../scripts/e2e/hosted_discovery.py) compares Git
+The [discovery scenario](../../../scripts/e2e/hosted_discovery.py) compares Git
 object IDs and binary bytes across a branch update, searches a historical
 revision without the default branch index, and revokes repository access
 between catalog, code, discussion and personal work pages.
@@ -192,7 +192,7 @@ There is no idle polling or client-side repository traversal.
 
 Phase L adds [project operations](../../../cli/README.md#plan-work-with-projects)
 and [effective rulesets](../../../server/docs/github-api.md#projects-and-effective-rulesets).
-The [planning scenario](../../scripts/e2e/hosted_planning.py) reads a CLI-created
+The [planning scenario](../../../scripts/e2e/hosted_planning.py) reads a CLI-created
 board in Chromium, races item updates, revokes access to linked work and compares
 an inherited rule with protected and unrestricted Git pushes.
 
@@ -208,7 +208,7 @@ The adapter adds no object-store scans, per-file requests or idle polling.
 
 Phase M adds [hosted Git releases](../../../cli/README.md#publish-a-git-release)
 through the [Crab token routes](../../../server/docs/github-api.md#hosted-git-releases).
-The [release scenario](../../scripts/e2e/hosted_releases.py) uses a writer,
+The [release scenario](../../../scripts/e2e/hosted_releases.py) uses a writer,
 a reader, native browser requests and a fresh Git clone. It tests a moving
 branch, draft privacy, interrupted upload recovery, mismatched bytes, stale
 versions, publication and deletion.
@@ -237,7 +237,7 @@ The third runs that same scenario with an in-memory S3 emulator. It still
 executes the real CLI, Git and Crab Server binaries. The fourth runs the
 two-account collaboration test on RustFS.
 
-The [browser scenario](../../scripts/e2e/hosted_device.mjs) needs Node.js,
+The [browser scenario](../../../scripts/e2e/hosted_device.mjs) needs Node.js,
 the UI dependencies and Playwright Chromium. It uses an isolated HOME,
 captures the OS browser launch and drives the embedded page. The test pauses
 the terminal after preview so Crab Server can restart between approval and
@@ -249,26 +249,26 @@ uses the same Chromium installation for restoration.
 
 ```sh
 cargo build --locked -p crab-cli --bin crab -p crab-server --bin crab-server
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --moto
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --collaboration
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --publication
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --moto
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --collaboration
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --publication
 export PLAYWRIGHT_BROWSERS_PATH="$TMPDIR/crab-browsers"
 packages/ui/node_modules/.bin/playwright install chromium --only-shell
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --team
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --direct-lfs
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --failover
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --node-loss
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --web-login
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --repo-admin
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discussions
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --discovery
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --planning
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --releases
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --team
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --direct-lfs
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --failover
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --node-loss
 ```
 
-The [team workload](../../scripts/e2e/hosted_team.py) creates two repositories,
+The [team workload](../../../scripts/e2e/hosted_team.py) creates two repositories,
 edits one and pushes a tree with 500 independent 8 KiB blobs. Eight separate
 checkouts using one identity run unchanged and incremental Git fetches,
 then Git and Crab pulls after single-file pushes. The checks cover remote
@@ -295,7 +295,7 @@ The test requires the exact published tip and repository description,
 then continues the incremental push, fetch and pull sequence against the
 surviving peer. This uses bucket durability and a single HTTPS entry point.
 
-The [`--node-loss`](../../scripts/e2e/hosted_node_loss.py) scenario runs three
+The [`--node-loss`](../../../scripts/e2e/hosted_node_loss.py) scenario runs three
 nodes with `fleet` durability. Six writers and two readers keep working while
 each node in turn is killed, stopped and frozen. Every acknowledged commit must
 be in a mirror clone afterwards, and again after all nodes were killed.
@@ -303,10 +303,10 @@ be in a mirror clone afterwards, and again after all nodes were killed.
 For a complete local pass, use the same prerequisites and run
 
 ```sh
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --all-hosted
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --all-hosted
 ```
 
-The [suite](../../scripts/e2e/hosted_suite.py) isolates each scenario and
+The [suite](../../../scripts/e2e/hosted_suite.py) isolates each scenario and
 checks successful invocations against the installed CLI's Crab Server help
 tree plus hosted clone, push, pull and ship. It reports counts, median and
 maximum elapsed times for successful measured CLI processes. Timings include
@@ -339,7 +339,7 @@ a clone, and direct and scheduled PR merges.
 | `pr merge` | 5 | 343 | 6663 |
 | `ship` | 5 | 5500 | 22964 |
 
-For the 129 MiB model, the [publication test](../../scripts/e2e/hosted_publication.py)
+For the 129 MiB model, the [publication test](../../../scripts/e2e/hosted_publication.py)
 verified the original Git commit and SHA-256 in a fresh clone, then checked
 the bytes after a pull.
 
@@ -895,7 +895,7 @@ token endpoints and CLI. The local OIDC issuer supplies the test identity.
 It needs the standalone binaries and tools listed above.
 
 ```sh
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --auth-only
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/debug/crab target/debug/crab-server --auth-only
 ```
 
 Both tests force the private file key to avoid changing the developer's
@@ -1299,7 +1299,7 @@ fixture teardown for the isolated server and store only.
 
 ### Serverless Git round trip
 
-Run [the native RustFS smoke test](../../scripts/e2e/run_serverless_git_rustfs.py) with `python3 crab/scripts/e2e/run_serverless_git_rustfs.py target/debug/crab`. It requires Git, the AWS CLI and RustFS on `PATH`. Set `TMPDIR` to the test volume. For release qualification, run in an empty directory against a private RustFS bucket with a
+Run [the native RustFS smoke test](../../../scripts/e2e/run_serverless_git_rustfs.py) with `python3 scripts/e2e/run_serverless_git_rustfs.py target/debug/crab`. It requires Git, the AWS CLI and RustFS on `PATH`. Set `TMPDIR` to the test volume. For release qualification, run in an empty directory against a private RustFS bucket with a
 fresh prefix.
 
 Stop Crab Server and deny hosted and discovery traffic.
@@ -1381,7 +1381,7 @@ unchanged pull and a dirty worktree. Run the provider-specific setup and
 round trip for each claimed backend in dedicated environments. RustFS alone
 qualifies only the tested S3-compatible setup.
 
-Extend the [RustFS scenario](../../scripts/docker/run-mount-large-rustfs-smoke.sh)
+Extend the [RustFS scenario](../../../scripts/docker/run-mount-large-rustfs-smoke.sh)
 using its seed and fresh-clone pattern without requiring mounts. Retain
 [helper transcripts](../../../cli/tests/remote_helper_transcript.rs)
 and [staging coverage](../../../cli/tests/e2e_add_commit_push.rs)

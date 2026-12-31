@@ -9,44 +9,44 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Makefile"
+      - "Makefile"
       - "crab/deploy/auth-service/**"
       - "crab/docs/architecture/README.md"
-      - "crab/scripts/check-architecture-gates.py"
-      - "crab/scripts/test_check_architecture_gates.py"
-      - "crab/scripts/release/check-auth-helper-packaging.py"
-      - "crab/scripts/check-crate-behavior.py"
-      - "crab/scripts/check-crab-types-admission.py"
-      - "crab/scripts/check-crate-interface-builds.py"
-      - "crab/scripts/check-sdk-features.py"
-      - "crab/scripts/tests/test_check_sdk_features.py"
-      - "crab/scripts/check-final-integration.py"
-      - "crab/scripts/release/check-install-layout.py"
-      - "crab/scripts/release/check-release-archive-contents.py"
-      - "crab/scripts/release_cli_features.py"
-      - "crab/scripts/release/generate-release-manifest.py"
-      - "crab/scripts/release/check-shipped-binary-versions.py"
-      - "crab/scripts/release/dispatch-nfs-release-evidence.sh"
-      - "crab/scripts/release/docker/Dockerfile.linux-aarch64"
-      - "crab/scripts/release/docker/Dockerfile.linux-x86_64"
-      - "crab/scripts/docker/run-mount-nfs-linux-smoke.sh"
-      - "crab/scripts/release/install-binaries.py"
-      - "crab/scripts/nfs-evidence-summary.py"
-      - "crab/scripts/nfs-read-path-bench-report.py"
-      - "crab/scripts/release/release.sh"
-      - "crab/scripts/run-mount-nfs-macos-smoke.sh"
-      - "crab/scripts/run-mount-nfs-windows-smoke.ps1"
-      - "crab/scripts/release/seed-homebrew-tap.sh"
-      - "crab/scripts/release/update-homebrew.sh"
-      - "crab/scripts/verify-nfs-smoke-report.py"
+      - "scripts/check-architecture-gates.py"
+      - "scripts/test_check_architecture_gates.py"
+      - "scripts/release/check-auth-helper-packaging.py"
+      - "scripts/check-crate-behavior.py"
+      - "scripts/check-crab-types-admission.py"
+      - "scripts/check-crate-interface-builds.py"
+      - "scripts/check-sdk-features.py"
+      - "scripts/tests/test_check_sdk_features.py"
+      - "scripts/check-final-integration.py"
+      - "scripts/release/check-install-layout.py"
+      - "scripts/release/check-release-archive-contents.py"
+      - "scripts/release_cli_features.py"
+      - "scripts/release/generate-release-manifest.py"
+      - "scripts/release/check-shipped-binary-versions.py"
+      - "scripts/release/dispatch-nfs-release-evidence.sh"
+      - "scripts/release/docker/Dockerfile.linux-aarch64"
+      - "scripts/release/docker/Dockerfile.linux-x86_64"
+      - "scripts/docker/run-mount-nfs-linux-smoke.sh"
+      - "scripts/release/install-binaries.py"
+      - "scripts/nfs-evidence-summary.py"
+      - "scripts/nfs-read-path-bench-report.py"
+      - "scripts/release/release.sh"
+      - "scripts/run-mount-nfs-macos-smoke.sh"
+      - "scripts/run-mount-nfs-windows-smoke.ps1"
+      - "scripts/release/seed-homebrew-tap.sh"
+      - "scripts/release/update-homebrew.sh"
+      - "scripts/verify-nfs-smoke-report.py"
       - "crates/**"
       - "server/**"
       - "cli/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
       - "packages/ui/tests/qualification/package-*.mjs"
-      - "crab/scripts/e2e/qualify_registry_storage.py"
-      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
+      - "scripts/e2e/qualify_registry_storage.py"
+      - "scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   pull_request:
     paths:
@@ -55,44 +55,44 @@ on:
       - ".github/workflows/release.yml"
       - "Cargo.lock"
       - "Cargo.toml"
-      - "crab/Makefile"
+      - "Makefile"
       - "crab/deploy/auth-service/**"
       - "crab/docs/architecture/README.md"
-      - "crab/scripts/check-architecture-gates.py"
-      - "crab/scripts/test_check_architecture_gates.py"
-      - "crab/scripts/release/check-auth-helper-packaging.py"
-      - "crab/scripts/check-crate-behavior.py"
-      - "crab/scripts/check-crab-types-admission.py"
-      - "crab/scripts/check-crate-interface-builds.py"
-      - "crab/scripts/check-sdk-features.py"
-      - "crab/scripts/tests/test_check_sdk_features.py"
-      - "crab/scripts/check-final-integration.py"
-      - "crab/scripts/release/check-install-layout.py"
-      - "crab/scripts/release/check-release-archive-contents.py"
-      - "crab/scripts/release_cli_features.py"
-      - "crab/scripts/release/generate-release-manifest.py"
-      - "crab/scripts/release/check-shipped-binary-versions.py"
-      - "crab/scripts/release/dispatch-nfs-release-evidence.sh"
-      - "crab/scripts/release/docker/Dockerfile.linux-aarch64"
-      - "crab/scripts/release/docker/Dockerfile.linux-x86_64"
-      - "crab/scripts/docker/run-mount-nfs-linux-smoke.sh"
-      - "crab/scripts/release/install-binaries.py"
-      - "crab/scripts/nfs-evidence-summary.py"
-      - "crab/scripts/nfs-read-path-bench-report.py"
-      - "crab/scripts/release/release.sh"
-      - "crab/scripts/run-mount-nfs-macos-smoke.sh"
-      - "crab/scripts/run-mount-nfs-windows-smoke.ps1"
-      - "crab/scripts/release/seed-homebrew-tap.sh"
-      - "crab/scripts/release/update-homebrew.sh"
-      - "crab/scripts/verify-nfs-smoke-report.py"
+      - "scripts/check-architecture-gates.py"
+      - "scripts/test_check_architecture_gates.py"
+      - "scripts/release/check-auth-helper-packaging.py"
+      - "scripts/check-crate-behavior.py"
+      - "scripts/check-crab-types-admission.py"
+      - "scripts/check-crate-interface-builds.py"
+      - "scripts/check-sdk-features.py"
+      - "scripts/tests/test_check_sdk_features.py"
+      - "scripts/check-final-integration.py"
+      - "scripts/release/check-install-layout.py"
+      - "scripts/release/check-release-archive-contents.py"
+      - "scripts/release_cli_features.py"
+      - "scripts/release/generate-release-manifest.py"
+      - "scripts/release/check-shipped-binary-versions.py"
+      - "scripts/release/dispatch-nfs-release-evidence.sh"
+      - "scripts/release/docker/Dockerfile.linux-aarch64"
+      - "scripts/release/docker/Dockerfile.linux-x86_64"
+      - "scripts/docker/run-mount-nfs-linux-smoke.sh"
+      - "scripts/release/install-binaries.py"
+      - "scripts/nfs-evidence-summary.py"
+      - "scripts/nfs-read-path-bench-report.py"
+      - "scripts/release/release.sh"
+      - "scripts/run-mount-nfs-macos-smoke.sh"
+      - "scripts/run-mount-nfs-windows-smoke.ps1"
+      - "scripts/release/seed-homebrew-tap.sh"
+      - "scripts/release/update-homebrew.sh"
+      - "scripts/verify-nfs-smoke-report.py"
       - "crates/**"
       - "server/**"
       - "cli/**"
       - "packages/ui/src/lib/contracts.ts"
       - "packages/ui/scripts/contracts.mjs"
       - "packages/ui/tests/qualification/package-*.mjs"
-      - "crab/scripts/e2e/qualify_registry_storage.py"
-      - "crab/scripts/e2e/run_concurrent_push_smoke.py"
+      - "scripts/e2e/qualify_registry_storage.py"
+      - "scripts/e2e/run_concurrent_push_smoke.py"
       - "packages/ui/package.json"
   workflow_dispatch:
     inputs:
@@ -127,24 +127,21 @@ jobs:
         run: python3 -m unittest discover -s server/examples/ci
 
       - name: Run auth helper packaging check
-        working-directory: crab
         run: make auth-helper-packaging-check
 
       - name: Run release archive contents check
-        working-directory: crab
         run: make release-archive-contents-check
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run architecture checks
-        working-directory: crab
         run: make architecture-check
 
       - name: Check SDK dependency boundaries
         run: |
-          python3 -m unittest discover -s crab/scripts/tests -p test_check_sdk_features.py
-          python3 crab/scripts/check-sdk-features.py
+          python3 -m unittest discover -s scripts/tests -p test_check_sdk_features.py
+          python3 scripts/check-sdk-features.py
 
   # Split-crate checks reuse library artifacts; binary and integration checks share
   # executable builds. Two cohorts retain parallel feedback without duplicate targets.
@@ -181,25 +178,21 @@ jobs:
       - name: Run split-crate interface checks
         id: crate_interfaces
         continue-on-error: true
-        working-directory: crab
         run: make crate-interface-check
 
       - name: Run split-crate behavior checks
         id: crate_behavior
         continue-on-error: true
-        working-directory: crab
         run: make crate-behavior-check
 
       - name: Run split-crate clippy checks
         id: split_crate_clippy
         continue-on-error: true
-        working-directory: crab
         run: make split-crate-clippy-check
 
       - name: Run split-crate test checks
         id: split_crate_tests
         continue-on-error: true
-        working-directory: crab
         run: make split-crate-test-check
 
       - name: Fail when a split-crate contract failed
@@ -363,7 +356,7 @@ jobs:
           binary=$(cargo test -p crab-server --locked --lib --no-run --message-format=json |
             jq -r 'select(.reason == "compiler-artifact" and .target.name == "crab_server" and .executable != null) | .executable')
           test -x "$binary"
-          python3 -B crab/scripts/e2e/qualify_registry_storage.py "$binary" 2>&1 | tee -a "$evidence"
+          python3 -B scripts/e2e/qualify_registry_storage.py "$binary" 2>&1 | tee -a "$evidence"
           echo "REGISTRY_TEST_BINARY=$binary" >> "$GITHUB_ENV"
 
       - name: Verify native recovery, credential revocation, and protected merges
@@ -779,13 +772,11 @@ jobs:
       - name: Run shipped binary version checks
         id: shipped_binary_versions
         continue-on-error: true
-        working-directory: crab
         run: make shipped-binary-version-check
 
       - name: Run install layout check
         id: install_layout
         continue-on-error: true
-        working-directory: crab
         run: make install-layout-check
 
       - name: Run final integration checks
@@ -794,7 +785,6 @@ jobs:
         env:
           RUST_MIN_STACK: "8388608"
         continue-on-error: true
-        working-directory: crab
         run: make final-integration-check
 
       - name: Fail when a binary or integration contract failed

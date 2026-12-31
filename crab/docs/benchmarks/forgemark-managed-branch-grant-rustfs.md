@@ -159,9 +159,9 @@ set `BIN` to the release directory of the build under test.
 
 ```sh
 cargo build --release --locked -p crab-server -p crab-cli --bin crab --bin crab-server
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 60 --warmup 10 --settle-seconds 20
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 60 --warmup 10 --settle-seconds 20
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
 ```
 
 All 1,587 timed pushes on the updated build succeeded in A through C.

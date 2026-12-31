@@ -140,7 +140,7 @@ in the current guide. Review any change to the serialized identifier separately.
    when it has a caller. Use short directories under `server/crates/` and
    `cli/crates/`, package names like `crab-server-dataset-schema` and
    `publish = false`. Enforce private dependency direction in the
-   [architecture checks](../../scripts/check-architecture-gates.py).
+   [architecture checks](../../../scripts/check-architecture-gates.py).
    Shared crates cannot depend on product internals. Private crates cannot
    depend on the parent application or the other product.
 2. Pilot the [dataset schema parser](../../../server/src/api/datasets/index/features.rs)

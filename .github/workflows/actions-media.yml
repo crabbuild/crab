@@ -30,7 +30,7 @@ jobs:
           trap 'docker buildx rm "$builder"' EXIT
           options=()
           if [[ "$PLATFORM" == linux/amd64 ]]; then options+=(--linux-ci); fi
-          crab/scripts/release/build-actions-media.sh "$GITHUB_SHA" "$(date -d '+14 days' +%s)" candidate "${options[@]}"
+          scripts/release/build-actions-media.sh "$GITHUB_SHA" "$(date -d '+14 days' +%s)" candidate "${options[@]}"
       - name: Rehearse offline signing and verification with disposable keys
         run: |
           set -euo pipefail
@@ -41,7 +41,7 @@ jobs:
             openssl genpkey -algorithm ED25519 -out "$work/$key.pem"
           done
           digest=$(sha256sum candidate/media/catalog.json | cut -d' ' -f1)
-          python3 -B crab/scripts/release/sign_actions.py candidate/media \
+          python3 -B scripts/release/sign_actions.py candidate/media \
             --source "$GITHUB_SHA" --platform "$PLATFORM" --sha256 "$digest" \
             --release-key "$work/release.pem" --installer-key "$work/installer.pem" --output "$work/dist"
           openssl pkey -in "$work/installer.pem" -pubout -out "$work/installer.pub"

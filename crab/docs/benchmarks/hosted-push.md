@@ -1,6 +1,6 @@
 # Hosted push comparison
 
-[End-to-end fixture](../../scripts/e2e/benchmark_hosted_transfers.py) · [Measurements](hosted-push.json) · [Initial investigation](hosted-transfers.md)
+[End-to-end fixture](../../../scripts/e2e/benchmark_hosted_transfers.py) · [Measurements](hosted-push.json) · [Initial investigation](hosted-transfers.md)
 
 For the follow-up on small edits, see [one-byte pushes](hosted-tiny-push.md).
 It compares main, paired pin checks and committed writer cleanup at
@@ -86,7 +86,7 @@ does no range reads. The totals include overlapping maintenance work.
 
 ## How to reproduce
 
-Use the [fixture prerequisites](../../scripts/e2e/run_serverless_git_rustfs.py)
+Use the [fixture prerequisites](../../../scripts/e2e/run_serverless_git_rustfs.py)
 and [server build instructions](../../../server/docs/development.md).
 Build the baseline and candidate in their own checkouts from each root.
 
@@ -100,9 +100,9 @@ new storage, a private hosted repository and isolated client accounts.
 
 ```sh
 export TMPDIR="$HOME/Workspace"
-python3 -B crab/scripts/e2e/benchmark_hosted_transfers.py \
+python3 -B scripts/e2e/benchmark_hosted_transfers.py \
   "$BASE/crab" "$BASE/crab-server" --push-only
-python3 -B crab/scripts/e2e/benchmark_hosted_transfers.py \
+python3 -B scripts/e2e/benchmark_hosted_transfers.py \
   target/debug/crab target/debug/crab-server --negotiate
 ```
 

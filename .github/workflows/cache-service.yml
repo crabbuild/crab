@@ -14,7 +14,7 @@ on:
       - "crates/crab-staging/**"
       - "crates/crab-storage/**"
       - "crates/crab-xet/**"
-      - "crab/Makefile"
+      - "Makefile"
       - "cli/src/cache/**"
       - "cli/src/git/**"
       - "cli/src/metadata/**"
@@ -26,9 +26,9 @@ on:
       - "cli/src/cmd/gc/**"
       - "cli/src/coordination/**"
       - "crab/deploy/cache-service/**"
-      - "crab/scripts/validate-cache-service-manifests.sh"
-      - "crab/scripts/verify-cache-service-smoke-report.py"
-      - "crab/scripts/e2e/*cache_service_rustfs_smoke.py"
+      - "scripts/validate-cache-service-manifests.sh"
+      - "scripts/verify-cache-service-smoke-report.py"
+      - "scripts/e2e/*cache_service_rustfs_smoke.py"
       - "packages/web/content/docs/cli/cache-service/**"
   pull_request:
     paths:
@@ -40,7 +40,7 @@ on:
       - "crates/crab-staging/**"
       - "crates/crab-storage/**"
       - "crates/crab-xet/**"
-      - "crab/Makefile"
+      - "Makefile"
       - "cli/src/cache/**"
       - "cli/src/git/**"
       - "cli/src/metadata/**"
@@ -52,9 +52,9 @@ on:
       - "cli/src/cmd/gc/**"
       - "cli/src/coordination/**"
       - "crab/deploy/cache-service/**"
-      - "crab/scripts/validate-cache-service-manifests.sh"
-      - "crab/scripts/verify-cache-service-smoke-report.py"
-      - "crab/scripts/e2e/*cache_service_rustfs_smoke.py"
+      - "scripts/validate-cache-service-manifests.sh"
+      - "scripts/verify-cache-service-smoke-report.py"
+      - "scripts/e2e/*cache_service_rustfs_smoke.py"
       - "packages/web/content/docs/cli/cache-service/**"
   workflow_dispatch:
 
@@ -113,10 +113,9 @@ jobs:
           aws --version
 
       - name: Check smoke safety and evidence contracts
-        run: python3 crab/scripts/e2e/test_run_cache_service_rustfs_smoke.py
+        run: python3 scripts/e2e/test_run_cache_service_rustfs_smoke.py
 
       - name: Validate cache service manifests
-        working-directory: crab
         run: make cache-service-validate-manifests
 
       - name: Build crab-cache-server
@@ -158,7 +157,6 @@ jobs:
           RUSTFS_SECRET_KEY: ${{ env.CACHE_SERVICE_RUSTFS_SECRET_KEY }}
 
       - name: Run cache-service RustFS smoke
-        working-directory: crab
         run: make cache-service-rustfs-smoke
         env:
           CACHE_SERVICE_RUSTFS_EXTRA_ARGS: >-
@@ -168,7 +166,6 @@ jobs:
             --max-cache-bytes 16777216
 
       - name: Verify smoke report evidence
-        working-directory: crab
         run: make cache-service-verify-smoke-report
         env:
           CACHE_SERVICE_RUSTFS_REPORT: ${{ env.CACHE_SERVICE_RUSTFS_ROOT }}/${{ env.CACHE_SERVICE_RUSTFS_RUN_ID }}/artifacts/report.json
@@ -187,7 +184,7 @@ jobs:
 
       - name: Audit smoke through the harness entry point
         run: >-
-          python3 crab/scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report
+          python3 scripts/e2e/run_cache_service_rustfs_smoke.py --audit-report
           "${CACHE_SERVICE_RUSTFS_ROOT}/${CACHE_SERVICE_RUSTFS_RUN_ID}/artifacts/report.json"
 
       - name: Capture RustFS logs

@@ -184,7 +184,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CRAB_CDN_RELEASE_EVIDENCE: ${{ vars.CRAB_CDN_RELEASE_EVIDENCE }}
           RELEASE_SOURCE_SHA: ${{ steps.release.outputs.source_sha }}
-        run: python3 -B crab/scripts/release/verify-cdn-release-evidence.py --source-sha "$RELEASE_SOURCE_SHA"
+        run: python3 -B scripts/release/verify-cdn-release-evidence.py --source-sha "$RELEASE_SOURCE_SHA"
 
   desktop:
     name: Build desktop release
@@ -282,7 +282,7 @@ jobs:
           fi
 
           export PATH="$GITHUB_WORKSPACE/target/release:$PATH"
-          GITHUB_SHA="$release_sha" python3 crab/scripts/e2e/run_dvc_workflow_smoke.py \
+          GITHUB_SHA="$release_sha" python3 scripts/e2e/run_dvc_workflow_smoke.py \
             --root "${WORKFLOW_RUSTFS_ROOT}" \
             --run-id "${WORKFLOW_RUSTFS_RUN_ID}" \
             --bucket "${WORKFLOW_RUSTFS_BUCKET}" \
@@ -293,7 +293,7 @@ jobs:
             --min-free-bytes 1073741824
       - name: Verify exact-commit workflow evidence
         run: |
-          python3 crab/scripts/e2e/verify_workflow_evidence.py \
+          python3 scripts/e2e/verify_workflow_evidence.py \
             "${WORKFLOW_RUSTFS_ROOT}/${WORKFLOW_RUSTFS_RUN_ID}/artifacts/report.json" \
             --source-sha "${{ needs.prepare.outputs.source_sha }}" \
             --run-id "${GITHUB_RUN_ID}" \
@@ -338,7 +338,6 @@ jobs:
           workspaces: ". -> target"
 
       - name: Run locked replica feature matrix
-        working-directory: crab
         run: make replica-feature-matrix-all-locked
 
       - name: Validate replica evidence schemas
@@ -441,7 +440,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          crab/scripts/release/verify-replica-release-evidence.sh \
+          scripts/release/verify-replica-release-evidence.sh \
             "$REPLICA_RELEASE_EVIDENCE_DIR" \
             replica-release-evidence-verify.json \
             "$REPLICA_RELEASE_EVIDENCE_EXPECTED_RUN_ID"
@@ -683,17 +682,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          make -C crab nfs-release-gate \
-            NFS_RELEASE_EVIDENCE_DIR=../nfs-release-evidence \
+          make nfs-release-gate \
+            NFS_RELEASE_EVIDENCE_DIR=nfs-release-evidence \
             NFS_RELEASE_EXPECTED_RUN_SUFFIX="${NFS_RELEASE_EXPECTED_RUN_SUFFIX}" \
             NFS_RELEASE_EXPECTED_GIT_COMMIT="${NFS_RELEASE_EXPECTED_GIT_COMMIT}" \
-            NFS_RELEASE_SUMMARY_OUTPUT=../nfs-release-smoke-summary.json \
+            NFS_RELEASE_SUMMARY_OUTPUT=nfs-release-smoke-summary.json \
             NFS_RELEASE_VERIFY_ARGS="${NFS_RELEASE_VERIFY_ARGS}"
 
       - name: Summarize retained native NFS release evidence
         if: always()
         run: |
-          python3 crab/scripts/nfs-evidence-summary.py smoke \
+          python3 scripts/nfs-evidence-summary.py smoke \
             --summary nfs-release-smoke-summary.json \
             --output "$GITHUB_STEP_SUMMARY" \
             --append \
@@ -729,7 +728,6 @@ jobs:
           key: release-nfs-feature-gate
 
       - name: Run NFS feature gate
-        working-directory: crab
         run: make nfs-feature-gate
 
   workflow-native-release-gate:
@@ -1035,8 +1033,8 @@ jobs:
 
       - name: Verify Git capability contract
         run: |
-          python3 crab/scripts/verify_git_capability_matrix.py
-          python3 crab/scripts/tests/test_verify_git_capability_matrix.py
+          python3 scripts/verify_git_capability_matrix.py
+          python3 scripts/tests/test_verify_git_capability_matrix.py
 
       - name: Install smoke dependencies
         run: |
@@ -1083,7 +1081,7 @@ jobs:
 
       - name: Run lifecycle against the packaged artifact
         run: |
-          python3 crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
+          python3 scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
             --crab-bin "$RUNNER_TEMP/protocol-v2-release-bin/crab" \
             --backend rustfs \
             --bucket "$CRAB_E2E_BUCKET" \
@@ -1237,7 +1235,7 @@ jobs:
 
       - name: Run lifecycle against exact artifact
         run: |
-          python3 crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
+          python3 scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
             --crab-bin "$RUNNER_TEMP/protocol-v2-release-bin/crab" \
             --rollback-crab-bin "$RUNNER_TEMP/protocol-v2-rollback/crab" \
             --rollback-crab-tag v1.0.1 \
@@ -1252,7 +1250,7 @@ jobs:
 
       - name: Enforce all declared capability evidence
         run: |
-          python3 crab/scripts/verify_git_capability_matrix.py \
+          python3 scripts/verify_git_capability_matrix.py \
             --report "$CRAB_E2E_ROOT/$CRAB_E2E_RUN_ID/artifacts/report.json" \
             --profile linux-rustfs-release \
             --git-version "${{ matrix.git_version }}" \
@@ -1335,7 +1333,7 @@ jobs:
 
       - name: Run lifecycle against AWS S3
         run: |
-          python3 crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
+          python3 scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
             --crab-bin "$GITHUB_WORKSPACE/release-bin/crab" \
             --backend s3 \
             --require-existing-bucket \
@@ -1449,14 +1447,14 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ runner.os }}" = "Windows" ]; then
-            py -3 crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
+            py -3 scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
               --crab-bin "$GITHUB_WORKSPACE/release-bin/crab.exe" \
               --backend s3 --require-existing-bucket \
               --bucket "$CRAB_E2E_BUCKET" --endpoint-url "" \
               --root "$CRAB_E2E_ROOT" --run-id "$CRAB_E2E_RUN_ID" \
               --source-root "$GITHUB_WORKSPACE"
           else
-            python3 crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
+            python3 scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py \
               --crab-bin "$GITHUB_WORKSPACE/release-bin/crab" \
               --backend s3 --require-existing-bucket \
               --bucket "$CRAB_E2E_BUCKET" --endpoint-url "" \
@@ -1607,7 +1605,7 @@ jobs:
 
       - name: Generate public release manifest
         run: >-
-          python3 crab/scripts/release/generate-release-manifest.py
+          python3 scripts/release/generate-release-manifest.py
           "${{ needs.prepare.outputs.tag }}" dist
 
       - name: Publish GitHub release
@@ -1719,4 +1717,4 @@ jobs:
             exit 0
           fi
           TAG="${{ needs.prepare.outputs.tag }}"
-          crab/scripts/release/update-homebrew.sh "$TAG"
+          scripts/release/update-homebrew.sh "$TAG"

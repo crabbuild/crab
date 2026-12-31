@@ -72,7 +72,7 @@
       "evidence": {
         "workflow": ".github/workflows/release.yml",
         "job": "protocol-v2-git-compatibility-release-gate",
-        "runner": "crab/scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py"
+        "runner": "scripts/e2e/run_protocol_v2_partial_clone_rustfs_smoke.py"
       }
     },
     {

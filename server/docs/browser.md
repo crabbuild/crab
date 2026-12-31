@@ -1266,10 +1266,10 @@ a Git commit before listing or downloading files, writes the Crab manifest,
 and records the export and card commits in `huggingface-source.json`.
 
 ```bash
-uv run crab/scripts/import_hf_dataset.py \
+uv run scripts/import_hf_dataset.py \
   cornell-movie-review-data/rotten_tomatoes ./rotten-tomatoes --dry-run
 
-uv run crab/scripts/import_hf_dataset.py \
+uv run scripts/import_hf_dataset.py \
   cornell-movie-review-data/rotten_tomatoes ./rotten-tomatoes
 ```
 

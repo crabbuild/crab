@@ -181,7 +181,7 @@ Start at the repository root with a writable `$HOME/Workspace` and the
 local `mc` alias configured. Use a fresh test bucket and prefix.
 
 ```bash
-make -C crab install
+make install
 scratch=$(mktemp -d "$HOME/Workspace/crab-e2e.XXXXXX")
 cd "$scratch"
 mc mb local-crab/crab-e2e 2>/dev/null
@@ -209,7 +209,7 @@ it after hydration.
 To exercise AI-agent style concurrent pushes, run the command-level harness:
 
 ```bash
-crab/scripts/e2e/run_concurrent_push_smoke.py \
+scripts/e2e/run_concurrent_push_smoke.py \
   --agents 16 \
   --same-branch-agents 8 \
   --lock-wait-secs 30 \
@@ -304,7 +304,7 @@ as success. Both cases verify the exact ref and content through protocol v2.
 To exercise the opt-in same-branch agent integration loop, add:
 
 ```bash
-crab/scripts/e2e/run_concurrent_push_smoke.py \
+scripts/e2e/run_concurrent_push_smoke.py \
   --agents 16 \
   --same-branch-agents 8 \
   --rebase-on-non-fast-forward \

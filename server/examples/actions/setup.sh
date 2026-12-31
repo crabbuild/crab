@@ -9,11 +9,11 @@ umask 077
 source_dir=$HOME/source
 server=$source_dir/server
 example=$server/examples/actions
-verify=$source_dir/crab/scripts/release/verify_actions_catalog.py
+verify=$source_dir/scripts/release/verify_actions_catalog.py
 revision=$1
 mkdir cells approvals
 platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}')
-bash "$source_dir/crab/scripts/release/build-actions-media.sh" "$revision" "$(date -d '+7 days' +%s)" candidate
+bash "$source_dir/scripts/release/build-actions-media.sh" "$revision" "$(date -d '+7 days' +%s)" candidate
 mv candidate/media .
 rmdir candidate
 openssl genpkey -algorithm ED25519 -out release.pem

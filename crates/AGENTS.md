@@ -14,7 +14,7 @@ Scoped rules for `crates/`, `cli/` and `server/`. Root `AGENTS.md` also applies.
 
 ### CLI
 
-- `crab-cli` — the `crab` binary, `git-remote-crab` dispatch, command policy, and CLI integration tests. The library target is `crab`. Workspace automation lives under `crab/` at the repository root.
+- `crab-cli` — the `crab` binary, `git-remote-crab` dispatch, command policy, and CLI integration tests. The library target is `crab`. Workspace automation lives in `Makefile` and `scripts/` at the repository root.
 
 ### Contracts, Git, and Pure Comparison
 

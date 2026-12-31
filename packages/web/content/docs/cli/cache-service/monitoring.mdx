@@ -191,7 +191,6 @@ rejected to retain its evidence. The harness does not delete the bucket after
 completion.
 
 ```bash
-cd crab
 make cache-service-rustfs-smoke
 ```
 
@@ -272,9 +271,8 @@ attempt. To reproduce the same product gate locally after downloading the
 retained artifact:
 
 ```text
-cd crab
 make cache-service-release-gate \
-  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \
+  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=cache-service-release-evidence \
   CACHE_SERVICE_RELEASE_EXPECTED_RUN_ID=gha-<run-id>-<attempt>
 ```
 
@@ -282,7 +280,7 @@ The target builds `crab-cache-server` and runs:
 
 ```text
 crab-cache-server evidence gate \
-  --evidence-dir ../cache-service-release-evidence \
+  --evidence-dir cache-service-release-evidence \
   --expected-run-id gha-<run-id>-<attempt> \
   --output cache-service-release-evidence-verify.json \
   --summary-output cache-service-release-evidence-summary.json \

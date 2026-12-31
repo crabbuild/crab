@@ -305,10 +305,10 @@ Phase-owned artifacts:
 - Phase 0: `crab/docs/architecture/s3-gateway-contract.md`, the exact protocol,
   semantic decisions, supported feature cells and error mapping.
 - Phase 2: `crates/crab-s3-gateway/` exists. The pinned
-  `crab/scripts/e2e/s3_gateway_ecosystem.py` runner qualifies twenty unchanged
+  `scripts/e2e/s3_gateway_ecosystem.py` runner qualifies twenty unchanged
   CLI, SDK, dataframe, distributed-compute, and table-format clients against a
   real packaged gateway. The dependency-free
-  `crab/scripts/e2e/s3_gateway_workload.py` runner performs signed 4 KiB,
+  `scripts/e2e/s3_gateway_workload.py` runner performs signed 4 KiB,
   16-writer contention checks, paginated acknowledgement verification, and
   time-window degradation detection, with an optional direct S3 transport
   comparison. A direct S3 endpoint is not equivalent to direct Crab SDK
@@ -357,7 +357,7 @@ Phase-owned artifacts:
 Proposed runner interface, to implement in phase 2 and extend per phase:
 
 ```text
-python3 -B crab/scripts/e2e/qualify_s3_gateway.py \
+python3 -B scripts/e2e/qualify_s3_gateway.py \
   --endpoint <gateway-https-url> --repository <isolated-test-repo> \
   --suite <catalog|read|list|write|multipart|repository|recovery|performance|deployment> \
   --report <external-workspace>/gateway-report.json

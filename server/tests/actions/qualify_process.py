@@ -336,7 +336,7 @@ def qualify(args, root, log):
     if args.installer:
         verifier = ["-I", args.installer]
     else:
-        verifier = ["-B", HERE.parents[2] / "crab/scripts/release/verify_actions_catalog.py"]
+        verifier = ["-B", HERE.parents[2] / "scripts/release/verify_actions_catalog.py"]
     receipt = json.loads(subprocess.check_output([
         sys.executable, *verifier, media, "--key", args.key,
         "--source", args.source, "--platform", target,

@@ -28,7 +28,7 @@ optional storage-class header on ordinary GET/HEAD responses.
 
 Implementation: `crates/crab-s3-gateway/src/gateway.rs`. The regression and
 previously missing operation coverage now run through the existing signed
-Boto3 client, `crab/scripts/e2e/s3_gateway_boto3.py`, used by packaged-image CI.
+Boto3 client, `scripts/e2e/s3_gateway_boto3.py`, used by packaged-image CI.
 The protocol dependency remains the unmodified pinned `s3s` 0.14.1.
 
 ## Observed results
@@ -68,7 +68,7 @@ environment, and a capacity-managed scratch directory:
 
 ```sh
 TMPDIR="$QUALIFICATION_SCRATCH" \
-  python3 -B crab/scripts/e2e/s3_gateway_boto3.py \
+  python3 -B scripts/e2e/s3_gateway_boto3.py \
   --endpoint "$S3_GATEWAY_ENDPOINT" \
   --bucket "$S3_GATEWAY_REPOSITORY" \
   --large-object-bytes 536870912 \

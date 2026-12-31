@@ -157,7 +157,7 @@ to that tree. The SHA-256 digests stayed unchanged throughout both runs.
 
 1. Use a fresh native RustFS instance on the internal SSD for each pair,
    independent prefixes, working copies and caches on the workspace volume,
-   and separate [counting proxies](../../scripts/e2e/run_concurrent_push_smoke.py)
+   and separate [counting proxies](../../../scripts/e2e/run_concurrent_push_smoke.py)
    for each writer, fetch and pull. Leave concurrent host workloads running.
 2. Walk `git rev-list --first-parent --reverse --parents <tip>`. Use the
    first two commits for setup and grant registration, then repack. Exclude

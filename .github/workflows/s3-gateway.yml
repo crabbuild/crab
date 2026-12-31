@@ -10,6 +10,8 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "crab/**"
+      - "scripts/**"
+      - "Makefile"
       - "crates/**"
       - "server/**"
       - "cli/**"
@@ -280,14 +282,14 @@ jobs:
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.24.x"
-          cache-dependency-path: crab/scripts/e2e/s3_gateway_clients/go/go.sum
+          cache-dependency-path: scripts/e2e/s3_gateway_clients/go/go.sum
 
       - name: Install pinned ecosystem qualification clients
         run: |
           python3 -m venv "${RUNNER_TEMP}/crab-s3-gateway-boto3"
           "${RUNNER_TEMP}/crab-s3-gateway-boto3/bin/pip" install \
             --disable-pip-version-check --no-cache-dir --quiet \
-            --requirement crab/scripts/e2e/s3_gateway_ecosystem_requirements.txt
+            --requirement scripts/e2e/s3_gateway_ecosystem_requirements.txt
           curl --fail --location --silent --show-error \
             https://github.com/duckdb/duckdb/releases/download/v1.5.5/duckdb_cli-linux-amd64.zip \
             --output "${RUNNER_TEMP}/duckdb-cli.zip"
@@ -304,15 +306,15 @@ jobs:
 
       - name: Verify qualification evidence contract
         run: |
-          python3 -B crab/scripts/e2e/run_s3_gateway_orphan_cleanup.py \
+          python3 -B scripts/e2e/run_s3_gateway_orphan_cleanup.py \
             --help >/dev/null
           python3 -B -m unittest \
-            crab/scripts/e2e/test_s3_gateway_qualification_report.py \
-            crab/scripts/e2e/test_s3_gateway_workload.py \
-            crab/scripts/e2e/test_s3_gateway_ecosystem.py
-          python3 -B -m unittest crab/scripts/e2e/test_s3_gateway_orphan_cleanup.py
-          python3 -B crab/scripts/e2e/s3_gateway_boto3.py --help >/dev/null
-          python3 -B crab/scripts/e2e/s3_gateway_ecosystem.py --help >/dev/null
+            scripts/e2e/test_s3_gateway_qualification_report.py \
+            scripts/e2e/test_s3_gateway_workload.py \
+            scripts/e2e/test_s3_gateway_ecosystem.py
+          python3 -B -m unittest scripts/e2e/test_s3_gateway_orphan_cleanup.py
+          python3 -B scripts/e2e/s3_gateway_boto3.py --help >/dev/null
+          python3 -B scripts/e2e/s3_gateway_ecosystem.py --help >/dev/null
 
       - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
@@ -360,7 +362,7 @@ jobs:
 
       - name: Qualify single-container setup and replacement
         run: >-
-          python3 -B crab/scripts/e2e/s3_gateway_container.py
+          python3 -B scripts/e2e/s3_gateway_container.py
           --image crab-s3-gateway:test --rustfs-image "${RUSTFS_IMAGE}"
 
       - name: Start RustFS and initialize repository
@@ -1110,9 +1112,9 @@ jobs:
             "${qualification_root}/range.bin" >/dev/null
           test "$(wc -c < "${qualification_root}/range.bin" | tr -d ' ')" = 65536
 
-          python3 -m unittest crab/scripts/e2e/test_s3_sigv4_streaming.py
+          python3 -m unittest scripts/e2e/test_s3_sigv4_streaming.py
           streaming_key=main/qualification/streaming-signed.bin
-          python3 crab/scripts/e2e/s3_sigv4_streaming.py \
+          python3 scripts/e2e/s3_sigv4_streaming.py \
             --endpoint "${endpoint}" --bucket "${bucket}" \
             --key "${streaming_key}" --input "${qualification_root}/input.bin"
           aws --endpoint-url "${endpoint}" s3api get-object \
@@ -1137,7 +1139,7 @@ jobs:
 
           tampered_key=main/qualification/streaming-tampered.bin
           head -c 8192 /dev/zero > "${qualification_root}/tampered-input.bin"
-          python3 crab/scripts/e2e/s3_sigv4_streaming.py \
+          python3 scripts/e2e/s3_sigv4_streaming.py \
             --endpoint "${endpoint}" --bucket "${bucket}" \
             --key "${tampered_key}" \
             --input "${qualification_root}/tampered-input.bin" \
@@ -1229,7 +1231,7 @@ jobs:
 
           S3_GATEWAY_BOTO3_ACCESS_KEY="${GATEWAY_ACCESS_KEY}" \
           S3_GATEWAY_BOTO3_SECRET_KEY="${GATEWAY_SECRET_KEY}" \
-          python3 crab/scripts/e2e/s3_gateway_boto3.py \
+          python3 scripts/e2e/s3_gateway_boto3.py \
             --endpoint "${endpoint}" --bucket "${bucket}" \
             --xet-fixture "${xet_root}/source/qualification/xet-large.bin" \
             --large-object-bytes $((512 * 1024 * 1024)) \
@@ -1242,7 +1244,7 @@ jobs:
           cmp "${native_root}/s3-lfs-read.bin" "${native_root}/source/lfs.dat"
           S3_GATEWAY_BOTO3_ACCESS_KEY="${GATEWAY_ACCESS_KEY}" \
           S3_GATEWAY_BOTO3_SECRET_KEY="${GATEWAY_SECRET_KEY}" \
-          python3 crab/scripts/e2e/s3_gateway_boto3.py \
+          python3 scripts/e2e/s3_gateway_boto3.py \
             --endpoint "${endpoint}" --bucket gateway-native-repository \
             --xet-fixture "${native_root}/source/xet.bin" --xet-key main/xet.bin \
             --report "${RUNNER_TEMP}/crab-s3-gateway-evidence/boto3-native-proof.json"
@@ -1417,7 +1419,7 @@ jobs:
           S3_GATEWAY_ECOSYSTEM_ACCESS_KEY: ${{ env.GATEWAY_ACCESS_KEY }}
           S3_GATEWAY_ECOSYSTEM_SECRET_KEY: ${{ env.GATEWAY_SECRET_KEY }}
         run: |
-          python3 -B crab/scripts/e2e/s3_gateway_ecosystem.py \
+          python3 -B scripts/e2e/s3_gateway_ecosystem.py \
             --endpoint http://127.0.0.1:18080 \
             --bucket gateway-native-repository \
             --work-dir "${RUNNER_TEMP}/crab-s3-gateway-ecosystem" \
@@ -1430,7 +1432,7 @@ jobs:
           S3_GATEWAY_WORKLOAD_ACCESS_KEY: ${{ env.GATEWAY_ACCESS_KEY }}
           S3_GATEWAY_WORKLOAD_SECRET_KEY: ${{ env.GATEWAY_SECRET_KEY }}
         run: |
-          python3 -B crab/scripts/e2e/s3_gateway_workload.py \
+          python3 -B scripts/e2e/s3_gateway_workload.py \
             --gateway-endpoint http://127.0.0.1:18080 \
             --gateway-bucket gateway-native-repository \
             --duration-seconds 300 --window-seconds 30 --writers 16 \
@@ -1559,7 +1561,7 @@ jobs:
           }
           trap stop_owner EXIT
           set +e
-          python3 -B crab/scripts/e2e/s3_gateway_workload.py \
+          python3 -B scripts/e2e/s3_gateway_workload.py \
             --gateway-endpoint http://127.0.0.1:18080 \
             --gateway-bucket gateway-repository \
             --duration-seconds "${duration_seconds}" \
@@ -1609,7 +1611,7 @@ jobs:
       - name: Verify multipart orphan cleanup after process kill
         id: cleanup
         run: >-
-          python3 -B crab/scripts/e2e/run_s3_gateway_orphan_cleanup.py
+          python3 -B scripts/e2e/run_s3_gateway_orphan_cleanup.py
           --qualification-root "${RUNNER_TEMP}/crab-s3-gateway-client"
           --part-file "${RUNNER_TEMP}/crab-s3-gateway-client/registration-08.bin"
           --proof "${RUNNER_TEMP}/crab-s3-gateway-client/multipart-cleanup-proof.json"
@@ -1807,7 +1809,7 @@ jobs:
           qualification_root="${RUNNER_TEMP}/crab-s3-gateway-client"
           gateway_image_id="$(docker image inspect crab-s3-gateway:test \
             --format '{{.Id}}' 2>/dev/null || printf unavailable)"
-          python3 crab/scripts/e2e/s3_gateway_qualification_report.py produce \
+          python3 scripts/e2e/s3_gateway_qualification_report.py produce \
             --report "${report_root}/report.json" \
             --repository "${GITHUB_WORKSPACE}" \
             --metrics "${qualification_root}/metrics.txt" \
@@ -1870,7 +1872,7 @@ jobs:
             echo "qualification report exposed credential material" >&2
             exit 1
           fi
-          python3 crab/scripts/e2e/s3_gateway_qualification_report.py verify \
+          python3 scripts/e2e/s3_gateway_qualification_report.py verify \
             --report "${report}" \
             --source-sha "${GITHUB_SHA}" \
             --run-id "${GITHUB_RUN_ID}" \

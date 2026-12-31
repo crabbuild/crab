@@ -835,10 +835,10 @@ These are the cross-path rules. Read them before changing any owner above.
 | Auth or routing | `server/src/server/http/mod.rs` | `server/src/server/http/boundary.rs`, `src/auth/mod.rs` |
 | Read readiness | `server/src/repository/mod.rs` | `src/server/background.rs`, `src/repository/maintenance.rs`, `crates/crab-write/src/generation/mod.rs` |
 | Dataset SQL and worker protocol | `server/src/api/datasets/sharded/sql.rs` | `src/sql_worker/mod.rs`, `src/iceberg/query/mod.rs`, `src/iceberg/scan_plan.rs`, `src/api/datasets/queries.rs`, `src/cells/repository/dataset_sql.rs`, `src/api/datasets/tests.rs`, `src/server/peer_e2e_tests/datasets.rs` |
-| Native Lance retrieval and PR comparison | `server/src/api/datasets/lance/nearest.rs` | `lance-reader/src/nearest.rs`, `src/api/datasets/lance/worker.rs`, `src/s3/tests/lancedb.rs`, `crab/scripts/e2e/qualify_lance_commit.py` |
-| Replica-local Lance serving | `src/api/datasets/search/live.rs` | `src/api/datasets/lance/releases.rs`, `src/cells/repository/lance_releases.rs`, `crab/scripts/e2e/qualify_lance_releases.py`, `crab/scripts/e2e/verify_lance_replicas.py`, `src/server/peer_e2e_tests/lance_fleet.rs` |
-| Protected Lance release checks | `examples/ci/retrieval_checks.py` | `examples/ci/lance_release.py`, `src/cells/repository/integrations/policies.rs`, `src/api/integrations/pipelines/tests/policies.rs`, `crab/scripts/e2e/qualify_lance_release.py` |
-| Git LFS dataset qualification | `server/src/api/datasets/qualification/taxi.rs` | `crab/scripts/e2e/run_dataset_scale.py`, `crab/scripts/verify-dataset-scale-report.py` |
+| Native Lance retrieval and PR comparison | `server/src/api/datasets/lance/nearest.rs` | `lance-reader/src/nearest.rs`, `src/api/datasets/lance/worker.rs`, `src/s3/tests/lancedb.rs`, `scripts/e2e/qualify_lance_commit.py` |
+| Replica-local Lance serving | `src/api/datasets/search/live.rs` | `src/api/datasets/lance/releases.rs`, `src/cells/repository/lance_releases.rs`, `scripts/e2e/qualify_lance_releases.py`, `scripts/e2e/verify_lance_replicas.py`, `src/server/peer_e2e_tests/lance_fleet.rs` |
+| Protected Lance release checks | `examples/ci/retrieval_checks.py` | `examples/ci/lance_release.py`, `src/cells/repository/integrations/policies.rs`, `src/api/integrations/pipelines/tests/policies.rs`, `scripts/e2e/qualify_lance_release.py` |
+| Git LFS dataset qualification | `server/src/api/datasets/qualification/taxi.rs` | `scripts/e2e/run_dataset_scale.py`, `scripts/verify-dataset-scale-report.py` |
 | Sharded Parquet queries and preparation | `server/src/api/datasets/sharded/mod.rs` | `src/api/datasets/index/worker.rs`, `src/cells/repository/dataset_jobs.rs`, `src/metrics/datasets.rs`, `docs/repository-apis.md` |
 | Management and capacity | `server/src/server/management/mod.rs` | `src/server/capacity.rs`, `src/metrics/mod.rs` |
 | Git imports and private organization forks | `server/src/git_import/mod.rs` | `src/git_import/source.rs` (validation), `src/git_import/native/mod.rs` (diskless protocol-v2 import), `src/git_import/lfs.rs` (source LFS copy), `src/git_import/git.rs` (fork process isolation), `src/git/receive/fork_lfs.rs` (fork LFS copy), `crates/crab-remote/src/prepare/capsule.rs` (shared Xet verification), `src/catalog/mod.rs` (fork lineage and access) |
@@ -892,8 +892,8 @@ cargo test -p crab-server --locked --lib git::receive::tests
 
 These are focused checks, not full runtime qualification. Use affected-consumer
 checks and dedicated CI for broader behavior. Existing interface/behavior slices
-are in `crab/scripts/check-crate-interface-builds.py` and
-`crab/scripts/check-crate-behavior.py`.
+are in `scripts/check-crate-interface-builds.py` and
+`scripts/check-crate-behavior.py`.
 
 Dedicated and explicitly ignored qualifications:
 

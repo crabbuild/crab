@@ -160,7 +160,6 @@ crab doctor --cache-service-active-probe --json
 Run the RustFS/S3 smoke in staging:
 
 ```bash
-cd crab
 make cache-service-onboarding-rustfs-smoke \
   CACHE_SERVICE_RUSTFS_ENDPOINT=http://127.0.0.1:9000 \
   CACHE_SERVICE_RUSTFS_BUCKET=crab
@@ -171,6 +170,6 @@ by release CI:
 
 ```bash
 make cache-service-release-gate \
-  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \
+  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=cache-service-release-evidence \
   CACHE_SERVICE_RELEASE_EXPECTED_RUN_ID=gha-<github-run-id>-<attempt>
 ```

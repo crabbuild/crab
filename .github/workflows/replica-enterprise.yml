@@ -7,11 +7,11 @@ on:
       - ".github/workflows/replica-enterprise.yml"
       - ".github/workflows/replica-live-evidence.yml"
       - "Cargo.lock"
-      - "crab/Makefile"
+      - "Makefile"
       - "cli/Cargo.toml"
       - "crab/docs/guides/gitiox-replica.md"
-      - "crab/scripts/check-replica-feature-matrix.sh"
-      - "crab/scripts/check-replica-live-env.sh"
+      - "scripts/check-replica-feature-matrix.sh"
+      - "scripts/check-replica-live-env.sh"
       - "cli/schemas/replica*.json"
       - "cli/src/cmd/replica.rs"
       - "cli/src/cmd/push.rs"
@@ -24,11 +24,11 @@ on:
       - ".github/workflows/replica-enterprise.yml"
       - ".github/workflows/replica-live-evidence.yml"
       - "Cargo.lock"
-      - "crab/Makefile"
+      - "Makefile"
       - "cli/Cargo.toml"
       - "crab/docs/guides/gitiox-replica.md"
-      - "crab/scripts/check-replica-feature-matrix.sh"
-      - "crab/scripts/check-replica-live-env.sh"
+      - "scripts/check-replica-feature-matrix.sh"
+      - "scripts/check-replica-live-env.sh"
       - "cli/schemas/replica*.json"
       - "cli/src/cmd/replica.rs"
       - "cli/src/cmd/push.rs"
@@ -80,7 +80,6 @@ jobs:
           workspaces: ". -> target"
 
       - name: Run replica feature matrix
-        working-directory: crab
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.include_all_cloud }}" != "true" ]; then

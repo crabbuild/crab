@@ -24,7 +24,7 @@ scoped to the impersonated service account's permissions.
 
 ## Prerequisites
 
-- Crab installed (`make -C crab install`)
+- Crab installed (`make install`)
 - An OIDC-compliant corporate IdP
 - A GCP project with GCS buckets for crab repositories
 - IAM permissions to create Workload Identity Pools (platform admin)

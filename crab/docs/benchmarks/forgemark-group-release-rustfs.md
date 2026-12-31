@@ -1,6 +1,6 @@
 # Crab Server object-store group commits on RustFS
 
-[Raw results](forgemark-group-release-rustfs.json) · [ForgeMark harness](../../scripts/e2e/benchmark_forgemark.py) · [Group publication](../../../server/DESIGN.md#group-independent-git-pushes)
+[Raw results](forgemark-group-release-rustfs.json) · [ForgeMark harness](../../../scripts/e2e/benchmark_forgemark.py) · [Group publication](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **The PR completed 33 pushes versus 22 on main in the longer four-writer
 run, a 50% increase.** Median latency fell from 23.16 to 17.22 seconds.
@@ -136,11 +136,11 @@ local repositories and a temporary CA. ForgeMark skips TLS verification
 only against the isolated loopback targets.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$MAIN_BIN" --writers 1 4 --seconds 60 --warmup 10
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin target/release --writers 1 4 --seconds 60 --warmup 10
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin target/release --writers 4 --seconds 180 --warmup 25
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$MAIN_BIN" --writers 4 --seconds 180 --warmup 25
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 60 --warmup 10
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$MAIN_BIN" --writers 1 4 --seconds 60 --warmup 10
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin target/release --writers 1 4 --seconds 60 --warmup 10
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin target/release --writers 4 --seconds 180 --warmup 25
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$MAIN_BIN" --writers 4 --seconds 180 --warmup 25
 ```
 
 This workload leaves same-ref contention, large payloads, Xet and LFS

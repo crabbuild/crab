@@ -43,7 +43,7 @@ benchmarked. The local experiment and the PR author's results are separate.
   accepts versions 1 and 2. The `lance` entry in
   [discovery](../../../server/src/api/datasets/discovery.rs)
   preserves Hugging Face file selection. It supplies no native table reader.
-- The [configured S3 gateway test](../../scripts/e2e/s3_gateway_ecosystem.py)
+- The [configured S3 gateway test](../../../scripts/e2e/s3_gateway_ecosystem.py)
   creates, appends, searches and reopens three rows using LanceDB 0.38.0.
   The client runs search. The separate [account S3 listener](../../../server/docs/s3.md#write-objects)
   publishes object writes to Git. Its unit of publication is an object operation.

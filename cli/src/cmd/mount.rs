@@ -1153,7 +1153,7 @@ fn nfs_helper_presence_doctor_check(helper: Option<&Path>) -> MountDoctorCheck {
     MountDoctorCheck::fail(
         "nfs helper",
         "crab-nfs-mount was not found next to crab or on PATH",
-        "Reinstall Crab or run `cd crab && make install` so crab-nfs-mount is installed with crab.",
+        "Reinstall Crab or run `make install` so crab-nfs-mount is installed with crab.",
     )
 }
 
@@ -1794,7 +1794,7 @@ fn resolve_nfs_background_helper(requested_backend: MountBackend) -> Result<Path
     let helper = find_nfs_mount_helper().ok_or_else(|| {
         nfs_helper_configuration_error(
             requested_backend,
-            "crab-nfs-mount was not found next to crab or on PATH. Reinstall Crab or run `cd crab && make install` so background NFS mounts use the shipped helper.",
+            "crab-nfs-mount was not found next to crab or on PATH. Reinstall Crab or run `make install` so background NFS mounts use the shipped helper.",
         )
     })?;
     let current_exe = std::env::current_exe().map_err(|error| {

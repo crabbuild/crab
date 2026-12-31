@@ -112,7 +112,7 @@ and overlapped harness tests. Exclude it from the throughput comparison.
 
 ## Recovery with empty server disks
 
-The [recovery probe](../../scripts/e2e/qualify_git_bucket_recovery.py)
+The [recovery probe](../../../scripts/e2e/qualify_git_bucket_recovery.py)
 creates a private repository, a seed commit and an issue. Once the seed
 is visible to the direct Crab CLI remote, Git atomically pushes a new
 branch tip and tag with a 64 KiB payload. On Git success the probe kills
@@ -214,7 +214,7 @@ against isolated test buckets.
 
 ```sh
 measure_pushes() {
-  python3 -B crab/scripts/e2e/benchmark_forgemark.py --bin target/release \
+  python3 -B scripts/e2e/benchmark_forgemark.py --bin target/release \
     --targets crab --strategy branch --nodes 3 --node-workers 2 \
     --cellar-disk-gib 20 "$@"
 }
@@ -234,7 +234,7 @@ returns a nonzero exit code. If publication wins the race, the probe
 rejects the sample. Repeat it with a fresh fixture.
 
 ```sh
-python3 -B crab/scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability bucket
-python3 -B crab/scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability fleet --keep-disks
-python3 -B crab/scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability fleet
+python3 -B scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability bucket
+python3 -B scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability fleet --keep-disks
+python3 -B scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability fleet
 ```

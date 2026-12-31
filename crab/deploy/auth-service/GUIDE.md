@@ -530,7 +530,7 @@ Send this to your team:
 ## Getting Started with Crab
 
 1. Install crab:
-   cd crab && make install
+   make install
 
 2. Log in (one-time, opens browser):
    crab storage auth login

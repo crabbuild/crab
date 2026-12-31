@@ -51,7 +51,7 @@ jobs:
           python-version: '3.12'
 
       - name: Test Results qualification evidence
-        run: python -m unittest discover -s crab/scripts/tests -p "test_*results*.py"
+        run: python -m unittest discover -s scripts/tests -p "test_*results*.py"
 
       - name: Install macOS FUSE dependencies
         if: runner.os == 'macOS'

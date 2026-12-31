@@ -7,9 +7,9 @@ on:
       - "cli/src/maintenance.rs"
       - "crates/crab-coordination/**"
       - "crates/crab-metadata/src/ref_registry.rs"
-      - "crab/scripts/e2e/gc_qualification.py"
-      - "crab/scripts/e2e/run_gc_rustfs_qualification.py"
-      - "crab/scripts/e2e/validate_gc_evidence.py"
+      - "scripts/e2e/gc_qualification.py"
+      - "scripts/e2e/run_gc_rustfs_qualification.py"
+      - "scripts/e2e/validate_gc_evidence.py"
       - ".github/workflows/gc-qualification.yml"
   workflow_dispatch:
 
@@ -81,14 +81,14 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}/crab-gc-qualification-target
           CRAB_GC_QUALIFICATION_CRAB_BIN: ${{ runner.temp }}/crab-gc-qualification-target/release/crab
         run: |
-          python3 crab/scripts/e2e/gc_qualification.py \
+          python3 scripts/e2e/gc_qualification.py \
             --provider rustfs \
             --work-dir "$RUNNER_TEMP/gc-evidence" \
             --endpoint-url "$AWS_ENDPOINT_URL" \
             --cardinality 10000 \
             --timeout 1800 \
-            --command python3 "$GITHUB_WORKSPACE/crab/scripts/e2e/run_gc_rustfs_qualification.py"
-          python3 crab/scripts/e2e/validate_gc_evidence.py \
+            --command python3 "$GITHUB_WORKSPACE/scripts/e2e/run_gc_rustfs_qualification.py"
+          python3 scripts/e2e/validate_gc_evidence.py \
             "$RUNNER_TEMP/gc-evidence" \
             --require-pass
 

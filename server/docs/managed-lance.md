@@ -47,7 +47,7 @@ An attachment cannot restrict access to their history.
 Start at `/api/repos/{owner}/{name}/datasets/lance` as a repository
 administrator. Use a browser session. Send the usual origin, CSRF and
 `x-crab-repository-id` headers on writes. All paths below are relative
-to this URL. See [the live fixture](../../crab/scripts/e2e/managed_lance.py)
+to this URL. See [the live fixture](../../scripts/e2e/managed_lance.py)
 for the exact request sequence and [the handlers](../src/api/datasets/lance/managed/mod.rs)
 for the authorization boundary.
 
@@ -176,7 +176,7 @@ the queue until its proof arrives, even on the original placement.
 Set the REST client's URI to
 `/api/repos/{owner}/{name}/datasets/lance/{repository_uuid}/managed`
 on the Crab Server origin. Pass a two-component table ID (configuration,
-split). The [Python qualification](../../crab/scripts/e2e/managed_namespace.py)
+split). The [Python qualification](../../scripts/e2e/managed_namespace.py)
 shows the headers and payloads. Commit-pinned Git catalogs stay read-only.
 
 1. Use administrator browser headers for create. For later calls, a

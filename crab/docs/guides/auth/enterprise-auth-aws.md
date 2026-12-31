@@ -24,7 +24,7 @@ hour). CloudTrail logs attribute operations to the authenticated user.
 
 ## Prerequisites
 
-- Crab installed (`make -C crab install`)
+- Crab installed (`make install`)
 - An OIDC-compliant corporate IdP (Okta, Azure AD, Google Workspace, Keycloak, Auth0)
 - An AWS account with S3 buckets for crab repositories
 - IAM permissions to create OIDC providers and roles (platform admin)

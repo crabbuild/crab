@@ -10,7 +10,7 @@ client bytes but still publishes a complete LFS object.
 This investigation predates paired pin validation and push negotiation.
 See the [push comparison](hosted-push.md) for those results.
 
-[Measurements](hosted-transfers.json) · [Reproduction script](../../scripts/e2e/benchmark_hosted_transfers.py) · [Server architecture](../architecture/crab-server-git-performance.md)
+[Measurements](hosted-transfers.json) · [Reproduction script](../../../scripts/e2e/benchmark_hosted_transfers.py) · [Server architecture](../architecture/crab-server-git-performance.md)
 
 ## What the measurements mean
 
@@ -230,7 +230,7 @@ or delta bases cannot be proved from the snapshot.
 ### Reliability and release criteria
 
 Build on [receive fault tests](../../../server/src/git/receive/tests/faults.rs)
-and the [migration fixture](../../scripts/e2e/hosted_interop.py). Adapt the
+and the [migration fixture](../../../scripts/e2e/hosted_interop.py). Adapt the
 [Enroute history checks](https://github.com/enroute-sh/enroute/blob/main/docs/internals/jepsen.md)
 to record completed Git operations across owners. Inject a lost reply,
 owner pause, stale epoch, network interruption and storage throttling.
@@ -247,15 +247,15 @@ origin requests, retained bytes and cost per successful operation.
 
 ## Reproduce
 
-From the repository root, use the [RustFS fixture prerequisites](../../scripts/e2e/run_serverless_git_rustfs.py)
+From the repository root, use the [RustFS fixture prerequisites](../../../scripts/e2e/run_serverless_git_rustfs.py)
 and the [server build instructions](../../../server/docs/development.md#build-the-embedded-application-and-server).
 Point both arguments at the builds under test. The example uses dev binaries.
 
 ```sh
-TMPDIR="$HOME/Workspace" python3 -B crab/scripts/e2e/benchmark_hosted_transfers.py \
+TMPDIR="$HOME/Workspace" python3 -B scripts/e2e/benchmark_hosted_transfers.py \
   target/debug/crab target/debug/crab-server
 
-TMPDIR="$HOME/Workspace" python3 -B crab/scripts/e2e/benchmark_hosted_transfers.py \
+TMPDIR="$HOME/Workspace" python3 -B scripts/e2e/benchmark_hosted_transfers.py \
   target/debug/crab target/debug/crab-server --branch-skew
 ```
 

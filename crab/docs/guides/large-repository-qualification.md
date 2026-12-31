@@ -88,19 +88,19 @@ output with the report. Supply the actual `rustfs --version` first line, not
 just an image tag, for manual runs.
 
 ```bash
-python3 crab/scripts/e2e/run_large_repo_rustfs.py \
+python3 scripts/e2e/run_large_repo_rustfs.py \
   --crab-bin ./target/release/crab \
   --run-id kubernetes-baseline-a \
   --object-store-version "rustfs 1.0.0"
 
-python3 crab/scripts/verify-large-repo-rustfs-report.py \
+python3 scripts/verify-large-repo-rustfs-report.py \
   /Volumes/Workspace/CrabBuild/crabbuild-qualification/kubernetes-baseline-a/artifacts/report.json
 ```
 
 For the full large-team gate, use the dedicated workflow's equivalent:
 
 ```bash
-python3 crab/scripts/e2e/run_large_repo_rustfs.py \
+python3 scripts/e2e/run_large_repo_rustfs.py \
   --crab-bin ./target/release/crab \
   --run-id kubernetes-team-load-a \
   --object-store-version "rustfs 1.0.0" \
@@ -109,7 +109,7 @@ python3 crab/scripts/e2e/run_large_repo_rustfs.py \
   --require-cache-service \
   --team-load
 
-python3 crab/scripts/verify-large-repo-rustfs-report.py \
+python3 scripts/verify-large-repo-rustfs-report.py \
   /Volumes/Workspace/CrabBuild/crabbuild-qualification/kubernetes-team-load-a/artifacts/report.json \
   --require-team-load \
   --require-cache-service
@@ -155,7 +155,7 @@ uses `git commit`; there is no `crab commit` subcommand.
 
 ```bash
 AWS_ACCESS_KEY_ID=crab AWS_SECRET_ACCESS_KEY=crab AWS_SESSION_TOKEN= \
-python3 crab/scripts/e2e/run_add_commit_push_rustfs_smoke.py \
+python3 scripts/e2e/run_add_commit_push_rustfs_smoke.py \
   --source "$HOME/Workspace/Github/kubernetes/kubernetes" \
   --root "$HOME/Workspace/Github/crab-qualification" \
   --run-id kubernetes-managed-files-a \
@@ -199,7 +199,7 @@ a different revision as proof for the original history.
 ## Compare consecutive runs
 
 ```bash
-python3 crab/scripts/verify-large-repo-rustfs-report.py compare \
+python3 scripts/verify-large-repo-rustfs-report.py compare \
   /Volumes/Workspace/CrabBuild/crabbuild-qualification/kubernetes-baseline-a/artifacts/report.json \
   /Volumes/Workspace/CrabBuild/crabbuild-qualification/kubernetes-baseline-b/artifacts/report.json \
   --output /Volumes/Workspace/CrabBuild/crabbuild-qualification/kubernetes-comparison.json

@@ -315,7 +315,7 @@ Git negotiation enabled. The [one-byte push comparison](../benchmarks/hosted-tin
 measures cleanup after storage commitment with negotiation off.
 
 Compared the debug build at `76bfcd18c4f` with this change using
-[the hosted benchmark](../../scripts/e2e/benchmark_hosted_git.py) on a shared
+[the hosted benchmark](../../../scripts/e2e/benchmark_hosted_git.py) on a shared
 Mac with local RustFS. Each pair used the same private repository, account
 and HTTPS endpoint. The benchmark re-rooted the trees from `golang-jwt/jwt`
 (`d2cffb1`) and `go-chi/chi` (`3d1777a`) and reversed build order on `chi`.
@@ -339,7 +339,7 @@ shares two GETs, but these HTTP timings do not show a corresponding reduction.
 | jwt | 295 → 286 | 2 → 0 | 0 → 0 | 82 → 82 | 0 → 0 | 94,854 → 89 | 164,138 → 154,718 |
 | chi | 306 → 281 | 0 → 0 | 2 → 1 | 91 → 80 | 0 → 0 | 90,040 → 0 | 160,833 → 148,035 |
 
-The [team scenario](../../scripts/e2e/hosted_team.py) ran two pushes to
+The [team scenario](../../../scripts/e2e/hosted_team.py) ran two pushes to
 distinct branches, two fetches and four pulls against the same repository.
 One push received HTTP 429 on the baseline. All eight operations completed
 in 15.59 s after the change without client retries. A fresh clone matched
@@ -359,7 +359,7 @@ with the counting proxy to measure offline copies and downloads after losing
 local server state.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_hosted_git.py \
+python3 -B scripts/e2e/benchmark_hosted_git.py \
   target/debug/crab target/debug/crab-server --interop
 ```
 

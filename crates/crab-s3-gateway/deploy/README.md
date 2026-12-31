@@ -216,7 +216,7 @@ arguments or written to the report:
 ```sh
 export S3_GATEWAY_WORKLOAD_ACCESS_KEY=...
 export S3_GATEWAY_WORKLOAD_SECRET_KEY=...
-python3 -B crab/scripts/e2e/s3_gateway_workload.py \
+python3 -B scripts/e2e/s3_gateway_workload.py \
   --gateway-endpoint https://gateway.example.invalid \
   --gateway-bucket logical-repository \
   --duration-seconds 900 \
@@ -245,11 +245,11 @@ the full client matrix against a dedicated gateway:
 ```sh
 python3 -m venv <external-workspace>/s3-gateway-ecosystem-venv
 <external-workspace>/s3-gateway-ecosystem-venv/bin/pip install \
-  --requirement crab/scripts/e2e/s3_gateway_ecosystem_requirements.txt
+  --requirement scripts/e2e/s3_gateway_ecosystem_requirements.txt
 export PATH="<duckdb-cli-directory>:<external-workspace>/s3-gateway-ecosystem-venv/bin:$PATH"
 export S3_GATEWAY_ECOSYSTEM_ACCESS_KEY=...
 export S3_GATEWAY_ECOSYSTEM_SECRET_KEY=...
-python3 -B crab/scripts/e2e/s3_gateway_ecosystem.py \
+python3 -B scripts/e2e/s3_gateway_ecosystem.py \
   --endpoint https://gateway.example.invalid \
   --bucket logical-repository \
   --work-dir <external-workspace>/s3-gateway-ecosystem-work \

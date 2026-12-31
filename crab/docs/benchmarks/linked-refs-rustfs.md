@@ -10,12 +10,12 @@ large-file transfer or periodic-maintenance latency.
 
 On macOS or Linux, build the CLI and put Git, Git LFS, RustFS and
 the AWS CLI on PATH. Point `TMPDIR` at a scratch directory on the build
-volume. The [qualification script](../../scripts/e2e/run_linked_refs_rustfs.py)
+volume. The [qualification script](../../../scripts/e2e/run_linked_refs_rustfs.py)
 starts a private loopback RustFS with disposable credentials. Run from
 the repository root.
 
 ```sh
-python3 crab/scripts/e2e/run_linked_refs_rustfs.py target/debug/crab
+python3 scripts/e2e/run_linked_refs_rustfs.py target/debug/crab
 ```
 
 The test verifies that a new repository uses linked format 2. It checks
@@ -601,7 +601,7 @@ preconditions and storage durability settings unchanged.
    at the end, compare `FETCH_HEAD`, run `git fsck --connectivity-only`
    and verify the writer with `crab audit verify --json`.
 
-Use the [HTTP request counter](../../scripts/e2e/run_concurrent_push_smoke.py)
+Use the [HTTP request counter](../../../scripts/e2e/run_concurrent_push_smoke.py)
 with monotonic timestamps before and after forwarding each request.
 Count all attempts, including retries, range requests and multipart calls.
 Measure wall time from process start or input submission through exit

@@ -33,7 +33,7 @@ async fn private_lance_qualification() {
             "-B",
             concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../crab/scripts/e2e/qualify_dataset_lance_private.py"
+                "/../scripts/e2e/qualify_dataset_lance_private.py"
             ),
         ])
         .current_dir(&directory)

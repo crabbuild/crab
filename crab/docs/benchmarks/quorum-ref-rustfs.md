@@ -1,6 +1,6 @@
 # Fleet and Quorum for repository ref updates
 
-This experiment runs [one repository cell](../../scripts/e2e/quorum/ref_cell.rs)
+This experiment runs [one repository cell](../../../scripts/e2e/quorum/ref_cell.rs)
 on Cellule 0.5.0 at the [Crab workspace pin](../../../Cargo.toml).
 It isolates ref admission and receipts. It omits Git transport, pack storage,
 authorization, owner fencing, publication and other Crab cells. Its rates
@@ -122,7 +122,7 @@ that limit with Raft.
 
 Use Python 3, Git, tar, Docker, the AWS CLI and the Cellule build toolchain.
 Run from the Crab root. Set `CELLULE` to a local Cellule repository
-containing the revision in [prepare.py](../../scripts/e2e/quorum/prepare.py).
+containing the revision in [prepare.py](../../../scripts/e2e/quorum/prepare.py).
 The script exports that revision into a new directory and adapts its
 performance hosts for loopback. The source checkout stays untouched.
 The runner uses temporary credentials and a local disposable container.
@@ -131,14 +131,14 @@ Use an isolated test host because the TLS certificates are public fixtures.
 ```sh
 work=$(mktemp -d "$HOME/Workspace/CrabBuild/ref-durability.XXXXXXXX")
 export TMPDIR="$work"
-bench=crab/scripts/e2e/quorum
+bench=scripts/e2e/quorum
 python3 "$bench/prepare.py" "$CELLULE" "$work/lab"
 (cd "$work/lab" && cargo build --locked --profile lab -p cellule --bin cellule-perf-raft)
 python3 "$bench/compare.py" "$work/lab" "$work/results"
 ```
 
 Use `--quick` for three requests per writer and one trial per mode. The
-[runner](../../scripts/e2e/quorum/compare.py) prints rates and failure checks.
+[runner](../../../scripts/e2e/quorum/compare.py) prints rates and failure checks.
 Each trial directory retains node logs, disks and sorted request times in
 `<writers>x<group size>.json`. The bucket disappears when the trial ends.
 

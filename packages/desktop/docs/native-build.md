@@ -302,7 +302,7 @@ corresponding qualification evidence.
 See [VALIDATION.md](../VALIDATION.md) for local proof and remaining launch gates.
 
 The Root2 native-reader change requires the matching installed CLI and sidecar.
-After building/installing the candidate through `crab/Makefile`, qualify the
+After building/installing the candidate through `Makefile`, qualify the
 paired literal-report path explicitly:
 
 ```bash

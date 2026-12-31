@@ -4,16 +4,16 @@ on:
   pull_request:
     paths:
       - ".github/workflows/large-repository-rustfs.yml"
-      - "crab/scripts/e2e/run_large_repo_rustfs.py"
-      - "crab/scripts/e2e/test_verify_large_repo_rustfs_report.py"
-      - "crab/scripts/e2e/run_capsule_k8s_rustfs.py"
-      - "crab/scripts/e2e/test_run_capsule_k8s_rustfs.py"
-      - "crab/scripts/e2e/*v2_read_service.py"
-      - "crab/scripts/e2e/verify_v2_browser_revalidation.mjs"
-      - "crab/scripts/e2e/*native_provider_meter*"
-      - "crab/scripts/e2e/*remote_read_scaling*.py"
+      - "scripts/e2e/run_large_repo_rustfs.py"
+      - "scripts/e2e/test_verify_large_repo_rustfs_report.py"
+      - "scripts/e2e/run_capsule_k8s_rustfs.py"
+      - "scripts/e2e/test_run_capsule_k8s_rustfs.py"
+      - "scripts/e2e/*v2_read_service.py"
+      - "scripts/e2e/verify_v2_browser_revalidation.mjs"
+      - "scripts/e2e/*native_provider_meter*"
+      - "scripts/e2e/*remote_read_scaling*.py"
       - "crab/docs/design/capsule-layered-packs.md"
-      - "crab/scripts/verify-large-repo-rustfs-report.py"
+      - "scripts/verify-large-repo-rustfs-report.py"
       - "crab/docs/guides/large-repository-qualification.md"
       - "crates/crab-read/src/upload_pack.rs"
       - "crates/crab-metadata/src/git_object_locator/**"
@@ -40,16 +40,16 @@ on:
     branches: [main, crab-v2]
     paths:
       - ".github/workflows/large-repository-rustfs.yml"
-      - "crab/scripts/e2e/run_large_repo_rustfs.py"
-      - "crab/scripts/e2e/test_verify_large_repo_rustfs_report.py"
-      - "crab/scripts/e2e/run_capsule_k8s_rustfs.py"
-      - "crab/scripts/e2e/test_run_capsule_k8s_rustfs.py"
-      - "crab/scripts/e2e/*v2_read_service.py"
-      - "crab/scripts/e2e/verify_v2_browser_revalidation.mjs"
-      - "crab/scripts/e2e/*native_provider_meter*"
-      - "crab/scripts/e2e/*remote_read_scaling*.py"
+      - "scripts/e2e/run_large_repo_rustfs.py"
+      - "scripts/e2e/test_verify_large_repo_rustfs_report.py"
+      - "scripts/e2e/run_capsule_k8s_rustfs.py"
+      - "scripts/e2e/test_run_capsule_k8s_rustfs.py"
+      - "scripts/e2e/*v2_read_service.py"
+      - "scripts/e2e/verify_v2_browser_revalidation.mjs"
+      - "scripts/e2e/*native_provider_meter*"
+      - "scripts/e2e/*remote_read_scaling*.py"
       - "crab/docs/design/capsule-layered-packs.md"
-      - "crab/scripts/verify-large-repo-rustfs-report.py"
+      - "scripts/verify-large-repo-rustfs-report.py"
       - "crab/docs/guides/large-repository-qualification.md"
       - "crates/crab-read/src/upload_pack.rs"
       - "crates/crab-metadata/src/git_object_locator/**"
@@ -98,15 +98,15 @@ jobs:
 
       - name: Verify report contract tests
         run: |
-          python3 -m unittest crab/scripts/e2e/test_verify_large_repo_rustfs_report.py
-          python3 -m unittest crab/scripts/e2e/test_run_capsule_k8s_rustfs.py
-          python3 -m unittest discover -s crab/scripts/e2e -p 'test_*v2_read_service.py'
-          python3 -B -m unittest discover -s crab/scripts/e2e -p test_native_provider_meter.py
-          python3 -m unittest discover -s crab/scripts/e2e -p test_remote_read_scaling.py
+          python3 -m unittest scripts/e2e/test_verify_large_repo_rustfs_report.py
+          python3 -m unittest scripts/e2e/test_run_capsule_k8s_rustfs.py
+          python3 -m unittest discover -s scripts/e2e -p 'test_*v2_read_service.py'
+          python3 -B -m unittest discover -s scripts/e2e -p test_native_provider_meter.py
+          python3 -m unittest discover -s scripts/e2e -p test_remote_read_scaling.py
           python3 -m py_compile \
-            crab/scripts/e2e/run_large_repo_rustfs.py \
-            crab/scripts/verify-large-repo-rustfs-report.py \
-            crab/scripts/e2e/run_capsule_k8s_rustfs.py
+            scripts/e2e/run_large_repo_rustfs.py \
+            scripts/verify-large-repo-rustfs-report.py \
+            scripts/e2e/run_capsule_k8s_rustfs.py
 
   kubernetes-rustfs:
     name: Kubernetes 1,000-commit RustFS qualification
@@ -244,17 +244,17 @@ jobs:
             --warm-clone-fanout 100
             --team-load
           )
-          python3 crab/scripts/e2e/run_large_repo_rustfs.py "${common[@]}" --run-id "$first"
-          python3 crab/scripts/verify-large-repo-rustfs-report.py \
+          python3 scripts/e2e/run_large_repo_rustfs.py "${common[@]}" --run-id "$first"
+          python3 scripts/verify-large-repo-rustfs-report.py \
             "$QUALIFICATION_ROOT/$first/artifacts/report.json" \
             --require-team-load \
             --require-cache-service
-          python3 crab/scripts/e2e/run_large_repo_rustfs.py "${common[@]}" --run-id "$second"
-          python3 crab/scripts/verify-large-repo-rustfs-report.py \
+          python3 scripts/e2e/run_large_repo_rustfs.py "${common[@]}" --run-id "$second"
+          python3 scripts/verify-large-repo-rustfs-report.py \
             "$QUALIFICATION_ROOT/$second/artifacts/report.json" \
             --require-team-load \
             --require-cache-service
-          python3 crab/scripts/verify-large-repo-rustfs-report.py compare \
+          python3 scripts/verify-large-repo-rustfs-report.py compare \
             "$QUALIFICATION_ROOT/$first/artifacts/report.json" \
             "$QUALIFICATION_ROOT/$second/artifacts/report.json" \
             --require-team-load \

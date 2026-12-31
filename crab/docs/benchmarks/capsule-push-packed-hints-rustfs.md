@@ -143,7 +143,7 @@ The temporary live-test install and final candidate install are byte-identical.
 The checked-in progress smoke requires an explicit dedicated bucket:
 
 ```sh
-python3 crab/scripts/e2e/run_push_progress_rustfs_smoke.py \
+python3 scripts/e2e/run_push_progress_rustfs_smoke.py \
   --root "$HOME/Workspace/CrabData" \
   --bucket "$DEDICATED_TEST_BUCKET" \
   --crab-bin /path/to/installed/crab

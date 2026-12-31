@@ -20,7 +20,7 @@ One writer was slower in all four pairs.
 | Enroute 0.4.2 | 4 | 180 | 2951 | 16.394 | – | – | – |
 
 Each row pools successful timed pushes over measured seconds. Storage
-counts use a different denominator. The [proxy](../../scripts/e2e/benchmark_hosted_git.py)
+counts use a different denominator. The [proxy](../../../scripts/e2e/benchmark_hosted_git.py)
 counts completed RustFS requests during the whole level, including discovery,
 warmup, retries, cleanup and overlapping maintenance. The harness samples
 300 ms after ForgeMark exits. Later work and restart verification are outside
@@ -153,17 +153,17 @@ started after both release builds finished. Other jobs shared the machine.
 ## Reproduce
 
 Use the [tool versions and build instructions](forgemark-group-release-rustfs.md#reproduce)
-on the shared Apple M2 Max. Run the [harness](../../scripts/e2e/benchmark_forgemark.py)
+on the shared Apple M2 Max. Run the [harness](../../../scripts/e2e/benchmark_forgemark.py)
 from the repository root. Set `BIN` to each build's absolute release directory.
 The baseline was `fdccf9ce77a`. The updated binaries used `5e6aa667c57`,
 rebased as `224bf66041b` with identical server and shared crate changes.
 The rebase picked up desktop and CLI terminal changes.
 
 ```sh
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 4 --seconds 180 --warmup 25
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 --seconds 180 --warmup 25
-python3 -B crab/scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 4 --seconds 90 --warmup 15
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 4 --seconds 180 --warmup 25
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --bin "$BIN" --writers 1 --seconds 180 --warmup 25
+python3 -B scripts/e2e/benchmark_forgemark.py --targets git enroute --writers 1 4 --seconds 90 --warmup 15
 ```
 
 ForgeMark pushes one random 1 KiB file per commit over loopback HTTPS.
@@ -174,11 +174,11 @@ and proxied RustFS. This measures the listed configurations on one machine.
 
 The harness compares a fresh mirror with advertised heads and runs strict
 Git fsck after each sweep. Crab restarts before cloning. A separate
-[interop run](../../scripts/e2e/hosted_interop.py) passed direct and
+[interop run](../../../scripts/e2e/hosted_interop.py) passed direct and
 hosted recovery of Git, native Xet and LFS history on RustFS.
 
 ```sh
-python3 -B crab/scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
+python3 -B scripts/e2e/run_serverless_git_rustfs.py target/release/crab target/release/crab-server --interop
 ```
 
 Keep the whole storage root, including shared Xet objects. Pending decisions

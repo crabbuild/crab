@@ -179,7 +179,7 @@ Clone the workspace and use its supported installer:
 
 ```bash
 git clone https://github.com/crabbuild/crab.git
-cd crab/crab
+cd crab
 make install
 ```
 
@@ -203,15 +203,15 @@ for the embedded UI prerequisite.
 
 | Task | Command |
 | --- | --- |
-| Compile CLI | `make -C crab check` |
-| Run CLI tests | `make -C crab test` |
-| Lint | `make -C crab clippy` |
-| Format workspace | `make -C crab fmt` |
+| Compile CLI | `make check` |
+| Run CLI tests | `make test` |
+| Lint | `make clippy` |
+| Format workspace | `make fmt` |
 
 Install and verify the CLI and Git helper locally.
 
 ```sh
-make -C crab install
+make install
 crab version
 command -v git-remote-crab
 ```

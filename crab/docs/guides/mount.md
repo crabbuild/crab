@@ -458,7 +458,7 @@ policy that permits the NFS mount syscall.
 
 **macOS:**
 
-macOS includes the NFS client. Run the native smoke from `crab/` to verify the
+macOS includes the NFS client. Run the native smoke from the repository root to verify the
 default NFS backend on the current host:
 
 ```bash
@@ -496,7 +496,7 @@ Crab uses a loopback-only NFS server for Windows mounts. If another local NFS
 server or portmapper already owns the standard port on all loopback addresses,
 stop that service or use macOS/Linux for NFS mounts until the conflict is gone.
 
-Run the native Windows smoke from `crab/` after installing Client for NFS:
+Run the native Windows smoke from the repository root after installing Client for NFS:
 
 ```powershell
 powershell.exe -ExecutionPolicy Bypass -File scripts/run-mount-nfs-windows-smoke.ps1 -Drive Z:

@@ -267,7 +267,7 @@ The team should be able to reconstruct every decision in Crab.
 | --- | --- |
 | Embedded UI build and Actions component logic | Build passed, 23 tests passed |
 | [Collector](../../../server/tests/actions/workspace.test.cjs) | 75 passed on macOS, one Linux process-group test skipped |
-| [Qualification scripts](../../../server/tests/actions) and [release catalog](../../scripts/tests/test_verify_actions_catalog.py) | 56 and 21 Python tests passed |
+| [Qualification scripts](../../../server/tests/actions) and [release catalog](../../../scripts/tests/test_verify_actions_catalog.py) | 56 and 21 Python tests passed |
 | Isolated Rust planner | 54 tests passed, including the [GitHub language comparison](../../../server/src/actions/plan/language_tests.rs). The harness omitted server runtime binding |
 | Server Actions and upstream child execution and allocation tests | Stopped while queued for shared compiler memory. No result |
 | Linux execution on this pin | Unverified. The available Docker engine lacked `runsc`. No live deployment, failure or multi-host trial was performed |

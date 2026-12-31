@@ -2,10 +2,10 @@ name: Desktop v2
 on:
   pull_request:
     branches: [main, crab-v2]
-    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
+    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
   push:
     branches: [main, crab-v2]
-    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
+    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
   workflow_dispatch:
   workflow_call:
     inputs:
@@ -101,7 +101,7 @@ jobs:
           python-version: '3.12'
       - name: Qualify dense 2 GiB loose Git ranges and cancellation
         run: |
-          python ../../crab/scripts/qualify_sdk.py run \
+          python ../../scripts/qualify_sdk.py run \
             --backend desktop-native-git \
             --fixture-digest 515a224ca4c51ce3dbabf555d1d1da8d2fceeccfc9d0b24903b74dba1f6a2731 \
             --output "$CARGO_TARGET_DIR/git-range-proof/loose-report.json" \
@@ -109,7 +109,7 @@ jobs:
             node packages/desktop/scripts/qualify-git-ranges.mjs packages/desktop/resources/native/${{ matrix.target }} --restore
       - name: Qualify dense 2 GiB packed Git ranges and cancellation
         run: |
-          python ../../crab/scripts/qualify_sdk.py run \
+          python ../../scripts/qualify_sdk.py run \
             --backend desktop-native-git-packed \
             --fixture-digest 515a224ca4c51ce3dbabf555d1d1da8d2fceeccfc9d0b24903b74dba1f6a2731 \
             --output "$CARGO_TARGET_DIR/git-range-proof/packed-report.json" \
@@ -119,7 +119,7 @@ jobs:
         run: node scripts/prepare-git-delta.mjs "$CARGO_TARGET_DIR/git-range-proof/delta-fixture.json"
       - name: Qualify packed delta ranges and cancellation
         run: |
-          python ../../crab/scripts/qualify_sdk.py run \
+          python ../../scripts/qualify_sdk.py run \
             --backend desktop-native-git-delta \
             --fixture-digest "$(node -p 'require(process.env.CARGO_TARGET_DIR + "/git-range-proof/delta-fixture.json").sha256')" \
             --output "$CARGO_TARGET_DIR/git-range-proof/delta-report.json" \
@@ -129,7 +129,7 @@ jobs:
         run: node scripts/prepare-git-delta.mjs --checkout "$CARGO_TARGET_DIR/git-range-proof/checkout-fixture.json"
       - name: Qualify bounded Git checkout conversion and captured ranges
         run: |
-          python ../../crab/scripts/qualify_sdk.py run \
+          python ../../scripts/qualify_sdk.py run \
             --backend desktop-native-git-checkout \
             --fixture-digest "$(node -p 'require(process.env.CARGO_TARGET_DIR + "/git-range-proof/checkout-fixture.json").checkout.sha256')" \
             --output "$CARGO_TARGET_DIR/git-range-proof/checkout-report.json" \
@@ -393,9 +393,9 @@ jobs:
         if: matrix.target != 'mac-x64'
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
-            python ../../crab/scripts/qualify_results.py --desktop
+            python ../../scripts/qualify_results.py --desktop
           else
-            ${{ env.DISPLAY_RUNNER }} python ../../crab/scripts/qualify_results.py --desktop --http --browser
+            ${{ env.DISPLAY_RUNNER }} python ../../scripts/qualify_results.py --desktop --http --browser
           fi
       - name: Retain Results acceptance evidence
         if: always() && matrix.target != 'mac-x64'

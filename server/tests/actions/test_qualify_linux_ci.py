@@ -16,7 +16,7 @@ import zipfile
 from qualify_linux_ci import archive, traces, verify
 
 
-SCRIPTS = Path(__file__).resolve().parents[3] / "crab/scripts"
+SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 RUN = str(UUID(int=42))
 SHA = "c" * 40
 IDENTITY = dict(run="42", tested=SHA)

@@ -298,7 +298,7 @@ replica caches. No index build runs during activation. The source tree and
 LFS content must already be durable and retained. A rollback also needs a
 fresh passing check. It cannot override a policy or repair missing objects.
 
-See the [private qualification](../../crab/scripts/e2e/qualify_lance_release.py)
+See the [private qualification](../../scripts/e2e/qualify_lance_release.py)
 for an indexed regression, protected promotion and forward rollback.
 
 ## Require a Crab Tables quality check

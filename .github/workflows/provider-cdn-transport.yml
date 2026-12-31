@@ -59,7 +59,7 @@ jobs:
         env:
           PROVIDER: ${{ inputs.provider }}
         run: |
-          python3 -B crab/scripts/verify-provider-qualification-report.py \
+          python3 -B scripts/verify-provider-qualification-report.py \
             "$RUNNER_TEMP/cdn-native-report/report.json" --provider "$PROVIDER" \
             --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"
 
@@ -76,7 +76,7 @@ jobs:
           umask 077
           printf '%s' "$FIXTURE_JSON" > "$RUNNER_TEMP/cdn-transport-fixture.json"
           unset FIXTURE_JSON
-          PYTHONPATH=crab/scripts/e2e python3 -B - <<'PY'
+          PYTHONPATH=scripts/e2e python3 -B - <<'PY'
           import os
           from pathlib import Path
           from run_cdn_transport_checks import approved_fixture, deployment_target
@@ -152,7 +152,7 @@ jobs:
           if [[ "$CACHE_ROLE" == second ]]; then
             args+=(--primary-observation "$RUNNER_TEMP/cdn-cache-primary/cdn-cache-primary.json")
           fi
-          python3 -B crab/scripts/e2e/collect_cdn_cache_reuse.py \
+          python3 -B scripts/e2e/collect_cdn_cache_reuse.py \
             --fixture "$RUNNER_TEMP/cdn-transport-fixture.json" --configuration-sha256 "$FIXTURE_SHA256" \
             --principals "$principals" --cache-reuse-sha256 "$CACHE_REUSE_SHA256" \
             --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
@@ -202,7 +202,7 @@ jobs:
             args+=(--unrelated-viewer-file "$scratch/unrelated-viewer")
           fi
           unset VIEWER UNRELATED_VIEWER
-          python3 -B crab/scripts/e2e/run_cdn_transport_checks.py "${args[@]}"
+          python3 -B scripts/e2e/run_cdn_transport_checks.py "${args[@]}"
           if [[ "$CACHE_ROLE" == second ]]; then
             mv -- "$RUNNER_TEMP/cdn-cache-second.json" "$RUNNER_TEMP/cdn-transport-traces/authorized_cache_reuse.json"
           fi

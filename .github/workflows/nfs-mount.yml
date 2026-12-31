@@ -8,15 +8,15 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
-      - "crab/Makefile"
-      - "crab/scripts/release/dispatch-nfs-release-evidence.sh"
-      - "crab/scripts/docker/run-mount-large-rustfs-smoke.sh"
-      - "crab/scripts/docker/run-mount-nfs-linux-smoke.sh"
-      - "crab/scripts/nfs-evidence-summary.py"
-      - "crab/scripts/nfs-read-path-bench-report.py"
-      - "crab/scripts/run-mount-nfs-macos-smoke.sh"
-      - "crab/scripts/run-mount-nfs-windows-smoke.ps1"
-      - "crab/scripts/verify-nfs-smoke-report.py"
+      - "Makefile"
+      - "scripts/release/dispatch-nfs-release-evidence.sh"
+      - "scripts/docker/run-mount-large-rustfs-smoke.sh"
+      - "scripts/docker/run-mount-nfs-linux-smoke.sh"
+      - "scripts/nfs-evidence-summary.py"
+      - "scripts/nfs-read-path-bench-report.py"
+      - "scripts/run-mount-nfs-macos-smoke.sh"
+      - "scripts/run-mount-nfs-windows-smoke.ps1"
+      - "scripts/verify-nfs-smoke-report.py"
       - "cli/src/bin/crab_nfs_mount.rs"
       - "cli/src/cmd/mount.rs"
       - "cli/src/vfs/**"
@@ -28,15 +28,15 @@ on:
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
-      - "crab/Makefile"
-      - "crab/scripts/release/dispatch-nfs-release-evidence.sh"
-      - "crab/scripts/docker/run-mount-large-rustfs-smoke.sh"
-      - "crab/scripts/docker/run-mount-nfs-linux-smoke.sh"
-      - "crab/scripts/nfs-evidence-summary.py"
-      - "crab/scripts/nfs-read-path-bench-report.py"
-      - "crab/scripts/run-mount-nfs-macos-smoke.sh"
-      - "crab/scripts/run-mount-nfs-windows-smoke.ps1"
-      - "crab/scripts/verify-nfs-smoke-report.py"
+      - "Makefile"
+      - "scripts/release/dispatch-nfs-release-evidence.sh"
+      - "scripts/docker/run-mount-large-rustfs-smoke.sh"
+      - "scripts/docker/run-mount-nfs-linux-smoke.sh"
+      - "scripts/nfs-evidence-summary.py"
+      - "scripts/nfs-read-path-bench-report.py"
+      - "scripts/run-mount-nfs-macos-smoke.sh"
+      - "scripts/run-mount-nfs-windows-smoke.ps1"
+      - "scripts/verify-nfs-smoke-report.py"
       - "cli/src/bin/crab_nfs_mount.rs"
       - "cli/src/cmd/mount.rs"
       - "cli/src/vfs/**"
@@ -118,7 +118,6 @@ jobs:
           sudo apt-get install -y libfuse3-dev
 
       - name: Run NFS feature gate
-        working-directory: crab
         run: make nfs-feature-gate
 
   linux-native-smoke:
@@ -136,7 +135,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run native Linux NFS smoke
-        working-directory: crab
         run: make mount-nfs-linux-smoke
 
       - name: Upload Linux NFS smoke evidence
@@ -164,7 +162,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Run Linux NFS RustFS/Xet E2E
-        working-directory: crab
         run: make mount-large-rustfs-smoke
 
       - name: Upload Linux NFS RustFS/Xet evidence
@@ -199,7 +196,6 @@ jobs:
           workspaces: ". -> target"
 
       - name: Run native macOS NFS smoke
-        working-directory: crab
         env:
           CRAB_NFS_SMOKE_ROOT: ${{ runner.temp }}/crab-nfs-smoke
         run: make mount-nfs-macos-smoke
@@ -255,7 +251,6 @@ jobs:
 
       - name: Run native Windows NFS smoke
         shell: pwsh
-        working-directory: crab
         env:
           CRAB_NFS_SMOKE_ROOT: ${{ runner.temp }}/crab-nfs-smoke
         run: ./scripts/run-mount-nfs-windows-smoke.ps1
@@ -281,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      NFS_SMOKE_COMPARE_SUMMARY: ../nfs-smoke-comparison-summary.json
+      NFS_SMOKE_COMPARE_SUMMARY: nfs-smoke-comparison-summary.json
 
     steps:
       - name: Checkout
@@ -295,11 +290,10 @@ jobs:
           merge-multiple: false
 
       - name: Verify retained NFS smoke evidence
-        working-directory: crab
         run: |
           make nfs-smoke-report-verify-dir \
-            NFS_SMOKE_REPORT_DIR=../nfs-smoke-retained \
-            NFS_SMOKE_VERIFY_SUMMARY=../nfs-smoke-retained-summary.json \
+            NFS_SMOKE_REPORT_DIR=nfs-smoke-retained \
+            NFS_SMOKE_VERIFY_SUMMARY=nfs-smoke-retained-summary.json \
             NFS_SMOKE_EXPECTED_RUN_SUFFIX=${{ github.run_id }}-${{ github.run_attempt }} \
             NFS_SMOKE_EXPECTED_GIT_COMMIT=${{ github.sha }}
 
@@ -315,19 +309,17 @@ jobs:
 
       - name: Compare retained NFS smoke trend
         if: ${{ env.NFS_SMOKE_BASELINE_RUN_ID != '' }}
-        working-directory: crab
         run: |
           make nfs-smoke-report-compare-dir \
-            NFS_SMOKE_BASELINE_REPORT_DIR=../nfs-smoke-baseline \
-            NFS_SMOKE_REPORT_DIR=../nfs-smoke-retained \
+            NFS_SMOKE_BASELINE_REPORT_DIR=nfs-smoke-baseline \
+            NFS_SMOKE_REPORT_DIR=nfs-smoke-retained \
             NFS_SMOKE_COMPARE_SUMMARY="${NFS_SMOKE_COMPARE_SUMMARY}"
 
       - name: Summarize retained NFS smoke evidence
         if: always()
-        working-directory: crab
         run: |
           python3 scripts/nfs-evidence-summary.py smoke \
-            --summary ../nfs-smoke-retained-summary.json \
+            --summary nfs-smoke-retained-summary.json \
             --comparison "${NFS_SMOKE_COMPARE_SUMMARY}" \
             --output "$GITHUB_STEP_SUMMARY" \
             --append \
@@ -335,10 +327,9 @@ jobs:
 
       - name: Suggest NFS threshold args
         if: always()
-        working-directory: crab
         run: |
           set -euo pipefail
-          smoke_summary="../nfs-smoke-retained-summary.json"
+          smoke_summary="nfs-smoke-retained-summary.json"
           args=()
           if [ -f "$smoke_summary" ]; then
             args+=(--smoke-summary "$smoke_summary")
@@ -361,9 +352,9 @@ jobs:
             "${args[@]}" \
             --min-benchmark-reports 0 \
             --min-smoke-summaries "${NFS_THRESHOLD_MIN_SMOKE_SUMMARIES:-1}" \
-            --output ../nfs-threshold-suggestions.env \
-            --json-output ../nfs-threshold-suggestions.json
-          cat ../nfs-threshold-suggestions.env >> "$GITHUB_STEP_SUMMARY"
+            --output nfs-threshold-suggestions.env \
+            --json-output nfs-threshold-suggestions.json
+          cat nfs-threshold-suggestions.env >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload retained NFS smoke summary
         if: always()

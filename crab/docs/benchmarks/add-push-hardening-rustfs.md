@@ -80,7 +80,7 @@ not counted as successful proof. The normal default-feature suite above passed.
 
 ## Scale qualification
 
-The checked-in `crab/scripts/e2e/run_add_push_scale_rustfs.py` defaults to 50
+The checked-in `scripts/e2e/run_add_push_scale_rustfs.py` defaults to 50
 2-GiB non-zero files in ten shared-content families, 500 code files and three
 versions. Initial unique entropy is 20 GiB, logical size 100 GiB. Copy-on-write
 fixtures are edited independently. This is not a 100-GiB unique-entropy claim.

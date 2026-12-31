@@ -53,7 +53,7 @@ All targets and designs below are proposals.
 | [Staging limits](../../../server/docs/repository-apis.md#shared-publication-contract) | Native draft 1–100 edits, 4 MiB request and 4 MiB generated files. Commit 2–64 files, 900 KiB inline per file, 4 MiB total inline including declaration. Up to 1 GiB of verified LFS data fragments | A 1 GiB staging allowance does not make the browser a bulk importer |
 | [Indexed edits](crab-datasets-lance.md#indexed-tables-and-large-fragments) | Existing local index metadata is validated. B-tree and IVF_FLAT survived a 512-row fixture. A fresh external reader found changed rows, excluding deleted ones | Newly written fragments may be outside index coverage. An index-only client can miss them. Native scans disable index use |
 | [Find similar](../../../packages/ui/src/features/repository/datasets/similar.tsx) | [Preparation](../../../server/src/api/datasets/search/build.rs) creates separate sealed Lance files. [Search](../../../server/src/api/datasets/search/mod.rs) scores vectors exhaustively with cosine, squared L2 or negative dot product, optional filters and top 1–100 | Existing table indexes do not accelerate this endpoint. It accepts a vector or a row. It does not generate embeddings |
-| [Catalog](../../../server/src/api/datasets/lance/catalog.rs) | Read-only namespace/table discovery and one declared version per binding. The [private test](../../scripts/e2e/qualify_lance_catalog.py) uses separate Git and S3 grants | An SDK opening the returned location must honor the managed version. No remote search, mutations or general Enterprise SDK compatibility follows |
+| [Catalog](../../../server/src/api/datasets/lance/catalog.rs) | Read-only namespace/table discovery and one declared version per binding. The [private test](../../../scripts/e2e/qualify_lance_catalog.py) uses separate Git and S3 grants | An SDK opening the returned location must honor the managed version. No remote search, mutations or general Enterprise SDK compatibility follows |
 | [Account S3](crab-datasets-lance.md#account-s3-results) | A client append produced three Git commits. Interruption before manifest publication could leave committed files while the previous table remained readable | Restrict production table mutations to coordinated publication. Preserve read access for compatible external tools |
 
 The [native request budget](../../../server/docs/repository-apis.md#native-lance-splits)
@@ -395,8 +395,8 @@ first workload replay.
 
 **First engineering changes, in dependency order**
 
-1. Extend [private qualification](../../scripts/e2e/qualify_dataset_lance_private.py)
-   and [transaction tests](../../scripts/e2e/qualify_lance_commit.py) with
+1. Extend [private qualification](../../../scripts/e2e/qualify_dataset_lance_private.py)
+   and [transaction tests](../../../scripts/e2e/qualify_lance_commit.py) with
    versioned workloads, engine identifiers and provider counters. Establish
    separate fixtures for logical changes, compaction only and model changes.
 2. Add a snapshot-bound comparison job, verified key mapping and evaluation
