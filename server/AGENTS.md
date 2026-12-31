@@ -153,7 +153,7 @@ Under `cells/repository/` unless the path says otherwise.
 | `api/issues/view.rs` | Issue/comment JSON presentation. |
 | `api/issues/transferred.rs` | Follows committed issue moves to the published location. |
 | `api/issues/views/` | Derives both saved-view scopes from authentication and current repository access. |
-| `checks/`, `labels/`, `statuses/`, `settings/`, `releases/`, `pulls/` | Feature commands and their persistence helpers. |
+| `checks/`, `labels/`, `statuses/`, `settings/`, `releases/`, `pulls/` | Feature commands and their persistence helpers. Release operation IDs are dispatched by `cells/repository/releases/dispatch.rs` after central repository checks. |
 | `cells/repository/assignments/` | Stable actor references and name snapshots. Its `migration/` alone reads retired subject bytes and runs bounded explicit conversion. |
 | `api/assignees/resolution.rs` | Assignment selection limits and historical assignee presentation. |
 | `server/management/assignments.rs`, `cli/assignments.rs` | Private assignment inventory and migration. |

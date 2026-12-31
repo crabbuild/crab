@@ -105,9 +105,9 @@ pub(crate) use releases::{
     CompleteReleasePublication, CompleteReleasePublicationInput, CompleteReleasePublicationOutcome,
     CreateRelease, CreateReleaseInput, CreateReleaseOutcome, DeleteRelease, DeleteReleaseAsset,
     DeleteReleaseAssetInput, DeleteReleaseAssetOutcome, DeleteReleaseInput, DeleteReleaseOutcome,
-    GetRelease, GetReleaseByTag, GetReleaseSubmission, ListReleases, ReleaseAssetReservation,
-    ReleaseListInput, ReleaseRecord, ReserveReleaseAsset, ReserveReleaseAssetInput,
-    ReserveReleaseAssetOutcome, UpdateRelease, UpdateReleaseInput, UpdateReleaseOutcome,
+    GetRelease, GetReleaseByTag, ListReleases, ReleaseAssetReservation, ReleaseListInput,
+    ReleaseRecord, ReserveReleaseAsset, ReserveReleaseAssetInput, ReserveReleaseAssetOutcome,
+    UpdateRelease, UpdateReleaseInput, UpdateReleaseOutcome,
 };
 pub(crate) use settings::merge_methods::{
     GetEffectiveMergeMethods, GetMergeMethods, MergeMethods, ReplaceMergeMethods,
