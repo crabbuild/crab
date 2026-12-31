@@ -148,6 +148,7 @@ impl AgentGrant {
             reference: Some(self.commit.clone()),
             commit: self.commit.clone(),
             depth: 1,
+            comparison: None,
         };
         let repo = source.repository(server, &[]).await?;
         let root = crate::git::agent_root(self.key.session);

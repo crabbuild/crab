@@ -185,6 +185,7 @@ async fn agent_checkout_exports_the_crab_tree_for_the_guest() {
         reference: Some(commit.clone()),
         commit: commit.clone(),
         depth: 1,
+        comparison: None,
     };
     let counts = || std::mem::take(&mut *store.requests.lock().unwrap());
     let _ = counts();
