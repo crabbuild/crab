@@ -4,7 +4,7 @@ use serde_yaml::{Mapping, Value};
 use crab_server_dataset_schema::{FeatureError, Features};
 
 #[derive(Default)]
-pub(in crate::api::datasets) struct Options {
+pub struct Options {
     /// `sep` or `delimiter`.
     pub(super) delimiter: Option<u8>,
     pub(super) header: Option<HeaderRow>,
@@ -14,7 +14,7 @@ pub(in crate::api::datasets) struct Options {
     pub(super) encoding: Option<Encoding>,
     /// JSON field holding the record list.
     pub(super) field: Option<String>,
-    pub(super) features: Option<Features>,
+    pub features: Option<Features>,
 }
 
 /// `header: n` names the header line; `header: null` means there is none.
@@ -30,7 +30,7 @@ pub(super) enum Encoding {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum OptionError {
+pub enum OptionError {
     #[error(
         "Native Parquet uses the file schema. Remove the configuration `features` override or cast the files before uploading."
     )]
@@ -44,10 +44,7 @@ pub(crate) enum OptionError {
 }
 
 impl Options {
-    pub(in crate::api::datasets) fn validate_source(
-        &self,
-        format: Option<super::Format>,
-    ) -> Result<(), OptionError> {
+    pub fn validate_source(&self, format: Option<super::Format>) -> Result<(), OptionError> {
         // Both native index paths serve the original bytes. A card override
         // would advertise a cast that neither index nor download performs.
         if format == Some(super::Format::Parquet) && self.features.is_some() {
@@ -61,7 +58,7 @@ impl Options {
     ///
     /// Fails on the first key outside the supported set, or on a value
     /// `datasets` would interpret differently from Crab.
-    pub(in crate::api::datasets) fn parse(options: &Mapping) -> Result<Self, OptionError> {
+    pub fn parse(options: &Mapping) -> Result<Self, OptionError> {
         let mut parsed = Self::default();
         let mut sep = None;
         for (key, value) in options {

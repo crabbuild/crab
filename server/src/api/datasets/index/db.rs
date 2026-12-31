@@ -150,7 +150,7 @@ pub(super) fn build(
             Ok(())
         };
         // `stage` bounds the stored bytes. This bounds what they expand to.
-        let mut budget = convert::Budget::new(SOURCE_BYTES);
+        let mut budget = crab_server_dataset_conversion::Budget::new(SOURCE_BYTES);
         if typed {
             let result = convert::typed(
                 paths,
@@ -161,7 +161,7 @@ pub(super) fn build(
                 &mut budget,
                 add,
             );
-            budget.check()?;
+            budget.check().map_err(Error::Input)?;
             classes = result?;
         } else {
             for (i, path) in paths.iter().enumerate() {
@@ -188,9 +188,10 @@ pub(super) fn build(
                         convert::index_batch(&batch?, &mut add)?;
                     }
                 } else {
-                    let input = convert::open(file, compression, &mut budget)?;
+                    let input =
+                        crab_server_dataset_conversion::open(file, compression, &mut budget)?;
                     let read = convert::read(input, format, options, &mut add);
-                    budget.check()?;
+                    budget.check().map_err(Error::Input)?;
                     read?;
                 }
             }
