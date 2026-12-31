@@ -138,7 +138,7 @@ pub(super) fn completion(
         let large = background
             && bytes.len()
                 > if comparison {
-                    super::super::scan_plan::DIFF_BYTES
+                    crab_server_sql_protocol::DIFF_BYTES
                 } else {
                     MAX_BACKGROUND_BYTES
                 };

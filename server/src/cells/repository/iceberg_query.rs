@@ -1,5 +1,6 @@
 //! Time-limited retry bindings and concurrent, independently fenced SQL attempts.
 use crab_coordination::read_retention::ReadRetentionRevision;
+use crab_server_sql_protocol::{MAP_BYTES, MAX_SLOTS};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -10,7 +11,6 @@ use super::{
 use crate::{
     auth::Identity,
     cells::{Error, Result},
-    iceberg::scan_plan::{MAP_BYTES, MAX_SLOTS},
 };
 
 const RETRY_MS: i64 = 15 * 60_000;
@@ -918,7 +918,7 @@ fn claim(
             if submission.statement.is_some()
                 && let Some(mut scope) = submission.restart.take()
             {
-                let budget = crate::iceberg::scan_plan::BACKGROUND_SECONDS as i64 * 1000;
+                let budget = crab_server_sql_protocol::BACKGROUND_SECONDS as i64 * 1000;
                 ledger.reader = scope.reader.take();
                 ledger.local = Some(Local {
                     scope,
@@ -1056,7 +1056,7 @@ fn change(
         }
         let end = waiting.binding.as_ref().ok_or(Error::Unavailable)?.expires;
         let job = waiting.local.as_mut().ok_or(Error::Unavailable)?;
-        job.deadline = end.min(now + crate::iceberg::scan_plan::BACKGROUND_SECONDS as i64 * 1000);
+        job.deadline = end.min(now + crab_server_sql_protocol::BACKGROUND_SECONDS as i64 * 1000);
         history.leave_queue(cx, attempt.lease, Some(job.deadline + LEASE_MS))?;
         (waiting, Action::Resume)
     } else {

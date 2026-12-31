@@ -69,7 +69,7 @@ impl ReadBudget {
 
     pub(super) fn group(&mut self, fields: usize) -> Result<(), Problem> {
         if self.full {
-            self.bytes = crate::iceberg::scan_plan::FULL_GROUP_BYTES as u64;
+            self.bytes = crab_server_sql_protocol::FULL_GROUP_BYTES as u64;
             return Ok(());
         }
         self.groups = self.groups.checked_sub(1).ok_or(Problem::Budget)?;

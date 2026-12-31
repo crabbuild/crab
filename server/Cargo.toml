@@ -12,6 +12,7 @@ provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
+crab-server-sql-protocol = { workspace = true }
 crab-server-iceberg-metadata = { workspace = true }
 crab-server-graphql = { workspace = true }
 crab-server-dataset-schema = { workspace = true }

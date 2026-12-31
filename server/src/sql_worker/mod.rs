@@ -8,13 +8,12 @@ mod planner;
 mod policy;
 mod projection;
 mod ranges;
-#[path = "../iceberg/scan_plan.rs"]
-mod scan_plan;
 mod stream;
 mod sum;
 mod top_n;
 
 use bytes::Bytes;
+use crab_server_sql_protocol as scan_plan;
 use datafusion::{
     arrow::{datatypes::DataType, ipc::writer::StreamWriter},
     error::DataFusionError,

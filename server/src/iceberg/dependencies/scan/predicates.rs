@@ -1,8 +1,6 @@
 //! Inclusive pruning. Unknown evidence always keeps a candidate.
-use crate::iceberg::{
-    dependencies::{Partition, PartitionValue, Summary},
-    scan_plan::{Comparison, Literal, Predicate},
-};
+use crate::iceberg::dependencies::{Partition, PartitionValue, Summary};
+use crab_server_sql_protocol::{Comparison, Literal, Predicate};
 use parquet::{
     basic::ConvertedType,
     file::{metadata::ColumnChunkMetaData, statistics::Statistics},

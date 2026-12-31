@@ -113,7 +113,7 @@ Client <- authorized pages <- sealed result <- final Arrow stream
 
 **Change first.** Extend [timing](../../server/src/iceberg/query/timing.rs),
 [scan metrics](../../server/src/iceberg/dependencies/scan/mod.rs)
-and [worker frames](../../server/src/iceberg/scan_plan.rs).
+and [worker frames](../../server/crates/sql-protocol/src/lib.rs).
 Reuse the phase and error names from [SQL-G](iceberg-sql-production.md#sql-g-diagnostics-and-operations).
 
 1. Attribute planning, queue, read, decode, shuffle, spill, merge and

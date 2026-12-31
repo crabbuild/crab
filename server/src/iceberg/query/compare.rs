@@ -1,7 +1,7 @@
 //! Owner-local comparison indexes over foreground or retained background results.
 use super::*;
-use crate::iceberg::scan_plan::{DIFF_ROW_BYTES, DIFF_ROWS, InputKind};
 use axum::{extract::Query, http::Method};
+use crab_server_sql_protocol::{DIFF_ROW_BYTES, DIFF_ROWS, InputKind};
 use serde_json::json;
 use std::sync::{
     Mutex, OnceLock, Weak,

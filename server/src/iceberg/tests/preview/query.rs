@@ -2728,7 +2728,7 @@ async fn scalar_checksum(background: bool) {
             let id = receipt["id"].as_str().unwrap();
             let history = "/api/repos/team/private/tables/queries";
             tokio::time::timeout(
-                std::time::Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
+                std::time::Duration::from_secs(crab_server_sql_protocol::BACKGROUND_SECONDS + 45),
                 async {
                     loop {
                         let runs = h.json(history, &alice).await;

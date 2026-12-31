@@ -54,7 +54,7 @@ async fn result(h: &Harness, root: &str, cookie: &str, receipt: Value) -> reqwes
     let id = receipt["id"].as_str().unwrap();
     let history = format!("{root}/queries");
     tokio::time::timeout(
-        Duration::from_secs(crate::iceberg::scan_plan::BACKGROUND_SECONDS + 45),
+        Duration::from_secs(crab_server_sql_protocol::BACKGROUND_SECONDS + 45),
         async {
             loop {
                 let rows = history_page(h, &history, cookie).await;

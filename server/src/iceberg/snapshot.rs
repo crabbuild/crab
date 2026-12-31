@@ -16,16 +16,17 @@ use serde_json::Value;
 use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use super::dependencies::scan;
 use super::query::timing::Phase;
 use super::{
     Catalog, CatalogError, Failure, Reader, TableMetadata, TableName, dependencies,
     preview::unsupported, tree,
 };
-use super::{dependencies::scan, scan_plan::ScanPlan};
 use crate::{
     api::artifact_content::Capture,
     cells::repository::iceberg_query::{ReaderClaim, Restart},
 };
+use crab_server_sql_protocol::ScanPlan;
 
 const MAX_SCHEMA_BYTES: usize = 512 * 1024;
 
@@ -180,7 +181,7 @@ impl<'a> Pinned<'a> {
             // Git validates wall time again at finish, after the last group.
             // Preserve all other limits and leave unrelated readers unchanged.
             let mut limits = options.operation_limits();
-            limits.max_duration = Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS);
+            limits.max_duration = Duration::from_secs(crab_server_sql_protocol::BACKGROUND_SECONDS);
             options = RepositoryOptions::new(options.object_limits(), limits)
                 .map_err(super::read_failure)?;
         }

@@ -6,9 +6,9 @@ use crate::{
         dataset_sql::{self, MAX_ROWS, RESULT_BYTES, Row, Task},
         iceberg_outputs::{OVERHEAD, PART_BYTES},
     },
-    iceberg::scan_plan::Reduction,
     local_disk::StagingDirectory,
 };
+use crab_server_sql_protocol::Reduction;
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BinaryHeap},

@@ -3746,6 +3746,7 @@ dependencies = [
  "crab-server-dataset-schema",
  "crab-server-graphql",
  "crab-server-iceberg-metadata",
+ "crab-server-sql-protocol",
  "crab-storage",
  "crab-types",
  "crab-workflow",
@@ -3860,6 +3861,14 @@ dependencies = [
  "thiserror 2.0.18",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "crab-server-sql-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
