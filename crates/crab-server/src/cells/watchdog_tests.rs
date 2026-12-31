@@ -6,18 +6,18 @@ fn enrollment_requires_compute_capacity_and_a_limited_disk() {
     let two = crate::cells::ActionCapacity::new(2).unwrap();
     let overlay = "--overlay2=root:self,size=68719476736";
     let mut host =
-        json!({"NCPU":8, "MemTotal":32_u64 << 30, "Runtimes":{"runsc":{"runtimeArgs":[overlay]}}});
+        json!({"NCPU":8, "MemTotal":52_u64 << 30, "Runtimes":{"runsc":{"runtimeArgs":[overlay]}}});
     check_host(&host, two, 128 << 30).unwrap();
     assert!(check_host(&host, two, (128 << 30) - 1).is_err());
     host["NCPU"] = json!(7);
     assert!(check_host(&host, two, 128 << 30).is_err());
     check_host(&host, one, 64 << 30).unwrap();
     host["NCPU"] = json!(8);
-    host["MemTotal"] = json!(31_u64 << 30);
+    host["MemTotal"] = json!(51_u64 << 30);
     assert!(check_host(&host, two, 128 << 30).is_err());
-    host["MemTotal"] = json!(16_u64 << 30);
+    host["MemTotal"] = json!(26_u64 << 30);
     assert!(check_host(&host, one, 64 << 30).is_err());
-    host["MemTotal"] = json!(32_u64 << 30);
+    host["MemTotal"] = json!(52_u64 << 30);
     for args in [
         json!([]),
         json!(["--overlay2=root:self"]),
@@ -104,7 +104,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     route.connect("192.0.2.1:9").unwrap();
     let digest = "a".repeat(64);
     let policy = json!({
-        "profile":"crab-steps-v7","catalog_sha256":digest,"executor":digest,
+        "profile":"crab-steps-v8","catalog_sha256":digest,"executor":digest,
         "image":runner,"fence_image":fence,"repository":uuid::Uuid::now_v7(),"owner_epoch":1,
         "commit":"b".repeat(40),"plan_digest":digest,"expires_ms":i64::MAX,
         "network":[{"host":"npm.example.com","port":port,

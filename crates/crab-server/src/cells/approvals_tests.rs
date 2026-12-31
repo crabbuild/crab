@@ -37,7 +37,7 @@ fn terms() -> Terms {
 // Approves requested runs of one commit.
 fn manual() -> Value {
     json!({
-        "profile":"crab-steps-v7","catalog_sha256":digest('c'),"executor":digest('e'),
+        "profile":"crab-steps-v8","catalog_sha256":digest('c'),"executor":digest('e'),
         "image":format!("sha256:{}", digest('5')),
         "fence_image":format!("sha256:{}", digest('6')),
         "repository":Uuid::from_u128(1),"owner_epoch":1,"commit":"a".repeat(40),
@@ -164,7 +164,7 @@ fn a_server_uses_only_approvals_that_match_it() {
     for (field, value, expected) in [
         ("slots", json!(1), true),
         ("slots", json!(2), false),
-        ("profile", json!("crab-steps-v6"), false),
+        ("profile", json!("crab-steps-v7"), false),
         ("catalog_sha256", json!(digest('f')), false),
         ("executor", json!(digest('f')), false),
         ("image", manual()["fence_image"].take(), false),

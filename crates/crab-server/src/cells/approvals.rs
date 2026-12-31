@@ -254,8 +254,8 @@ impl Terms {
             |line: &String| (1..=128).contains(&line.len()) && !line.chars().any(char::is_control);
         for (valid, reason) in [
             (
-                approval.profile == "crab-steps-v7",
-                "its profile must be crab-steps-v7",
+                approval.profile == "crab-steps-v8",
+                "its profile must be crab-steps-v8",
             ),
             (
                 approval.catalog_sha256 == self.catalog_sha256,

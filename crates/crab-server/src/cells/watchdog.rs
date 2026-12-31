@@ -188,7 +188,7 @@ fn check_host(info: &Value, capacity: super::ActionCapacity, free: u64) -> Resul
         .is_none_or(|count| count < capacity.cpus)
     {
         return Err(Error::Invalid(
-            "Actions requires four Docker CPUs per standard-4 slot",
+            "Actions requires four Docker CPUs per memory-4 slot",
         ));
     }
     if info["MemTotal"]

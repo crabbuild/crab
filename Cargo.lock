@@ -2367,7 +2367,7 @@ dependencies = [
 [[package]]
 name = "cellule"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2444,7 +2444,7 @@ dependencies = [
 [[package]]
 name = "cellule-container"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2478,7 +2478,7 @@ dependencies = [
 [[package]]
 name = "cellule-egress"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "anyhow",
  "futures-util",
@@ -2493,12 +2493,12 @@ dependencies = [
 [[package]]
 name = "cellule-logic"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 
 [[package]]
 name = "cellule-ltx"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2523,7 +2523,7 @@ dependencies = [
 [[package]]
 name = "cellule-native"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2563,7 +2563,7 @@ dependencies = [
 [[package]]
 name = "cellule-raft"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "bytes",
  "cellule-raft-proto",
@@ -2578,7 +2578,7 @@ dependencies = [
 [[package]]
 name = "cellule-raft-engine"
 version = "0.5.0"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "byteorder",
  "crc32fast",
@@ -2610,7 +2610,7 @@ dependencies = [
 [[package]]
 name = "cellule-raft-proto"
 version = "0.1.1"
-source = "git+https://github.com/crabbuild/cellar?rev=f104f93858d2877ca4ff40c5dee4701af2e67c56#f104f93858d2877ca4ff40c5dee4701af2e67c56"
+source = "git+https://github.com/crabbuild/cellar?rev=95b8b82e7283dbf3a7becde918b23ac7f24891fb#95b8b82e7283dbf3a7becde918b23ac7f24891fb"
 dependencies = [
  "bytes",
  "protobuf",

@@ -9,9 +9,9 @@ const BASIC: sandbox::Resources = sandbox::Resources {
     memory_bytes: 1 << 30,
 };
 const COMPUTE: sandbox::Resources = sandbox::Resources {
-    instance: "standard-4",
+    instance: "memory-4",
     slots: 1,
-    memory_bytes: 12 << 30,
+    memory_bytes: 20 << 30,
 };
 
 struct Profile {
@@ -835,7 +835,7 @@ async fn recover_runner(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires a disposable Linux host with two standard-4 slots"]
+#[ignore = "requires a disposable Linux host with two memory-4 slots"]
 async fn exited_jobs_hold_both_output_slots_until_retirement() {
     let directory = tempfile::tempdir().unwrap();
     let profile = Profile::load(sandbox::Resources {

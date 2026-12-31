@@ -214,10 +214,10 @@ def install(socket, stages, catalog):
     fields = "{{.NCPU}} {{.MemTotal}} {{json .Runtimes}}"
     cpus, memory, runtimes = subprocess.check_output([*docker, "info", "--format", fields],
                                                     text=True).split(maxsplit=2)
-    # Cellule adds the standard-4 reservation when comparing the
+    # Cellule adds the memory-4 reservation when comparing the
     # working set with its high watermark. Match server admission here.
-    require(int(cpus) >= 4 and int(memory) // 5 * 4 >= 13 * 1024**3,
-            "insufficient Docker capacity for standard-4 plus server headroom")
+    require(int(cpus) >= 4 and int(memory) // 5 * 4 >= 21 * 1024**3,
+            "insufficient Docker capacity for memory-4 plus server headroom")
     args = json.loads(runtimes).get("runsc", {}).get("runtimeArgs") or []
     overlays = [arg for arg in args if arg.startswith("--overlay")]
     size = re.fullmatch(r"--overlay2=root:self,size=([0-9]+)", overlays[0]) if len(overlays) == 1 else None

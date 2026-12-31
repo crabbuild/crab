@@ -1571,7 +1571,7 @@ All steps of a job share these limits.
 | Runs for 30 minutes, or for its own `timeout-minutes` | The job ends as `cancelled` |
 | Writes more files than its [disk](../CELLAR.md#disk-space-for-jobs) holds, including the checkout | Commands fail with a full disk. Later steps can delete files. |
 | Has 400 processes | Commands and steps that need another process fail |
-| Uses more than 12 GiB of memory | The job fails |
+| Uses more than 20 GiB of memory | The job fails |
 | Gets no sandbox within a minute, or loses it | The job fails |
 
 Use a whole number from 1 to 150 for job and step `timeout-minutes`.

@@ -903,9 +903,9 @@ fn check_profile(id: &str, image: &str, instance: &str) -> Allocation {
             assert_eq!(quota * 4, period);
             assert_eq!(memory, "1073741824");
         }
-        "standard-4" => {
+        "memory-4" => {
             assert_eq!(quota, period * 4);
-            assert_eq!(memory, "12884901888");
+            assert_eq!(memory, "21474836480");
         }
         _ => panic!("unexpected instance {instance}"),
     }

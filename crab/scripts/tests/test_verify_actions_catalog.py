@@ -365,7 +365,7 @@ class ReleaseCatalog(unittest.TestCase):
     def test_install_checks_daemon_platform_and_each_loaded_identity(self):
         stages = {"runner.tar": io.BytesIO(), "fence.tar": io.BytesIO()}
         runsc = '{"runsc":{"runtimeArgs":["--overlay2=root:self,size=68719476736"]}}'
-        minimum = 16640 << 20
+        minimum = 26880 << 20
         ready = f"4 {minimum} {runsc}"
         for results, loads in [
             (["linux/amd64"], 0),
@@ -394,7 +394,7 @@ class ReleaseCatalog(unittest.TestCase):
         ]:
             args = [f"--overlay2=root:self,size={size}" for size in sizes]
             runtime = json.dumps({"runsc": {"runtimeArgs": args}})
-            results = ["linux/arm64", f"4 {16640 << 20} {runtime}", self.fence, self.config]
+            results = ["linux/arm64", f"4 {26880 << 20} {runtime}", self.fence, self.config]
             with (
                 self.subTest(sizes=sizes),
                 patch.object(Path, "is_socket", return_value=True),

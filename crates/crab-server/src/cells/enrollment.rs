@@ -25,9 +25,9 @@ pub(crate) struct ActionCapacity {
 
 impl ActionCapacity {
     pub(crate) fn new(slots: u8) -> Option<Self> {
-        let instance = "standard-4";
+        let instance = "memory-4";
         let (cpus, memory) = cellule::container::instance_resources(instance)?;
-        if cpus != 4.0 || memory != 12 << 30 || !(1..=2).contains(&slots) {
+        if cpus != 4.0 || memory != 20 << 30 || !(1..=2).contains(&slots) {
             return None;
         }
         Some(Self {

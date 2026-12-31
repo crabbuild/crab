@@ -581,7 +581,7 @@ peer_ca = {json.dumps(str(root / 'ca.crt'))}
         approval = {k: plan[k] for k in ("commit", "repository", "owner_epoch", "plan_digest")}
         approval.update({k: receipt[k] for k in ("image", "fence_image", "catalog_sha256")})
         approved = ["attempt 1", "attempt 2"] if args.rerun else ["build ready"]
-        approval.update(profile="crab-steps-v7", executor=executor, log_lines=approved,
+        approval.update(profile="crab-steps-v8", executor=executor, log_lines=approved,
                         expires_ms=int(time.time() + (4800 if args.long_job else 900)) * 1000)
         if args.parallel:
             approval["slots"] = 2

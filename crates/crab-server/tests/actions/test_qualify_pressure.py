@@ -142,7 +142,7 @@ class Pressure(unittest.TestCase):
         self.assertIn("added volumes=['stranded'] removed volumes=['existing']", errors.getvalue())
 
     def test_timeout_reports_stranded_resources_without_removing_them(self):
-        self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe", "--profile", "standard-4"]))
+        self.enterContext(patch.object(sys, "argv", ["qualify_pressure.py", "probe", "--profile", "memory-4"]))
         case = "host::compute_runner_retires_at_capacity_with_server_deadlines"
         commands = self.enterContext(patch.object(subprocess, "check_output", side_effect=[
             f"{case}: test\n", "", "", "default\n", "", "helper\n", "default\ninternal\n", "",

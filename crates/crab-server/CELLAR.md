@@ -2,8 +2,8 @@
 
 Cellar is the Cell runtime embedded in `crab-server`. Upstream renamed
 the project to Cellule in 0.5.0. Crab uses the `cellule` SDK at revision
-[`f104f9385`](https://github.com/crabbuild/cellar/commit/f104f93858d2877ca4ff40c5dee4701af2e67c56)
-of Cellar's main branch. This revision includes the replication and SQLite
+[`95b8b82e7`](https://github.com/crabbuild/cellar/commit/95b8b82e7283dbf3a7becde918b23ac7f24891fb)
+with the memory-4 container class. This revision includes the replication and SQLite
 checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
 See the [three-node Git comparison](../../crab/docs/benchmarks/forgemark-cellule-f104f938-rustfs.md)
 for throughput, latency and restart checks against Git and replicated Enroute.
@@ -13,7 +13,7 @@ The matching `cellule-container` adapter supports
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
-lockfile, for example `0.5.0+f104f9385`. The runtime identifier remains
+lockfile, for example `0.5.0+95b8b82e7`. The runtime identifier remains
 `cellar`, as do the `crab_cellar_*` metrics and `.crab/cellar/` storage prefix.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -39,8 +39,8 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
 ### Dependency pins
 
 **Use a fresh fleet for 0.5.0 qualification.** The SDK changed its
-[peer stream protocol](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/mod.rs#L3173)
-and [follower state checksum](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/follower_state.rs#L52).
+[peer stream protocol](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule/durability/log/mod.rs#L3173)
+and [follower state checksum](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule/durability/log/follower_state.rs#L52).
 An existing follower can reject its previous state. Keep the old fleet
 and its journals intact until a migration has verified recovery of
 acknowledged pushes. A same-version restart tests only the new format.
@@ -127,7 +127,7 @@ The reply identifies the attempt and the queued job indexes. Only the
 current delivery can reconcile those indexes with Repository reservations.
 The ledger rotates waiting attempts after each grant. With an enrolled
 executor, permits go only to runs that its approval covers, up to the
-signed `standard-4` slot limit. Without one, up to two planning permits
+signed `memory-4` slot limit. Without one, up to two planning permits
 show which jobs would run next. When all slots are occupied, the next job
 waits until retirement releases capacity. Building ahead in the merge
 queue does not add sandbox slots. A reservation arms the same
@@ -316,7 +316,7 @@ profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v7` |
+   | `profile` | `crab-steps-v8` |
    | `slots` | Optional integer, 1 or 2. Defaults to 1. Match [the configured capacity](#concurrent-jobs) on every peer. |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
@@ -459,10 +459,10 @@ excludes an in-flight open for the same job. A confirmed reservation can
 proceed to open and submission in the same alarm. Each launch rechecks
 the Repository grant, owner, signed policy, allocation and lease after
 open and before submission.
-The `crab-steps-v7` profile runs up to 48 steps in one workspace. It allows
-jobs of up to 150 minutes on a [standard-4 sandbox](#concurrent-jobs).
+The `crab-steps-v8` profile runs up to 48 steps in one workspace. It allows
+jobs of up to 150 minutes on a [memory-4 sandbox](#concurrent-jobs).
 Drain the previous fleet, provision fresh development Cells, preview the
-workflow again and sign new approvals. The server refuses v6 signatures.
+workflow again and sign new approvals. The server refuses v7 signatures.
 
 #### Change approvals
 
@@ -638,12 +638,12 @@ One slot is the default. To allow two independent jobs to overlap,
 drain the deployment, include `"slots":2` in every approval before signing
 and set `slots = 2` in `[cells.actions_executor]` on every peer.
 A server ignores an approval with another number. Each slot reserves one
-`standard-4` sandbox.
+`memory-4` sandbox.
 
 | Slots | Docker CPUs | Reserved memory | Minimum effective memory | Minimum resident Cells |
 | --- | --- | --- | --- | --- |
-| 1 | 4 | 12 GiB | 16,640 MiB | 25 |
-| 2 | 8 | 24 GiB | 32,000 MiB | 27 |
+| 1 | 4 | 20 GiB | 26,880 MiB | 25 |
+| 2 | 8 | 40 GiB | 52,480 MiB | 27 |
 
 All repositories of a server share its slots. A job that finds none free
 waits, and its time limit starts only when it gets one. The next free slot
@@ -658,7 +658,7 @@ A run and its job each take one resident Cell and keep it until the job
 ends. Repositories that receive a push keep up to a quarter of all Cells
 until it is complete. At the minimum only a few remain for other work, so the
 server loads those Cells again and again. Give a server with several active
-repositories more memory. With 18 GiB and one slot the memory budget allows 72 Cells.
+repositories more memory. With 28 GiB and one slot the memory budget allows 96 Cells.
 
 Run `cells capacity --json` and check `admission.actions_slots`, the CPU,
 memory and overlay reservations in `admission.actions` and

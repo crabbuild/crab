@@ -203,7 +203,7 @@ impl CellCapacityReport {
                 .ok_or(crate::Error::Config("Invalid Actions capacity"))?;
             if !capacity.fits_memory(resources.memory_bytes) {
                 return Err(crate::Error::Config(
-                    "Actions requires 12 GiB per standard-4 slot plus 1 GiB below the Cellule memory watermark",
+                    "Actions requires 20 GiB per memory-4 slot plus 1 GiB below the Cellule memory watermark",
                 ));
             }
             server.memory_bytes -= capacity.memory_bytes;

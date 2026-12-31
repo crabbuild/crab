@@ -952,7 +952,7 @@ Actions admission, and test unread result/DELETE replies across restore.
 ### Proposed initial product budgets
 
 These are the original design targets. For current enrollment, use the
-[signed v7 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+[signed v8 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
 and [Linux CI timeout contract](crab-actions-implementation.md#1d-make-long-builds-predictable).
 The 150-minute limit supersedes the original one-hour proposal.
 
@@ -1975,7 +1975,7 @@ SDK sample period and handler budget used by Crab Server.
 | Profile | Host capacity | Fleet sample | Handler | Peer operation |
 | --- | --- | --- | --- | --- |
 | `basic` | Two slots sharing 1 GiB | 1 s | 10 s | 15 s |
-| `standard-4` | One slot with 12 GiB | 5 s | 300 s | 30 s |
+| `memory-4` | One slot with 20 GiB | 5 s | 300 s | 30 s |
 
 The compute probe also uses the server's 90-second shutdown budget.
 Both profiles verify the exact CPU, memory and PID limits on both jobs,
@@ -1987,19 +1987,19 @@ On a disposable Linux VM with the two pinned images above, stage
 [qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
 beside the binary. Use the same disk as the fleet databases and an empty
 scratch directory. Run one probe at a time. Use separate disposable hosts
-for the 128 MiB `basic` fault fixture and the 64 GiB `standard-4` probe.
+for the 128 MiB `basic` fault fixture and the 64 GiB `memory-4` probe.
 For the latter follow the [current slot requirements](../../../crates/crab-server/CELLAR.md#concurrent-jobs).
 
 ```sh
 mkdir scratch
 TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --trials 3
-TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile standard-4 --trials 3
+TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile memory-4 --trials 3
 ```
 
 Use an idle, dedicated Docker socket at `/var/run/docker.sock`. The
 default is one trial. The harness checks the exact test name and
 whether the selected profile requires an ignored test before accessing
-Docker. The default `basic` and `standard-4` tests run normally. The PID
+Docker. The default `basic` and `memory-4` tests run normally. The PID
 and spool cases require explicit opt-in. Repeated trials run serially and stop on the first
 failed test, missing I/O stall evidence, leftover container or changed
 network inventory. The probe never removes unfamiliar resources.
@@ -2150,8 +2150,8 @@ Use the two-host setup above through `checked`, substituting the same
 test name on both hosts. Keep the API and object store alive. Verify the
 runner's sole container is running and matches the target in `witness`.
 Use a separate connection for storage so a peer outage leaves it reachable.
-These two cases require room for a single `standard-4` sandbox (4 vCPUs,
-12 GiB) plus the host services. The runner checks the effective cgroup
+These two cases require room for a single `memory-4` sandbox (4 vCPUs,
+20 GiB) plus the host services. The runner checks the effective cgroup
 limits before writing `checked`.
 
 For `host::live_runner_loss_between_hosts`, use a disposable runner VM.
@@ -2315,8 +2315,8 @@ hosts and raw burst failures before approving a production profile.
 #### Retained output across two slots
 
 On the [disposable Linux VM](#fleet-placement-and-disk-contention)
-provision eight CPUs, at least 32,000 MiB RAM and 128 GiB free on the
-Docker disk for two `standard-4` slots. Allow extra space for the host.
+provision eight CPUs, at least 52,480 MiB RAM and 128 GiB free on the
+Docker disk for two `memory-4` slots. Allow extra space for the host.
 Use the same empty daemon and scratch disk. This probe stops its own
 job containers by ID after both commands exit.
 

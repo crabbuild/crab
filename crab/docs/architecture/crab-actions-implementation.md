@@ -96,7 +96,7 @@ At the audited revision, all four triggers stopped at
 `dtolnay/rust-toolchain@stable` on line 157. The tests now read the
 current file directly. They check planner admission and replay the recorded
 job outcomes through the scheduler, web step conditions and final gate.
-The signed v7 profile preserves the Rust and VFS limits of 150 and 35 minutes.
+The signed v8 profile preserves the Rust and VFS limits of 150 and 35 minutes.
 
 The [GitHub fixture](../../../crates/crab-server/tests/actions/linux-ci.json)
 records first attempts with the same workflow blob as the audited commit.
@@ -169,7 +169,7 @@ Do not credit npm cache hints as measured reuse.
 #### 1C. Build the execution environment
 
 Use [Cellule and cellule-container 0.5.0](../../../Cargo.lock) together at
-`f104f93858d2877ca4ff40c5dee4701af2e67c56`. Follow the
+`95b8b82e7283dbf3a7becde918b23ac7f24891fb`. Follow the
 [fresh fleet rule](../../../crates/crab-server/CELLAR.md#dependency-pins).
 Crab owns the plan, grant, lease and result. Reuse the
 [managed child executor](../../../crates/crab-server/src/cells/watchdog.rs),
@@ -207,7 +207,7 @@ image. Every job can write to its own copy without persisting changes.
 
 #### 1D. Make long builds predictable
 
-The [v7 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+The [v8 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
 requires a drained fleet and fresh signatures. Earlier approvals cannot grant
 more CPU, memory, disk or time. The following checks precede native rehearsal.
 
@@ -216,14 +216,14 @@ more CPU, memory, disk or time. The following checks precede native rehearsal.
 | [Planner](../../../crates/crab-server/src/actions/plan/mod.rs) | 30-minute default, 1–150 minutes when specified | Preview all nine limits and reject invalid job or step values at the source line |
 | [Collector](../../../crates/crab-server/src/cells/shell.cjs) | Steps share remaining job time. Explicit shorter limits fail the step. Sandbox lifetime is 160 minutes | Exercise a long command, step cleanup and job expiry |
 | [Renewal](../../../crates/crab-server/src/cells/repository/actions/reports.rs) and [watchdog](../../../crates/crab-server/src/cells/watchdog.rs) | Renew 60-second tickets at half life. Keep the original job, run and approval deadlines. Cancellation fences reports immediately | Interrupt renewal and verify host stop, deletion and slot recovery |
-| [Enrollment](../../../crates/crab-server/src/cells/enrollment.rs) and [capacity](../../../crates/crab-server/src/server/capacity.rs) | Cellule `standard-4`, 4 CPUs, 12 GiB RAM and at least 64 GiB of overlay per slot | Reject undersized hosts. Measure concurrent Rust and VFS peak bytes, memory, tasks and I/O |
+| [Enrollment](../../../crates/crab-server/src/cells/enrollment.rs) and [capacity](../../../crates/crab-server/src/server/capacity.rs) | Cellule `memory-4`, 4 CPUs, 20 GiB RAM and at least 64 GiB of overlay per slot | Reject undersized hosts. Measure concurrent Rust and VFS peak bytes, memory, tasks and I/O |
 
 Use the [signed process trial](crab-actions-runner.md#signed-media-through-process-restart)
 with `--long-job` for the one-hour boundary. Repeat with `--parallel` on
 a fresh two-slot host. Record both trials separately from accelerated
 clock tests. Native Linux qualification remains open.
 
-Cellule 0.5.0 caps a slot at 12 GiB. Cargo serializes compiler work and
+The pinned Cellule 0.5.0 revision reserves 20 GiB per slot. Cargo serializes compiler work and
 uses LLD to limit link memory. The server job seals the first four suite
 counts before Clippy because a killed sandbox cannot run upload steps.
 Measure single-process peaks separately. Serial execution cannot guarantee
@@ -415,7 +415,7 @@ are local to an API. Two APIs can compete for the same remote capacity.
 2. **Dispatch and reconciliation.** Queue demand before starting a short
    execution lease. Integrate [dispatch](../../../crates/crab-server/src/cells/application/action_dispatch.rs)
    and [recovery](../../../crates/crab-server/src/cells/application/action_recovery.rs)
-   with [Cellule allocation semantics](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule-container/allocations.md).
+   with [Cellule allocation semantics](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule-container/allocations.md).
    Retry a definite pre-submit capacity refusal. Inspect ambiguous starts,
    fence stale owners and release only after confirmed retirement.
    A failed running job needs a recorded new attempt to execute again.

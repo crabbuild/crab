@@ -174,7 +174,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
-      # Cellule 0.5.0 caps a slot at 12 GiB. Avoid overlapping server
+      # The signed memory-4 slot has 20 GiB. Avoid overlapping server
       # builds, test harnesses and the bundled DuckDB C++ compilation.
       CARGO_BUILD_JOBS: '1'
       RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
