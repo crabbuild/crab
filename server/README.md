@@ -208,6 +208,10 @@ See the [package and reviewer guide](../docs/architecture/rust-workspace-migrati
 for GraphQL, Iceberg and SQL. For changes across packages, run
 `python3 scripts/check_affected.py test`. Build the UI before checking the server.
 
+After building the UI, run `cargo test --locked -p crab-server --test peer`
+to check peer configuration with the real binary. This target needs no
+storage service or running cluster.
+
 ### Trace a successful issue submission
 
 ```mermaid
