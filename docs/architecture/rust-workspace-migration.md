@@ -134,6 +134,24 @@ CLI tag `v2.0.0-alpha.4` emits and validates the literal
 report from the tagged version. Link readers to the moved decision document
 in the current guide. Review any change to the serialized identifier separately.
 
+## Focused development
+
+Compare committed changes to the branch point from the repository root.
+The first command tests private libraries without building either product.
+The second checks affected applications. Build the [embedded UI](../../server/README.md#from-source)
+first for a server check.
+
+```sh
+base=$(git merge-base origin/main HEAD)
+python3 scripts/check_affected.py test --base "$base"
+python3 scripts/check_affected.py check --base "$base"
+```
+
+The [selector](../../scripts/check_affected.py) follows reverse Cargo dependencies,
+including optional and test dependencies. SQL and schemas belong to their
+nearest crate. UI inputs select the server. Unknown paths and workspace changes
+select all packages. CI keeps the full workspace checks.
+
 ## Extract and measure
 
 1. Register each new package in the [root manifest](../../Cargo.toml)
