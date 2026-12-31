@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const ISSUE_ORDER_SCHEMA: &str = include_str!("issue_order.sql");
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Sort {

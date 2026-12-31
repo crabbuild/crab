@@ -239,7 +239,7 @@ Under `cells/repository/` unless the path says otherwise.
 
 | Owner path | Owns |
 | --- | --- |
-| `search/` | Issue/PR query grammar and Cell bindings. `server/crates/discussion-search` owns tokenization, quoting, count and text predicates, and ordering. |
+| `search/` | Issue/PR query grammar and Cell bindings. `server/crates/discussion-search` owns tokenization, quoting, count and text predicates, list parameters, cursor validation and issue ordering SQL. |
 | `search/results/` | Tagged issue/PR results and the mixed list operation. |
 | `server/crates/discussion-search/src/counts.rs` | Exact integer comment/reaction/interaction comparisons and ranges over the transactional index. |
 | `search/navigation/` | Query edits and state destinations. Shares global-conjunction extraction, bounded destinations, and choice records between facets and state controls. |

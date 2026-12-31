@@ -1,7 +1,3 @@
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-
-#[cfg(test)]
-mod tests;
 pub(crate) mod work;
 
 use super::*;
@@ -10,8 +6,11 @@ use crate::cells::repository::search::{
     Expression, Metadata, Query, Term, heads,
     text::{self, Fields},
 };
-use crab_server_discussion_search::order;
 pub(crate) use crab_server_discussion_search::order::{Direction, Sort};
+use crab_server_discussion_search::{
+    order,
+    page::{self, Key},
+};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +64,7 @@ impl SearchInput {
             return Err("Issue type search scope is invalid");
         }
         if let Some(cursor) = self.before.as_deref() {
-            Cursor::decode(cursor)?;
+            Cursor::decode(cursor, |subject| subject.number)?;
         }
         Ok(())
     }
@@ -110,66 +109,12 @@ pub(in crate::cells::repository) trait Labelled {
     fn label_ids(&self) -> &[u64];
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(untagged)]
-enum Key {
-    Integer(u64),
-    Rank(f64),
-}
+type Cursor = page::Cursor<Subject>;
 
-impl Key {
-    fn sql(&self) -> crate::cells::Result<SqlValue> {
-        match self {
-            Self::Integer(value) => integer(*value),
-            Self::Rank(value) => Ok(SqlValue::Real(*value)),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Cursor {
-    generation: Uuid,
-    revision: u64,
-    query: String,
-    key: Key,
-    subject: Subject,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at_ms: Option<u64>,
-}
-
-impl Cursor {
-    fn decode(value: &str) -> Result<Self, &'static str> {
-        if value.len() > 1024 {
-            return Err("Discussion cursor exceeds its size limit");
-        }
-        let bytes = URL_SAFE_NO_PAD
-            .decode(value)
-            .map_err(|_| "Discussion cursor is not valid base64url")?;
-        let cursor: Self =
-            serde_json::from_slice(&bytes).map_err(|_| "Discussion cursor is invalid")?;
-        if cursor.generation.is_nil()
-            || cursor.revision > MAX_NUMBER
-            || cursor.subject.number == 0
-            || cursor.subject.number > MAX_NUMBER
-            || cursor.query.len() != 64
-            || !cursor
-                .query
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            || matches!(cursor.key, Key::Rank(rank) if !rank.is_finite() || rank < 0.0)
-            || matches!(cursor.key, Key::Integer(key) if key > MAX_NUMBER)
-            || cursor
-                .expires_at_ms
-                .is_some_and(|expiry| expiry == 0 || expiry > MAX_NUMBER)
-        {
-            return Err("Discussion cursor fields are invalid");
-        }
-        Ok(cursor)
-    }
-
-    fn encode(&self) -> crate::cells::Result<String> {
-        Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?))
+fn key_sql(key: &Key) -> crate::cells::Result<SqlValue> {
+    match key {
+        Key::Integer(value) => integer(*value),
+        Key::Rank(value) => Ok(SqlValue::Real(*value)),
     }
 }
 
@@ -433,16 +378,13 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let cursor = input
         .before
         .as_deref()
-        .map(Cursor::decode)
+        .map(|value| Cursor::decode(value, |subject| subject.number))
         .transpose()
         .map_err(crate::cells::Error::Invalid)?;
-    if cursor.as_ref().is_some_and(|cursor| {
-        cursor.generation != generation
-            || cursor.revision != revision
-            || cursor.query != digest
-            || (input.sort == Sort::Relevance) != matches!(cursor.key, Key::Rank(_))
-            || cursor.expires_at_ms.is_some_and(|expiry| expiry <= now_ms)
-    }) {
+    if cursor
+        .as_ref()
+        .is_some_and(|cursor| cursor.is_stale(generation, revision, &digest, input.sort, now_ms))
+    {
         return Err(crate::cells::Error::StaleSearch);
     }
     let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
@@ -521,7 +463,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
             if cursor.subject.kind != SubjectKind::Issue {
                 return Err(crate::cells::Error::StaleSearch);
             }
-            parameters.push(cursor.key.sql()?);
+            parameters.push(key_sql(&cursor.key)?);
             parameters.push(integer(cursor.subject.number)?);
         }
         context.query(&sql, &parameters)?
@@ -537,7 +479,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
         // Issues and PRs allocate numbers independently. The kind breaks equal
         // number/sort ties so crossing a page boundary cannot skip either subject.
         let seek = if let Some(cursor) = cursor {
-            let key = bindings.bind(cursor.key.sql()?);
+            let key = bindings.bind(key_sql(&cursor.key)?);
             let number = bindings.bind(integer(cursor.subject.number)?);
             let kind = bindings.bind(SqlValue::Integer(kind(cursor.subject.kind)));
             let operator = input.direction.seek(false);

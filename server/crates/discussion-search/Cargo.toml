@@ -8,4 +8,10 @@ description = "Discussion query syntax, indexed filters and ordering for Crab Se
 publish = false
 
 [dependencies]
+base64 = "0.22"
 serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+rusqlite = { workspace = true }

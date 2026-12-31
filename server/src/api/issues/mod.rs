@@ -128,11 +128,11 @@ async fn list(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path(key): Path<(String, String)>,
-    Query(params): Query<super::discussion_search::ListParameters>,
+    Query(params): Query<crab_server_discussion_search::page::ListParameters>,
 ) -> Result<Json<Value>> {
     let repo = repository(&server, &principal, &key)?;
     let routed = crate::app::repository_cell(&server, &repo)?;
-    let mut input = params.input("is:issue is:open")?;
+    let mut input = super::discussion_search::list_input(params, "is:issue is:open")?;
     let review_teams =
         super::discussion_search::resolve_people(&server, &principal, &repo, &mut input).await?;
     let type_scope =
