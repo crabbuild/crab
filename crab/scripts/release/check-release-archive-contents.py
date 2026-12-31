@@ -485,7 +485,7 @@ def checks(root: Path) -> list[TextCheck]:
             root / "crab" / "scripts" / "release" / "bump-version.sh",
             contains=(
                 "PRODUCT_MANIFESTS=(",
-                '"$WORKSPACE_DIR/crates/crab-cli/Cargo.toml"',
+                '"$WORKSPACE_DIR/cli/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-auth-server/Cargo.toml"',
                 '"$WORKSPACE_DIR/crates/crab-cache-server/Cargo.toml"',
                 "cargo metadata --format-version 1",
@@ -504,7 +504,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "self-upgrader uses the public release manifest without the GitHub API",
-            root / "crates" / "crab-cli" / "src" / "cmd" / "upgrade.rs",
+            root / "cli" / "src" / "cmd" / "upgrade.rs",
             contains=(
                 "https://github.com/crabbuild/crab/releases/latest/download/crab-release.json",
                 "https://github.com/crabbuild/crab/releases/download",
@@ -1112,7 +1112,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "NFS mount doctor exposes machine-readable preflight",
-            root / "crates" / "crab-cli" / "src" / "cmd" / "mount.rs",
+            root / "cli" / "src" / "cmd" / "mount.rs",
             contains=(
                 "MountDoctorNfsPreflight",
                 "MountDoctorAutoDecision",
@@ -1140,7 +1140,7 @@ def checks(root: Path) -> list[TextCheck]:
         ),
         TextCheck(
             "NFS mount doctor preflight tests",
-            root / "crates" / "crab-cli" / "src" / "cmd" / "mount_nfs_tests.rs",
+            root / "cli" / "src" / "cmd" / "mount_nfs_tests.rs",
             contains=(
                 "nfs_background_helper_check_requires_colocated_matching_helper",
                 "nfs_background_preflight_failure_hint_preserves_actionable_blocker",

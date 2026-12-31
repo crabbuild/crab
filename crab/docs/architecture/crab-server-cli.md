@@ -33,7 +33,7 @@ Server developers need no bucket credentials. Direct users need no hosted
 account or reachable Crab Server. Neither workflow enrolls a bucket into a
 server catalog. Keep their storage prefixes disjoint. Direct writes to a
 server-owned prefix would bypass server authorization and publication.
-See the [current direct workflow](../../../crates/crab-cli/README.md)
+See the [current direct workflow](../../../cli/README.md)
 and the [proposed routing rules](crab-server-cli-implementation.md#git-and-command-routing).
 
 ## Hosted command coverage
@@ -62,7 +62,7 @@ The test is opt-in and this review did not execute it.
 
 ## Retire the planned service client
 
-The CLI in `v1.2.4` and `v2.0.0-alpha.1` included `managed_admin::run_repository` for a planned service. There is no deployed administration service to migrate. Phase A removes those commands and the desktop picker. The [dispatcher](../../../crates/crab-cli/src/main.rs) assigns `auth`, `api` and `repo` to Crab Server.
+The CLI in `v1.2.4` and `v2.0.0-alpha.1` included `managed_admin::run_repository` for a planned service. There is no deployed administration service to migrate. Phase A removes those commands and the desktop picker. The [dispatcher](../../../cli/src/main.rs) assigns `auth`, `api` and `repo` to Crab Server.
 
 Use Crab Server for repository administration. Implement each hosted operation
 against the [server API](../../../server/docs/github-api.md) only
@@ -80,12 +80,12 @@ Server instance only. Never use it to switch protocols.
 | Old `repo create/list/info/rename/archive/delete/restore` | Remove all seven handlers. No compatibility commands. | Hosted `repo create/list/view/clone` first. Gate lifecycle writes separately. No `info` alias or CLI restore. |
 | `login [SERVICE]` without a provider and service `logout [SERVICE]` | Remove service discovery, sign-in and logout commands. | Use `crab auth login/logout` for Crab Server. Require fresh sign-in. |
 | `organization`, `member`, `service-account` | Remove these command trees. | `crab org list` reads server memberships. No implied administration support. |
-| [login --provider](../../../crates/crab-cli/src/cmd/login.rs), provider logout, [auth status](../../../crates/crab-cli/src/cmd/auth_status.rs) and `auth refresh` | `crab storage auth login --provider PROVIDER`, `crab storage auth logout/status/refresh` | `crab auth status` checks the server account. Reserve hosted refresh for renewable grants. |
+| [login --provider](../../../cli/src/cmd/login.rs), provider logout, [auth status](../../../cli/src/cmd/auth_status.rs) and `auth refresh` | `crab storage auth login --provider PROVIDER`, `crab storage auth logout/status/refresh` | `crab auth status` checks the server account. Reserve hosted refresh for renewable grants. |
 | `status` including `--porcelain` and `--json` | `crab storage status` with the same output options | `crab status` summarizes personal activity. `git status` stays Git's worktree view. |
 | `cache stats/verify/clean/budget` | `crab storage cache stats/verify/clean/budget` | Reserve `crab cache` for hosted CI caches. Preserve nested `optimize cache` commands. |
 | Pipeline `run` and `workflow` including checkpoint calls | `crab data run`, `crab data workflow` with their argument trees | `crab run` and `crab workflow` refer to hosted CI. Keep `repro`, `exp run` and `queue` local. |
 | `status --workflow` and `workflow status` | One `crab data workflow status` path. Replace `--workflow -R` with `--recursive`. | Hosted commands can use `-R OWNER/NAME` only within their own parsers. |
-| [Dataset release](../../../crates/crab-cli/src/cmd/release.rs) `create/verify/export/list` | `crab data release create/verify/export/list` | `crab release` manages server releases by Git tag. |
+| [Dataset release](../../../cli/src/cmd/release.rs) `create/verify/export/list` | `crab data release create/verify/export/list` | `crab release` manages server releases by Git tag. |
 
 ### Shared names and lookalikes
 
@@ -95,16 +95,16 @@ and the 35 upstream families is `auth`, `cache`, `config`, `release`, `repo`,
 the existing `completions` spelling. `skills` remains the bundled Crab catalog.
 Upstream `completion` and `skill` have different spellings. Add no aliases.
 
-Use the existing [data namespace](../../../crates/crab-cli/src/cmd/data.rs).
+Use the existing [data namespace](../../../cli/src/cmd/data.rs).
 Its `data status` already reports source freshness. Keep that separate from
-hydration and workflow status. Keep [config get/set](../../../crates/crab-cli/src/cmd/config.rs)
+hydration and workflow status. Keep [config get/set](../../../cli/src/cmd/config.rs)
 shared for existing project and local keys. Keep server account selection
 in the protected user store, outside project config.
 
 Define hosted meanings
 of `--hostname`, `--repo` and `-R` only on hosted parsers.
 `mount --repo` accepts a local path or storage source and local operations such as
-[pipeline execution](../../../crates/crab-cli/src/cmd/run.rs) use `-R` for recursion.
+[pipeline execution](../../../cli/src/cmd/run.rs) use `-R` for recursion.
 Retire the service selector `--service`. Keep `--remote` scoped to its caller.
 
 All unlisted paths retain their owners. This includes `init`, `configure`,
@@ -135,16 +135,16 @@ profiles to server accounts, replay old requests or rewrite remotes.
   confirmation in scripts. A local stage named `rerun` must never trigger
   a provider job on upgrade. Reserve hosted names until their operations ship.
 - Remove profile selection and the cross-provider sweep from
-  [logout](../../../crates/crab-cli/src/cmd/logout.rs). Scope
+  [logout](../../../cli/src/cmd/logout.rs). Scope
   `storage auth logout --all` to provider tokens. Hosted logout affects
   only server credentials. Neither deletes unrelated files.
-- Migrate [installed Git aliases](../../../crates/crab-cli/src/cmd/install.rs).
+- Migrate [installed Git aliases](../../../cli/src/cmd/install.rs).
   Generate `git crab-status` as `!crab storage status`. Have doctor identify
   the exact old `!crab status` value and offer a scoped repair. Preserve user
   edits. Refresh generated shell completions and stale command suggestions.
 - Update the [desktop agent calls](crab-server-cli-implementation.md#desktop-migration), the
-  [workflow checkpoint invocation](../../../crates/crab-cli/tests/workflow_exp.rs),
-  automation, [root help](../../../crates/crab-cli/src/cmd/help.rs), completion,
+  [workflow checkpoint invocation](../../../cli/tests/workflow_exp.rs),
+  automation, [root help](../../../cli/src/cmd/help.rs), completion,
   CLI references and examples. Test the bundled CLI with its sidecar.
   See [migration and coexistence tests](crab-server-cli-implementation.md#migration-and-coexistence-tests).
 
@@ -288,7 +288,7 @@ separate product decision. A family can span multiple stages.
 | gh family | Proposed scope | Reason |
 | --- | --- | --- |
 | `project` | Extend list, view, create, edit, close, copy, field and item operations, link/unlink and mark-template where supported. Defer project deletion. | [Projects](../../../server/docs/projects.md) have repository and organization scopes, access redaction, item revisions and different template capabilities. Map close to archive only with explicit semantics. |
-| `release` | [Hosted commands](../../../crates/crab-cli/README.md#publish-a-git-release) cover list, view, create, edit, delete, upload, download and delete-asset. Defer verify and verify-asset. | [Hosted releases](../../../server/src/api/releases/mod.rs) use tags, drafts, numbered releases and assets. Provenance verification needs a separate trust contract. |
+| `release` | [Hosted commands](../../../cli/README.md#publish-a-git-release) cover list, view, create, edit, delete, upload, download and delete-asset. Defer verify and verify-asset. | [Hosted releases](../../../server/src/api/releases/mod.rs) use tags, drafts, numbered releases and assets. Provenance verification needs a separate trust contract. |
 | `ruleset` | Extend list and view, then check. | [Repository rulesets](../../../server/src/api/rulesets.rs) include inherited rules. Require server evaluation for effective policy. |
 | `run` | Extend list, view, watch and rerun as `crab run` where provider history and retry exist. Defer cancel, delete and download. | [Integration runs](../../../server/src/api/integrations/mod.rs) belong to specific connections. A check result is insufficient to infer job logs or artifacts. |
 | `workflow` | Extend list and view as `crab workflow` for configured providers. Defer run, enable and disable until corresponding controls exist. | [Provider connections](../../../server/docs/checks.md) can dispatch external CI. [Native Actions](crab-actions-runner.md) is a proposal. |

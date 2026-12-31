@@ -101,7 +101,7 @@ def exercise(binary, cli, root, repeats, crash, mixed):
                 if cli is None:
                     continue
                 run(binary, "server", PROVIDER, env)
-                run(cli, "crates/crab-cli", GC, env)
+                run(cli, "cli", GC, env)
                 run(binary, "server", RECOVERY, env)
                 if crash:
                     run(binary, "server", ("rustfs_iceberg_query_coordinator_loss",), env)

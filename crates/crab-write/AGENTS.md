@@ -23,9 +23,9 @@ and transaction metadata in `crates/crab-metadata/src/capsule_protocol/`.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Ref publication | `crates/crab-write/src/journal.rs` | `crates/crab-cli/src/git/push.rs` |
+| Ref publication | `crates/crab-write/src/journal.rs` | `cli/src/git/push.rs` |
 | Read readiness | `crates/crab-write/src/generation/browse.rs` | `crates/crab-remote/src/browse_indexes.rs` |
-| Repository initialization | `crates/crab-write/src/capsule_protocol/mod.rs::initialize` | `crates/crab-cli/src/cmd/init.rs`, SDK, gateway and view-service callers |
+| Repository initialization | `crates/crab-write/src/capsule_protocol/mod.rs::initialize` | `cli/src/cmd/init.rs`, SDK, gateway and view-service callers |
 
 ## Invariants
 

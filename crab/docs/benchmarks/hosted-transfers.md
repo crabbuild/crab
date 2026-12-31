@@ -144,8 +144,8 @@ An unchanged fetch still authenticates and asks for current refs.
 [Discovery](../../../server/src/repository/mod.rs) shares a
 fresh capture among ready waiters, closing the group before reading
 storage. Every hosted Crab invocation also verifies [account and repository
-identity](../../../crates/crab-cli/src/cmd/hosted/repo.rs) and checks
-[effective Git URLs and login generation](../../../crates/crab-cli/src/cmd/hosted/git.rs)
+identity](../../../cli/src/cmd/hosted/repo.rs) and checks
+[effective Git URLs and login generation](../../../cli/src/cmd/hosted/git.rs)
 before invoking Git. Time outside HTTP includes scheduling and filesystem
 work. Median time outside the proxy during unchanged fetches was 110
 and 148 ms for Git, 206 and 311 ms for Crab. It cannot all be attributed
@@ -157,7 +157,7 @@ and resolves visibility before selecting the pack path. The shared
 incremental transitions, catalog filters and a bounded tip path.
 [Pack generation](../../../crates/crab-remote-git/src/pack.rs) can reuse an
 exact source pack. The server does not use the generated-response cache
-that the [CLI helper](../../../crates/crab-cli/src/git/upload_pack_wire.rs)
+that the [CLI helper](../../../cli/src/git/upload_pack_wire.rs)
 uses for eligible requests without haves. Pull adds local integration and
 can download file contents.
 

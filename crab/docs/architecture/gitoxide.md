@@ -18,7 +18,7 @@ Object ID → resolved blob cache → hit: return bytes
                                   miss: unavailable
 ```
 
-[`checkout_from_index`](../../../crates/crab-cli/src/git/checkout.rs)
+[`checkout_from_index`](../../../cli/src/git/checkout.rs)
 creates the working directory if needed and passes the index, a cloned
 database handle, and the caller's interrupt flag to
 `gix_worktree_state::checkout`. Callers inspect the returned checkout outcome
@@ -32,7 +32,7 @@ would require holding the full file in memory. For large-file reads, see the
 [hydration implementation](../../../crates/crab-read/README.md) and
 [mount read path](virtual-filesystem.md).
 
-The [streaming regression test](../../../crates/crab-cli/tests/hydrate_streaming.rs)
+The [streaming regression test](../../../cli/tests/hydrate_streaming.rs)
 uses a synthetic object ID and a resolver that returns a miss. It checks that
 the resolver runs once and the output buffer stays empty. Where peak memory
 measurements are available, it also checks memory growth. Testing an actual

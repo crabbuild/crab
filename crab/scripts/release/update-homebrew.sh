@@ -52,7 +52,7 @@ done
 
 # Resolve version
 if [[ -z "$TAG" ]]; then
-    VERSION="$(grep -m1 '^version' "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
+    VERSION="$(grep -m1 '^version' "$WORKSPACE_DIR/cli/Cargo.toml" | sed 's/.*"\(.*\)"/\1/')"
     TAG="v${VERSION}"
 else
     VERSION="${TAG#v}"

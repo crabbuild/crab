@@ -235,10 +235,10 @@ Environment variable overrides follow the `CRAB_COST_*` convention:
 
 ## JSON Schema
 
-The JSON output conforms to `crates/crab-cli/schemas/cost.json` with schema
+The JSON output conforms to `cli/schemas/cost.json` with schema
 name `"cost"` version `"1.0"`.
 
-The `stat classes` JSON output conforms to `crates/crab-cli/schemas/stat.classes.json`
+The `stat classes` JSON output conforms to `cli/schemas/stat.classes.json`
 with schema name `"stat.classes"` version `"1.0"`.
 
 ## Prefixes Covered

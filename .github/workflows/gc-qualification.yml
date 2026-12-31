@@ -3,8 +3,8 @@ name: GC qualification
 on:
   pull_request:
     paths:
-      - "crates/crab-cli/src/cmd/gc/**"
-      - "crates/crab-cli/src/maintenance.rs"
+      - "cli/src/cmd/gc/**"
+      - "cli/src/maintenance.rs"
       - "crates/crab-coordination/**"
       - "crates/crab-metadata/src/ref_registry.rs"
       - "crab/scripts/e2e/gc_qualification.py"

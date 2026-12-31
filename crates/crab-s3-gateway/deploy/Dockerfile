@@ -7,6 +7,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor/nfs3_server/ vendor/nfs3_server/
 COPY crab/ crab/
 COPY crates/ crates/
+COPY cli/ cli/
 COPY server/ server/
 COPY packages/desktop/agent/ packages/desktop/agent/
 ARG GIT_SHA=unknown

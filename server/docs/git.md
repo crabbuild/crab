@@ -43,7 +43,7 @@ operator recovery only.
 
 ### Switch publication while serving reads
 
-Use the [live handoff procedure](../../crates/crab-cli/docs/storage.md#hand-off-a-live-repository)
+Use the [live handoff procedure](../../cli/docs/storage.md#hand-off-a-live-repository)
 when the managed and direct remotes share the same physical repository.
 Stage a new server with `repository adopt --from-generation` while the
 standalone writer serves traffic. Check HTTPS reads before activation.
@@ -80,7 +80,7 @@ the Git history while losing the data behind pointers.
 For example, a standalone repository at `s3://example/repositories/team/project`
 can become a managed repository under `storage.url = "s3://example/repositories"`.
 Here the Git and LFS paths stay in place and the Xet root changes. For an offline restore, stop the
-service, direct writers and GC. Follow the [offline copy procedure](../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+service, direct writers and GC. Follow the [offline copy procedure](../../cli/docs/storage.md#move-large-files-between-storage-roots)
 with operator storage credentials, then pin adoption to its result.
 
 ```sh
@@ -100,7 +100,7 @@ the reachable objects before publishing the catalog entry. A missing shard,
 xorb or historical LFS object blocks adoption. Restore the missing bytes
 from backup and retry. Verify commit IDs and file contents from a clean client.
 A Git checkout uses Git LFS for LFS pointers. For native pointers, use
-[`crab repo read-file --content xet`](../../crates/crab-cli/docs/repositories.md#browse-hosted-files)
+[`crab repo read-file --content xet`](../../cli/docs/repositories.md#browse-hosted-files)
 with a full commit ID. Use `--content lfs` for a pinned LFS download.
 Each command issues one authenticated HTTPS GET for the selected path.
 The server reuses the [download](downloads.md) reader. Budget for the

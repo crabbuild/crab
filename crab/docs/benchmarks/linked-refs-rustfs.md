@@ -120,7 +120,7 @@ include multipart and admission traffic outside the push budget.
 | Redis | 2.0184 | 49.09 ms | 171.08 ms | 515.33 ms | 1,706 B |
 | Kubernetes | 2.0304 | 69.88 ms | 526.86 ms | 1,390.92 ms | 1,712 B |
 
-The continuous build opened the existing [audit log](../../../crates/crab-cli/src/audit.rs)
+The continuous build opened the existing [audit log](../../../cli/src/audit.rs)
 for append on each update, creating the directory only if needed. Reopening
 keeps log rotation effective. The write still precedes acknowledgment.
 In 125 paired local 512-byte append probes this reduced p95 from 80.54
@@ -229,7 +229,7 @@ Its 61,372,503-byte blob fit the per-object bound, but the verified walk
 read 71,028,767 bytes and exhausted the cumulative 64 MiB budget.
 Catalog reads, multipart upload and readback followed.
 
-- The [direct writer](../../../crates/crab-cli/src/git/capsule_push/mod.rs)
+- The [direct writer](../../../cli/src/git/capsule_push/mod.rs)
   now allows 128 MiB of cumulative candidate reads. The per-object
   allocation limit for the probe stays at 64 MiB. Incomplete probes
   still require catalog evidence.
@@ -237,7 +237,7 @@ Catalog reads, multipart upload and readback followed.
   can send up to 128 MiB in one conditional PUT. A missing checksum
   receipt still requires verification. Larger writes retain multipart
   handling. Other immutable creates retain the 32 MiB threshold.
-- [Streams](../../../crates/crab-cli/docs/storage.md#stream-consecutive-git-updates)
+- [Streams](../../../cli/docs/storage.md#stream-consecutive-git-updates)
   can resume an existing grant at startup or renewal. The first update
   uses fresh root and ref reads. Only an acknowledged predecessor can
   authorize a successor without those reads. Every publication still
@@ -255,7 +255,7 @@ a 1 MiB inline limit measured 17.45 ms median and 61.96 ms p95 across
 
 An intermediate Kubernetes trial measured 307.07 ms p95 over its
 first 1,000 updates. It was stopped after 1,042 acknowledgments and
-excluded from the completed runs. The [verified Git pack builder](../../../crates/crab-cli/src/git/capsule_push/small_pack.rs)
+excluded from the completed runs. The [verified Git pack builder](../../../cli/src/git/capsule_push/small_pack.rs)
 in that trial retained at most 16 MiB of input, with separate 4 MiB limits for
 one object and the compressed pack. The 1,024-object cap, full pack
 reconstruction and pointer inspection remain in place.

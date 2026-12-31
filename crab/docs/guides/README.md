@@ -1,7 +1,7 @@
 # Crab CLI command reference
 
 For team hosting, start with the [Crab Server guides](../../../server/docs/README.md).
-These commands cover the [serverless CLI](../../../crates/crab-cli/README.md)
+These commands cover the [serverless CLI](../../../cli/README.md)
 and its Git remote helper.
 
 ## Pick a starting point
@@ -12,7 +12,7 @@ Files in a bucket    → import → inspect the resulting history
 Local files          → configure storage → add → commit → push
 ```
 
-For a first local project, follow the [storage walkthrough](../../../crates/crab-cli/docs/storage.md).
+For a first local project, follow the [storage walkthrough](../../../cli/docs/storage.md).
 Check the remote URL and the latest commit before sharing it.
 
 ## Getting Started

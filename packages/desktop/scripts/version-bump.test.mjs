@@ -8,7 +8,7 @@ import { test } from 'node:test';
 
 const bumpScript = fileURLToPath(new URL('../../../crab/scripts/release/bump-version.sh', import.meta.url));
 const manifests = [
-  ['crates/crab-cli', 'crab-cli'],
+  ['cli', 'crab-cli'],
   ['crates/crab-auth-server', 'crab-auth-server'],
   ['crates/crab-cache-server', 'crab-cache-server'],
   ['packages/desktop/agent', 'crab-desktop-agent'],

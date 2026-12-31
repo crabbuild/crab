@@ -472,7 +472,7 @@ eligible work, skipped reasons, cost, retry and cancellation in Tables.
 
 ## F. Retention and garbage collection
 
-**Owners.** [Repository GC](../../../crates/crab-cli/src/cmd/gc/iceberg.rs),
+**Owners.** [Repository GC](../../../cli/src/cmd/gc/iceberg.rs),
 [repository write markers](../../../server/src/repository/mod.rs),
 [reader pins](../../../server/src/iceberg/snapshot.rs)
 and [managed history retirement](../../../server/docs/billing.md#retire-managed-repository-history).

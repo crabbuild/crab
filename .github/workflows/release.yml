@@ -101,18 +101,18 @@ jobs:
             exit 1
           fi
 
-          version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/crab-cli/Cargo.toml | head -1)"
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' cli/Cargo.toml | head -1)"
           if [ -z "$version" ]; then
-            echo "::error::Could not read crates/crab-cli/Cargo.toml package version."
+            echo "::error::Could not read cli/Cargo.toml package version."
             exit 1
           fi
 
           if [ "v${version}" != "$tag" ]; then
-            echo "::error::Release tag $tag does not match crates/crab-cli/Cargo.toml version ${version}."
+            echo "::error::Release tag $tag does not match cli/Cargo.toml version ${version}."
             exit 1
           fi
 
-          for manifest in crates/crab-cli/Cargo.toml crates/crab-auth-server/Cargo.toml crates/crab-cache-server/Cargo.toml packages/desktop/agent/Cargo.toml; do
+          for manifest in cli/Cargo.toml crates/crab-auth-server/Cargo.toml crates/crab-cache-server/Cargo.toml packages/desktop/agent/Cargo.toml; do
             manifest_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$manifest" | head -1)"
             if [ "$manifest_version" != "$version" ]; then
               echo "::error::$manifest has $manifest_version, expected $version."
@@ -342,13 +342,13 @@ jobs:
         run: make replica-feature-matrix-all-locked
 
       - name: Validate replica evidence schemas
-        run: cargo test --manifest-path crates/crab-cli/Cargo.toml --test schema_validate replica
+        run: cargo test --manifest-path cli/Cargo.toml --test schema_validate replica
 
       - name: Validate retained evidence recorder contracts
         run: |
-          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_control_plane evidence_recorder
-          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
-          cargo test --manifest-path crates/crab-cli/Cargo.toml --test replica_live_cross_region evidence_recorder
+          cargo test --manifest-path cli/Cargo.toml --test replica_live_control_plane evidence_recorder
+          cargo test --manifest-path cli/Cargo.toml --test replica_binary_hydrate_live evidence_recorder
+          cargo test --manifest-path cli/Cargo.toml --test replica_live_cross_region evidence_recorder
 
       - name: Download retained enterprise live evidence
         env:

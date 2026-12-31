@@ -1,4 +1,4 @@
-//! CI drift test: asserts that committed JSON schemas in `crates/crab-cli/schemas/`
+//! CI drift test: asserts that committed JSON schemas in `cli/schemas/`
 //! match the schemas generated from Rust types via `schemars::schema_for!()`.
 //!
 //! This test runs in normal `cargo test` (NOT `#[ignore]`). If it fails,

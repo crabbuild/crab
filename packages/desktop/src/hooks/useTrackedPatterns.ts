@@ -142,7 +142,7 @@ function extractFirstToken(line: string): string | null {
  * Tiny TOML reader for `.crab/prefetch.toml`. Avoids pulling in a
  * full TOML parser — we only care about the `[[profile]]` array of
  * `{ name, paths }` entries, mirroring the rust loader in
- * `crates/crab-cli/src/hydrate/profile.rs`.
+ * `cli/src/hydrate/profile.rs`.
  *
  * The format is intentionally narrow:
  *

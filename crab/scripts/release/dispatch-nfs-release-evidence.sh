@@ -167,7 +167,7 @@ fi
 
 ref="${NFS_RELEASE_EVIDENCE_REF:-}"
 if [ -z "$ref" ]; then
-  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/crates/crab-cli/Cargo.toml" | head -1)"
+  version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$repo_root/cli/Cargo.toml" | head -1)"
   tag="v${version}"
   if [ -n "$version" ] && git -C "$repo_root" rev-parse --verify --quiet "$tag^{commit}" >/dev/null; then
     ref="$tag"

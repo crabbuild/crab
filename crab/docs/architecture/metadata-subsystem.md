@@ -42,7 +42,7 @@ one of them on every exit path (normal return, error, cancellation,
 panic, SIGINT/SIGTERM). Fresh SlateDB instances come into being on first
 write via `Db::open` (create-if-missing); there is no bootstrap command.
 
-Historical source location: `crates/crab-cli/src/metadata/metadb/`
+Historical source location: `cli/src/metadata/metadb/`
 
 ### ZeroFS lineage
 
@@ -133,11 +133,11 @@ by length against `0xFF`-prefixed system keys) costs one byte per entry
 but gives unambiguous classification for any future tooling and leaves
 room to add new keyspaces without migration.
 
-Source: `crates/crab-cli/src/metadata/metadb/key_codec.rs`
+Source: `cli/src/metadata/metadb/key_codec.rs`
 
 ## Component Model
 
-The crate layout under `crates/crab-cli/src/metadata/metadb/`:
+The crate layout under `cli/src/metadata/metadb/`:
 
 ```text
 metadb/
@@ -165,7 +165,7 @@ Carries a `label` field (`"file_index_db"` or `"chunk_index_db"`) that
 appears in metrics, tracing spans, and error payloads so operators can
 tell which database a failure came from without parsing paths.
 
-Source: `crates/crab-cli/src/metadata/metadb/db.rs` (modelled on
+Source: `cli/src/metadata/metadb/db.rs` (modelled on
 `ZeroFS/zerofs/src/db.rs`).
 
 ### `Transaction` and `DbTarget`
@@ -187,7 +187,7 @@ per-database `slatedb::WriteBatch`es and runs both through
 `tokio::try_join!`. Either per-database batch may be empty; an empty
 batch skips opening its SlateDB altogether.
 
-Source: `crates/crab-cli/src/metadata/metadb/transaction.rs`
+Source: `cli/src/metadata/metadb/transaction.rs`
 
 ### `FileIndexStore`
 
@@ -258,7 +258,7 @@ spawns a blocking task on a background runtime as a best-effort
 safety net and bumps the `metadb_close_on_drop_count` metric so
 operators can spot leaked sessions.
 
-Source: `crates/crab-cli/src/metadata/metadb/guard.rs`
+Source: `cli/src/metadata/metadb/guard.rs`
 
 ## Local Chunk-Index Cache
 
@@ -266,12 +266,12 @@ The cache in front of `chunk_index_db` is a two-tier retained module
 pair. Neither module was replaced — both live at the same paths they
 have always lived at; what changed is how they are populated.
 
-- `crates/crab-cli/src/metadata/chunk_index.rs` — in-memory
+- `cli/src/metadata/chunk_index.rs` — in-memory
   `HashMap<MerkleHash, XorbRef>` with a 1 GiB memory ceiling
   (configurable via `metadb.chunk_index.in_memory_ceiling_bytes`).
   Unchanged APIs: `install_shard`, `insert`, `get`, `has_shard`,
   `over_ceiling`.
-- `crates/crab-cli/src/metadata/persistent_chunk_index.rs` — optional SQLite-backed on-disk
+- `cli/src/metadata/persistent_chunk_index.rs` — optional SQLite-backed on-disk
   cache at `~/.cache/crab/buckets/{bucket-hash}/chunk-index.sqlite`.
   Extended with two small additions for the new population paths:
   a single-entry `insert(chunk_hash, xorb_ref)` for lazy-on-miss
@@ -392,7 +392,7 @@ cache is an optimization.
 
 This spec is a hard cutover. The following are gone from the tree:
 
-- **`crates/crab-cli/src/metadata/file_index.rs`** — the per-file S3 object
+- **`cli/src/metadata/file_index.rs`** — the per-file S3 object
   layout (`{repo_prefix}/file-index/{hash}` → `shard_hash`). Deleted
   entirely; no caller references it.
 - **`upload_file_index_entries`** and the per-file PUT loop in
@@ -400,7 +400,7 @@ This spec is a hard cutover. The following are gone from the tree:
   `FileIndexStore::save_batch` inside step 9b.
 - **The `ShardSyncer` trait** consumed by the pre-push sync step.
   The concrete `ShardSynchronizer` type in
-  `crates/crab-cli/src/metadata/shard_sync.rs` is retained and invoked from
+  `cli/src/metadata/shard_sync.rs` is retained and invoked from
   clone/pull/fetch; only the trait abstraction and the pre-push
   wiring are gone.
 - **16-way chunk-index sharding.** Earlier drafts of this spec
@@ -416,5 +416,5 @@ No code path reads, writes, LISTs, or scans anything under
 `{repo_prefix}/file-index/`. Any stale pre-spec objects there are
 garbage and are ignored.
 
-Historical source location: `crates/crab-cli/src/metadata/metadb/`, `crates/crab-cli/src/git/push.rs`,
-`crates/crab-cli/src/cmd/{hydrate,mount,clone,pull,fetch,gc,fsck,metadb,doctor}.rs`
+Historical source location: `cli/src/metadata/metadb/`, `cli/src/git/push.rs`,
+`cli/src/cmd/{hydrate,mount,clone,pull,fetch,gc,fsck,metadb,doctor}.rs`

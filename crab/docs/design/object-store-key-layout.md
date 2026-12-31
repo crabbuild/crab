@@ -357,8 +357,8 @@ compactor's “no shards” path despite having manifest-referenced shards.
 
 V2 does not inherit that mismatch: its source set comes from the authenticated pointer
 catalog and its replacement catalog is committed in a checkpoint. The v1
-ownership discrepancy remains open. See [compactor](../../../crates/crab-cli/src/cmd/compact.rs)
-and [CLI dispatch](../../../crates/crab-cli/src/main.rs).
+ownership discrepancy remains open. See [compactor](../../../cli/src/cmd/compact.rs)
+and [CLI dispatch](../../../cli/src/main.rs).
 
 The optional bulk ref-registry field needs a release/ownership decision before
 being promoted as an actively published format or removed as an unused one.
@@ -371,7 +371,7 @@ Sources: [manifest store](../../../crates/crab-metadata/src/manifest_store.rs),
 [split commit graph](../../../crates/crab-metadata/src/split_commit_graph/mod.rs),
 [shallow closures](../../../crates/crab-metadata/src/shallow_closure.rs),
 [receipts](../../../crates/crab-metadata/src/receipts.rs), and
-[replica discovery](../../../crates/crab-cli/src/replication/discovery.rs).
+[replica discovery](../../../cli/src/replication/discovery.rs).
 
 ## 6. Git pack storage and read caches
 
@@ -428,8 +428,8 @@ callers, authorization identity, checksum validation, cache coalescing, and
 GC must agree before the duplicate upload can be removed.
 
 Sources: [pack generation/cache](../../../crates/crab-remote-git/src/pack.rs),
-[remote helper](../../../crates/crab-cli/src/git/remote_helper.rs),
-[wire upload-pack](../../../crates/crab-cli/src/git/upload_pack_wire.rs), and
+[remote helper](../../../cli/src/git/remote_helper.rs),
+[wire upload-pack](../../../cli/src/git/upload_pack_wire.rs), and
 [remote repository tests](../../../crates/crab-remote-git/tests/remote_repository.rs).
 
 ## 7. Shared content, registries, and databases
@@ -460,7 +460,7 @@ of anything under `G`.
 
 Sources: [layout](../../../crates/crab-storage/src/layout.rs),
 [registry](../../../crates/crab-metadata/src/ref_registry.rs), and
-[GC closures](../../../crates/crab-cli/src/cmd/gc/closure.rs).
+[GC closures](../../../cli/src/cmd/gc/closure.rs).
 
 ### 7.2 Database roots and opaque children
 
@@ -518,8 +518,8 @@ blanket age-based lifecycle rule to an opaque database prefix.
 
 Sources: [catalog writer](../../../crates/crab-metadata/src/git_object_locator/writer.rs),
 [catalog reader](../../../crates/crab-metadata/src/git_object_locator/reader.rs),
-[file-index database wrapper](../../../crates/crab-cli/src/metadata/metadb/db.rs), and
-[metadata wiring](../../../crates/crab-cli/src/metadata/metadb/mod.rs).
+[file-index database wrapper](../../../cli/src/metadata/metadb/db.rs), and
+[metadata wiring](../../../cli/src/metadata/metadb/mod.rs).
 
 ## 8. Coordination and GC journals
 
@@ -604,8 +604,8 @@ using the first four hexadecimal characters of BLAKE3 of the complete key;
 hash-mode partition widths use the mark owner's byte-based setting. Do not
 infer a mark partition from a xorb's `h2` directory.
 
-Sources: [GC journal](../../../crates/crab-cli/src/cmd/gc/journal.rs) and
-[mark storage](../../../crates/crab-cli/src/cmd/gc/marks.rs).
+Sources: [GC journal](../../../cli/src/cmd/gc/journal.rs) and
+[mark storage](../../../cli/src/cmd/gc/marks.rs).
 
 ## 9. Feature namespaces
 
@@ -634,7 +634,7 @@ as a separate lifecycle gap rather than assuming receipts are removed with
 their bodies.
 
 Sources: [LFS objects](../../../crates/crab-lfs/src/object_store/mod.rs) and
-[LFS lifecycle](../../../crates/crab-cli/src/lfs/lifecycle.rs).
+[LFS lifecycle](../../../cli/src/lfs/lifecycle.rs).
 
 ### 9.2 Workflow stage cache and experiments
 
@@ -828,8 +828,8 @@ execution can produce misleading plans. Shared-scope GC, workflow visitors,
 LFS lifecycle, and database maintenance are sibling surfaces with different
 ownership and must be checked explicitly.
 
-Sources: [repo GC and candidate prefixes](../../../crates/crab-cli/src/cmd/gc/mod.rs),
-[shared-scope GC](../../../crates/crab-cli/src/cmd/gc/bucket.rs), and the owners linked above.
+Sources: [repo GC and candidate prefixes](../../../cli/src/cmd/gc/mod.rs),
+[shared-scope GC](../../../cli/src/cmd/gc/bucket.rs), and the owners linked above.
 
 ## 11. Evidence from the inspected Kubernetes repository
 
@@ -1046,12 +1046,12 @@ as part of this documentation-only change.
 
 | Surface / entry point | Owner and dependency boundary | Existing evidence location |
 | --- | --- | --- |
-| CLI/service storage placement | `StoreLayout`, `StorageScope`, descriptor validation | [layout tests](../../../crates/crab-storage/src/layout.rs), [descriptor tests](../../../crates/crab-metadata/src/layout_descriptor.rs), [remote layout wiring](../../../crates/crab-cli/src/core/remote_layout.rs) |
+| CLI/service storage placement | `StoreLayout`, `StorageScope`, descriptor validation | [layout tests](../../../crates/crab-storage/src/layout.rs), [descriptor tests](../../../crates/crab-metadata/src/layout_descriptor.rs), [remote layout wiring](../../../cli/src/core/remote_layout.rs) |
 | Push and snapshot reads | Manifest store → ref journal → immutable metadata/storage CAS | [manifest tests](../../../crates/crab-metadata/src/manifest_store.rs), [atomic journal tests](../../../crates/crab-metadata/src/ref_journal.rs) |
 | Git helper and wire fetch | Shared generated-pack implementation → storage and Git pack verification | [remote repository integration tests](../../../crates/crab-remote-git/tests/remote_repository.rs) cover reuse, corruption, coalescing, and request/scope identity |
 | Catalog publication/read | Locator writer/reader → SlateDB checkpoint and immutable visibility | [writer tests](../../../crates/crab-metadata/src/git_object_locator/writer.rs), [visibility tests](../../../crates/crab-metadata/src/git_visibility/mod.rs) |
-| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../../crates/crab-cli/src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive/mod.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
-| Repo and shared-scope maintenance | GC root visitors → journals/marks → conditional deletion | [GC tests](../../../crates/crab-cli/src/cmd/gc/mod.rs), [journal tests](../../../crates/crab-cli/src/cmd/gc/journal.rs), [registry tests](../../../crates/crab-metadata/src/ref_registry.rs) |
+| Metadata generation coverage | CLI metadb and receive → receipt/segmented formats | [CLI metadata integration](../../../cli/src/cmd/metadb.rs), [receive owner](../../../crates/crab-auth-server/src/receive/mod.rs), [segmented tests](../../../crates/crab-metadata/src/segmented_store.rs) |
+| Repo and shared-scope maintenance | GC root visitors → journals/marks → conditional deletion | [GC tests](../../../cli/src/cmd/gc/mod.rs), [journal tests](../../../cli/src/cmd/gc/journal.rs), [registry tests](../../../crates/crab-metadata/src/ref_registry.rs) |
 | Coordination | Ref/internal leases, admission, fence → storage versions/backend time | [push-lock tests](../../../crates/crab-coordination/src/push_lock.rs), [fence tests](../../../crates/crab-coordination/src/gc_fence/mod.rs) |
 | Feature publication | Workflow, artifact, LFS, receive/view owners → authorized stores | [artifact tests](../../../crates/crab-workflow/src/artifact.rs), [cache tests](../../../crates/crab-workflow/src/cache.rs), [LFS tests](../../../crates/crab-lfs/src/object_store/mod.rs), [session tests](../../../crates/crab-auth-server/src/receive/session.rs) |
 

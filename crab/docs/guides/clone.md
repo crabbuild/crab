@@ -1,6 +1,6 @@
 # crab clone
 
-Choose a source. For a hosted project, see the [Crab Server workflow](../../../crates/crab-cli/docs/repositories.md).
+Choose a source. For a hosted project, see the [Crab Server workflow](../../../cli/docs/repositories.md).
 The options below focus on direct object storage.
 
 ![HTTPS uses a Crab Server account. A crab:// remote uses the Git helper and storage credentials.](../../../diagram/crab-cli/remotes.svg)

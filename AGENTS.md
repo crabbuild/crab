@@ -5,10 +5,10 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 ## Start
 
 - [Crab](https://crab.build) hosts Git repositories in object storage. Lead project overviews with Crab Server for managed Git services and enterprise teams. The independent Crab CLI also supports serverless Git remotes that access storage directly.
-- Use only repository-relative references in replies, for example `crates/crab-cli/src/cmd/push.rs:42`.
+- Use only repository-relative references in replies, for example `cli/src/cmd/push.rs:42`.
 - State important assumptions, clarify competing interpretations, and define how to verify the result. Search the repository before assuming functionality is missing.
 - Match neighboring code. Avoid decorative dividers and task IDs in comments. Flag unrelated dead code and leave it in place.
-- Read the nearest README, manifest, tests, and scoped guidance. Read [crates/AGENTS.md](crates/AGENTS.md) before working under `crates/`.
+- Read the nearest README, manifest, tests, and scoped guidance. Read [crates/AGENTS.md](crates/AGENTS.md) before working under `crates/`, `cli/` or `server/`.
 - When adding an `AGENTS.md`, create a sibling `CLAUDE.md` symlink. Edit only `AGENTS.md`.
 
 ## Investigation and review
@@ -25,7 +25,8 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 .
 ├── crab/              Workspace Makefile, scripts, deployment, and engineering docs
 ├── server/            Crab Server, embedded UI integration and deployment
-├── crates/            Rust products, shared contracts, storage, and orchestration
+├── cli/               Crab CLI and Git remote helper
+├── crates/            Shared Rust crates, other services and workspace tools
 ├── packages/web/      Next.js website and Fumadocs documentation
 ├── packages/desktop/  Electron desktop application and Rust sidecar
 ├── packages/ui/       React repository application served by crab-server
@@ -51,7 +52,7 @@ delivery gates. There is no Python SDK package.
 
 ### crab-cli (Rust CLI)
 
-[`main.rs`](crates/crab-cli/src/main.rs) dispatches both `crab` and the `git-remote-crab` helper. Look in [`src/cmd/`](crates/crab-cli/src/cmd/) for command handlers.
+[`main.rs`](cli/src/main.rs) dispatches both `crab` and the `git-remote-crab` helper. Look in [`src/cmd/`](cli/src/cmd/) for command handlers.
 
 ### packages/web (Next.js)
 
@@ -70,7 +71,7 @@ affected feature sets.
 | Area | Start here |
 | --- | --- |
 | Server | [`crab-server`](server/src/main.rs) for Git hosting and HTTP, [`crab-s3-gateway`](crates/crab-s3-gateway/) for the S3 protocol |
-| Clients | [`crab-cli`](crates/crab-cli/src/main.rs) for commands and Git helper dispatch, [`crab-sdk`](crates/crab-sdk/) for the Rust API, [`crab-desktop-agent`](packages/desktop/agent/) for desktop RPC |
+| Clients | [`crab-cli`](cli/src/main.rs) for commands and Git helper dispatch, [`crab-sdk`](crates/crab-sdk/) for the Rust API, [`crab-desktop-agent`](packages/desktop/agent/) for desktop RPC |
 | Shared contracts and Git | [`crab-types`](crates/crab-types/) for shared data, [`crab-git`](crates/crab-git/) for Git mechanics and pointers, [`crab-diff`](crates/crab-diff/) for comparisons |
 | File content | [`crab-storage`](crates/crab-storage/) for provider I/O and keys, [`crab-xet`](crates/crab-xet/) for chunks, xorbs and shards, [`crab-lfs`](crates/crab-lfs/) for LFS objects |
 | Writes | [`crab-staging`](crates/crab-staging/) for unpublished bytes, [`crab-coordination`](crates/crab-coordination/) for locks, [`crab-metadata`](crates/crab-metadata/) for indexes and receipts, [`crab-write`](crates/crab-write/) for publication |

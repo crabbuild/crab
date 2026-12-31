@@ -212,7 +212,7 @@ server was exercised by the tree benchmark. Layout and formatting checks
 passed. The full workspace suite was outside this run.
 
 Baseline builds already warned about unreachable code in
-`crates/crab-cli/src/cost/engine.rs:58` and unused code in
-`crates/crab-cli/src/git/push.rs:2076`. Both are unchanged. The local
+`cli/src/cost/engine.rs:58` and unused code in
+`cli/src/git/push.rs:2076`. Both are unchanged. The local
 toolchain also reported a missing LLVM library for debug stripping and
 a large unwind table at link time.

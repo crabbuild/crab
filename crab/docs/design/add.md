@@ -23,14 +23,14 @@ The important ownership boundaries are:
 
 | Surface | Responsibility |
 | --- | --- |
-| `crates/crab-cli/src/cmd/add.rs` | CLI orchestration, candidate discovery, progress, rollback, pointer publication |
-| `crates/crab-cli/src/cache/add_validation.rs` | Per-worktree v1 proof cache for already-verified indexed content |
-| `crates/crab-cli/src/cache/add_remote_candidates.rs` | Bucket/global-prefix scoped advisory cache for proof-backed remote chunk candidates |
+| `cli/src/cmd/add.rs` | CLI orchestration, candidate discovery, progress, rollback, pointer publication |
+| `cli/src/cache/add_validation.rs` | Per-worktree v1 proof cache for already-verified indexed content |
+| `cli/src/cache/add_remote_candidates.rs` | Bucket/global-prefix scoped advisory cache for proof-backed remote chunk candidates |
 | `crates/crab-staging/src/stream.rs` | Bounded file streaming, Blake3 hashing, CDC chunking, preparation-wide claims, provisional staging adoption |
 | `crates/crab-staging/src/lib.rs` | Segment writes, SQLite rows, flush/promotion, staged-file adoption and retirement |
 | `crates/crab-staging/src/add_push_plan.rs` | Add-time push-plan construction from staged chunk rows |
 | `crates/crab-staging/src/push_plan.rs` | Add-time plan model, prepared-xorb payload helpers, and diagnostics |
-| `crates/crab-cli/src/git/push.rs` | Push-time adoption of add-time plans |
+| `cli/src/git/push.rs` | Push-time adoption of add-time plans |
 
 ## Operation Flow
 
@@ -60,7 +60,7 @@ sequenceDiagram
 ## Candidate Discovery
 
 `run_add` resolves the current worktree through
-`crates/crab-cli/src/git/worktree.rs`, opens a `TrackedClassifier`, builds the user's
+`cli/src/git/worktree.rs`, opens a `TrackedClassifier`, builds the user's
 path filter, then discovers candidates. Path-qualified literal files (for
 example `models/weights.bin`) use a direct metadata/classifier/ignore check;
 this avoids an O(repository-files) walk for the common single-file edit.
@@ -81,10 +81,10 @@ file to enter staging merely because its final component is a regular file.
 The classifier has two modes:
 
 - With `gix-pathmatch`, it delegates path matching to
-  `crates/crab-cli/src/core/attrs.rs`, which reads root and nested `.gitattributes`
+  `cli/src/core/attrs.rs`, which reads root and nested `.gitattributes`
   using `gix_attributes`.
 - Without `gix-pathmatch`, it uses the legacy root `.gitattributes`
-  suffix matcher in `crates/crab-cli/src/cmd/add.rs`.
+  suffix matcher in `cli/src/cmd/add.rs`.
 
 The empty-classifier branch exists so a repository with no Crab filter patterns
 can auto-track large files before scanning again. In `gix-pathmatch` builds,
@@ -98,7 +98,7 @@ pointer.
 
 ## Streaming and Staging Algorithm
 
-`crates/crab-cli/src/cmd/stream_stage.rs` is the bounded-memory file path shared by
+`cli/src/cmd/stream_stage.rs` is the bounded-memory file path shared by
 `crab add` and `crab adopt`.
 
 ```text
@@ -501,10 +501,10 @@ segment write is removed from `crab add`.
 
 | Topic | Source |
 | --- | --- |
-| CLI orchestration and progress | `crates/crab-cli/src/cmd/add.rs` |
-| Stream staging | `crates/crab-cli/src/cmd/stream_stage.rs` |
+| CLI orchestration and progress | `cli/src/cmd/add.rs` |
+| Stream staging | `cli/src/cmd/stream_stage.rs` |
 | Add-time push plans | `crates/crab-staging/src/add_push_plan.rs` |
 | Staging storage | `crates/crab-staging/src/lib.rs` |
 | Push-plan storage format | `crates/crab-staging/src/push_plan.rs` |
-| Pointer format | `crates/crab-cli/src/git/pointer.rs` |
-| Push-time plan adoption | `crates/crab-cli/src/git/push.rs` |
+| Pointer format | `cli/src/git/pointer.rs` |
+| Push-time plan adoption | `cli/src/git/push.rs` |

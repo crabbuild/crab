@@ -119,7 +119,7 @@ refs and leaves HEAD and the checkout alone. With `--include` or
 The hosted JSON result uses `server.fetch` and reports `operation` as
 `refs` or `lfs`. Use `git fetch` for other HTTPS hosts.
 
-Crab Server can [delegate large Git LFS transfers](../../../server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+Crab Server can [delegate large Git LFS transfers](../../server/docs/git.md#delegate-large-lfs-transfers-to-s3)
 to HTTPS storage. The CLI follows the server's decision automatically.
 Git negotiation, permission checks and ref updates stay on Crab Server.
 
@@ -205,7 +205,7 @@ Use `crab auth setup-git` for
 ordinary Git outside the CLI. Direct Crab/Xet pointers depend on their own
 store. Copying a pointer alone cannot migrate a dataset to Crab Server.
 For a native repository moving to managed hosting, see
-[Git storage and recovery](../../../server/docs/git.md#git-storage-and-recovery).
+[Git storage and recovery](../../server/docs/git.md#git-storage-and-recovery).
 
 ## Browse hosted files
 

@@ -4410,7 +4410,7 @@ interval, the CLI claimed 1,157,197,029 body bytes read while the independent
 proxy recorded only 269,799,447 total response bytes. That was a reporting
 defect, not evidence that the stable pack was reread.
 
-`crates/crab-cli/src/cmd/repack/capsule_tests.rs` adds CLI-level regression
+`cli/src/cmd/repack/capsule_tests.rs` adds CLI-level regression
 fixtures: a nine-source dry-run must preserve the root and report zero body
 I/O, while a three-source roll-up must report only its two small source bodies
 and replacement body, followed by a zero-I/O no-op. The latter derives output

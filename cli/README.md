@@ -3,7 +3,7 @@
 The `crab-cli` package builds `crab` and the Git helper `git-remote-crab`.
 In an existing checkout, run `git remote -v` and look at the push URL.
 
-![A signed-in HTTPS push goes through Crab Server. A crab:// push uses the local Git helper and provider credentials.](../../diagram/crab-cli/remotes.svg)
+![A signed-in HTTPS push goes through Crab Server. A crab:// push uses the local Git helper and provider credentials.](../diagram/crab-cli/remotes.svg)
 
 For a Crab Server URL, start with `crab auth`. For a `crab://` remote,
 use `crab storage auth`. If both exist, [choose the destination explicitly](docs/repositories.md#publish-through-the-selected-git-remote).
@@ -197,8 +197,8 @@ This builds the CLI, Git remote helper, and platform mount helpers. Filesystem i
 
 ### Build and verify
 
-Run from the repository root. See [workspace builds](../../AGENTS.md#rust-builds-across-worktrees)
-for shared caches and [server builds](../../server/README.md#from-source)
+Run from the repository root. See [workspace builds](../AGENTS.md#rust-builds-across-worktrees)
+for shared caches and [server builds](../server/README.md#from-source)
 for the embedded UI prerequisite.
 
 | Task | Command |
@@ -217,7 +217,7 @@ command -v git-remote-crab
 ```
 
 Keep build artifacts, credentials, caches, staging databases and cloud test
-output out of Git. See [release checks](../../RELEASING.md).
+output out of Git. See [release checks](../RELEASING.md).
 
 ### Local end-to-end testing
 
@@ -225,7 +225,7 @@ The repository includes a RustFS-based local object-storage workflow that
 exercises initialization, pointer conversion, push, fetch, hydration, and
 conditional manifest/ref updates:
 
-[Local RustFS development guide](../../crab/docs/guides/local-dev-rustfs.md)
+[Local RustFS development guide](../crab/docs/guides/local-dev-rustfs.md)
 
 The test suite also contains in-memory and no-cloud integration coverage for
 the shared crates. Provider-specific credentials and live tests should be run
@@ -237,9 +237,9 @@ When changing a user-visible command, configuration key, serialized format,
 storage layout, or error contract, update the matching guide and architecture
 note. The local documentation indexes are:
 
-- [Guides](../../crab/docs/guides/README.md)
-- [Architecture](../../crab/docs/architecture/README.md)
-- [Design notes](../../crab/docs/design/overview.md)
+- [Guides](../crab/docs/guides/README.md)
+- [Architecture](../crab/docs/architecture/README.md)
+- [Design notes](../crab/docs/design/overview.md)
 - [Published CLI docs](https://crab.build/docs/cli)
 
 ## Troubleshooting
@@ -270,5 +270,5 @@ Common problems:
   logs, run `crab fsck`, and collect `crab env --json` without secrets.
 
 For detailed command-specific troubleshooting, see
-[the guide index](../../crab/docs/guides/README.md) or the
+[the guide index](../crab/docs/guides/README.md) or the
 [online CLI documentation](https://crab.build/docs/cli).
