@@ -1,0 +1,1094 @@
+{
+  "experiment": "Crab Server Git push verification on local Colima",
+  "date_utc": "2026-12-31",
+  "source": {
+    "origin_main_at_pull": "1ac9bbfab0b8d3b2a45efa14ff9a84507b6373db",
+    "matching_upstream_source": "e6b0c1953e178f8e6a3e71480c4c20461a9c0299",
+    "cellule": "95b8b82e7283dbf3a7becde918b23ac7f24891fb",
+    "build_exception": "Unmodified checkout failed with E0432. Changed only the Cron import in the isolated checkout. Subsequent upstream PR #1224 made the identical change. Verified no tracked diff against its commit. Later main revisions excluded.",
+    "patch": "diff --git a/server/src/cells/approvals.rs b/server/src/cells/approvals.rs\nindex 1fb79295a0b..e56f7171bc5 100644\n--- a/server/src/cells/approvals.rs\n+++ b/server/src/cells/approvals.rs\n@@ -11,7 +11,8 @@ use super::{\n     },\n     unix_now_ms,\n };\n-use crate::actions::plan::{Cron, TagPattern, runner_label};\n+use crate::actions::plan::{TagPattern, runner_label};\n+use crab_server_actions_plan::cron::Cron;\n use ed25519_dalek::{Signature, VerifyingKey};\n use serde::{Deserialize, Serialize};\n use sha2::{Digest, Sha256};\n",
+    "platform": "Linux arm64",
+    "rust": "1.97.1",
+    "build": "cargo build --release --locked -p crab-server -j1",
+    "binary_sha256": "d9f4d27e541471b0d98096a0fd475f2661e0a508d2dce9a4282ec75fbbefee1e"
+  },
+  "environment": {
+    "colima": "One VM with 8 vCPUs and 16 GiB RAM. Shared kernel, network and physical storage.",
+    "servers": "Three containers, each limited to 2 CPUs, 4 GiB RAM without swap and a separate 20 GiB ext4 filesystem.",
+    "object_store": "Local RustFS 1.0.0 in a fourth container",
+    "client": "macOS Git 2.50.1"
+  },
+  "procedure": {
+    "trial": "python3 scripts/e2e/quorum/server.py crab-voter:main-1ac9bbfab0b NEW_DIRECTORY --colima q --mode MODE --ack log --writers WRITERS --rounds ROUNDS",
+    "workload": "One fresh repository per trial. Concurrent HTTP pushes to unique branches via all three endpoints. Precomputed commits share a tree and parent. No large-pack workload.",
+    "timer": "Client Git process start through acknowledgement of durable log append. Batch throughput excludes commit preparation, verification, asynchronous installation drain and fault drills.",
+    "verification": "Exact expected branch tips at all three endpoints. Count logged pushes and entries installed at origin after drain. confirmed_installations counts waits on the acknowledgement path only.",
+    "recovery_before_timing": "Kill all servers after a branch and tag push with a 4 KiB random blob. Empty all server disks for Bucket only. Clone, verify bytes and tips, git fsck --full, resume writes.",
+    "quorum_after_drain": "Kill owner, verify heads via both survivors, push 192 KiB and check peer, require HTTP 503 on the lone voter, restart from retained disks, verify heads and payload, git fsck --full, reject a blank voter disk.",
+    "summary": "Grouped by pushes per trial. Median of per-run rates and nearest-rank percentiles. Totals sum over runs. Trial timestamps in UTC.",
+    "group_metrics": "Sender queue and append command timings per committed group. Percentiles are not additive. Expired grants count server events before reauthorization.",
+    "last_append_to_origin_ms": "Server log interval between final timed append completion and last timed origin installation event. Excludes resume and fault drills. Not a client latency percentile.",
+    "gap": "Largest gap between adjacent successful timed group append log events. Count accepted pushes through the preceding group and grant expiry events inside this interval. No attribution of the stall to a particular component.",
+    "target": "At least 0.80 times Fleet throughput and at most 1.25 times Fleet p95 for each matched pair, per docs/benchmarks/crab-server-quorum.md. Match by workload and repetition number."
+  },
+  "verified_pushes": 4368,
+  "quorum_median_both_survivors_readable_ms": 13924.69,
+  "summary_by_push_count": {
+    "16": {
+      "bucket": {
+        "runs": 1,
+        "pushes_per_second": 71.57,
+        "p50_ms": 53.27,
+        "p95_ms": 59.89,
+        "p99_ms": 59.89,
+        "group_queue_p95_ms": 0.0,
+        "group_command_p95_ms": 9.82,
+        "last_append_to_origin_ms": 847.2,
+        "total_groups": 16,
+        "total_expired_grants": 0
+      },
+      "fleet": {
+        "runs": 1,
+        "pushes_per_second": 59.42,
+        "p50_ms": 58.42,
+        "p95_ms": 98.85,
+        "p99_ms": 98.85,
+        "group_queue_p95_ms": 0.0,
+        "group_command_p95_ms": 52.19,
+        "last_append_to_origin_ms": 823.16,
+        "total_groups": 16,
+        "total_expired_grants": 0
+      },
+      "quorum": {
+        "runs": 1,
+        "pushes_per_second": 59.02,
+        "p50_ms": 61.41,
+        "p95_ms": 80.99,
+        "p99_ms": 80.99,
+        "group_queue_p95_ms": 7.74,
+        "group_command_p95_ms": 13.02,
+        "last_append_to_origin_ms": 842.78,
+        "total_groups": 10,
+        "total_expired_grants": 0
+      }
+    },
+    "96": {
+      "bucket": {
+        "runs": 3,
+        "pushes_per_second": 120.33,
+        "p50_ms": 95.83,
+        "p95_ms": 115.11,
+        "p99_ms": 125.5,
+        "group_queue_p95_ms": 4.7,
+        "group_command_p95_ms": 21.01,
+        "last_append_to_origin_ms": 365.84,
+        "total_groups": 245,
+        "total_expired_grants": 0
+      },
+      "fleet": {
+        "runs": 3,
+        "pushes_per_second": 103.4,
+        "p50_ms": 105.98,
+        "p95_ms": 186.4,
+        "p99_ms": 202.84,
+        "group_queue_p95_ms": 3.33,
+        "group_command_p95_ms": 51.65,
+        "last_append_to_origin_ms": 305.7,
+        "total_groups": 252,
+        "total_expired_grants": 0
+      },
+      "quorum": {
+        "runs": 3,
+        "pushes_per_second": 69.76,
+        "p50_ms": 148.32,
+        "p95_ms": 264.32,
+        "p99_ms": 290.48,
+        "group_queue_p95_ms": 51.52,
+        "group_command_p95_ms": 59.28,
+        "last_append_to_origin_ms": 999.47,
+        "total_groups": 99,
+        "total_expired_grants": 0
+      }
+    },
+    "384": {
+      "bucket": {
+        "runs": 3,
+        "pushes_per_second": 68.33,
+        "p50_ms": 169.18,
+        "p95_ms": 258.76,
+        "p99_ms": 295.63,
+        "group_queue_p95_ms": 5.13,
+        "group_command_p95_ms": 77.53,
+        "last_append_to_origin_ms": 407.21,
+        "total_groups": 1038,
+        "total_expired_grants": 0
+      },
+      "fleet": {
+        "runs": 3,
+        "pushes_per_second": 69.19,
+        "p50_ms": 165.43,
+        "p95_ms": 253.96,
+        "p99_ms": 308.28,
+        "group_queue_p95_ms": 6.86,
+        "group_command_p95_ms": 64.89,
+        "last_append_to_origin_ms": 631.64,
+        "total_groups": 1037,
+        "total_expired_grants": 0
+      },
+      "quorum": {
+        "runs": 3,
+        "pushes_per_second": 56.82,
+        "p50_ms": 186.53,
+        "p95_ms": 362.72,
+        "p99_ms": 714.22,
+        "group_queue_p95_ms": 57.93,
+        "group_command_p95_ms": 70.86,
+        "last_append_to_origin_ms": 764.4,
+        "total_groups": 468,
+        "total_expired_grants": 9
+      }
+    }
+  },
+  "quorum_vs_fleet": [
+    {
+      "quorum": "qs1",
+      "fleet": "fs1",
+      "throughput_ratio": 0.9933,
+      "p95_ratio": 0.8193,
+      "met_both": true
+    },
+    {
+      "quorum": "qm1",
+      "fleet": "fm1",
+      "throughput_ratio": 0.6386,
+      "p95_ratio": 1.4494,
+      "met_both": false
+    },
+    {
+      "quorum": "qm2",
+      "fleet": "fm2",
+      "throughput_ratio": 0.648,
+      "p95_ratio": 1.418,
+      "met_both": false
+    },
+    {
+      "quorum": "qm3",
+      "fleet": "fm3",
+      "throughput_ratio": 0.9372,
+      "p95_ratio": 1.4179,
+      "met_both": false
+    },
+    {
+      "quorum": "ql1",
+      "fleet": "fl1",
+      "throughput_ratio": 0.7952,
+      "p95_ratio": 1.4399,
+      "met_both": false
+    },
+    {
+      "quorum": "ql2",
+      "fleet": "fl2",
+      "throughput_ratio": 0.8379,
+      "p95_ratio": 1.3054,
+      "met_both": false
+    },
+    {
+      "quorum": "ql3",
+      "fleet": "fl3",
+      "throughput_ratio": 0.7767,
+      "p95_ratio": 1.6269,
+      "met_both": false
+    }
+  ],
+  "runs": [
+    {
+      "trial": "qs1",
+      "mode": "quorum",
+      "writers": 4,
+      "rounds": 4,
+      "started": "18:51:47",
+      "finished": "18:53:13",
+      "exit": 0,
+      "verified_pushes": 16,
+      "pushes_per_second": 59.02,
+      "latency_ms": {
+        "p50": 61.41,
+        "p95": 80.99,
+        "p99": 80.99
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 16,
+      "max_accepted_per_append": 3,
+      "accepted_via_log": 16,
+      "confirmed_installations": 0,
+      "committed_groups": 10,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 7.74,
+        "p99": 7.74
+      },
+      "append_command_ms": {
+        "p50": 9.87,
+        "p95": 13.02,
+        "p99": 13.02
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 13827.8,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 842.78,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 54.77,
+      "pushes_before_gap": 8,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fs1",
+      "mode": "fleet",
+      "writers": 4,
+      "rounds": 4,
+      "started": "18:53:13",
+      "finished": "18:53:28",
+      "exit": 0,
+      "verified_pushes": 16,
+      "pushes_per_second": 59.42,
+      "latency_ms": {
+        "p50": 58.42,
+        "p95": 98.85,
+        "p99": 98.85
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 16,
+      "max_accepted_per_append": 1,
+      "accepted_via_log": 16,
+      "confirmed_installations": 0,
+      "committed_groups": 16,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "append_command_ms": {
+        "p50": 6.91,
+        "p95": 52.19,
+        "p99": 52.19
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 823.16,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 60.42,
+      "pushes_before_gap": 4,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bs1",
+      "mode": "bucket",
+      "writers": 4,
+      "rounds": 4,
+      "started": "18:53:28",
+      "finished": "18:53:48",
+      "exit": 0,
+      "verified_pushes": 16,
+      "pushes_per_second": 71.57,
+      "latency_ms": {
+        "p50": 53.27,
+        "p95": 59.89,
+        "p99": 59.89
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 16,
+      "max_accepted_per_append": 1,
+      "accepted_via_log": 16,
+      "confirmed_installations": 0,
+      "committed_groups": 16,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 0.0,
+        "p99": 0.0
+      },
+      "append_command_ms": {
+        "p50": 6.04,
+        "p95": 9.82,
+        "p99": 9.82
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 847.2,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 49.04,
+      "pushes_before_gap": 4,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "qm1",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:53:48",
+      "finished": "18:55:19",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 69.76,
+      "latency_ms": {
+        "p50": 148.32,
+        "p95": 287.89,
+        "p99": 357.48
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 7,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 40,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 11.47,
+        "p95": 42.41,
+        "p99": 76.43
+      },
+      "append_command_ms": {
+        "p50": 22.77,
+        "p95": 47.26,
+        "p99": 77.84
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 13733.73,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 1047.02,
+      "installation_batches": 2,
+      "longest_committed_group_gap_ms": 73.23,
+      "pushes_before_gap": 79,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fm1",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:55:19",
+      "finished": "18:55:35",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 109.24,
+      "latency_ms": {
+        "p50": 94.44,
+        "p95": 198.63,
+        "p99": 222.06
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 8,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 80,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 3.33,
+        "p99": 52.9
+      },
+      "append_command_ms": {
+        "p50": 9.88,
+        "p95": 62.39,
+        "p99": 72.22
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 358.85,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 75.48,
+      "pushes_before_gap": 16,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bm1",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:55:35",
+      "finished": "18:55:52",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 115.18,
+      "latency_ms": {
+        "p50": 99.95,
+        "p95": 117.84,
+        "p99": 125.5
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 3,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 90,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 4.7,
+        "p99": 8.46
+      },
+      "append_command_ms": {
+        "p50": 15.89,
+        "p95": 25.24,
+        "p99": 27.87
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 327.7,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 59.67,
+      "pushes_before_gap": 12,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fm2",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:55:52",
+      "finished": "18:56:08",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 103.4,
+      "latency_ms": {
+        "p50": 105.98,
+        "p95": 186.4,
+        "p99": 202.84
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 8,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 83,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 1.97,
+        "p99": 28.55
+      },
+      "append_command_ms": {
+        "p50": 11.79,
+        "p95": 51.65,
+        "p99": 92.79
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 305.7,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 95.59,
+      "pushes_before_gap": 14,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bm2",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:56:08",
+      "finished": "18:56:24",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 122.73,
+      "latency_ms": {
+        "p50": 94.01,
+        "p95": 109.62,
+        "p99": 113.71
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 5,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 80,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 2.72,
+        "p99": 5.7
+      },
+      "append_command_ms": {
+        "p50": 12.5,
+        "p95": 21.01,
+        "p99": 24.59
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 365.84,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 53.53,
+      "pushes_before_gap": 12,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "qm2",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:56:24",
+      "finished": "18:58:08",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 67.0,
+      "latency_ms": {
+        "p50": 169.65,
+        "p95": 264.32,
+        "p99": 290.48
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 11,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 29,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 10.0,
+        "p95": 52.98,
+        "p99": 53.16
+      },
+      "append_command_ms": {
+        "p50": 22.41,
+        "p95": 61.34,
+        "p99": 66.09
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 16368.88,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 999.47,
+      "installation_batches": 2,
+      "longest_committed_group_gap_ms": 173.82,
+      "pushes_before_gap": 62,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bm3",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:58:08",
+      "finished": "18:58:24",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 120.33,
+      "latency_ms": {
+        "p50": 95.83,
+        "p95": 115.11,
+        "p99": 127.52
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 5,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 75,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 4.72,
+        "p99": 6.42
+      },
+      "append_command_ms": {
+        "p50": 11.38,
+        "p95": 20.26,
+        "p99": 29.14
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 378.8,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 60.49,
+      "pushes_before_gap": 36,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "qm3",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:58:24",
+      "finished": "18:59:53",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 87.5,
+      "latency_ms": {
+        "p50": 115.98,
+        "p95": 218.19,
+        "p99": 238.75
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 9,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 30,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 5.75,
+        "p95": 51.52,
+        "p99": 58.14
+      },
+      "append_command_ms": {
+        "p50": 17.32,
+        "p95": 59.28,
+        "p99": 67.29
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 13524.46,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 134.81,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 143.53,
+      "pushes_before_gap": 75,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fm3",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 8,
+      "started": "18:59:53",
+      "finished": "19:00:10",
+      "exit": 0,
+      "verified_pushes": 96,
+      "pushes_per_second": 93.36,
+      "latency_ms": {
+        "p50": 112.54,
+        "p95": 153.88,
+        "p99": 198.93
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 96,
+      "max_accepted_per_append": 6,
+      "accepted_via_log": 96,
+      "confirmed_installations": 0,
+      "committed_groups": 89,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 3.35,
+        "p99": 18.24
+      },
+      "append_command_ms": {
+        "p50": 15.71,
+        "p95": 45.58,
+        "p99": 124.7
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 170.07,
+      "installation_batches": 1,
+      "longest_committed_group_gap_ms": 96.34,
+      "pushes_before_gap": 92,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bl1",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:00:11",
+      "finished": "19:00:37",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 68.05,
+      "latency_ms": {
+        "p50": 176.05,
+        "p95": 258.76,
+        "p99": 286.14
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 7,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 343,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 8.02,
+        "p99": 30.57
+      },
+      "append_command_ms": {
+        "p50": 23.95,
+        "p95": 77.53,
+        "p99": 123.45
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 407.21,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 150.45,
+      "pushes_before_gap": 210,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fl1",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:00:37",
+      "finished": "19:01:03",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 72.5,
+      "latency_ms": {
+        "p50": 159.5,
+        "p95": 239.51,
+        "p99": 295.68
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 4,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 356,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 7.07,
+        "p99": 17.01
+      },
+      "append_command_ms": {
+        "p50": 23.57,
+        "p95": 65.82,
+        "p99": 99.94
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 977.77,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 95.12,
+      "pushes_before_gap": 362,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "ql1",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:01:03",
+      "finished": "19:02:52",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 57.65,
+      "latency_ms": {
+        "p50": 171.51,
+        "p95": 344.87,
+        "p99": 866.32
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 11,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 152,
+      "expired_grants": 6,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 12.42,
+        "p95": 47.62,
+        "p99": 64.86
+      },
+      "append_command_ms": {
+        "p50": 27.15,
+        "p95": 67.8,
+        "p99": 124.86
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 13924.69,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 764.4,
+      "installation_batches": 6,
+      "longest_committed_group_gap_ms": 643.54,
+      "pushes_before_gap": 264,
+      "expirations_during_gap": 6
+    },
+    {
+      "trial": "fl2",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:02:52",
+      "finished": "19:03:19",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 67.81,
+      "latency_ms": {
+        "p50": 171.53,
+        "p95": 277.87,
+        "p99": 324.75
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 6,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 343,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 5.36,
+        "p99": 18.78
+      },
+      "append_command_ms": {
+        "p50": 20.77,
+        "p95": 63.1,
+        "p99": 106.8
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 631.64,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 162.17,
+      "pushes_before_gap": 331,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "ql2",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:03:19",
+      "finished": "19:05:00",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 56.82,
+      "latency_ms": {
+        "p50": 186.53,
+        "p95": 362.72,
+        "p99": 714.22
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 10,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 150,
+      "expired_grants": 3,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 14.53,
+        "p95": 57.93,
+        "p99": 84.7
+      },
+      "append_command_ms": {
+        "p50": 31.72,
+        "p95": 70.86,
+        "p99": 110.32
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 14460.21,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 285.86,
+      "installation_batches": 6,
+      "longest_committed_group_gap_ms": 590.75,
+      "pushes_before_gap": 270,
+      "expirations_during_gap": 3
+    },
+    {
+      "trial": "bl2",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:05:00",
+      "finished": "19:05:27",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 68.33,
+      "latency_ms": {
+        "p50": 169.18,
+        "p95": 264.19,
+        "p99": 298.41
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 5,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 346,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 4.08,
+        "p99": 28.6
+      },
+      "append_command_ms": {
+        "p50": 23.49,
+        "p95": 77.77,
+        "p99": 107.54
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 287.77,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 209.16,
+      "pushes_before_gap": 283,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "ql3",
+      "mode": "quorum",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:05:27",
+      "finished": "19:07:16",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 53.74,
+      "latency_ms": {
+        "p50": 190.98,
+        "p95": 413.17,
+        "p99": 696.88
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 11,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 166,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 13.17,
+        "p95": 58.69,
+        "p99": 133.97
+      },
+      "append_command_ms": {
+        "p50": 28.8,
+        "p95": 88.06,
+        "p99": 162.09
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "failover_read_503s": 0,
+      "both_survivors_readable_ms": 13939.0,
+      "recovered_failover_bytes": 196608,
+      "blank_disk_refused": true,
+      "last_append_to_origin_ms": 947.38,
+      "installation_batches": 7,
+      "longest_committed_group_gap_ms": 304.35,
+      "pushes_before_gap": 233,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "bl3",
+      "mode": "bucket",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:07:16",
+      "finished": "19:07:42",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 74.85,
+      "latency_ms": {
+        "p50": 151.77,
+        "p95": 233.53,
+        "p99": 295.63
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 6,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 349,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 5.13,
+        "p99": 16.01
+      },
+      "append_command_ms": {
+        "p50": 19.73,
+        "p95": 58.35,
+        "p99": 95.27
+      },
+      "topology": "colima",
+      "restart": "bucket-only",
+      "last_append_to_origin_ms": 643.17,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 114.67,
+      "pushes_before_gap": 367,
+      "expirations_during_gap": 0
+    },
+    {
+      "trial": "fl3",
+      "mode": "fleet",
+      "writers": 12,
+      "rounds": 32,
+      "started": "19:07:42",
+      "finished": "19:08:08",
+      "exit": 0,
+      "verified_pushes": 384,
+      "pushes_per_second": 69.19,
+      "latency_ms": {
+        "p50": 165.43,
+        "p95": 253.96,
+        "p99": 308.28
+      },
+      "acknowledgement": "log",
+      "installed_after_drain": 384,
+      "max_accepted_per_append": 8,
+      "accepted_via_log": 384,
+      "confirmed_installations": 0,
+      "committed_groups": 338,
+      "expired_grants": 0,
+      "direct_uploads": 0,
+      "sender_queue_ms": {
+        "p50": 0.0,
+        "p95": 6.86,
+        "p99": 22.62
+      },
+      "append_command_ms": {
+        "p50": 18.43,
+        "p95": 64.89,
+        "p99": 153.44
+      },
+      "topology": "colima",
+      "restart": "retained",
+      "last_append_to_origin_ms": 604.26,
+      "installation_batches": 5,
+      "longest_committed_group_gap_ms": 146.14,
+      "pushes_before_gap": 101,
+      "expirations_during_gap": 0
+    }
+  ]
+}
