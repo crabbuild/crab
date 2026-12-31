@@ -123,13 +123,48 @@ def compare(capture, reports):
                 unmatched=unmatched, false_greens=false_greens, pairs=pairs)
 
 
+def check_inventory(result, capture, reports, snapshots):
+    # The capture only admits completed references. Keep cancellations and
+    # unverified attempts visible even when every supplied pair agrees.
+    proof = {
+        "github": {r["run"]: (r["event"], r["head"], r["conclusion"]) for r in capture["runs"]},
+        "crab": {r["run"]: (r["inputs"]["event"], r["tested"], r["status"]) for r in reports},
+    }
+    gaps = {}
+    for snapshot in snapshots:
+        for name, sha in (("github", "head"), ("crab", "tested")):
+            if name not in snapshot:
+                continue
+            require(name not in gaps, "use one inventory per provider")
+            observed = {}
+            for row in snapshot[name]["attempts"]:
+                if row["attempt"] != 1 or row["event"] not in ("pull_request", "push"):
+                    continue
+                require(row["run"] not in observed, "repeated first attempt")
+                observed[row["run"]] = (row["event"], row[sha], row["status"])
+                if name == "crab" and (row["claims"] or row["reservations"] or row["unavailable"]
+                                       or not row["enabled"] or row["finished_ms"] is None):
+                    observed[row["run"]] = None
+            gaps[name] = sorted(run for run in observed.keys() | proof[name].keys()
+                                if run not in proof[name] or proof[name][run] != observed.get(run))
+    require(gaps.keys() == proof.keys(), "inventory must cover both providers")
+    result["inventory_gaps"] = gaps
+    if any(gaps.values()):
+        result["blockers"].append("first attempt inventory mismatch")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("capture", type=Path, help="capture_linux_ci.py JSON")
     parser.add_argument("reports", type=Path, nargs="*", help="verified attempt-one report.json files")
+    parser.add_argument("--inventory", type=Path, action="append", help="collect_linux_ci.py snapshot")
     args = parser.parse_args()
     try:
-        result = compare(json.loads(args.capture.read_bytes()), [json.loads(p.read_bytes()) for p in args.reports])
+        capture = json.loads(args.capture.read_bytes())
+        reports = [json.loads(p.read_bytes()) for p in args.reports]
+        result = compare(capture, reports)
+        if args.inventory:
+            check_inventory(result, capture, reports, [json.loads(p.read_bytes()) for p in args.inventory])
     except (KeyError, IndexError, OSError, TypeError, ValueError) as error:
         parser.error(str(error))
     print(json.dumps(result, indent=2))

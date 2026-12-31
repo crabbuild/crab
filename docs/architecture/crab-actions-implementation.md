@@ -401,6 +401,52 @@ versioned rules with concurrency checks, verify a fresh blocking and
 passing result, then withdraw the affected approval and reconcile pending
 jobs. Keep merges blocked if the external check cannot be verified.
 
+### Collect live attempts and recovery evidence
+
+Run the [collector](../../server/tests/actions/collect_linux_ci.py)
+from the repository root with Python 3.11+, authenticated `gh` and curl.
+It reads the GitHub and Crab APIs without dispatching or retrying work.
+Keep each snapshot private and give each observation a new filename.
+
+1. Record the eligible GitHub CI run IDs for `crabbuild/crab` independently
+   of Crab. Include cancelled, pending and failed runs. Set `GITHUB_RUN` to
+   one numeric ID and repeat `--github-run` for the others.
+2. Set `CRAB_ACTIONS` to the HTTPS repository endpoint ending in
+   `/api/repos/{owner}/{name}/actions`. Use `--cookies "$COOKIE_JAR"`
+   only when the Crab repository needs authentication. A local trial can
+   use HTTP on `127.0.0.1`.
+
+   ```sh
+   python3 -B server/tests/actions/collect_linux_ci.py \
+     --github-run "$GITHUB_RUN" --crab-url "$CRAB_ACTIONS" --output live.json
+   ```
+
+3. Inspect `attempts`, `metrics` and Crab's `skipped` entries. Keep recovery
+   drills in a separate snapshot. To collect from isolated networks, run
+   once per provider and supply both snapshots below.
+
+| Observation | Interpretation |
+| --- | --- |
+| First start | Delay from queue entry to the first executor claim or assigned GitHub runner. A queued job timestamp alone does not count |
+| Terminal duration | First attempts from queue entry to finish, including cancellations. Check the sample counts with each p95 |
+| Recovery | Milliseconds from the first failed or timed-out attempt’s finish to the first successful retry on that run. Check `reused` and the original failure separately |
+| Trace loss | A failed browser shard has no verifiable archive. A job can fail before Chromium starts. Only trace digests enter the snapshot |
+| Residual allocation | A finished Crab attempt still reports a claim or reservation. Check Docker separately for leaked resources |
+
+A snapshot cannot distinguish every infrastructure fault from a test
+failure. Confirm lease loss against server logs and inspect timeouts,
+supersession and skips before computing the 99% reliability target.
+[Skipped events](../../server/docs/checks.md#find-out-why-no-run-started)
+have bounded retention. Do not infer a complete event history from the API.
+
+**Request budget.** One observation reads two GitHub endpoints per
+attempt. Crab reads at most ten index pages, one skip list and one detail
+per attempt. It follows empty filtered pages and rejects truncated history.
+Each run is limited to 20 attempts. Successful jobs download no artifacts.
+Each failed browser shard adds at most one archive read, capped at 16 MiB
+plus 128 KiB ZIP overhead. Four failed shards cost up to 64.5 MiB per
+attempt. Repeated snapshots repeat these reads. There is no idle polling.
+
 ### Compare shadow traffic before a canary
 
 The [shadow comparison](../../server/tests/actions/shadow_linux_ci.py)
@@ -421,10 +467,14 @@ requests. It has no credentials or branch policy controls.
 
    ```sh
    python3 -B server/tests/actions/shadow_linux_ci.py github.json \
-     evidence-a/report.json evidence-b/report.json > shadow.json
+     evidence-a/report.json evidence-b/report.json --inventory live.json > shadow.json
    ```
 
-4. Check `missing`, `duplicates`, `unmatched`, `false_greens` and the
+4. Check `inventory_gaps` for push and PR attempts absent from either the
+   observed inventory or verified evidence. Include only one snapshot per
+   provider, repeating `--inventory` for separate files. Omitting the option
+   performs an offline comparison without checking inventory coverage.
+   Check `missing`, `duplicates`, `unmatched`, `false_greens` and the
    per-pair job and classifier differences. Pushes match by tested commit,
    diff base and tree. PRs match by ordered parents and merged tree.
    Both tested commits remain visible. GitHub can skip the matrix before

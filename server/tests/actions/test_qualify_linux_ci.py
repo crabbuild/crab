@@ -13,8 +13,9 @@ import unittest
 from uuid import UUID
 import zipfile
 
-from qualify_linux_ci import archive, traces, verify
-from shadow_linux_ci import JOBS, compare
+from collect_linux_ci import WORKFLOW, crab_history, crab_index, github_history, summarize
+from qualify_linux_ci import archive, reader, traces, verify
+from shadow_linux_ci import JOBS, check_inventory, compare
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -383,3 +384,109 @@ class ShadowComparison(unittest.TestCase):
             report["timing"].update(first_start_ms=300000, elapsed_ms=310000)
         self.assertEqual(compare(dict(runs=runs), reports)["blockers"],
                          ["first start p95", "full duration p95"])
+
+    def test_cancelled_inventory_entry_blocks_an_otherwise_matching_comparison(self):
+        capture = dict(runs=[self.github])
+        result = compare(capture, [self.crab])
+        github = dict(run=1, attempt=1, event="pull_request", head=self.github["head"], status="failure")
+        crab = dict(run=RUN, attempt=1, event="pull_request", tested=SHA, status="failure",
+                    claims=[], reservations=[], enabled=True, finished_ms=11000, unavailable=[])
+        snapshots = [
+            {"github": {"attempts": [github, dict(github, run=2, status="cancelled")]}},
+            {"crab": {"attempts": [crab, dict(crab, attempt=2, status="success")]}},
+        ]
+        check_inventory(result, capture, [self.crab], snapshots)
+        self.assertEqual(result["inventory_gaps"], {"github": [2], "crab": []})
+        self.assertIn("first attempt inventory mismatch", result["blockers"])
+        crab["claims"] = ["rust[0]"]
+        check_inventory(result, capture, [self.crab], snapshots)
+        self.assertEqual(result["inventory_gaps"]["crab"], [RUN])
+
+
+class LiveInventory(unittest.TestCase):
+    def test_queued_and_cancelled_jobs_without_a_runner_do_not_count_as_starts(self):
+        date = "2026-12-01T00:00:00Z"
+        run = dict(id=42, path=WORKFLOW, head_sha=SHA, event="push", run_attempt=1, status="queued",
+                   created_at=date, run_started_at=date, conclusion=None)
+        job = dict(name="test", status="queued", started_at=date, conclusion=None, runner_id=0)
+        responses = {"runs/42": run, "runs/42/attempts/1/jobs?per_page=100": dict(
+            total_count=2, jobs=[job, dict(job, name="other", status="completed", conclusion="cancelled")])}
+        row, = github_history(42, responses.pop)
+        metrics = summarize([row], row["queued_ms"] + 7000)
+        self.assertEqual((metrics["started"], metrics["oldest_unstarted_ms"]), (0, 7000))
+        self.assertFalse(responses)
+
+    def test_github_retry_preserves_failure_and_elapsed_recovery(self):
+        start, failed, end = [f"2026-12-01T00:00:{second}Z" for second in ("00", "10", "25")]
+        run = dict(id=42, path=WORKFLOW, head_sha=SHA, event="push", run_attempt=2, status="completed",
+                   created_at=start, run_started_at=failed, updated_at=end, conclusion="success")
+        job = dict(name="test", status="completed", started_at=start, completed_at=failed,
+                   conclusion="failure", runner_id=1)
+        responses = {"runs/42": run, "runs/42/attempts/1": dict(
+            run, run_attempt=1, updated_at=failed, conclusion="failure"),
+            "runs/42/attempts/1/jobs?per_page=100": dict(total_count=1, jobs=[job]),
+            "runs/42/attempts/2/jobs?per_page=100": dict(total_count=1, jobs=[
+                dict(job, started_at=failed, completed_at=end, conclusion="success")])}
+        rows = list(github_history(42, responses.pop))
+        metrics = summarize(rows, rows[-1]["finished_ms"])
+        self.assertEqual((metrics["outcomes"], metrics["recovery_ms"]), ({"failure": 1}, {42: 15000}))
+        self.assertFalse(responses)
+
+    def test_empty_filtered_page_does_not_hide_a_run_or_repeat_the_cursor(self):
+        item = dict(id=RUN, path=WORKFLOW)
+        pages = iter([dict(runs=[], next=RUN), dict(runs=[item], next=None)])
+        paths = []
+
+        def fetch(path):
+            paths.append(path)
+            return json.dumps(next(pages))
+
+        self.assertEqual(list(crab_index(fetch)), [item])
+        self.assertIn("before=" + RUN, paths[1])
+        with self.assertRaisesRegex(ValueError, "repeated"):
+            list(crab_index(lambda _: json.dumps(dict(runs=[item], next=RUN))))
+
+    def test_crab_retry_keeps_first_trace_and_waits_for_retirement(self):
+        responses = {}
+        for attempt in (1, 2):
+            fixture = trial(attempt)
+            query = f"?attempt={attempt}"
+            view = json.loads(fixture[query])
+            if attempt == 2:
+                view.update(finished_ms=25000, executor_jobs=["status[0]"])
+            path = "/runs/" + RUN
+            responses[path + query] = json.dumps(view)
+            for artifact in view["artifacts"]:
+                if artifact["name"].startswith("repository-browser-failures"):
+                    url = "/artifacts/" + artifact["id"] + query
+                    responses[path + url] = fixture[url]
+        rows = list(crab_history(dict(id=RUN, trigger="push", attempt=2, commit=SHA), responses.pop))
+        self.assertFalse(responses)
+        self.assertEqual(list(rows[0]["traces"]), ["repository-browser-failures-2"])
+        self.assertFalse(summarize(rows, 25000)["recovery_ms"])
+        rows[1]["claims"] = []
+        self.assertEqual(summarize(rows, 25000)["recovery_ms"], {RUN: 14000})
+
+    def test_missing_or_wrong_trace_keeps_failed_job_observable(self):
+        for cause in ("absent", "unsealed", "producer", "digest"):
+            fixture = trial(1)
+            view = json.loads(fixture["?attempt=1"])
+            artifact = next(a for a in view["artifacts"] if a["name"].startswith("repository-browser-failures"))
+            if cause == "absent":
+                view["artifacts"].remove(artifact)
+            elif cause == "unsealed":
+                artifact["sealed"] = False
+            elif cause == "producer":
+                artifact["job"] = 0
+            else:
+                artifact["sha256"] = "0"*64
+            fixture["?attempt=1"] = json.dumps(view)
+            with self.subTest(cause=cause):
+                row, = crab_history(dict(id=RUN, trigger="push", attempt=1, commit=SHA),
+                                    lambda path: fixture.pop(path.removeprefix("/runs/" + RUN)))
+                self.assertEqual((row["status"], row["unavailable"]), ("failure", [artifact["name"]]))
+
+    def test_reader_refuses_embedded_credentials_and_nonlocal_cleartext(self):
+        for url in ("https://user@example.org/actions", "http://example.org/actions", "https://host/?key=x"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                reader(url, None)

@@ -245,6 +245,22 @@ def verify(fetch, run_id, attempt, directory):
     return report
 
 
+def reader(base, cookies):
+    url = urlsplit(base)
+    require(not url.query and not url.fragment and url.username is None and url.hostname
+            and (url.scheme == "https" or (url.scheme == "http" and url.hostname == "127.0.0.1")),
+            "use HTTPS or a loopback server")
+    command = ["curl", "--disable", "--globoff", "--fail", "--silent", "--show-error",
+               "--max-time", "120", "--max-filesize", str(ARCHIVE)]
+    if cookies:
+        command.extend(["--cookie", str(cookies.resolve(strict=True))])
+
+    def fetch(path):
+        return subprocess.check_output([*command, base + path])
+
+    return fetch
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url", help="Crab API run detail URL without a query")
@@ -252,20 +268,10 @@ def main():
     parser.add_argument("--output", required=True, type=Path, help="new private evidence directory")
     parser.add_argument("--cookies", type=Path, help="writer's curl cookie file")
     args = parser.parse_args()
-    url = urlsplit(args.url)
-    require(not url.query and not url.fragment and not url.username and args.attempt >= 1
-            and (url.scheme == "https" or (url.scheme == "http" and url.hostname == "127.0.0.1")),
-            "use HTTPS or a loopback server")
-    run_id = str(UUID(url.path.split("/")[-1]))
+    require(args.attempt >= 1, "expected a positive attempt")
+    run_id = str(UUID(args.url.split("/")[-1]))
+    fetch = reader(args.url, args.cookies)
     args.output.mkdir(mode=0o700)
-    command = ["curl", "--disable", "--globoff", "--fail", "--silent", "--show-error",
-               "--max-time", "120", "--max-filesize", str(ARCHIVE)]
-    if args.cookies:
-        command.extend(["--cookie", str(args.cookies.resolve(strict=True))])
-
-    def fetch(path):
-        return subprocess.check_output([*command, args.url + path])
-
     report = verify(fetch, run_id, args.attempt, args.output)
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(report["status"], args.output / "report.json")
