@@ -443,6 +443,96 @@ impl std::fmt::Debug for GeneratedPack {
 }
 
 impl GeneratedPack {
+    /// Stage a self-contained response and check every reconstructed object against the selection.
+    ///
+    /// Run on a blocking worker with a cancellable reader. The caller bounds the
+    /// declared size and supplies disk admission for both the result and quarantine.
+    pub fn verify_response(
+        mut reader: impl Read,
+        size: u64,
+        content_hash: [u8; 32],
+        selected: &[ObjectId],
+        disk: Arc<dyn crate::PackSpace>,
+        scratch: &crab_git::incoming_pack::ScratchSpace,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        use crab_git::incoming_pack::{ReceiveLimits, quarantine};
+
+        let invalid = || Error::Corrupt {
+            stage: crate::CorruptionStage::PackEntry,
+        };
+        let object_count = u32::try_from(selected.len()).map_err(|_| invalid())?;
+        let mut missing: HashSet<_> = selected.iter().copied().collect();
+        if size < PACK_FRAME_BYTES || missing.is_empty() || missing.len() != selected.len() {
+            return Err(invalid());
+        }
+        let space = ResponseSpace::new(Some(disk));
+        if !space.try_grow_to(size)? {
+            return Err(Error::ResponseSpaceBusy);
+        }
+        let mut file = space.file().map_err(io_error)?;
+        let mut hash = blake3::Hasher::new();
+        let mut remaining = size;
+        let mut buffer = vec![0; 64 * 1024];
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let n = reader.read(&mut buffer).map_err(io_error)?;
+            if n == 0 {
+                break;
+            }
+            remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
+            file.write_all(&buffer[..n]).map_err(io_error)?;
+            hash.update(&buffer[..n]);
+        }
+        if remaining != 0 || hash.finalize().as_bytes() != &content_hash {
+            return Err(invalid());
+        }
+        // A correct digest can still describe extra objects. Resolve even
+        // forward deltas from this file alone, with no repository lookups.
+        file.rewind().map_err(io_error)?;
+        let limits = ReceiveLimits {
+            max_pack_bytes: size,
+            max_objects: object_count,
+            max_object_bytes: 32 << 20,
+            max_inflated_bytes: 1 << 30,
+            max_delta_depth: 50,
+        };
+        let pack = quarantine(
+            &mut file,
+            scratch,
+            limits,
+            || cancel.is_cancelled(),
+            |_, _| Ok(None),
+        );
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let pack =
+            pack.map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        // Quarantine indexes distinct IDs. Check the raw count as well so
+        // a repeated entry cannot stand in for a missing object.
+        if pack.received_objects() != object_count
+            || pack.objects().any(|object| !missing.remove(&object.oid))
+            || !missing.is_empty()
+        {
+            return Err(invalid());
+        }
+        let mut checksum = [0; 20];
+        file.seek(SeekFrom::End(-20)).map_err(io_error)?;
+        file.read_exact(&mut checksum).map_err(io_error)?;
+        Ok(Self {
+            file: Arc::new(file),
+            space,
+            size,
+            checksum,
+            content_hash,
+            object_count,
+            shallow_boundary: Arc::from([]),
+        })
+    }
+
     /// Attach the shallow boundary that a depth clone's response declares.
     ///
     /// The request cache publishes the boundary with the pack, so every caller
