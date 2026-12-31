@@ -5,25 +5,23 @@ from scripts import cancel_merged_pr as cancel
 
 
 PR = {
-    "number": 42, "merged": True, "created_at": "2026-01-02", "merged_at": "2026-01-05",
+    "number": 42, "created_at": "2026-01-02", "merged_at": "2026-01-05", "closed_at": "2026-01-05",
     "head": {"repo": {"id": 1}, "ref": "topic", "label": "org:topic", "sha": "new"},
 }
-EVENT = {
-    "action": "closed", "pull_request": PR, "repository": {"id": 1, "default_branch": "main"},
-}
+REPO = {"id": 1, "default_branch": "main"}
 RUN = {
-    "id": 100, "event": "pull_request", "status": "queued", "head_repository": {"id": 1},
+    "id": 100, "event": "pull_request", "status": "queued",
+    "head_repository": {"id": 1, "owner": {"login": "org"}},
     "head_branch": "topic", "head_sha": "old", "created_at": "2026-01-03", "pull_requests": [],
 }
 
 
 class MergeCleanup(unittest.TestCase):
-    def test_unmerged_or_protected_branch_does_no_work(self):
-        with patch.object(cancel, "pages") as pages:
-            cancel.cleanup(dict(EVENT, action="opened"))
-            cancel.cleanup(dict(EVENT, pull_request=dict(PR, merged=False)))
-            cancel.cleanup(dict(EVENT, pull_request=dict(PR, head=dict(PR["head"], ref="main"))))
-            pages.assert_not_called()
+    def test_never_target_the_default_branch_or_main(self):
+        runs = [dict(RUN, head_branch=branch) for branch in ("main", "stable")]
+        with patch.object(cancel, "active_runs", return_value=runs), patch.object(cancel, "pages") as pages:
+            self.assertEqual(cancel.outstanding(dict(REPO, default_branch="stable")), {})
+        pages.assert_not_called()
 
     def test_older_revisions_on_a_reused_branch_belong_to_their_original_pr(self):
         other = {"number": 43, "created_at": "2026-01-06", "closed_at": None}
@@ -50,9 +48,13 @@ class MergeCleanup(unittest.TestCase):
         self.assertTrue(cancel.belongs_to(linked, PR, [PR, other]))
 
     def test_scans_all_pages_and_deduplicates_transitions(self):
+        heads = []
+
         def pages(path, **filters):
+            if path == "pulls":
+                heads.append(filters["head"])
+                return [[PR]]
             self.assertEqual(path, "actions/runs")
-            self.assertEqual(filters["branch"], "topic")
             self.assertEqual(filters["event"], "pull_request")
             return [
                 {"total_count": 2, "workflow_runs": [RUN]},
@@ -60,31 +62,47 @@ class MergeCleanup(unittest.TestCase):
             ]
 
         with patch.object(cancel, "pages", side_effect=pages):
-            self.assertEqual(cancel.outstanding(PR, [PR]), {100, 101})
+            self.assertEqual(cancel.outstanding(REPO), {100: 42, 101: 42})
+        self.assertEqual(heads, ["org:topic"])
 
-    def test_requires_the_api_to_confirm_the_merged_pr(self):
-        with patch.object(cancel, "pages", return_value=[[dict(PR, merged_at=None)]]):
-            with self.assertRaisesRegex(RuntimeError, "confirm the merge"):
-                cancel.cleanup(EVENT)
+    def test_one_push_covers_backlogged_merges_and_preserves_open_and_closed_unmerged_prs(self):
+        runs = []
+        pulls = {}
+        for number in (42, 43, 44, 45):
+            branch = f"topic-{number}"
+            runs.append(dict(RUN, id=number + 100, head_branch=branch))
+            pr = dict(PR, number=number, head=dict(PR["head"], ref=branch))
+            if number in (44, 45):
+                pr["merged_at"] = None
+            if number == 45:
+                pr["closed_at"] = None
+            pulls[f"org:{branch}"] = [[pr]]
+        with patch.object(cancel, "active_runs", return_value=runs), patch.object(
+            cancel, "pages", side_effect=lambda path, state, head: pulls[head]
+        ):
+            self.assertEqual(cancel.outstanding(REPO), {142: 42, 143: 43})
+
+    def test_truncated_scans_fail_before_cancellation(self):
+        with patch.object(cancel, "pages", return_value=[{"total_count": 1001}]):
+            with self.assertRaisesRegex(RuntimeError, "truncated"):
+                cancel.cleanup(REPO)
 
     @patch.object(cancel.time, "sleep")
-    @patch.object(cancel, "pages", return_value=[[PR]])
-    def test_escalate_only_accepted_cancellations_still_active(self, pages, sleep):
+    def test_escalate_only_accepted_cancellations_still_active(self, sleep):
         # 100 finishes before POST, 101 stalls, and 102 enters the queue late.
-        with patch.object(cancel, "outstanding", side_effect=[{100, 101}, {101, 102}, set()]):
+        with patch.object(cancel, "outstanding", side_effect=[{100: 42, 101: 42}, {101: 42, 102: 43}, {}]):
             with patch.object(cancel.subprocess, "run") as post:
                 post.side_effect = [Mock(returncode=code) for code in (1, 0, 0, 0)]
-                cancel.cleanup(EVENT)
+                cancel.cleanup(REPO)
         self.assertEqual([call.args[0][-1].split("/runs/")[1] for call in post.call_args_list],
                          ["100/cancel", "101/cancel", "101/force-cancel", "102/cancel"])
         self.assertEqual(sleep.call_count, 2)
 
     @patch.object(cancel.time, "sleep")
-    @patch.object(cancel, "pages", return_value=[[PR]])
-    def test_persistent_errors_fail_without_forcing_a_rejected_request(self, pages, sleep):
-        with patch.object(cancel, "outstanding", return_value={100}):
+    def test_persistent_errors_fail_without_forcing_a_rejected_request(self, sleep):
+        with patch.object(cancel, "outstanding", return_value={100: 42}):
             with patch.object(cancel.subprocess, "run", return_value=Mock(returncode=1)) as post:
                 with self.assertRaisesRegex(RuntimeError, "still active"):
-                    cancel.cleanup(EVENT)
+                    cancel.cleanup(REPO)
         self.assertEqual(post.call_count, 3)
         self.assertTrue(all(call.args[0][-1].endswith("/cancel") for call in post.call_args_list))

@@ -1,14 +1,19 @@
 name: Cancel merged PR runs
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [main, crab-v2]
 
 permissions: {}
 
+# Each run also covers earlier merges, so one pending sweep suffices.
+concurrency:
+  group: cancel-merged-pr-runs
+  cancel-in-progress: false
+
 jobs:
   cancel:
-    if: github.event.pull_request.merged == true
+    if: github.event.deleted == false
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -19,11 +24,11 @@ jobs:
       # This job has write access. Only run code from the trusted default branch.
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
           sparse-checkout: scripts/cancel_merged_pr.py
           sparse-checkout-cone-mode: false
-      - name: Cancel outstanding checks for the merged PR
+      - name: Cancel outstanding checks for merged PRs
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
