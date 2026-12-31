@@ -1,4 +1,4 @@
-use super::{Direction, issue_order_sql};
+use super::order::{Direction, Sort, issue_order_sql};
 use rusqlite::{Connection, StatementStatus};
 
 #[test]
@@ -21,10 +21,10 @@ fn deep_issue_pages_seek_inside_a_shared_timestamp() {
          INSERT INTO discussion_index SELECT 0,number,0,0 FROM repository_issues;",
     )
     .unwrap();
-    for (column, time) in [("created_at_ms", 10), ("updated_at_ms", 20)] {
+    for (sort, time) in [(Sort::Created, 10), (Sort::Updated, 20)] {
         for (direction, boundary, step) in [(Direction::Asc, 8100, 1), (Direction::Desc, 93, -1)] {
             let mut query = db
-                .prepare(&issue_order_sql(column, direction, true))
+                .prepare(&issue_order_sql(sort, direction, true).unwrap())
                 .unwrap();
             let numbers = query
                 .query_map([0, 31, time, boundary], |row| row.get::<_, i64>(0))
@@ -34,7 +34,7 @@ fn deep_issue_pages_seek_inside_a_shared_timestamp() {
             let expected: Vec<_> = (1..=31).map(|i| boundary + i * step).collect();
             assert_eq!(numbers, expected);
             let steps = query.get_status(StatementStatus::VmStep);
-            assert!(steps < 2_000, "{column} {direction:?} used {steps} steps");
+            assert!(steps < 2_000, "{sort:?} {direction:?} used {steps} steps");
         }
     }
 }

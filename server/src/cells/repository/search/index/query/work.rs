@@ -79,7 +79,9 @@ impl Read for ListWorkspaceWork {
                 Bindings::new(&input.search, &criteria, context.now_ms(), Some(kind))?;
             let by_kind = kind_filter(Some(kind), &mut bindings);
             let (source, predicate) =
-                search_plan(context, &criteria.query.expression, &mut bindings, false)?;
+                search_plan(&criteria.query.expression, &mut bindings, || {
+                    sparse_dependencies(context)
+                })?;
             let column =
                 sort_expression(input.search.sort, &criteria.query.expression, &mut bindings);
             let boundary = if let Some(after) = input.after {
