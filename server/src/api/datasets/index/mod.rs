@@ -32,9 +32,9 @@ mod convert;
 pub(super) use columnar::{SCAN_FILES, sql};
 pub(super) use convert::{export_csv, export_parquet};
 mod db;
+use crab_server_dataset_conversion::SOURCE_LIMIT;
+pub(super) use crab_server_dataset_conversion::{Compression, Format, OptionError, Options};
 pub(super) use db::{ordered_float, scalar};
-mod options;
-pub(super) use options::{OptionError, Options};
 mod profile;
 mod stats;
 mod worker;
@@ -47,31 +47,12 @@ pub(crate) use worker::prepare_due;
 pub(crate) use worker::run;
 
 const SOURCE_BYTES: u64 = 384 * 1024 * 1024;
-const SOURCE_LIMIT: &str = "Split exceeds the background source size limit";
 const INDEX_BYTES: u64 = 512 * 1024 * 1024;
 const PARQUET_BYTES: u64 = 384 * 1024 * 1024;
 const PROFILE_BYTES: u64 = 4 * 1024 * 1024;
 const PART_BYTES: usize = 8 * 1024 * 1024;
 const RECEIPT_BYTES: u64 = 4096;
 const PREFIX: &str = "v2/derived/dataset-index-v2";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Format {
-    Parquet,
-    Delimited(u8),
-    Json,
-    JsonLines,
-    Text,
-    Arrow,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Compression {
-    None,
-    Gzip,
-    Zstd,
-    Bzip2,
-}
 
 /// Returns the one format and compression shared by up to 128 Data_Files.
 /// Mixed or unknown formats return `Problem::Unsupported`, so the Split stays

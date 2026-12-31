@@ -18,6 +18,7 @@ crab-server-sql-protocol = { workspace = true }
 crab-server-iceberg-metadata = { workspace = true }
 crab-server-discussion-search = { workspace = true }
 crab-server-graphql = { workspace = true }
+crab-server-dataset-conversion = { workspace = true }
 crab-server-dataset-schema = { workspace = true }
 datafusion = { workspace = true }
 apache-avro = "0.21"
@@ -36,7 +37,6 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 bytes = { workspace = true }
 blake3 = { workspace = true }
 # Default backend is the pure-Rust `libbz2-rs-sys`, so no C toolchain or system libbz2.
-bzip2 = "0.6"
 clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellule = { workspace = true }
@@ -136,6 +136,7 @@ sha2 = "0.10"
 toml = { workspace = true }
 
 [dev-dependencies]
+bzip2 = "0.6"
 github-actions-models = "=1.33.1"
 crab-storage = { workspace = true, features = ["test-support"] }
 ts-rs = { version = "=12.0.1", features = ["uuid-impl"] }

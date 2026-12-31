@@ -1,0 +1,22 @@
+[package]
+name = "crab-server-dataset-conversion"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded decoding of Hugging Face dataset sources."
+publish = false
+
+[dependencies]
+crab-server-dataset-schema = { workspace = true }
+bzip2 = "0.6"
+csv = "1.4"
+flate2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = { workspace = true }

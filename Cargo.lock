@@ -3743,6 +3743,7 @@ dependencies = [
  "crab-remote",
  "crab-remote-git",
  "crab-s3-gateway",
+ "crab-server-dataset-conversion",
  "crab-server-dataset-schema",
  "crab-server-discussion-search",
  "crab-server-graphql",
@@ -3830,6 +3831,22 @@ dependencies = [
  "x509-cert",
  "yaml-rust2",
  "zip 6.0.0",
+ "zstd 0.13.3",
+]
+
+[[package]]
+name = "crab-server-dataset-conversion"
+version = "0.1.0"
+dependencies = [
+ "bzip2",
+ "crab-server-dataset-schema",
+ "csv",
+ "flate2",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.18",
  "zstd 0.13.3",
 ]
 
