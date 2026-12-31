@@ -19,7 +19,11 @@ use crate::{
         shallow_fetch_tests::{LARGE, eventually, large_history, serve, upload_pack},
     },
     server::{Server, http::router},
-    tests::{git::success, requests::Requests, server as fixtures},
+    tests::{
+        git::{sideband_channel, success},
+        requests::Requests,
+        server as fixtures,
+    },
 };
 
 /// Packet of Git clients, which asks for a reply that is multiplexed throughout.
@@ -45,26 +49,11 @@ async fn pack(reply: Response) -> Vec<u8> {
 }
 
 fn pack_in(reply: &[u8]) -> Vec<u8> {
-    let failure = channel(reply, 3);
+    let failure = sideband_channel(reply, 3);
     assert!(failure.is_empty(), "{}", String::from_utf8_lossy(&failure));
-    let mut data = channel(reply, 1);
+    let mut data = sideband_channel(reply, 1);
     let header = data.windows(4).position(|bytes| bytes == b"PACK").unwrap();
     data.split_off(header)
-}
-
-/// What the packets of one sideband channel carry together.
-fn channel(mut reply: &[u8], number: u8) -> Vec<u8> {
-    let mut data = Vec::new();
-    while !reply.is_empty() {
-        let length = std::str::from_utf8(&reply[..4]).unwrap();
-        let length = usize::from_str_radix(length, 16).unwrap().max(4);
-        let (packet, rest) = reply.split_at(length);
-        if packet.get(4) == Some(&number) {
-            data.extend(&packet[5..]);
-        }
-        reply = rest;
-    }
-    data
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -226,7 +215,7 @@ async fn a_client_that_reads_along_hears_that_its_pack_failed() {
     bucket.delete(&last).await.unwrap();
     parts.requests.release();
     read_until(&mut reply, &mut read, usize::MAX).await;
-    let failure = String::from_utf8(channel(&read, 3)).unwrap();
+    let failure = String::from_utf8(sideband_channel(&read, 3)).unwrap();
     assert!(
         failure.starts_with("Repository transfer failed"),
         "{failure}"
