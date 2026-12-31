@@ -108,7 +108,15 @@ Use `--ack installation` for builds that wait for installation before replying.
 That check requires a confirmation for every timed push. Neither flag
 changes server behavior. Compare only runs with the same acknowledgement.
 
-Inspect
+For Fleet comparisons, run both versions first without warmup, then add
+`--warmup-rounds 8` to each command. Alternate build order. At 12 writers
+this adds 96 verified pushes before the timed batch. The runner waits for
+warmup installation, takes fresh log offsets and reports the first batch
+under `warmup`. This separates first use of follower journals from subsequent
+traffic. Keep both results because a restart can expose that cost to users.
+See the [Fleet comparison](../../docs/benchmarks/crab-server-fleet-ab.md).
+
+`append_ms` measures the server append phase per push. Inspect
 `committed_groups` and `max_accepted_per_append` for batching. The percentiles
 in `sender_queue_ms` cover the sender of each accepted group.
 `append_command_ms` covers the Cell command through the durable reply.

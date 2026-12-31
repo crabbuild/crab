@@ -11,6 +11,7 @@ import subprocess
 import time
 import urllib.request
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 
 from compare import NODES, check, rustfs, stop_nodes, wait_until
@@ -97,16 +98,21 @@ def publication_metrics(root, offsets):
     uploads = set()
     queues = []
     commands = []
+    appends = []
     installations = []
     for n, offset in offsets.items():
         with (root / f"{n}.log").open("rb") as log:
             log.seek(offset)
-            committed = False
+            before = len(appends)
             for line in log:
                 if b"Git push authority expired before its commit" in line:
                     expired += 1
-                if b"Git receive phase completed" in line and b'phase="append"' in line:
-                    committed = True
+                append = re.search(
+                    rb'Git receive phase completed phase="append" .*?elapsed_ms=(\S+)',
+                    line,
+                )
+                if append:
+                    appends.append(float(append[1]))
                 group = re.search(rb"Git push log append committed count=(\d+)", line)
                 if group:
                     groups.append(int(group[1]))
@@ -126,8 +132,12 @@ def publication_metrics(root, offsets):
                     )
                     if upload:
                         uploads.add(upload[1])
-            if committed:
+            if len(appends) > before:
                 owners.append(n)
+    check(
+        len(appends) == sum(groups),
+        "expected one append latency sample per logged push",
+    )
     metrics = {
         "max_accepted_per_append": max(groups, default=0),
         "accepted_via_log": sum(groups),
@@ -136,6 +146,8 @@ def publication_metrics(root, offsets):
         "expired_grants": expired,
         "direct_uploads": len(uploads),
     }
+    if appends:
+        metrics["append_ms"] = percentiles(appends)
     if queues:
         metrics["sender_queue_ms"] = percentiles(queues)
         metrics["append_command_ms"] = percentiles(commands)
@@ -170,7 +182,7 @@ def wait_for_origin(root, offsets, expected):
     return total
 
 
-def trial(binary, root, mode, writers, rounds, ack, cluster=None):
+def trial(binary, root, mode, writers, rounds, ack, cluster=None, *, warmup_rounds=0):
     certificates(root)
     env = {
         "PATH": os.environ["PATH"],
@@ -405,30 +417,39 @@ peer_ca = "{root}/ca.crt"
         git("-C", "clone", "push", public[3] + path, "HEAD:refs/heads/resumed")
         if ack == "log":
             wait_for_origin(root, before_resume, 1)
-        work = root / "writers"
-        work.mkdir()
         remotes = [origin + path for origin in public.values()]
-        offsets = log_offsets()
-        metrics = measure(remotes, work, writers, rounds, env)
-        metrics["acknowledgement"] = ack
-        if ack == "log":
-            metrics["installed_after_drain"] = wait_for_origin(
-                root, offsets, metrics["verified_pushes"]
+
+        def batch(name, count):
+            work = root / name
+            work.mkdir()
+            offsets = log_offsets()
+            sample = measure(remotes, work, writers, count, env)
+            expected = sample["verified_pushes"]
+            sample["acknowledgement"] = ack
+            if ack == "log":
+                sample["installed_after_drain"] = wait_for_origin(
+                    root, offsets, expected
+                )
+            owners, counts = publication_metrics(root, offsets)
+            check(
+                counts["accepted_via_log"] == expected and not counts["direct_uploads"],
+                "expected every push to use the asynchronous log",
             )
-        owners, counts = publication_metrics(root, offsets)
-        metrics.update(counts)
+            check(
+                counts["confirmed_installations"]
+                == (expected if ack == "installation" else 0),
+                "installation confirmations disagree with the selected acknowledgement",
+            )
+            return owners, {**sample, **counts}
+
+        # A restart can leave follower journals unopened. Verify and drain warmup
+        # separately so its first flushes cannot enter the measured distribution.
+        warmup = batch("warmup", warmup_rounds)[1] if warmup_rounds else None
+        owners, metrics = batch("writers", rounds)
+        if warmup is not None:
+            metrics["warmup"] = warmup
         # Keep the verified timing sample even if a later fault drill fails.
         (root / "traffic.json").write_text(json.dumps(metrics))
-        check(
-            counts["accepted_via_log"] == metrics["verified_pushes"]
-            and not counts["direct_uploads"],
-            "expected every timed push to use the asynchronous log",
-        )
-        check(
-            counts["confirmed_installations"]
-            == (metrics["verified_pushes"] if ack == "installation" else 0),
-            "installation confirmations disagree with the selected acknowledgement",
-        )
         if mode == "quorum":
             check(len(owners) == 1, "expected one asynchronous Git log owner")
             heads = git("ls-remote", "--heads", public[owners[0]] + path)
@@ -578,22 +599,31 @@ if __name__ == "__main__":
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument(
+        "--warmup-rounds",
+        type=int,
+        default=0,
+        help="verified rounds per writer before timing, reported separately",
+    )
+    parser.add_argument(
         "--mode", choices=["quorum", "fleet", "bucket"], default="quorum"
     )
     args = parser.parse_args()
+    if not 0 <= args.warmup_rounds <= 1000:
+        parser.error("expected 0–1000 warmup rounds")
     directory = args.artifacts.resolve()
     directory.mkdir(mode=0o700)
-    if args.colima:
-        with colima(args.colima, args.binary, directory) as nodes:
-            trial(
-                None, directory, args.mode, args.writers, args.rounds, args.ack, nodes
-            )
-    else:
+    binary = None if args.colima else Path(args.binary).resolve()
+    cluster = (
+        colima(args.colima, args.binary, directory) if args.colima else nullcontext()
+    )
+    with cluster as nodes:
         trial(
-            Path(args.binary).resolve(),
+            binary,
             directory,
             args.mode,
             args.writers,
             args.rounds,
             args.ack,
+            nodes,
+            warmup_rounds=args.warmup_rounds,
         )
