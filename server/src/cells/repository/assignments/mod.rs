@@ -37,7 +37,7 @@ pub(super) fn validate(assignees: &[Assignee]) -> Result<()> {
 }
 
 pub(super) fn encode(assignees: &[Assignee]) -> Result<Vec<u8>> {
-    use crate::cells::records::RecordEncoder;
+    use crab_server_cell_records::RecordEncoder;
     validate(assignees)?;
     let mut encoder = RecordEncoder::new(16 * 1024).map_err(Error::sdk)?;
     encoder.write_count(assignees.len()).map_err(Error::sdk)?;
@@ -51,7 +51,7 @@ pub(super) fn encode(assignees: &[Assignee]) -> Result<Vec<u8>> {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<Vec<Assignee>> {
-    use crate::cells::records::RecordDecoder;
+    use crab_server_cell_records::RecordDecoder;
     let mut decoder = RecordDecoder::new(bytes, 16 * 1024).map_err(Error::sdk)?;
     let count = decoder.read_count().map_err(Error::sdk)?;
     if count > 10 {

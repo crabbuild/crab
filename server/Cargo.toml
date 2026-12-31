@@ -20,6 +20,7 @@ crab-server-discussion-search = { workspace = true }
 crab-server-graphql = { workspace = true }
 crab-server-actions-plan = { workspace = true }
 crab-server-dataset-conversion = { workspace = true }
+crab-server-cell-records = { workspace = true }
 crab-server-dataset-filter = { workspace = true }
 crab-server-dataset-schema = { workspace = true }
 datafusion = { workspace = true }

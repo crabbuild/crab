@@ -1,5 +1,5 @@
 use super::{CheckAnnotationRecord, CheckOutputRecord, CheckStepRecord};
-use crate::cells::records::{RecordDecoder, RecordEncoder, RecordError, StoredRecord};
+use crab_server_cell_records::{RecordDecoder, RecordEncoder, RecordError, StoredRecord};
 
 impl StoredRecord for CheckStepRecord {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {

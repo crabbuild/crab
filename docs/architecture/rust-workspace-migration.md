@@ -121,8 +121,8 @@ The [architecture gates](../../scripts/check-architecture-gates.py) scan both
 They inspect source text and Cargo metadata. Review indirect calls and
 macro expansion separately.
 
-Keep [record codecs](../../server/src/cells/records.rs) free of HTTP and UI
-inputs. The planned `crab-server-cell-records` package may directly use
+Keep [record codecs](../../server/crates/cell-records/src/lib.rs) free of HTTP and UI
+inputs. The `crab-server-cell-records` package may directly use
 `bytes`, `serde`, `serde_json` and `thiserror`. Review additions across all
 dependency kinds. Register each internal edge in the workspace policy.
 Run `make architecture-check` from the repository root.
@@ -220,6 +220,7 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 | --- | --- | --- |
 | [`crab-server-actions-plan`](../../server/crates/actions-plan/src/lib.rs) | YAML, event patterns, schedules and matrices | Git ref validation, approval, catalog and run binding |
 | [`crab-server-dataset-conversion`](../../server/crates/dataset-conversion/src/lib.rs) | Source limits, encodings and streaming text, CSV and JSON readers | Arrow, Parquet, SQLite and job lifecycle |
+| [`crab-server-cell-records`](../../server/crates/cell-records/src/lib.rs) | Byte bounds, big-endian fields and optional tags | Repository-specific records and SQL rows |
 | [`crab-server-dataset-filter`](../../server/crates/dataset-filter/src/lib.rs) | Viewer SQL, typed conditions, scalar keys and ordering | Schema lookup, HTTP errors and read budgets |
 | [`crab-server-dataset-schema`](../../server/crates/dataset-schema/src/lib.rs) | YAML, JSON, Arrow features and labels | Data Studio indexing, Hub responses |
 | [`crab-server-discussion-search`](../../server/crates/discussion-search/src/lib.rs) | Tokens, quoting, count and text predicates, issue ordering | Qualifier resolution, Cell transactions and pagination |

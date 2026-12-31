@@ -1,3 +1,4 @@
+use crab_server_cell_records::RecordDecoder;
 use serde::{Deserialize, Serialize};
 
 use super::{Assignee, Transaction, encode, validate};
@@ -9,7 +10,6 @@ use crate::cells::repository::{
 use crate::cells::{
     Error, Result,
     application::{Mutation, MutationResult, Read, SqlValue},
-    records::RecordDecoder,
 };
 
 const FORMAT: &str = "repository/assignments/format";

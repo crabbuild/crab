@@ -1,5 +1,5 @@
 use super::{BranchProtectionRecord, MAX_PROTECTION_BYTES};
-use crate::cells::records::{RecordDecoder, RecordEncoder, RecordError, StoredRecord};
+use crab_server_cell_records::{RecordDecoder, RecordEncoder, RecordError, StoredRecord};
 use uuid::Uuid;
 
 // Existing records start with a rule count in 0..=100.

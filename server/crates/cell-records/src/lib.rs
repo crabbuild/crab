@@ -1,10 +1,12 @@
+//! Bounded big-endian encoding for durable Cell rows and submission digests.
+
 use bytes::{Buf, BufMut};
 use serde::{Serialize, de::DeserializeOwned};
 
 // These bytes are stored in repository SQLite rows and submission digests.
 // Preserve the existing big-endian record format when changing the runtime.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum RecordError {
+pub enum RecordError {
     #[error("repository record exceeds its limit")]
     Limit,
     #[error("invalid repository record: {0}")]
@@ -15,19 +17,19 @@ pub(crate) enum RecordError {
     Utf8(#[from] std::str::Utf8Error),
 }
 
-pub(crate) trait StoredRecord: Sized {
+pub trait StoredRecord: Sized {
     fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError>;
 
     fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError>;
 }
 
-pub(crate) struct RecordEncoder {
+pub struct RecordEncoder {
     bytes: Vec<u8>,
     limit: usize,
 }
 
 impl RecordEncoder {
-    pub(crate) fn new(limit: u32) -> Result<Self, RecordError> {
+    pub fn new(limit: u32) -> Result<Self, RecordError> {
         if limit == 0 {
             return Err(RecordError::Limit);
         }
@@ -45,47 +47,47 @@ impl RecordEncoder {
         Ok(())
     }
 
-    pub(crate) fn write_u8(&mut self, value: u8) -> Result<(), RecordError> {
+    pub fn write_u8(&mut self, value: u8) -> Result<(), RecordError> {
         self.reserve(1)?;
         self.bytes.put_u8(value);
         Ok(())
     }
 
-    pub(crate) fn write_u64(&mut self, value: u64) -> Result<(), RecordError> {
+    pub fn write_u64(&mut self, value: u64) -> Result<(), RecordError> {
         self.reserve(8)?;
         self.bytes.put_u64(value);
         Ok(())
     }
 
-    pub(crate) fn write_count(&mut self, value: usize) -> Result<(), RecordError> {
+    pub fn write_count(&mut self, value: usize) -> Result<(), RecordError> {
         let value = u32::try_from(value).map_err(|_| RecordError::Limit)?;
         self.reserve(4)?;
         self.bytes.put_u32(value);
         Ok(())
     }
 
-    pub(crate) fn write_bytes(&mut self, value: &[u8]) -> Result<(), RecordError> {
+    pub fn write_bytes(&mut self, value: &[u8]) -> Result<(), RecordError> {
         self.write_count(value.len())?;
         self.reserve(value.len())?;
         self.bytes.extend_from_slice(value);
         Ok(())
     }
 
-    pub(crate) fn write_text(&mut self, value: &str) -> Result<(), RecordError> {
+    pub fn write_text(&mut self, value: &str) -> Result<(), RecordError> {
         self.write_bytes(value.as_bytes())
     }
 
-    pub(crate) fn finish(self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
         self.bytes
     }
 }
 
-pub(crate) struct RecordDecoder<'a> {
+pub struct RecordDecoder<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> RecordDecoder<'a> {
-    pub(crate) fn new(bytes: &'a [u8], limit: u32) -> Result<Self, RecordError> {
+    pub fn new(bytes: &'a [u8], limit: u32) -> Result<Self, RecordError> {
         if bytes.len() > limit as usize {
             return Err(RecordError::Limit);
         }
@@ -101,28 +103,28 @@ impl<'a> RecordDecoder<'a> {
         Ok(head)
     }
 
-    pub(crate) fn read_u8(&mut self) -> Result<u8, RecordError> {
+    pub fn read_u8(&mut self) -> Result<u8, RecordError> {
         Ok(self.take(1)?[0])
     }
 
-    pub(crate) fn read_u64(&mut self) -> Result<u64, RecordError> {
+    pub fn read_u64(&mut self) -> Result<u64, RecordError> {
         Ok(self.take(8)?.get_u64())
     }
 
-    pub(crate) fn read_count(&mut self) -> Result<usize, RecordError> {
+    pub fn read_count(&mut self) -> Result<usize, RecordError> {
         Ok(self.take(4)?.get_u32() as usize)
     }
 
-    pub(crate) fn read_bytes(&mut self) -> Result<&'a [u8], RecordError> {
+    pub fn read_bytes(&mut self) -> Result<&'a [u8], RecordError> {
         let count = self.read_count()?;
         self.take(count)
     }
 
-    pub(crate) fn read_text(&mut self) -> Result<&'a str, RecordError> {
+    pub fn read_text(&mut self) -> Result<&'a str, RecordError> {
         Ok(std::str::from_utf8(self.read_bytes()?)?)
     }
 
-    pub(crate) fn finish(self) -> Result<(), RecordError> {
+    pub fn finish(self) -> Result<(), RecordError> {
         if self.bytes.is_empty() {
             Ok(())
         } else {
@@ -171,35 +173,14 @@ impl<T: StoredRecord> StoredRecord for Option<T> {
     }
 }
 
-fn encode_json(value: &impl Serialize, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
+pub fn encode_json(value: &impl Serialize, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
     let bytes = serde_json::to_vec(value)?;
     encoder.write_bytes(&bytes)
 }
 
-fn decode_json<T: DeserializeOwned>(decoder: &mut RecordDecoder<'_>) -> Result<T, RecordError> {
+pub fn decode_json<T: DeserializeOwned>(decoder: &mut RecordDecoder<'_>) -> Result<T, RecordError> {
     Ok(serde_json::from_slice(decoder.read_bytes()?)?)
 }
 
-impl StoredRecord for super::repository::PullMerge {
-    fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
-        encode_json(self, encoder)
-    }
-
-    fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
-        decode_json(decoder)
-    }
-}
-
-impl StoredRecord for super::repository::ReleasePublication {
-    fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
-        encode_json(self, encoder)
-    }
-
-    fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
-        decode_json(decoder)
-    }
-}
-
 #[cfg(test)]
-#[path = "records_tests.rs"]
 mod tests;

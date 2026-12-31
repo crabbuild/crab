@@ -22,6 +22,7 @@ members = [
     "server/crates/graphql",
     "server/crates/actions-plan",
     "server/crates/dataset-conversion",
+    "server/crates/cell-records",
     "server/crates/dataset-filter",
     "server/crates/dataset-schema",
     "crates/crab-lfs",
@@ -62,6 +63,7 @@ crab-diff = { version = "=0.1.0", path = "crates/crab-diff", default-features = 
 crab-git = { version = "=0.1.0", path = "crates/crab-git", default-features = false }
 crab-server-actions-plan = { version = "=0.1.0", path = "server/crates/actions-plan", default-features = false }
 crab-server-dataset-conversion = { version = "=0.1.0", path = "server/crates/dataset-conversion", default-features = false }
+crab-server-cell-records = { version = "=0.1.0", path = "server/crates/cell-records", default-features = false }
 crab-server-dataset-filter = { version = "=0.1.0", path = "server/crates/dataset-filter", default-features = false }
 crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
 crab-server-discussion-search = { version = "=0.1.0", path = "server/crates/discussion-search", default-features = false }
