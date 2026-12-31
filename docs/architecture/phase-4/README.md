@@ -24,7 +24,7 @@ importing files in each direction.
 
 | Pair | Forward / reverse | What ties them together |
 | --- | --- | --- |
-| records / repository | 1 / 5 | [PullMerge and ReleasePublication](../../../server/src/cells/records.rs) use bounded big-endian records in SQLite and submission digests. |
+| records / repository | 1 / 5 | [PullMerge and ReleasePublication](https://github.com/crabbuild/crab/blob/2e396faf681/server/src/cells/records.rs) use bounded big-endian records in SQLite and submission digests. |
 | application / repository | 8 / 52 | Dispatch calls domain handlers. Handlers use transaction, read and mutation contracts. |
 | application / Xet index | 1 / 1 | A small pilot still needs dispatch and SQL access in opposite directions. |
 | api / cells/agents | 14 / 1 | [Commands](../../../server/src/cells/agents/command.rs) call API input, output and workspace capture helpers. |

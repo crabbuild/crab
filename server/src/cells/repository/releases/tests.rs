@@ -39,3 +39,15 @@ fn maximum_release_fits_the_registered_output_bound() {
     };
     assert!(serde_json::to_vec(&release).unwrap().len() <= 1024 * 1024);
 }
+
+#[test]
+fn release_publication_round_trips_the_stored_json_bytes() {
+    const ROW: &[u8] = b"\0\0\0\x62{\"sealing\":false,\"expected_version\":1,\"result_version\":2,\"title\":\"v2\",\"body\":\"\",\"prerelease\":true}";
+    let mut input = RecordDecoder::new(ROW, 102).unwrap();
+    let publication = ReleasePublication::decode(&mut input).unwrap();
+    input.finish().unwrap();
+    assert_eq!(publication.title, "v2");
+    let mut output = RecordEncoder::new(102).unwrap();
+    publication.encode(&mut output).unwrap();
+    assert_eq!(output.finish(), ROW);
+}

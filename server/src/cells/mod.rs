@@ -32,7 +32,6 @@ pub(crate) mod planning;
 mod quorum;
 pub(crate) mod recent;
 pub use quorum::provision_quorum;
-mod records;
 mod timing;
 pub(crate) use timing::CommandTiming;
 pub(crate) mod runtime;

@@ -1,3 +1,4 @@
+use crab_server_cell_records::{RecordError, decode_json, encode_json};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -15,6 +16,16 @@ pub(crate) struct ReleasePublication {
     pub title: String,
     pub body: String,
     pub prerelease: bool,
+}
+
+impl StoredRecord for ReleasePublication {
+    fn encode(&self, encoder: &mut RecordEncoder) -> Result<(), RecordError> {
+        encode_json(self, encoder)
+    }
+
+    fn decode(decoder: &mut RecordDecoder<'_>) -> Result<Self, RecordError> {
+        decode_json(decoder)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

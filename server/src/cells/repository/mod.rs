@@ -14,7 +14,7 @@ pub(crate) use models::{
 };
 
 use crate::cells::application::{SqlBatch, SqlResultSet, SqlStatement, SqlValue};
-use crate::cells::records::{RecordDecoder, RecordEncoder, StoredRecord};
+use crab_server_cell_records::{RecordDecoder, RecordEncoder, StoredRecord};
 
 use crate::cells::application::{Mutation, MutationResult, Read, Transaction};
 
@@ -105,9 +105,8 @@ pub(crate) use releases::{
     CreateRelease, CreateReleaseInput, CreateReleaseOutcome, DeleteRelease, DeleteReleaseAsset,
     DeleteReleaseAssetInput, DeleteReleaseAssetOutcome, DeleteReleaseInput, DeleteReleaseOutcome,
     GetRelease, GetReleaseByTag, GetReleaseSubmission, ListReleases, ReleaseAssetReservation,
-    ReleaseListInput, ReleasePublication, ReleaseRecord, ReserveReleaseAsset,
-    ReserveReleaseAssetInput, ReserveReleaseAssetOutcome, UpdateRelease, UpdateReleaseInput,
-    UpdateReleaseOutcome,
+    ReleaseListInput, ReleaseRecord, ReserveReleaseAsset, ReserveReleaseAssetInput,
+    ReserveReleaseAssetOutcome, UpdateRelease, UpdateReleaseInput, UpdateReleaseOutcome,
 };
 pub(crate) use settings::merge_methods::{
     GetEffectiveMergeMethods, GetMergeMethods, MergeMethods, ReplaceMergeMethods,
