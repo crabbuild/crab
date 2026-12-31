@@ -134,7 +134,7 @@ def prepare_discussions(root, listeners, *, restoring_original=False):
     assert all(index(address) == rebuilt for address in listeners)
 
 
-def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes,
+def qualify(root, env, browser, credential, restart, *, binary, traffic, folders, nodes, durability,
             initial, peer, model, interrupt, validation, expect_profile_change):
     home, client = isolated_client(root, env)
 
@@ -212,7 +212,6 @@ def qualify(root, env, browser, credential, restart, *, binary, traffic, folders
         app.verify({path: git("show", f"{head}:{path}", raw=True) for path in task.before}, "base")
     configs = [root / "server.toml", *sorted(root.glob("node-*.toml"))]
     assert len(configs) == nodes
-    durability = "fleet" if nodes > 1 else "object"
     assert all(tomllib.loads(path.read_text())["cells"]["durability"] == durability for path in configs)
     settings = tomllib.loads(configs[0].read_text())
     listeners = [tomllib.loads(config.read_text())["management_listen"] for config in configs]
@@ -799,6 +798,9 @@ def main():
 
     test = peer_build(args.develop_peer) if args.develop_peer else None
     previous = peer_build(args.upgrade_from_peer) if args.upgrade_from_peer else None
+    # An upgrade shares the same config with the earlier peer. Only that
+    # drill needs the bucket alias understood by builds before the rename.
+    durability = "fleet" if args.fleet else ("object" if previous else "bucket")
     if previous:
         with previous.open("rb") as old, test.open("rb") as new:
             before = hashlib.file_digest(old, "sha256").hexdigest()
@@ -815,10 +817,11 @@ def main():
         fixture = (develop_peer(root, test, previous=previous, crash=args.crash_during_model)
                    if test else nullcontext((binary, binary, None)))
         with counted_storage(root, env) as traffic, fixture as (initial, peer, model):
-            trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes,
+            trial = partial(qualify, binary=binary, traffic=traffic, folders=folders, nodes=nodes, durability=durability,
                             initial=initial, peer=peer, model=model, interrupt=args.interrupt_after,
                             validation=args.validation, expect_profile_change=args.expect_profile_change)
-            hosted_round_trip(root, env, server, nodes=nodes, observe=traffic.observe, benchmark=trial, **options)
+            hosted_round_trip(root, env, server, nodes=nodes, durability=durability,
+                              observe=traffic.observe, benchmark=trial, **options)
 
     for folders in (0, 1200):
         with tempfile.TemporaryDirectory() as directory:

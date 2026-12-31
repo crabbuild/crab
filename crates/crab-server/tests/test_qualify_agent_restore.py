@@ -91,6 +91,24 @@ echo "{version} $CRAB_RESTORE_MODEL_PORT $CRAB_RESTORE_CONFIG"
             main()
         self.assertIn("requires distinct Develop test builds", errors.getvalue())
 
+    def test_restore_drill_selects_an_explicit_shared_durability_mode(self):
+        def setup(root, crab, binary, *, hosted):
+            hosted(root, {"AWS_ENDPOINT_URL": "http://127.0.0.1"}, binary)
+
+        args = ["qualify", "--binary", str(self.after), "--crab", str(self.after)]
+        upgrade = ["--develop-peer", str(self.after), "--upgrade-from-peer", str(self.before)]
+        for options, expected in [([], "bucket"), (["--fleet"], "fleet"), (upgrade, "object")]:
+            with (self.subTest(mode=expected), patch("sys.argv", args + options),
+                  patch.dict("os.environ", PLAYWRIGHT_BROWSERS_PATH="unused"),
+                  patch("qualify_agent_restore.rustfs", side_effect=setup),
+                  patch("qualify_agent_restore.subprocess.run"),
+                  patch("qualify_agent_restore.subprocess.check_output", return_value=f"{CASE}: test"),
+                  patch("qualify_agent_restore.counted_storage"),
+                  patch("qualify_agent_restore.hosted_round_trip") as run):
+                main()
+                self.assertEqual(run.call_args.kwargs["durability"], expected)
+                self.assertEqual(run.call_args.kwargs["benchmark"].keywords["durability"], expected)
+
     def test_profile_change_requires_a_previous_build(self):
         args = ["qualify", "--binary", str(self.after), "--crab", str(self.after),
                 "--develop-peer", str(self.after), "--expect-profile-change"]
