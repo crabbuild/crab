@@ -34,16 +34,14 @@ mod project_issue_recovery;
 
 pub(crate) use cellule::sdk::storage::SqlValue;
 
-const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
-pub(super) const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+use crab_server_cell_protocol::MAX_REQUEST_BYTES;
+pub(crate) use crab_server_cell_protocol::{
+    INITIALIZE, MAX_RESULT_BYTES, MutationIdentity, REPOSITORY_OWNER, Reply, Request, SCRIPT,
+    VERSION,
+};
+
 pub(super) const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 const MAX_RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
-// Script and repository class names participate in persisted Cell identities.
-// Keep them stable when adding authorities so existing Cells remain addressable.
-pub(crate) const SCRIPT: &str = "crab-repository";
-pub(crate) const VERSION: &str = "v1";
-pub(crate) const INITIALIZE: u32 = 0;
-pub(crate) const REPOSITORY_OWNER: u32 = u32::MAX;
 
 pub(crate) struct SqlStatement {
     pub sql: String,
@@ -431,32 +429,6 @@ pub(crate) trait Read: super::operation::Registered<false> {
 pub(crate) enum MutationResult<T> {
     Success(T),
     Rejected(T),
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct MutationIdentity {
-    pub request_id: Uuid,
-    pub issued_at_ms: i64,
-    pub expires_at_ms: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Request<I = Value> {
-    pub target: Address,
-    pub operation: u32,
-    pub mutation: Option<MutationIdentity>,
-    pub input: I,
-    pub minimum: Option<u64>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Reply {
-    pub revision: u64,
-    pub rejected: bool,
-    pub output: Value,
 }
 
 pub(super) async fn command_from_alarm<C: Mutation>(
@@ -1250,7 +1222,7 @@ pub(super) fn register(
             // Cellar cannot safely redispatch streamed bodies. This bounded
             // command envelope must remain replayable when an owner route expires.
             let body = request_bytes(&context, request.body).await?;
-            let target = Address::parse(url.path())?;
+            let target = Address::parse(url.path()).map_err(|error| Error::Invalid(error.0))?;
             request.body = cellule::engine_api::RequestBody::Bytes(body.into());
             let mut response = context
                 .namespace(target.namespace())?

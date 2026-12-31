@@ -63,7 +63,7 @@ Paths in the table are relative to
 | Existing owner | Contract to preserve |
 | --- | --- |
 | [HTTP boundary](../../server/src/server/http/boundary.rs) and [application](../../server/src/app.rs) | Bind browser mutations to the repository UUID, check the current principal and enforce repository policy across forwarding. |
-| [Cell addresses](../../server/src/cells/address/mod.rs) and [application dispatch](../../server/src/cells/application/mod.rs) | Typed class routing, explicit initialization, transactional decisions, bounded requests and durable replies. |
+| [Cell addresses](../../server/crates/cell-protocol/src/lib.rs) and [application dispatch](../../server/src/cells/application/mod.rs) | Typed class routing, explicit initialization, transactional decisions, bounded requests and durable replies. |
 | [Repository scheduling](../../server/src/cells/repository/mod.rs) and [Actions recovery](../../server/src/cells/application/action_recovery.rs) | One alarm per Repository Cell. Record a retry before delivering work to another owner. |
 | [Manual dispatch](../../server/src/api/actions.rs) and [Git publication](../../server/src/git/receive/publish.rs) | Reserve intent, retain the selected commit under leases and verify the committed plan before starting work. |
 | [Checkout](../../server/src/cells/checkout.rs) and [executor](../../server/src/cells/executor.rs) | A signed assignment names a specific allocation. The host builds a bounded Git pack and delivers it without passing repository credentials to the guest. |

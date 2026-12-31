@@ -19,7 +19,7 @@ pub(crate) use tests::ExpireUpload;
 pub(crate) mod tokens;
 pub(crate) mod uploads;
 
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     PACKAGE_REGISTRY_CLASS as CLASS, PACKAGE_REGISTRY_NAMESPACE as NAMESPACE,
 };
 const SCHEMA_FORMAT: i64 = 1;

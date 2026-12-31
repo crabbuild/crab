@@ -6,7 +6,9 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(super) use super::address::bindings::{TENANT_CLASS as CLASS, TENANT_NAMESPACE as NAMESPACE};
+pub(super) use crab_server_cell_protocol::bindings::{
+    TENANT_CLASS as CLASS, TENANT_NAMESPACE as NAMESPACE,
+};
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 const DETAILS: &str = "tenant/v1/details";
 const BOOTSTRAP: &str = "tenant/v1/bootstrap";

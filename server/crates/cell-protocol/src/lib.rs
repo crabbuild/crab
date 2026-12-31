@@ -1,11 +1,17 @@
-use super::{Error, Result};
-pub(crate) mod actions;
-pub(crate) mod agents;
-pub(crate) mod bindings;
-pub(crate) mod catalog;
+//! Durable Cell identities, operation IDs and transport envelopes.
+use serde_json::Value;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidAddress(pub &'static str);
+
+pub mod actions;
+pub mod agents;
+pub mod bindings;
+pub mod catalog;
 #[cfg(test)]
 mod tests;
-pub(crate) mod xet_index;
+pub mod xet_index;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,7 +23,7 @@ use uuid::Uuid;
     rename_all = "snake_case",
     deny_unknown_fields
 )]
-pub(crate) enum Address {
+pub enum Address {
     Repository(Uuid),
     ActionRun(actions::Key),
     AgentSession(agents::Key),
@@ -32,7 +38,7 @@ pub(crate) enum Address {
 }
 
 impl Address {
-    pub(crate) fn name(self) -> String {
+    pub fn name(self) -> String {
         match self {
             Self::Repository(id) => id.to_string(),
             Self::ActionRun(key) => key.name(),
@@ -48,7 +54,7 @@ impl Address {
         }
     }
 
-    pub(crate) fn class(self) -> &'static str {
+    pub fn class(self) -> &'static str {
         match self {
             Self::Repository(_) => bindings::REPOSITORY_CLASS,
             Self::ActionRun(_) => bindings::ACTIONS_CLASS,
@@ -64,7 +70,7 @@ impl Address {
         }
     }
 
-    pub(crate) fn namespace(self) -> &'static str {
+    pub fn namespace(self) -> &'static str {
         match self {
             Self::Repository(_) => bindings::REPOSITORY_NAMESPACE,
             Self::ActionRun(_) => bindings::ACTIONS_NAMESPACE,
@@ -80,7 +86,7 @@ impl Address {
         }
     }
 
-    pub(crate) fn path(self) -> String {
+    pub fn path(self) -> String {
         match self {
             Self::Repository(id) => format!("/repositories/{id}"),
             Self::ActionRun(key) => format!("/action-runs/{}", key.name()),
@@ -96,7 +102,7 @@ impl Address {
         }
     }
 
-    pub(crate) fn parse(path: &str) -> Result<Self> {
+    pub fn parse(path: &str) -> Result<Self, InvalidAddress> {
         if let Some(name) = path.strip_prefix("/action-runs/") {
             return actions::Key::parse(name).map(Self::ActionRun);
         }
@@ -120,7 +126,7 @@ impl Address {
                 .ok()
                 .filter(|id| !id.is_nil())
                 .map(Self::Organization)
-                .ok_or(Error::Invalid("Cell address is invalid"));
+                .ok_or(InvalidAddress("Cell address is invalid"));
         }
         if path == "/billing" {
             return Ok(Self::Billing);
@@ -130,20 +136,20 @@ impl Address {
                 .ok()
                 .filter(|id| !id.is_nil())
                 .map(Self::Tenant)
-                .ok_or(Error::Invalid("Cell address is invalid"));
+                .ok_or(InvalidAddress("Cell address is invalid"));
         }
         if let Some(id) = path.strip_prefix("/package-registries/") {
             return Uuid::parse_str(id)
                 .ok()
                 .filter(|id| !id.is_nil())
                 .map(Self::PackageRegistry)
-                .ok_or(Error::Invalid("Cell address is invalid"));
+                .ok_or(InvalidAddress("Cell address is invalid"));
         }
         let id = path
             .strip_prefix("/repositories/")
             .and_then(|value| Uuid::parse_str(value).ok())
             .filter(|id| !id.is_nil())
-            .ok_or(Error::Invalid("Cell address is invalid"))?;
+            .ok_or(InvalidAddress("Cell address is invalid"))?;
         Ok(Self::Repository(id))
     }
 }
@@ -158,4 +164,58 @@ impl From<&Uuid> for Address {
     fn from(id: &Uuid) -> Self {
         Self::Repository(*id)
     }
+}
+
+pub const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
+// Script and repository class names participate in persisted Cell identities.
+// Keep them stable when adding authorities so existing Cells remain addressable.
+pub const SCRIPT: &str = "crab-repository";
+pub const VERSION: &str = "v1";
+pub const INITIALIZE: u32 = 0;
+pub const REPOSITORY_OWNER: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationIdentity {
+    pub request_id: Uuid,
+    pub issued_at_ms: i64,
+    pub expires_at_ms: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request<I = Value> {
+    pub target: Address,
+    pub operation: u32,
+    pub mutation: Option<MutationIdentity>,
+    pub input: I,
+    pub minimum: Option<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub revision: u64,
+    pub rejected: bool,
+    pub output: Value,
+}
+
+// FNV-1a over the explicit UTF-8 wire name. Rust paths and source order
+// must not affect the bytes used for command replay.
+pub const fn hash(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    let mut value = 0x811c_9dc5_u32;
+    let mut index = 0;
+    while index < bytes.len() {
+        value = (value ^ bytes[index] as u32).wrapping_mul(0x0100_0193);
+        index += 1;
+    }
+    value
+}
+
+pub const fn operation_id(name: &str) -> u32 {
+    assert!(!name.is_empty(), "Cell operations need a stable wire name");
+    // The high bits 10 exclude both control operations (zero and all ones).
+    0x8000_0000 | (hash(name) & 0x3fff_ffff)
 }

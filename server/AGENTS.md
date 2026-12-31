@@ -116,7 +116,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
 | `server/crates/cell-records/` | Bounded encoding and decoding. Repository types own their stored representations. |
-| `src/cells/address/mod.rs` | Identifies native targets. Commands and reads declare their native class. |
+| `crates/cell-protocol/src/lib.rs` | Identifies native targets. Commands and reads declare their native class. |
 | `src/cells/billing/` | Billing ledger, lifecycle audit, Stripe receipts, capacity and sealed usage. Keep repository baseline headers and custody changes in the same Cell. Run `tests/qualify_billing_capacity.py` for egress and upload performance. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |

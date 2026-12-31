@@ -4,7 +4,7 @@ use uuid::Uuid;
 use super::application::{Mutation, MutationResult, Read, SqlValue, Transaction};
 use super::{Error, OperationId, Result};
 
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     DIRECTORY_CLASS as CLASS, DIRECTORY_NAMESPACE as NAMESPACE,
 };
 const MAX_VERSION: u64 = 9_007_199_254_740_991;

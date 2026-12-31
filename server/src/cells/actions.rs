@@ -1,5 +1,4 @@
 //! Each run attempt owns its immutable inputs, job queue and terminal delivery.
-pub(crate) use super::address::actions::Key;
 use super::{
     Error, OperationId, Result,
     application::{
@@ -8,6 +7,7 @@ use super::{
     executor::End,
 };
 use crate::actions::plan::{Admission, Change, Instruction, Job, Outcome, Plan, conclusion};
+pub(crate) use crab_server_cell_protocol::actions::Key;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -16,7 +16,9 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(super) use super::address::bindings::{ACTIONS_CLASS as CLASS, ACTIONS_NAMESPACE as NAMESPACE};
+pub(super) use crab_server_cell_protocol::bindings::{
+    ACTIONS_CLASS as CLASS, ACTIONS_NAMESPACE as NAMESPACE,
+};
 pub(super) const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";

@@ -9,7 +9,7 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     ORGANIZATION_CLASS as CLASS, ORGANIZATION_NAMESPACE as NAMESPACE,
 };
 const SCHEMA_FORMAT: u64 = 3;

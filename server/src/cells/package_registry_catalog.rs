@@ -6,7 +6,7 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     PACKAGE_REGISTRY_CATALOG_CLASS as CLASS, PACKAGE_REGISTRY_CATALOG_NAMESPACE as NAMESPACE,
 };
 const SCHEMA_FORMAT: i64 = 1;

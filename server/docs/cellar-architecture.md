@@ -25,7 +25,7 @@ defines the transaction boundary.
    typed request to `Address::Repository(uuid)` through the embedded Cellar
    ingress. The Cell stores the UUID in `repository_identity` and verifies it
    against the request address. Renaming a route preserves the Cell address.
-   [Repository materialization](../src/repository/catalog.rs), [Typed address](../src/cells/address/mod.rs),
+   [Repository materialization](../src/repository/catalog.rs), [Typed address](../crates/cell-protocol/src/lib.rs),
    [Repository schema bootstrap](../src/cells/repository/schema.rs)
 3. **Route and persist the Cell.** Each `crab-server` process starts one native
    node from the `cellule` SDK. Cellar routes a request to
@@ -171,7 +171,7 @@ grants. Cellar resolves live node ownership from the repository UUID.
    normalized `owner/name` and checks repository metadata by UUID.
    The resolved request carries the stable UUID and the relevant name and
    ownership versions. Browser mutations retain their expected repository UUID.
-   [HTTP admission](../src/server/http/boundary.rs), [Repository Cell address](../src/cells/address/mod.rs)
+   [HTTP admission](../src/server/http/boundary.rs), [Repository Cell address](../crates/cell-protocol/src/lib.rs)
 2. **Dispatch to the current owner.** Cellar routes the UUID-addressed request
    to the leased `Repository` owner. The ingress node takes the local path
    when it owns the Cell or forwards over private mTLS to the owner node. An

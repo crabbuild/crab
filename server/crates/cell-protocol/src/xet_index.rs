@@ -2,22 +2,22 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
-use super::{Error, Result};
+use super::InvalidAddress;
 
-pub(crate) type Hash = [u8; 32];
+pub type Hash = [u8; 32];
 const PREFIX_BITS: u8 = 4;
 const GLOBAL_PREFIX_BITS: u8 = 6;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Partition {
+pub struct Partition {
     repository: Uuid,
     bits: u8,
     prefix: u32,
 }
 
 impl Partition {
-    pub(crate) fn directory(repository: Uuid) -> Self {
+    pub fn directory(repository: Uuid) -> Self {
         Self {
             repository,
             bits: 0,
@@ -25,7 +25,7 @@ impl Partition {
         }
     }
 
-    pub(crate) fn for_key(repository: Uuid, key: &Hash) -> Self {
+    pub fn for_key(repository: Uuid, key: &Hash) -> Self {
         Self {
             repository,
             bits: PREFIX_BITS,
@@ -33,7 +33,7 @@ impl Partition {
         }
     }
 
-    pub(crate) fn data_partitions(repository: Uuid) -> impl Iterator<Item = Self> {
+    pub fn data_partitions(repository: Uuid) -> impl Iterator<Item = Self> {
         (0..(1 << PREFIX_BITS)).map(move |prefix| Self {
             repository,
             bits: PREFIX_BITS,
@@ -41,8 +41,8 @@ impl Partition {
         })
     }
 
-    pub(super) fn parse(path: &str) -> Result<Self> {
-        let invalid = || Error::Invalid("invalid Xet index partition");
+    pub(super) fn parse(path: &str) -> Result<Self, InvalidAddress> {
+        let invalid = || InvalidAddress("invalid Xet index partition");
         let mut parts = path.split('/');
         let repository = parts
             .next()
@@ -67,21 +67,21 @@ impl Partition {
         Ok(partition)
     }
 
-    pub(crate) fn is_directory(self) -> bool {
+    pub fn is_directory(self) -> bool {
         self.bits == 0
     }
 
-    pub(crate) fn repository(self) -> Uuid {
+    pub fn repository(self) -> Uuid {
         self.repository
     }
 
-    pub(crate) fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         (!self.repository.is_nil() || self.shared())
             && self.bits <= 32
             && u64::from(self.prefix) < (1_u64 << self.bits)
     }
 
-    pub(crate) fn contains(self, key: &Hash) -> bool {
+    pub fn contains(self, key: &Hash) -> bool {
         self.bits != 0 && self.prefix == prefix(key, self.bits)
     }
 }
@@ -98,7 +98,7 @@ impl fmt::Display for Partition {
 }
 
 impl Partition {
-    pub(crate) fn candidates(hash: &Hash) -> Self {
+    pub fn candidates(hash: &Hash) -> Self {
         Self {
             repository: Uuid::nil(),
             bits: GLOBAL_PREFIX_BITS,
@@ -106,7 +106,7 @@ impl Partition {
         }
     }
 
-    pub(crate) fn shared(self) -> bool {
+    pub fn shared(self) -> bool {
         self.repository.is_nil() && self.bits == GLOBAL_PREFIX_BITS
     }
 }

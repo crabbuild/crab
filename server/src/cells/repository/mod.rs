@@ -1,4 +1,4 @@
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     REPOSITORY_CLASS as CLASS, REPOSITORY_NAMESPACE as NAMESPACE,
 };
 

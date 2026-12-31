@@ -436,7 +436,7 @@ impl CellClient {
             input,
             minimum,
         })?);
-        if bytes.len() > 4 * 1024 * 1024 {
+        if bytes.len() > crab_server_cell_protocol::MAX_REQUEST_BYTES {
             return Err(Error::Invalid("Cell request exceeds its byte limit"));
         }
         let is_mutation = mutation.is_some();
@@ -544,9 +544,12 @@ impl CellClient {
                 let refused = status == StatusCode::SERVICE_UNAVAILABLE
                     && overload.is_some_and(|value| value == "cell");
                 let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
-                let bytes = axum::body::to_bytes(Body::new(response.into_body()), 2 * 1024 * 1024)
-                    .await
-                    .map_err(Error::sdk)?;
+                let bytes = axum::body::to_bytes(
+                    Body::new(response.into_body()),
+                    crab_server_cell_protocol::MAX_RESULT_BYTES,
+                )
+                .await
+                .map_err(Error::sdk)?;
                 drop(slot);
                 let result = match status {
                     StatusCode::OK => Ok((serde_json::from_slice(&bytes)?, timing)),

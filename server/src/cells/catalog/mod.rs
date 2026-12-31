@@ -1,4 +1,4 @@
-pub(crate) use super::address::catalog::Partition;
+pub(crate) use crab_server_cell_protocol::catalog::Partition;
 use serde_json::Value;
 
 use super::application::{MutationResult, Transaction};
@@ -7,7 +7,9 @@ use super::{Error, Result};
 pub(crate) mod snapshot;
 pub(crate) mod transaction;
 
-pub(super) use super::address::bindings::{CATALOG_CLASS as CLASS, CATALOG_NAMESPACE as NAMESPACE};
+pub(super) use crab_server_cell_protocol::bindings::{
+    CATALOG_CLASS as CLASS, CATALOG_NAMESPACE as NAMESPACE,
+};
 const IDENTITY: &str = "catalog/v1/partition";
 const REVISION: &str = "catalog/v1/revision";
 
