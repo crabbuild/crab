@@ -167,12 +167,27 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_push_through_the_log_until_their_organization_objects() {
     let fixture = Fixture::start().await;
-    fixture.requests.hold("/v2/capsules/");
     let second = fixture.commit("second").await;
-    fixture.push("HEAD:refs/heads/main").await;
-    assert_eq!(fixture.tip(MAIN), Some(second.clone()));
-    let origin = fixture.requests.refs(&fixture.repo).await;
-    assert_ne!(origin.get(MAIN), Some(&second));
+    fixture.requests.take();
+    fixture.requests.hold("/v2/capsules/");
+    let inspect = async {
+        fixture.requests.arrival("PUT", "/v2/capsules/").await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while fixture.tip(MAIN).as_ref() != Some(&second) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let origin = fixture.requests.refs(&fixture.repo).await;
+        assert_ne!(origin.get(MAIN), Some(&second));
+        fixture.requests.release();
+    };
+    tokio::join!(fixture.push("HEAD:refs/heads/main"), inspect);
+    assert_eq!(
+        fixture.requests.refs(&fixture.repo).await.get(MAIN),
+        Some(&second)
+    );
 
     // The next push already obeys a rule that lives in another Cell.
     fixture.forbid_new_branches().await;
@@ -186,7 +201,6 @@ async fn members_push_through_the_log_until_their_organization_objects() {
     fixture.refused("HEAD:refs/heads/main").await;
     assert_eq!(fixture.tip(MAIN), Some(third));
     assert_eq!(fixture.tip(TOPIC), None);
-    fixture.requests.release();
     fixture.close().await;
 }
 

@@ -3,7 +3,8 @@
 //! The repository's owner keeps one session while pushes arrive. A push appends its
 //! leaf and the refs it moves to the Cell log, and the session's view shows it at once.
 //! Pushes that arrive together share one append.
-//! A worker brings both to the origin afterwards, where successive pushes share a run.
+//! A worker brings both to the origin before Git gets success. Successive pushes
+//! can share one run while earlier installations are in flight.
 //! A publication that writes the origin directly settles the log first, so the two
 //! never build on different refs.
 //!
@@ -262,8 +263,6 @@ struct Progress {
     applied: u64,
     /// Latest `applied` that the Cell has recorded.
     recorded: u64,
-    /// Position that someone waits for the origin to have.
-    wanted: u64,
     /// Appends that have not reported their outcome.
     appending: usize,
     /// The worker ends the log. Appends wait until the next one starts.
@@ -363,6 +362,31 @@ struct Session {
     closed: CancellationToken,
 }
 
+/// Check the whole reply before renewing ownership or waking any group member.
+/// A malformed result can still follow a durable commit. Resolve every transaction
+/// through the pending-append path instead of pairing a partial reply by position.
+fn accepted_count(seen: &[u64], outcomes: &[Outcome]) -> cells::Result<usize> {
+    let uncertain = || cells::Error::Pending {
+        source: "Git log reply does not match the submitted pushes".into(),
+    };
+    if seen.len() != outcomes.len() {
+        return Err(uncertain());
+    }
+    let mut count = 0;
+    for (index, (before, outcome)) in seen.iter().zip(outcomes).enumerate() {
+        let Outcome::Accepted { sequence, .. } = outcome else {
+            continue;
+        };
+        // Replays can have gaps. Two transactions cannot occupy the same position.
+        let duplicate = |prior: &Outcome| matches!(prior, Outcome::Accepted {sequence: other, ..} if other == sequence);
+        if sequence <= before || outcomes[..index].iter().any(duplicate) {
+            return Err(uncertain());
+        }
+        count += 1;
+    }
+    Ok(count)
+}
+
 impl Session {
     fn view(&self) -> Arc<CapsuleRepositoryCapture> {
         Arc::clone(&lock(&self.view))
@@ -457,6 +481,7 @@ impl Session {
                 let progress = self.progress.borrow();
                 (progress.id, progress.opened, progress.applied)
             };
+            let seen = pushes.iter().map(|push| push.seen).collect::<Vec<_>>();
             let group = Group {
                 session,
                 opened,
@@ -472,13 +497,15 @@ impl Session {
             let sent = Instant::now();
             let outcomes = command.await?.output;
             let command_ms = sent.elapsed().as_secs_f64() * 1000.0;
-            // A committed group can still contain expired or busy submissions.
-            let count = outcomes
-                .iter()
-                .filter(|outcome| matches!(outcome, Outcome::Accepted { .. }))
-                .count();
+            let count = accepted_count(&seen, &outcomes)?;
             if count > 0 {
-                tracing::debug!(count, queue_ms, command_ms, "Git push log append committed");
+                tracing::debug!(
+                    count,
+                    submitted = seen.len(),
+                    queue_ms,
+                    command_ms,
+                    "Git push log append committed"
+                );
                 if let Some(routing) = &server.owner_routing {
                     routing.renew(repository, self.epoch, asked);
                 }
@@ -534,10 +561,42 @@ pub(super) struct Push {
     pub(super) replaces: bool,
 }
 
+/// Wait on the exact owner's installation stream, even if another session opens.
+/// Keeping the receiver instead of the turn frees the refs for dependent pushes.
+pub(super) struct Installation {
+    progress: watch::Receiver<Progress>,
+    closed: CancellationToken,
+    sequence: u64,
+}
+
+impl Installation {
+    pub(super) async fn confirm(mut self, cancel: &CancellationToken) -> Result<()> {
+        // Later independent writes can finish first. Only the contiguous prefix
+        // proves the accepted entry and every dependency have reached the origin.
+        let started = Instant::now();
+        let result = tokio::select! {
+            biased;
+            result = self.progress.wait_for(|p| p.applied >= self.sequence) => {
+                result.map(|_| ()).map_err(|_| unavailable())
+            }
+            () = self.closed.cancelled() => Err(unavailable()),
+            () = cancel.cancelled() => Err(unavailable()),
+        };
+        tracing::debug!(
+            phase = "durability_wait",
+            confirmed = result.is_ok(),
+            elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+            "Git receive phase completed"
+        );
+        result
+    }
+}
+
 /// How a push leaves the log.
-#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Commit {
-    Accepted,
+    Accepted(Installation),
+    /// Recovery settled the log and matched the exact transaction.
+    Recovered,
     /// Nothing was committed. Only the direct path can decide this push.
     Direct,
     /// Nothing was committed, because refs moved whose tips the push builds on. It has
@@ -600,6 +659,16 @@ impl PushLog {
 
     pub(crate) fn is_open(&self) -> bool {
         self.live.borrow().session.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_settlement(&self) {
+        let mut live = self.live.subscribe();
+        let settling = live.wait_for(|state| state.direct > 0);
+        tokio::time::timeout(Duration::from_secs(30), settling)
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     /// Whether the origin lacks pushes that the open session accepted.
@@ -1180,9 +1249,6 @@ impl PushLog {
         let mut progress = session.progress.subscribe();
         let last = progress.borrow().entries.last_key_value().map(|(k, _)| *k);
         let Some(last) = last else { return };
-        session
-            .progress
-            .send_modify(|progress| progress.wanted = progress.wanted.max(last));
         tokio::select! {
             _ = progress.wait_for(|progress| progress.applied >= last) => {}
             () = session.closed.cancelled() => {}
@@ -1443,6 +1509,10 @@ impl Turn {
         granted: Authority,
     ) -> Result<Commit> {
         let client = server.cells().ok_or_else(unavailable)?;
+        let direct = |reason: &'static str| {
+            tracing::debug!(reason, "Git log requires direct publication");
+            Commit::Direct
+        };
         let Push {
             transaction,
             logged: LoggedPublication { accepted, leaf },
@@ -1453,7 +1523,7 @@ impl Turn {
         } = push;
         let (leaf, packed) = if is_large(&accepted.leaf) {
             if self.is_full_of_large_leaves()? {
-                return Ok(Commit::Direct);
+                return Ok(direct("large_leaf_limit"));
             }
             // This push's pin keeps the object until the entry names it.
             let path = self.log.origin.capsule_path(accepted.leaf.hash());
@@ -1466,7 +1536,7 @@ impl Turn {
             let Some(bytes) = server.leaf_memory.keep(leaf.bytes().clone()) else {
                 let bytes = accepted.leaf.size();
                 tracing::warn!(repository = %repo.id, bytes, "no memory is left to log a Git push");
-                return Ok(Commit::Direct);
+                return Ok(direct("leaf_memory"));
             };
             let packed = pack(bytes.clone()).await?;
             (Some(KeptRun { run: leaf, bytes }), Some(packed))
@@ -1476,7 +1546,7 @@ impl Turn {
             accepted,
         };
         if !entry.fits(packed.as_ref()) {
-            return Ok(Commit::Direct);
+            return Ok(direct("entry_size"));
         }
         let lenders = entry.accepted.refs.iter();
         let lenders = lenders
@@ -1511,7 +1581,7 @@ impl Turn {
                     || !self.rejoin(server, repo, cancel).await?
                     || refused == Some(self.session.policy())
                 {
-                    return Ok(Commit::Direct);
+                    return Ok(direct("session"));
                 }
                 granted = None;
                 continue;
@@ -1565,7 +1635,7 @@ impl Turn {
                     drop(slot);
                     if self.resolve(server, repo, &transaction).await? {
                         webhooks::wake(server, repo);
-                        return Ok(Commit::Accepted);
+                        return Ok(Commit::Recovered);
                     }
                     // Whatever kept the append from its answer may lie in this push.
                     alone = true;
@@ -1586,10 +1656,15 @@ impl Turn {
                         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                         "Git receive phase completed"
                     );
-                    return Ok(Commit::Accepted);
+                    let progress = &self.session.progress;
+                    return Ok(Commit::Accepted(Installation {
+                        progress: progress.subscribe(),
+                        closed: self.session.closed.clone(),
+                        sequence,
+                    }));
                 }
                 Outcome::ReleaseLocked => return Err(ReceiveError::RefRule(super::RELEASE_LOCKED)),
-                Outcome::Busy => return Ok(Commit::Direct),
+                Outcome::Busy => return Ok(direct("busy")),
                 Outcome::Expired => {
                     tracing::info!(repository = %repo.id, "Git push authority expired before its commit");
                     granted = None;
@@ -1601,7 +1676,7 @@ impl Turn {
                 }
             }
         }
-        Ok(Commit::Direct)
+        Ok(direct("attempt_limit"))
     }
 
     /// Take the names of new refs, unless one conflicts with a ref that the session
@@ -1729,6 +1804,67 @@ mod tests {
     use crab_metadata::capsule_protocol::AcceptedPublication;
 
     use super::*;
+
+    #[test]
+    fn a_malformed_group_reply_requires_recovery_before_any_success() {
+        let accepted = |sequence| Outcome::Accepted {
+            sequence,
+            delivers: false,
+        };
+        for malformed in [
+            vec![accepted(7)],
+            vec![accepted(7), accepted(9), Outcome::Busy],
+            vec![accepted(7), accepted(7)],
+            vec![accepted(7), accepted(6)],
+        ] {
+            assert!(matches!(
+                accepted_count(&[5, 6], &malformed),
+                Err(cells::Error::Pending { .. })
+            ));
+        }
+        let replay = [accepted(9), Outcome::Expired, accepted(7)];
+        assert_eq!(accepted_count(&[5, 6, 6], &replay).unwrap(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_later_installation_cannot_acknowledge_a_gap() {
+        let (installed, progress) = watch::channel(Progress::default());
+        let proof = Installation {
+            progress,
+            closed: CancellationToken::new(),
+            sequence: 2,
+        };
+        installed.send_modify(|p| p.install(&[2, 3]));
+        let cancel = CancellationToken::new();
+        let reply = proof.confirm(&cancel);
+        tokio::pin!(reply);
+        assert!(futures_util::poll!(&mut reply).is_pending());
+        installed.send_modify(|p| p.install(&[1]));
+        assert!(reply.await.is_ok());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn losing_the_installer_or_client_cannot_prove_a_push() {
+        let (installed, progress) = watch::channel(Progress::default());
+        let closed = CancellationToken::new();
+        let proof = || Installation {
+            progress: progress.clone(),
+            closed: closed.clone(),
+            sequence: 1,
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(proof().confirm(&cancel).await.is_err());
+        let active = CancellationToken::new();
+        closed.cancel();
+        assert!(proof().confirm(&active).await.is_err());
+        drop(installed);
+        let orphan = Installation {
+            closed: CancellationToken::new(),
+            ..proof()
+        };
+        assert!(orphan.confirm(&active).await.is_err());
+    }
 
     #[test]
     fn a_leaf_takes_room_until_its_last_reader_is_done() {

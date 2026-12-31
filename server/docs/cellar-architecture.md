@@ -236,7 +236,8 @@ updates and symbolic HEAD.
 [Git publication leases](../src/git/receive/publish.rs)
 
 **Git publication and recovery.** Most smart Git pushes commit in the Repository
-Cell and reach the provider afterwards. See
+Cell. Git success waits for the installer to publish the accepted refs and
+capsules to the provider. See
 [Log branch and tag pushes in the Cell](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 
 Other pushes, browser or API-generated ref updates and mirror ref syncs write the

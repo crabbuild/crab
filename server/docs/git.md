@@ -7,12 +7,11 @@ commands and a Git pack. Crab Server validates the update and prepares the
 capsule. The Repository Cell then decides the exact update under the owner
 epoch. An uploaded pack alone cannot advance a branch.
 
-An ordinary branch or tag push commits in the Cell, with its objects. By
-default Cellule writes this transaction to the bucket before the server
-answers Git. The server then publishes the refs and capsules for direct
-`crab://` readers. Every other publication
-uploads its objects and shows the refs in object storage before it reports
-success. [The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) lists
+The owner can show a branch or tag as soon as the Cell commits it. Git
+success waits for the refs and capsules to reach object storage for direct
+`crab://` readers. A disconnect during that wait leaves the outcome
+uncertain. A replacement owner can still finish the push.
+[The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) lists
 which pushes take which path. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
 describes how an owner resolves an interrupted decision.
 
@@ -114,8 +113,10 @@ on isolated RustFS with the [development prerequisites](development.md#meet-the-
 Git, Git LFS, the AWS CLI, Caddy and OpenSSL. The fixture publishes directly,
 stages HTTPS reads, switches writers in both directions and rejects retired
 writers. It adds native Xet data and another LFS version between preparation
-and activation. It compares native
-Xet bytes and three LFS versions after offline recovery in another bucket,
+and activation. It kills the server immediately after Git reports an atomic
+branch creation, annotated tag and deletion. Before any server restart, a
+fresh CLI checks those refs, Git history, native Xet bytes and three LFS
+versions in an isolated recovery bucket. The scenario continues with
 a cold restart and separate adoption without browse indexes. The recovered
 CLI clone can access only the destination bucket. The scenario also checks
 an unrelated xorb, missing content, retries and stale snapshots.
@@ -750,9 +751,9 @@ The current symbolic HEAD cannot be deleted. Git reports `deletion is prohibited
 
 A disconnect or deadline signals cancellation. Owned workers count as pushes in progress and keep their GC protection until cleanup finishes. Cancellation before the commit leaves refs unchanged.
 
-Most pushes commit in the Repository Cell and reach object storage shortly
-after the reply. See [which pushes use the log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
-Later requests see the push at once. The rest of this section describes
+Most pushes commit in the Repository Cell before the installer publishes
+them. See [which pushes use the log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+Later requests can see the push during that wait. The rest of this section describes
 publications that write object storage directly.
 
 After a marker attempt, the transaction can be committed even when the client loses the response.
