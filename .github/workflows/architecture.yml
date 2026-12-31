@@ -13,6 +13,8 @@ on:
       - "deploy/auth-service/**"
       - "docs/architecture/README.md"
       - "scripts/check-architecture-gates.py"
+      - "scripts/check_affected.py"
+      - "scripts/tests/test_check_affected.py"
       - "scripts/test_check_architecture_gates.py"
       - "scripts/release/check-auth-helper-packaging.py"
       - "scripts/check-crate-behavior.py"
@@ -59,6 +61,8 @@ on:
       - "deploy/auth-service/**"
       - "docs/architecture/README.md"
       - "scripts/check-architecture-gates.py"
+      - "scripts/check_affected.py"
+      - "scripts/tests/test_check_affected.py"
       - "scripts/test_check_architecture_gates.py"
       - "scripts/release/check-auth-helper-packaging.py"
       - "scripts/check-crate-behavior.py"
@@ -114,6 +118,22 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/../crab-architecture-target
 
 jobs:
+  private-libraries:
+    name: Focused Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test affected product libraries without building the applications
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          python3 -m unittest scripts.tests.test_check_affected
+          python3 scripts/check_affected.py test --base "$BASE"
+
   architecture:
     name: Multi-crate guardrails
     runs-on: ubuntu-latest

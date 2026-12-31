@@ -33,6 +33,7 @@ jobs:
       docs: ${{ steps.filter.outputs.docs }}
       repo_docs: ${{ steps.filter.outputs.repo_docs }}
       baseline: ${{ steps.inputs.outputs.baseline }}
+      diff_base: ${{ steps.inputs.outputs.diff_base }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -256,6 +257,11 @@ jobs:
           name: linux-ci-rust-preflight
           path: ${{ runner.temp }}/tests.jsonl
           if-no-files-found: error
+
+      - name: Check affected Rust applications
+        env:
+          DIFF_BASE: ${{ needs.changes.outputs.diff_base }}
+        run: python3 scripts/check_affected.py check --base "$DIFF_BASE"
 
       # Compile the shared server harness outside the browser time limit.
       # Check the wire types before exercising the embedded frontend.
