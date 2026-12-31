@@ -10,49 +10,12 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read, Transaction, invoke_mutation, invoke_read},
 };
 
-pub(crate) const ROW_SHARDS: u16 = 16;
-pub(crate) const INDEX_SHARDS: u16 = 64;
+pub(crate) use crate::cells::address::catalog::ROW_SHARDS;
 pub(crate) const WINDOW_MS: i64 = 30_000;
 const RETRY_MS: i64 = 1_000;
 const HEAD: &str = "catalog/v2/head";
 const PREPARED: &str = "catalog/v2/prepared";
 const SWEEP_CURSOR: &str = "catalog/v2/sweep-cursor";
-
-impl Partition {
-    pub(crate) fn rows(repository: Uuid) -> Self {
-        Self::Rows(1 + index("crab catalog rows v2", repository.as_bytes(), ROW_SHARDS))
-    }
-
-    pub(crate) fn names(name: &str) -> Self {
-        Self::Names(index(
-            "crab catalog names v2",
-            name.as_bytes(),
-            INDEX_SHARDS,
-        ))
-    }
-
-    pub(crate) fn prefixes(prefix: &str) -> Self {
-        let root = prefix.split('/').next().unwrap_or_default();
-        Self::Prefixes(index(
-            "crab catalog prefixes v2",
-            root.as_bytes(),
-            INDEX_SHARDS,
-        ))
-    }
-
-    pub(crate) fn decision(id: Uuid) -> Self {
-        Self::Decisions(index(
-            "crab catalog decisions v2",
-            id.as_bytes(),
-            INDEX_SHARDS,
-        ))
-    }
-}
-
-fn index(domain: &str, key: &[u8], shards: u16) -> u16 {
-    let digest = blake3::derive_key(domain, key);
-    u16::from_be_bytes([digest[0], digest[1]]) % shards
-}
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Head {

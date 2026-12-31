@@ -1,6 +1,7 @@
 //! Durable, repository-scoped placement projections of verified Xet catalogs.
 
-use std::{collections::BTreeSet, fmt};
+pub(crate) use super::address::xet_index::{Hash, Partition};
+use std::collections::BTreeSet;
 
 use crab_metadata::capsule_protocol::XorbCatalogEntry;
 use serde::{Deserialize, Serialize};
@@ -11,98 +12,15 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(super) const CLASS: &str = "XetIndex";
-pub(super) const NAMESPACE: &str = "XET_INDEXES";
+pub(super) use super::address::bindings::{
+    XET_INDEX_CLASS as CLASS, XET_INDEX_NAMESPACE as NAMESPACE,
+};
 pub(super) const INDEX_BYTES: u64 = 5_000_000_000;
 pub(crate) const CHUNK_BATCH: usize = 2048;
 const IDENTITY: &str = "xet-index/v1/partition";
 const REVISION: &str = "xet-index/v1/revision";
 const EPOCH: &str = "xet-index/v1/epoch";
-const PREFIX_BITS: u8 = 4;
 const MAX_MEMBERS: usize = 8192;
-
-pub(crate) type Hash = [u8; 32];
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Partition {
-    repository: Uuid,
-    bits: u8,
-    prefix: u32,
-}
-
-impl Partition {
-    pub(crate) fn directory(repository: Uuid) -> Self {
-        Self {
-            repository,
-            bits: 0,
-            prefix: 0,
-        }
-    }
-
-    pub(crate) fn for_key(repository: Uuid, key: &Hash) -> Self {
-        Self {
-            repository,
-            bits: PREFIX_BITS,
-            prefix: prefix(key, PREFIX_BITS),
-        }
-    }
-
-    pub(crate) fn data_partitions(repository: Uuid) -> impl Iterator<Item = Self> {
-        (0..(1 << PREFIX_BITS)).map(move |prefix| Self {
-            repository,
-            bits: PREFIX_BITS,
-            prefix,
-        })
-    }
-
-    pub(super) fn parse(path: &str) -> Result<Self> {
-        let invalid = || Error::Invalid("invalid Xet index partition");
-        let mut parts = path.split('/');
-        let repository = parts
-            .next()
-            .and_then(|value| Uuid::try_parse(value).ok())
-            .ok_or_else(invalid)?;
-        let bits = parts
-            .next()
-            .and_then(|value| value.parse::<u8>().ok())
-            .ok_or_else(invalid)?;
-        let prefix = parts
-            .next()
-            .and_then(|value| u32::from_str_radix(value, 16).ok())
-            .ok_or_else(invalid)?;
-        let partition = Self {
-            repository,
-            bits,
-            prefix,
-        };
-        if !partition.valid() || partition.to_string() != path {
-            return Err(invalid());
-        }
-        Ok(partition)
-    }
-
-    fn valid(self) -> bool {
-        (!self.repository.is_nil() || self.shared())
-            && self.bits <= 32
-            && u64::from(self.prefix) < (1_u64 << self.bits)
-    }
-
-    fn contains(self, key: &Hash) -> bool {
-        self.bits != 0 && self.prefix == prefix(key, self.bits)
-    }
-}
-
-fn prefix(hash: &Hash, bits: u8) -> u32 {
-    let [first, second, third, fourth, ..] = *hash;
-    u32::from_be_bytes([first, second, third, fourth]) >> (32 - bits)
-}
-
-impl fmt::Display for Partition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}/{:08x}", self.repository, self.bits, self.prefix)
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -377,7 +295,7 @@ impl Read for FilesBySha {
     type Output = Vec<FileIdentity>;
 
     fn execute(context: &mut Transaction<'_>, hashes: Self::Input) -> Result<Self::Output> {
-        if partition(context)?.bits == 0 || !(1..=CHUNK_BATCH).contains(&hashes.len()) {
+        if partition(context)?.is_directory() || !(1..=CHUNK_BATCH).contains(&hashes.len()) {
             return Err(Error::Invalid(
                 "Xet file lookup exceeds the batch or partition bounds",
             ));
@@ -598,7 +516,7 @@ fn partition(context: &Transaction<'_>) -> Result<Partition> {
 }
 
 fn directory(context: &Transaction<'_>) -> Result<()> {
-    if partition(context)?.bits != 0 {
+    if !partition(context)?.is_directory() {
         return Err(Error::Invalid(
             "Xet index publication belongs to the directory partition",
         ));

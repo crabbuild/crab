@@ -1,4 +1,5 @@
 //! Private AgentSession authority. Only Repository start delivery creates a session.
+pub(crate) use super::address::agents::Key;
 use super::{
     Error, Result,
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
@@ -24,38 +25,11 @@ pub(crate) use preview::{PreviewAction, PreviewFrame, ReadPreview, preview_path}
 mod journal;
 pub(crate) use journal::*;
 
-pub(super) const CLASS: &str = "AgentSession";
-pub(super) const NAMESPACE: &str = "AGENT_SESSIONS";
+pub(super) use super::address::bindings::{AGENTS_CLASS as CLASS, AGENTS_NAMESPACE as NAMESPACE};
 const STATE: &str = "agents/v1/session";
 pub(crate) const QUEUE_MINUTES: u16 = 10;
 pub(crate) const QUEUE_MS: i64 = QUEUE_MINUTES as i64 * 60_000;
 pub(crate) const SESSION_MINUTES: std::ops::RangeInclusive<u16> = QUEUE_MINUTES..=7 * 24 * 60;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Key {
-    pub repository: Uuid,
-    pub session: Uuid,
-}
-
-impl Key {
-    pub(super) fn name(self) -> String {
-        format!("{}:{}", self.repository, self.session)
-    }
-
-    pub(super) fn parse(name: &str) -> Result<Self> {
-        let invalid = || Error::Invalid("invalid AgentSession address");
-        let (repository, session) = name.split_once(':').ok_or_else(invalid)?;
-        let key = Self {
-            repository: Uuid::parse_str(repository).map_err(|_| invalid())?,
-            session: Uuid::parse_str(session).map_err(|_| invalid())?,
-        };
-        if key.repository.is_nil() || key.session.is_nil() || key.name() != name {
-            return Err(invalid());
-        }
-        Ok(key)
-    }
-}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

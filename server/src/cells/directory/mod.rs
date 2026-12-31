@@ -4,8 +4,9 @@ use uuid::Uuid;
 use super::application::{Mutation, MutationResult, Read, SqlValue, Transaction};
 use super::{Error, OperationId, Result};
 
-pub(in crate::cells) const CLASS: &str = "Directory";
-pub(in crate::cells) const NAMESPACE: &str = "DIRECTORY";
+pub(super) use super::address::bindings::{
+    DIRECTORY_CLASS as CLASS, DIRECTORY_NAMESPACE as NAMESPACE,
+};
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 const COLUMNS: &str = "p.id, p.handle, p.name, p.version, p.created_at_ms, p.updated_at_ms";
 

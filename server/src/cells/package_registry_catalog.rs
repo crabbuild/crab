@@ -6,8 +6,9 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(in crate::cells) const CLASS: &str = "PackageRegistryCatalog";
-pub(in crate::cells) const NAMESPACE: &str = "PACKAGE_REGISTRY_CATALOG";
+pub(super) use super::address::bindings::{
+    PACKAGE_REGISTRY_CATALOG_CLASS as CLASS, PACKAGE_REGISTRY_CATALOG_NAMESPACE as NAMESPACE,
+};
 const SCHEMA_FORMAT: i64 = 1;
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 

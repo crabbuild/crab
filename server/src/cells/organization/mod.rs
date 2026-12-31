@@ -9,8 +9,9 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(in crate::cells) const CLASS: &str = "Organization";
-pub(in crate::cells) const NAMESPACE: &str = "ORGANIZATIONS";
+pub(super) use super::address::bindings::{
+    ORGANIZATION_CLASS as CLASS, ORGANIZATION_NAMESPACE as NAMESPACE,
+};
 const SCHEMA_FORMAT: u64 = 3;
 pub(crate) const MAX_VERSION: u64 = 9_007_199_254_740_991;
 

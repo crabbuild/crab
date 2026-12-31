@@ -1,4 +1,5 @@
 //! Each run attempt owns its immutable inputs, job queue and terminal delivery.
+pub(crate) use super::address::actions::Key;
 use super::{
     Error, OperationId, Result,
     application::{
@@ -15,8 +16,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(in crate::cells) const CLASS: &str = "ActionRun";
-pub(in crate::cells) const NAMESPACE: &str = "ACTION_RUNS";
+pub(super) use super::address::bindings::{ACTIONS_CLASS as CLASS, ACTIONS_NAMESPACE as NAMESPACE};
 pub(super) const STATE: &str = "actions/v1/run";
 const RESULT: &str = "actions/v1/result";
 const PLAN: &str = "actions/v1/plan";
@@ -28,50 +28,6 @@ const PERMITS: &str = "actions/v1/permits";
 const OPEN: &str = "actions/v1/open/";
 pub(super) const MAX_JOBS: usize = 32;
 pub(crate) const JOB_LIMIT: usize = 2;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Key {
-    pub repository: Uuid,
-    pub run: Uuid,
-    pub attempt: u32,
-}
-
-impl Key {
-    // The HTTP API uses UUIDs. The Actions context needs the same identity
-    // as a decimal string, without truncation or another durable counter.
-    pub(crate) fn run_id(self) -> String {
-        self.run.as_u128().to_string()
-    }
-
-    pub(super) fn name(self) -> String {
-        format!("{}:{}:{}", self.repository, self.run, self.attempt)
-    }
-
-    pub(super) fn parse(name: &str) -> Result<Self> {
-        let invalid = Error::Invalid("Invalid ActionRun identity");
-        let mut parts = name.split(':');
-        let mut uuid = || {
-            parts
-                .next()
-                .and_then(|id| Uuid::parse_str(id).ok())
-                .filter(|id| !id.is_nil())
-                .ok_or(Error::Invalid("Invalid ActionRun ID"))
-        };
-        let key = Self {
-            repository: uuid()?,
-            run: uuid()?,
-            attempt: parts
-                .next()
-                .and_then(|v| v.parse().ok())
-                .filter(|n| *n > 0)
-                .ok_or(invalid)?,
-        };
-        if key.name() != name {
-            return Err(Error::Invalid("Noncanonical ActionRun identity"));
-        }
-        Ok(key)
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Run {

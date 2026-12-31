@@ -1,6 +1,4 @@
-use std::fmt;
-
-use serde::{Deserialize, Serialize};
+pub(crate) use super::address::catalog::Partition;
 use serde_json::Value;
 
 use super::application::{MutationResult, Transaction};
@@ -9,75 +7,12 @@ use super::{Error, Result};
 pub(crate) mod snapshot;
 pub(crate) mod transaction;
 
-pub(in crate::cells) const CLASS: &str = "CatalogPartition";
-pub(in crate::cells) const NAMESPACE: &str = "CATALOG_PARTITIONS";
+pub(super) use super::address::bindings::{CATALOG_CLASS as CLASS, CATALOG_NAMESPACE as NAMESPACE};
 const IDENTITY: &str = "catalog/v1/partition";
 const REVISION: &str = "catalog/v1/revision";
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Partition {
-    Snapshot(u16),
-    Rows(u16),
-    Names(u16),
-    Prefixes(u16),
-    Decisions(u16),
-}
-
-impl Partition {
-    pub(super) fn is_transactional(self) -> bool {
-        matches!(
-            self,
-            Self::Rows(_) | Self::Names(_) | Self::Prefixes(_) | Self::Decisions(_)
-        )
-    }
-
-    fn valid(self) -> bool {
-        match self {
-            Self::Snapshot(index) => (1..=snapshot::SHARD_COUNT).contains(&index),
-            Self::Rows(index) => index <= transaction::ROW_SHARDS,
-            Self::Names(index) | Self::Prefixes(index) | Self::Decisions(index) => {
-                index < transaction::INDEX_SHARDS
-            }
-        }
-    }
-
-    pub(super) fn parse(name: &str) -> Result<Self> {
-        let Some((kind, index)) = name.split_once('-') else {
-            return Err(Error::Invalid("catalog partition address is invalid"));
-        };
-        let index = index
-            .parse::<u16>()
-            .map_err(|_| Error::Invalid("catalog partition address is invalid"))?;
-        let partition = match kind {
-            "snapshot" => Self::Snapshot(index),
-            "rows" => Self::Rows(index),
-            "names" => Self::Names(index),
-            "prefixes" => Self::Prefixes(index),
-            "decisions" => Self::Decisions(index),
-            _ => return Err(Error::Invalid("catalog partition address is invalid")),
-        };
-        if !partition.valid() || partition.to_string() != name {
-            return Err(Error::Invalid("catalog partition address is invalid"));
-        }
-        Ok(partition)
-    }
-}
-
-impl fmt::Display for Partition {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Snapshot(index) => write!(f, "snapshot-{index:04}"),
-            Self::Rows(index) => write!(f, "rows-{index:04}"),
-            Self::Names(index) => write!(f, "names-{index:04}"),
-            Self::Prefixes(index) => write!(f, "prefixes-{index:04}"),
-            Self::Decisions(index) => write!(f, "decisions-{index:04}"),
-        }
-    }
-}
 
 fn advance(version: u64) -> Result<u64> {
     version

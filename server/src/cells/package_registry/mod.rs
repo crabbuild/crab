@@ -19,8 +19,9 @@ pub(crate) use tests::ExpireUpload;
 pub(crate) mod tokens;
 pub(crate) mod uploads;
 
-pub(in crate::cells) const CLASS: &str = "PackageRegistry";
-pub(in crate::cells) const NAMESPACE: &str = "PACKAGE_REGISTRIES";
+pub(super) use super::address::bindings::{
+    PACKAGE_REGISTRY_CLASS as CLASS, PACKAGE_REGISTRY_NAMESPACE as NAMESPACE,
+};
 const SCHEMA_FORMAT: i64 = 1;
 const MAX_VERSION: u64 = 9_007_199_254_740_991;
 pub(crate) const RESTORE_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1000;

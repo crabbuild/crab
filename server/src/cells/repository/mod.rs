@@ -1,5 +1,6 @@
-pub(in crate::cells) const CLASS: &str = "Repository";
-pub(in crate::cells) const NAMESPACE: &str = "REPOSITORIES";
+pub(super) use super::address::bindings::{
+    REPOSITORY_CLASS as CLASS, REPOSITORY_NAMESPACE as NAMESPACE,
+};
 
 pub(super) use dispatch::{dispatch_mutation, dispatch_read};
 pub(crate) use issues::{CreateComment, CreateIssue, GetComment, GetIssue, GetIssueDetail};
