@@ -33,6 +33,7 @@ const TABLE_SUFFIX: &str = ".json";
 const VIEW_SUFFIX: &str = ".view";
 const POINTER_FORMAT: &str = "iceberg";
 const MARKER_FORMAT: &str = "iceberg-namespace";
+
 /// The folder of a namespace.
 pub(super) fn namespace_folder(namespace: &Namespace) -> String {
     format!("{ROOT}/{}", namespace.levels().join("/"))

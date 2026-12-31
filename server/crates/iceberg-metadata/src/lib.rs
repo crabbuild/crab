@@ -270,10 +270,6 @@ pub struct CreateTable {
     rename_all = "kebab-case",
     rename_all_fields = "kebab-case"
 )]
-#[expect(
-    clippy::enum_variant_names,
-    reason = "variant names derive the REST specification's assert-* type names"
-)]
 pub enum Requirement {
     AssertCreate,
     AssertTableUuid {
