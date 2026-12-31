@@ -12,6 +12,15 @@ Scoped rules for `crates/`, `cli/` and `server/`. Root `AGENTS.md` also applies.
 
 `crab-xtask` implements `cargo check-layout` and `cargo format` for the workspace. Keep this private tooling independent of product crates.
 
+### Product libraries
+
+Use `server/crates/<name>` for `crab-server-<name>` and `cli/crates/<name>` for
+`crab-cli-<name>`. Set `publish = false`. Only the owning application and its
+private libraries can consume them. Keep application wiring out of libraries.
+Register each library and its direct edges in the root manifest and the
+[architecture checks](../scripts/check-architecture-gates.py). Run
+`make architecture-check` from the root.
+
 ### CLI
 
 - `crab-cli` — the `crab` binary, `git-remote-crab` dispatch, command policy, and CLI integration tests. The library target is `crab`. Workspace automation lives in `Makefile` and `scripts/` at the repository root.

@@ -2262,6 +2262,44 @@ def check_object_store_features(metadata: dict) -> bool:
     return False
 
 
+def check_product_crates(metadata: dict) -> bool:
+    """Keep product-private libraries below their application in every feature set."""
+    root = Path(metadata["workspace_root"])
+    owners = {"crab-server": "server", "crab-cli": "cli"}
+    private = {}
+    errors = []
+    for package in metadata["packages"]:
+        name = package["name"]
+        directory = Path(package["manifest_path"]).parent.relative_to(root)
+        for product, folder in owners.items():
+            prefix = product + "-"
+            if not name.startswith(prefix) and not directory.is_relative_to(f"{folder}/crates"):
+                continue
+            expected = Path(folder, "crates", name.removeprefix(prefix))
+            if not name.startswith(prefix) or directory != expected:
+                errors.append(f"{name}: expected {prefix}<name> in {folder}/crates/<name>")
+            if package["publish"] != []:
+                errors.append(f"{name}: product crates must set publish = false")
+            private[name] = product
+
+    # Cargo metadata reports the original package name even for renamed,
+    # optional and target-specific dependencies. Include build and dev edges.
+    for package in metadata["packages"]:
+        source = package["name"]
+        for dependency in package["dependencies"]:
+            target = dependency["name"]
+            if target in private and private[target] != private.get(source, source):
+                errors.append(f"{source}: cannot use {target}, private to {private[target]}")
+            if source in private and target in owners:
+                errors.append(f"{source}: cannot depend on application {target}")
+
+    for error in errors:
+        print(f"error: {error}", file=sys.stderr)
+    if not errors:
+        print(f"ok: {len(private)} product-private crates respect application ownership")
+    return not errors
+
+
 def check_package_release_policy(metadata: dict) -> bool:
     violations: list[str] = []
     product_version = package_by_name(metadata, "crab-cli")["version"]
@@ -5212,6 +5250,7 @@ def main() -> int:
 
     checks = [
         check_object_store_features(metadata),
+        check_product_crates(metadata),
         check_package_release_policy(metadata),
         check_server_fixture_dependencies(metadata),
         check_cell_runtime_server_boundary(root, metadata),
