@@ -1,6 +1,6 @@
 # Crab architecture
 
-Start with [Crab Server](../../../crates/crab-server/docs/architecture.md)
+Start with [Crab Server](../../../server/docs/architecture.md)
 for managed repositories and [Crab CLI](system-overview.md) for direct object
 storage. The [workspace manifest](../../../Cargo.toml) lists the Rust packages.
 The [crate map](../../../crates/AGENTS.md#code-map) describes which crate owns
@@ -25,17 +25,17 @@ to see what stays fixed during a read. Then compare
 
 | Document | Scope |
 |----------|-------|
-| [Crab Server](../../../crates/crab-server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
+| [Crab Server](../../../server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
 | [Rust workspace migration plan](rust-workspace-migration.md) | Product directories, shared tooling, crate extraction and build measurements |
-| [Organizations and teams](../../../crates/crab-server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
-| [Client compatibility](../../../crates/crab-server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
+| [Organizations and teams](../../../server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
+| [Client compatibility](../../../server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
 | [Immutable releases](crab-immutable-releases.md) | Proposed publication policy, permanent tag and asset protection, recovery and rollout |
 | [Crab Actions parity audit](crab-actions-parity.md) | Cellule job execution, GitHub Actions compatibility, workflow inventory and CI/CD release gates |
 | [Crab Actions implementation plan](crab-actions-implementation.md) | Run Crab's Linux CI on Cellule 0.5.0, qualify required checks, scale runner pools and control deployments |
 | [Crab Server and serverless CLI commands](crab-server-cli.md) | Proposed command ownership, conflicts, namespace migration and API coverage |
 | [Crab CLI implementation plan](crab-server-cli-implementation.md) | Hosted and direct Git routing, credentials, end-to-end tests and rollout |
 | [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |
-| [Native Cellar runtime](../../../crates/crab-server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
+| [Native Cellar runtime](../../../server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
 | [Server/UI enterprise contract](enterprise-server-ui.md) | Shared wire models, existing enterprise infrastructure, authority boundaries, coverage gaps, and delivery gates |
 | [Rust SDK architecture](crab-sdk.md) | Public remote/local API, publication recovery, Git compatibility, executable phases and acceptance criteria |
 | [Crab SDK API](crab-sdk-api.md) | Unified repository facade, remote/local interfaces, task namespaces, feature boundaries, and qualification gates |

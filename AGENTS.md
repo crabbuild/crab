@@ -24,6 +24,7 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 ```text
 .
 ├── crab/              Workspace Makefile, scripts, deployment, and engineering docs
+├── server/            Crab Server, embedded UI integration and deployment
 ├── crates/            Rust products, shared contracts, storage, and orchestration
 ├── packages/web/      Next.js website and Fumadocs documentation
 ├── packages/desktop/  Electron desktop application and Rust sidecar
@@ -43,10 +44,10 @@ delivery gates. There is no Python SDK package.
 
 ### crab-server
 
-- Start with the [server README](crates/crab-server/README.md) and [scoped instructions](crates/crab-server/AGENTS.md). The server owns sign-in, authorization, repository policy, catalog, Git publication, HTTP APIs, and the [embedded UI](packages/ui/README.md).
-- Preserve standard Git and Git LFS access and the documented GitHub CLI (`gh`) workflows. Check client coverage in `crates/crab-server/docs/` before making compatibility claims.
+- Start with the [server README](server/README.md) and [scoped instructions](server/AGENTS.md). The server owns sign-in, authorization, repository policy, catalog, Git publication, HTTP APIs, and the [embedded UI](packages/ui/README.md).
+- Preserve standard Git and Git LFS access and the documented GitHub CLI (`gh`) workflows. Check client coverage in `server/docs/` before making compatibility claims.
 - Hugging Face CLI (`hf`) access requires the optional Hub listener. Direct Crab CLI access to Crab Server is planned.
-- CLI and server releases are independent. See [RELEASING.md](RELEASING.md) and [CELLAR.md](crates/crab-server/CELLAR.md) for publication gates.
+- CLI and server releases are independent. See [RELEASING.md](RELEASING.md) and [CELLAR.md](server/CELLAR.md) for publication gates.
 
 ### crab-cli (Rust CLI)
 
@@ -68,7 +69,7 @@ affected feature sets.
 
 | Area | Start here |
 | --- | --- |
-| Server | [`crab-server`](crates/crab-server/src/main.rs) for Git hosting and HTTP, [`crab-s3-gateway`](crates/crab-s3-gateway/) for the S3 protocol |
+| Server | [`crab-server`](server/src/main.rs) for Git hosting and HTTP, [`crab-s3-gateway`](crates/crab-s3-gateway/) for the S3 protocol |
 | Clients | [`crab-cli`](crates/crab-cli/src/main.rs) for commands and Git helper dispatch, [`crab-sdk`](crates/crab-sdk/) for the Rust API, [`crab-desktop-agent`](packages/desktop/agent/) for desktop RPC |
 | Shared contracts and Git | [`crab-types`](crates/crab-types/) for shared data, [`crab-git`](crates/crab-git/) for Git mechanics and pointers, [`crab-diff`](crates/crab-diff/) for comparisons |
 | File content | [`crab-storage`](crates/crab-storage/) for provider I/O and keys, [`crab-xet`](crates/crab-xet/) for chunks, xorbs and shards, [`crab-lfs`](crates/crab-lfs/) for LFS objects |
@@ -193,7 +194,7 @@ mounted workspace volume, not in this checkout or on the main disk.
 
 ### Rust (crab-server)
 
-Build the embedded UI before checking `crab-server`. The [build script](crates/crab-server/build.rs)
+Build the embedded UI before checking `crab-server`. The [build script](server/build.rs)
 embeds the compiled assets. Rebuild after UI changes. Run from the repository root.
 
 ```sh
@@ -202,7 +203,7 @@ npm run build --prefix packages/ui
 cargo check -p crab-server --locked
 ```
 
-See the [server README](crates/crab-server/README.md) for source builds and local Compose setup.
+See the [server README](server/README.md) for source builds and local Compose setup.
 
 ### Rust (crab-cli)
 

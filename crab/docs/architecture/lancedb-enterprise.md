@@ -37,29 +37,29 @@ benchmarked. The local experiment and the PR author's results are separate.
 
 ### On main
 
-- [Data Studio](../../../crates/crab-server/docs/browser.md#data-studio)
+- [Data Studio](../../../server/docs/browser.md#data-studio)
   resolves a Git commit, serves rows, profiles and SQL, and compares datasets.
-  The [manifest parser](../../../crates/crab-server/src/api/datasets/mod.rs)
+  The [manifest parser](../../../server/src/api/datasets/mod.rs)
   accepts versions 1 and 2. The `lance` entry in
-  [discovery](../../../crates/crab-server/src/api/datasets/discovery.rs)
+  [discovery](../../../server/src/api/datasets/discovery.rs)
   preserves Hugging Face file selection. It supplies no native table reader.
 - The [configured S3 gateway test](../../scripts/e2e/s3_gateway_ecosystem.py)
   creates, appends, searches and reopens three rows using LanceDB 0.38.0.
-  The client runs search. The separate [account S3 listener](../../../crates/crab-server/docs/s3.md#write-objects)
+  The client runs search. The separate [account S3 listener](../../../server/docs/s3.md#write-objects)
   publishes object writes to Git. Its unit of publication is an object operation.
-- [Dataset jobs](../../../crates/crab-server/src/cells/repository/dataset_jobs.rs)
+- [Dataset jobs](../../../server/src/cells/repository/dataset_jobs.rs)
   already carry repository identity, ownership epoch, placement generation,
-  leases and checkpoints. The [peer test](../../../crates/crab-server/src/server/peer_e2e_tests/datasets.rs)
-  exercises sharded Parquet. [Background SQL](../../../crates/crab-server/docs/repository-apis.md#resumable-background-sql)
+  leases and checkpoints. The [peer test](../../../server/src/server/peer_e2e_tests/datasets.rs)
+  exercises sharded Parquet. [Background SQL](../../../server/docs/repository-apis.md#resumable-background-sql)
   partitions eligible work across up to three replicas. Those workers have no
   Lance index execution contract.
 - [Crab Tables](iceberg-tables.md#preview-status) already has a preview
   precedent for private multipart storage, table IDs, ref publication,
   receipts, restore, SQL grants and maintenance. Reuse the mechanics after
   qualifying them for Lance. Iceberg manifest and delete semantics stay separate.
-- [Dataset quality checks](../../../crates/crab-server/docs/checks.md#require-a-dataset-quality-check)
+- [Dataset quality checks](../../../server/docs/checks.md#require-a-dataset-quality-check)
   can block merges on approved workflows for explicit version 1 JSONL or
-  Parquet inputs. [Keyed comparison](../../../crates/crab-server/src/api/datasets/review.rs)
+  Parquet inputs. [Keyed comparison](../../../server/src/api/datasets/review.rs)
   is bounded to 250,000 rows and 256 MiB per side. Neither certifies retrieval quality.
 
 ### What #1135 adds
@@ -140,7 +140,7 @@ real-time work before adopting Crab.
 
 I counted 54 operation IDs in the versioned
 [Lance Namespace v0.13.0 OpenAPI file](https://github.com/lance-format/lance-namespace/blob/v0.13.0/docs/src/spec.yaml).
-The PR's `crates/crab-server/src/api/datasets/lance/catalog.rs:13` admits
+The PR's `server/src/api/datasets/lance/catalog.rs:13` admits
 only `ListNamespaces`, `ListTables`, `DescribeTable`, `ListTableVersions`
 and `DescribeTableVersion` shapes. It restricts names, delimiter and version
 selection. This count measures protocol breadth. Some operations are optional
@@ -217,7 +217,7 @@ Git release → table UUID + exact manifest digest + model + index root
    request ID and intent digest to a durable reservation. A branch name or
    integer version alone cannot distinguish divergent histories.
 2. Stage large parts privately with quotas, checksums, resumable uploads and
-   expiry. Use [create-only table storage](../../../crates/crab-server/src/s3/tables.rs)
+   expiry. Use [create-only table storage](../../../server/src/s3/tables.rs)
    as a reference. Keep staging invisible to Git, readers and unprivileged
    listings. Finalize immutable payloads before publishing their pointers.
 3. Validate the [Lance transaction](https://lance.org/format/table/transaction/),
@@ -228,8 +228,8 @@ Git release → table UUID + exact manifest digest + model + index root
 4. Recheck permissions, ownership, rules, ref and GC fence under the normal
    publication lease. Publish once, record a recoverable receipt and release
    on every exit. Reconcile an ambiguous response before retrying. See
-   [Iceberg commits](../../../crates/crab-server/src/iceberg/commit.rs)
-   and [replay](../../../crates/crab-server/src/iceberg/replay.rs).
+   [Iceberg commits](../../../server/src/iceberg/commit.rs)
+   and [replay](../../../server/src/iceberg/replay.rs).
 5. Keep reviewed proposals exact-parent. For bulk ingestion only, allow a
    bounded replan after proving compatible intervening writes. Reject
    overlapping updates, changed keys or incompatible schema. Return the new
@@ -250,7 +250,7 @@ previous generation available until rollback and retention windows close.
 
 ### 2. Separate access to data from access to compute
 
-[Current table controls](../../../crates/crab-server/docs/browser.md#table-access)
+[Current table controls](../../../server/docs/browser.md#table-access)
 illustrate the risk. Restricting server SQL leaves Git, raw downloads and
 S3 access unchanged. A user who can clone the bytes can read every row.
 
@@ -267,14 +267,14 @@ S3 access unchanged. A user who can clone the bytes can read every row.
   ownership transfer. Isolate tenants in caches, spill files and workers.
   Retain principal, action, snapshot, decision, job and request IDs with
   durable audit export. Exclude query contents, credentials and vectors.
-  Integrate [sign-in](../../../crates/crab-server/docs/sign-in.md) and
-  [audit delivery](../../../crates/crab-server/src/server/security_audit.rs).
+  Integrate [sign-in](../../../server/docs/sign-in.md) and
+  [audit delivery](../../../server/src/server/security_audit.rs).
 
 ### 3. Serve and maintain indexes
 
 Use upstream Lance implementations for ANN, full-text and scalar indexes.
 Do a compatibility spike before selecting versions. The PR isolates Arrow
-58 in the worker from Arrow 59 in [the server](../../../crates/crab-server/Cargo.toml).
+58 in the worker from Arrow 59 in [the server](../../../server/Cargo.toml).
 Keep a versioned Arrow IPC boundary. Do not move untrusted table decoding
 or customer functions into the Git process.
 
@@ -292,8 +292,8 @@ or customer functions into the Git process.
   drop fresh rows or start an unbounded scan.
 - Trigger work from publication events plus bounded reconciliation of due
   jobs. Separate interactive, ingestion and maintenance quotas. Use
-  [lease fencing](../../../crates/crab-server/src/cells/repository/dataset_jobs_tests.rs)
-  and [peer task authorization](../../../crates/crab-server/src/iceberg/scheduler/mod.rs)
+  [lease fencing](../../../server/src/cells/repository/dataset_jobs_tests.rs)
+  and [peer task authorization](../../../server/src/iceberg/scheduler/mod.rs)
   as precedents. Keep an old valid generation until replacement verifies.
   Start with synchronous remapping or rebuild at compaction. Qualify
   [deferred remapping](https://docs.lancedb.com/enterprise/v1-17-0/enterprise/advanced-conflict-resolution)
@@ -328,16 +328,16 @@ assessment above describes the original PR head before those changes.
 | 0. Qualify the preview | Data Studio and server maintainers reconcile main, fix exact IDs, package the worker and verify Linux isolation, memory, scratch and concurrency. | Repeat the PR fixtures on the rebased binary. Exercise Git, LFS, Crab, catalog, revocation, malformed inputs and both editors. Reproduce and explain 429s. |
 | 1. Prove the first workflow | UI and checks owners build the judged-query PR comparison on small pinned splits. In parallel, storage and identity owners implement managed staging, grants, receipts and a read-only migration inventory. | Deliberately regress retrieval, block and repair the candidate. Two writers race a large append. Kill the owner on both sides of publication. Reopen the old and new versions with an unmodified client. |
 | 2. Run a private pilot | Search and platform owners deliver remote Python reads/writes, indexed search, hybrid ranking, cache, maintenance, usage and a protected release switch. | Pass 100k and 10M retrieval, ingest-under-load, cross-tenant denial, restore and cost gates. Shadow real traffic with permission. Roll back without rebuilding. |
-| 3. Operate the service | Platform and reliability owners deliver multi-zone recovery, fleet upgrades, TypeScript/Rust coverage, Flight SQL, multi-table plans, administration and support. | Complete provider-specific recovery and rolling-upgrade drills, a sustained load test and incident handoff. Close the [native Cellar release gates](../../../crates/crab-server/CELLAR.md#scope-and-release-gate). |
+| 3. Operate the service | Platform and reliability owners deliver multi-zone recovery, fleet upgrades, TypeScript/Rust coverage, Flight SQL, multi-table plans, administration and support. | Complete provider-specific recovery and rolling-upgrade drills, a sustained load test and incident handoff. Close the [native Cellar release gates](../../../server/CELLAR.md#scope-and-release-gate). |
 | 4. Reach full workload coverage | Dedicated ingestion and ML owners deliver real-time checkpoints, functions, refresh, curation, training and placement controls. | Demonstrate live-to-pinned replay, interrupted GPU refresh, unchanged-input reuse, distributed training resume and matched production-scale comparisons. |
 
 **First three engineering changes.** Keep them independently testable.
 
 1. Add a paired-query fixture and trusted evaluation report keyed by exact
    candidate, query-set and model identities. Start with the PR's exact
-   scorer and [required checks](../../../crates/crab-server/docs/checks.md).
+   scorer and [required checks](../../../server/docs/checks.md).
 2. Implement one managed large append, abort and receipt lookup with a shared
-   pointer guard. Extend the [Iceberg failure scenarios](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+   pointer guard. Extend the [Iceberg failure scenarios](../../../server/src/server/peer_e2e_tests/iceberg.rs)
    to a Lance fixture without reusing Iceberg metadata validation.
 3. Serve `QueryTable` on a pinned indexed table. Compare a single worker to
    exact reference results, then split across workers. Include the
@@ -425,7 +425,7 @@ training, shuffle, Git, Cellar, replicas, metadata, retries and scratch.
   the deployment's rates. Include support, idle hours and failed jobs.
   Report cost per million successful queries, per million rows ingested,
   per refreshed feature and per retained release. Extend
-  [usage reporting](../../../crates/crab-server/docs/billing.md) only after
+  [usage reporting](../../../server/docs/billing.md) only after
   reconciling measurements against provider records.
 
 ## Local experiment

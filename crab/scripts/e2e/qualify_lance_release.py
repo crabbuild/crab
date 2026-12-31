@@ -17,7 +17,7 @@ import pyarrow as pa
 import requests
 from lancedb.index import IvfFlat
 
-CI = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
+CI = Path(__file__).resolve().parents[3] / "server/examples/ci"
 
 
 def step(command):

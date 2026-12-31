@@ -36,4 +36,4 @@ Use a public HTTPS destination without embedded credentials or a fragment on aut
 
 Push a test branch when subscribed to pushes. Compare the repository and delivery UUID in the received JSON with **Recent deliveries**. Record the HTTP result and confirm a single downstream action.
 
-For a failed delivery, fix the endpoint before replaying. Redirects and permanent errors such as HTTP 403 can fail immediately. The server retains up to 500 failed deliveries for seven days. Try one redelivery before selecting **Redeliver failed**. See the [payload and retry reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#send-repository-webhooks).
+For a failed delivery, fix the endpoint before replaying. Redirects and permanent errors such as HTTP 403 can fail immediately. The server retains up to 500 failed deliveries for seven days. Try one redelivery before selecting **Redeliver failed**. See the [payload and retry reference](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#send-repository-webhooks).

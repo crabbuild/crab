@@ -305,12 +305,12 @@ during the copy.
 | Writers | Upgrade all participating clients, helpers and servers first. Drain older processes. Exclude uncoordinated writes, protected remotes and active-active replication. |
 | Credentials | Use provider credentials for both roots within one trust boundary. Enforce access with bucket policy. Anyone able to rewrite coordination records could bypass the switch. |
 | Routing | Prepare credentials and remotes for the new endpoint. Clients must switch endpoints. The old root can lack new Xet data after cutover. |
-| Recovery | Preserve the complete repository including its coordination records. Keep durable [Cellar data](../../crab-server/docs/git.md#git-storage-and-recovery) for managed identity, policy and collaboration. |
+| Recovery | Preserve the complete repository including its coordination records. Keep durable [Cellar data](../../../server/docs/git.md#git-storage-and-recovery) for managed identity, policy and collaboration. |
 
 For example, use the existing standalone repository
 `crab://example/repositories/team/project` and a new managed deployment with
 `storage.url = "s3://example/repositories"`. Run the commands in one operator
-shell with `jq`, the [server configuration and grants](../../crab-server/docs/development.md#create-or-adopt-repositories)
+shell with `jq`, the [server configuration and grants](../../../server/docs/development.md#create-or-adopt-repositories)
 and both binaries available.
 
 1. Prepare the managed root. The returned generation identifies the current
@@ -435,7 +435,7 @@ location while it matches the direct Git `origin`. An HTTPS origin cannot
 activate that override. The command does not migrate provider credentials,
 replication settings or access policies.
 
-For the reverse direction, [pin server adoption to the reported snapshot](../../crab-server/docs/git.md#recovering-large-files).
+For the reverse direction, [pin server adoption to the reported snapshot](../../../server/docs/git.md#recovering-large-files).
 The command checks the visible Git state before and after copying. A state
 digest identifies that snapshot. The handoff spans several independent writes.
 If it changes, stop writers and restore matching snapshots before retrying.
@@ -450,7 +450,7 @@ An interrupted transfer can leave verified objects in place. Retry the same
 command. Conflicting content fails the transfer. The JSON report separates
 objects checked (`xet_objects`, `lfs_objects`) from new writes (`xet_created`,
 `lfs_uploaded`). A retry can still transfer bytes to check existing content.
-For full service recovery, preserve the [durable Cellar state](../../crab-server/CELLAR.md#object-storage-layout)
+For full service recovery, preserve the [durable Cellar state](../../../server/CELLAR.md#object-storage-layout)
 as well.
 
 ## Supported storage backends

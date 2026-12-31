@@ -12,9 +12,9 @@
 </p>
 
 <p align="center">
-  <a href="crates/crab-server/README.md">Crab Server</a> ·
-  <a href="crates/crab-server/deploy/README.md">Deployment</a> ·
-  <a href="crates/crab-server/docs/README.md">Server reference</a> ·
+  <a href="server/README.md">Crab Server</a> ·
+  <a href="server/deploy/README.md">Deployment</a> ·
+  <a href="server/docs/README.md">Server reference</a> ·
   <a href="crates/crab-cli/README.md">Crab CLI</a> ·
   <a href="https://crab.build">Website</a>
 </p>
@@ -38,21 +38,21 @@ docker compose -f oci://ghcr.io/crabbuild/crab-server:playground up -d --wait --
 2. Follow the [walkthrough](https://crab.build/docs/server/quickstart) to merge a change in `crab/hello` and create your own repository.
 3. Stop with `docker compose -p crab-demo down`. Repeat the launch command to resume with your data.
 
-The rolling tag follows the latest tested alpha. See the [Compose guide](crates/crab-server/deploy/README.md#try-a-published-image)
-to pin a version, [test local accounts](crates/crab-server/deploy/README.md#test-with-local-users) or run from a checkout.
+The rolling tag follows the latest tested alpha. See the [Compose guide](server/deploy/README.md#try-a-published-image)
+to pin a version, [test local accounts](server/deploy/README.md#test-with-local-users) or run from a checkout.
 
-For shared hosting, [configure sign-in](crates/crab-server/docs/sign-in.md) and follow the
-[deployment guide](crates/crab-server/deploy/README.md). Production qualification
-awaits [native Cellar verification](crates/crab-server/CELLAR.md).
+For shared hosting, [configure sign-in](server/docs/sign-in.md) and follow the
+[deployment guide](server/deploy/README.md). Production qualification
+awaits [native Cellar verification](server/CELLAR.md).
 
 ## Work with your existing tools
 
 | Client | What you can do today |
 | --- | --- |
-| [Git and Git LFS](crates/crab-server/docs/git.md) | Clone, fetch, and push over HTTP or HTTPS. Transfer large files with Git LFS. |
-| [GitHub CLI (`gh`)](crates/crab-server/docs/github-api.md) | Use a personal access token to manage repositories, issues and pull requests. |
-| [Web browser](crates/crab-server/docs/browser.md) | Browse files and history, review changes, and query datasets in Data Studio. |
-| [Hugging Face CLI (`hf`)](crates/crab-server/docs/huggingface.md) | Download and upload models and datasets through the optional Hugging Face Hub endpoint. |
+| [Git and Git LFS](server/docs/git.md) | Clone, fetch, and push over HTTP or HTTPS. Transfer large files with Git LFS. |
+| [GitHub CLI (`gh`)](server/docs/github-api.md) | Use a personal access token to manage repositories, issues and pull requests. |
+| [Web browser](server/docs/browser.md) | Browse files and history, review changes, and query datasets in Data Studio. |
+| [Hugging Face CLI (`hf`)](server/docs/huggingface.md) | Download and upload models and datasets through the optional Hugging Face Hub endpoint. |
 
 For hosted commands in this checkout, see [Crab CLI sign-in](crates/crab-cli/README.md#sign-in-to-crab-server).
 
@@ -65,7 +65,7 @@ Storage. Developers use familiar clients without needing bucket credentials.
 
 Crab Server serves the web UI, Git transport, and APIs in one Rust binary.
 It owns the repository catalog and decides who can read or publish each change.
-[Cellar](crates/crab-server/docs/cellar-architecture.md) persists collaboration
+[Cellar](server/docs/cellar-architecture.md) persists collaboration
 state, including issues and pull requests. Git objects and large files live in
 the configured object store.
 
@@ -102,13 +102,13 @@ Open crab/hello in the browser
 1. [Start Playground](#try-crab-playground) and open a file. Look for
    `file-preview` in the browser's Network panel.
 2. Find the request in [FileView](packages/ui/src/features/repository/files/index.tsx).
-   Compare the response with the [server preview tests](crates/crab-server/src/api/tests/preview.rs).
+   Compare the response with the [server preview tests](server/src/api/tests/preview.rs).
 3. Change a label locally and follow the [UI development guide](packages/ui/README.md#development)
    to see it in Vite.
 
 | If you want to change… | Start with |
 | --- | --- |
-| Sign-in, APIs or Git hosting | [Server build](crates/crab-server/README.md#from-source) and [request routing](crates/crab-server/docs/architecture.md) |
+| Sign-in, APIs or Git hosting | [Server build](server/README.md#from-source) and [request routing](server/docs/architecture.md) |
 | Browser behavior | [UI ownership](packages/ui/README.md#ownership) |
 | Desktop app | [Electron and the Rust sidecar](packages/desktop/README.md) |
 | CLI commands | [Development and local tests](crates/crab-cli/README.md#development) |
@@ -119,7 +119,7 @@ Open crab/hello in the browser
 
 Start with the [crate map](crates/AGENTS.md#code-map) to find the code that
 owns the behavior. Include a regression test for a bug fix and update the
-[server guides](crates/crab-server/docs/README.md) or
+[server guides](server/docs/README.md) or
 [CLI reference](crab/docs/guides/README.md) when a command or API changes.
 
 In the pull request, describe how to reproduce the issue and list the checks

@@ -92,7 +92,7 @@ crab-types
 `crab-server` embeds the Cellar native SDK. Product HTTP,
 authorization, cloud configuration, and deployment policy stay here. Reusable
 runtime and LTX mechanics belong in [Cellar](https://github.com/crabbuild/cellar).
-Read `crates/crab-server/CELLAR.md` for the storage boundary and verification
+Read `server/CELLAR.md` for the storage boundary and verification
 status. Release evidence must exercise the native implementation.
 
 ## Feature Flags

@@ -351,7 +351,7 @@ on the fork to resolve conflicts. Merging upstream requires separate permission.
 
 If the reply is lost, choose **Retry commit** to recover the same submission.
 If a branch moved, copy any edits you want to keep before refreshing.
-Use Git for conflicts outside the [browser limits](../../../crates/crab-server/docs/collaboration.md#update-the-head-branch-from-the-base).
+Use Git for conflicts outside the [browser limits](../../../server/docs/collaboration.md#update-the-head-branch-from-the-base).
 
 ### Follow a stack
 

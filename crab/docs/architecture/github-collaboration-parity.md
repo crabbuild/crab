@@ -20,7 +20,7 @@ assessment. Existing Fern test source was inspected, not executed here.
 
 | Surface                                 | Fern evidence, paths relative to Fern                                                                                                                                   | Crab evidence, paths relative to Crab                                                                                                                                                | Delivery consequence                                                                                                                                                 |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Identity and organization access        | `apps/web/worker/project-data.ts`: current principal, tenant membership, source ACL/version guards; `issue-types-data.ts`: organization-only catalog                    | `crates/crab-server/src/catalog/mod.rs`: repository catalog/members; `app.rs`: admission/membership; `cells/directory/`: native public profiles; `cells/runtime.rs`: Repository, Directory and Organization namespaces                                   | Complete owner registry, nested teams, repository/project grants and cross-authority fencing. Native organization membership, standalone teams and public actor identities are implemented. |
+| Identity and organization access        | `apps/web/worker/project-data.ts`: current principal, tenant membership, source ACL/version guards; `issue-types-data.ts`: organization-only catalog                    | `server/src/catalog/mod.rs`: repository catalog/members; `app.rs`: admission/membership; `cells/directory/`: native public profiles; `cells/runtime.rs`: Repository, Directory and Organization namespaces                                   | Complete owner registry, nested teams, repository/project grants and cross-authority fencing. Native organization membership, standalone teams and public actor identities are implemented. |
 | Issue lists and management              | `packages/contracts/src/issues.ts`, `issue-query.ts`; `apps/web/test/issues-authority.test.ts`: atomic bulk edits, closure time/reason, pins and replay                 | `cells/repository/issues/`, `search/`, `api/issues/`, `packages/ui/src/features/issues/`                                                                                           | Extend the canonical query/index and native commands; retain truthful counts, cursor invalidation and replay.                                                        |
 | Types and saved views                   | `packages/contracts/src/issue-types.ts`, `issues.ts`; `apps/web/worker/issue-types-data.ts`, `issue-views-data.ts`                                                      | No organization type catalog or durable saved-view owner                                                                                                                             | Implement organization-owned types and private/shared saved views with separate administration permissions.                                                          |
 | Hierarchy and dependencies              | `packages/contracts/src/issue-hierarchy.ts`, `issue-dependencies.ts`; `apps/web/worker/issue-hierarchy-data.ts`, `issue-dependency-data.ts`; related test suites        | `cells/repository/collaboration/links/` provides same-repository issue-to-PR related-work links                                                                                      | Parent/child, blocked-by/blocking, duplicate and related work need distinct typed invariants; existing links do not implement those semantics.                       |
@@ -74,7 +74,7 @@ they do not supply a distributed project/repository transaction.
 
 Crab registers `Repository`/`REPOSITORIES`, `Directory`/`DIRECTORY` and
 `Organization`/`ORGANIZATIONS` in
-`crates/crab-server/src/cells/{application,runtime}.rs`. Typed target addresses,
+`server/src/cells/{application,runtime}.rs`. Typed target addresses,
 class-bound commands/reads and target-bound read receipts share native ingress,
 transactions and replay handling. Directory has explicit private initialization
 and its own schema/dispatch. Organization owns membership/invitation authority
@@ -269,7 +269,7 @@ Directory preparation
 is now required before serving nonempty author-enriched lists; its schema and
 repository/index formats are unchanged.
 
-[CELLAR.md](../../../crates/crab-server/CELLAR.md) already records a release
+[CELLAR.md](../../../server/CELLAR.md) already records a release
 blocker: the published SDK links SQLite 3.45.0, before the upstream WAL-reset
 fix. A matched dependency upgrade and native release qualification remain
 required; a UI smoke test cannot remove that blocker. Dependency changes need

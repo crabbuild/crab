@@ -46,7 +46,7 @@ self-session identity projection explicit. Reusing domain records and generating
 the client declarations replaces parallel hand-maintained models; the extra
 generation/check code is development-only and adds no production dependency.
 
-| Model family | Rust owner under `crates/crab-server/src` | Contract and boundary |
+| Model family | Rust owner under `server/src` | Contract and boundary |
 | --- | --- | --- |
 | Session and self identity | `auth/http/mod.rs` | Explicit authenticated/mode/user/CSRF response; self identity projects only issuer, subject and name. Private groups, tokens and session storage fields stay out. |
 | Public actors | `cells/directory/` | Stable actor UUID, chosen profile, version/timestamps and bounded public summary. A profile or handle grants no access. |
@@ -212,6 +212,6 @@ retaining 120 durable native objects. These are scoped local results; the
 enterprise gaps and provider/release gates above remain open.
 
 For deployment ownership, existing operator commands and unresolved release
-qualification, read [the runtime contract](../../../crates/crab-server/CELLAR.md),
-[deployment profiles](../../../crates/crab-server/deploy/README.md) and
-[operations guide](../../../crates/crab-server/deploy/operations.md).
+qualification, read [the runtime contract](../../../server/CELLAR.md),
+[deployment profiles](../../../server/deploy/README.md) and
+[operations guide](../../../server/deploy/operations.md).

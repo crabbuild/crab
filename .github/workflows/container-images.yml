@@ -92,7 +92,7 @@ jobs:
   server:
     name: Server image (${{ matrix.arch }})
     # Stable server publication stays blocked until native Cellar qualification
-    # passes (crates/crab-server/CELLAR.md), so only prereleases ship images.
+    # passes (server/CELLAR.md), so only prereleases ship images.
     if: contains(inputs.tag, '-')
     strategy:
       fail-fast: false
@@ -121,7 +121,7 @@ jobs:
         run: |
           set -euo pipefail
           git archive --format=tar HEAD | docker build \
-            --file crates/crab-server/deploy/Dockerfile \
+            --file server/deploy/Dockerfile \
             --build-arg "GIT_SHA=$(git rev-parse HEAD)" \
             --build-arg "CRAB_SERVER_VERSION=${TAG#v}" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
@@ -133,7 +133,7 @@ jobs:
         run: |
           export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}-$ARCH"
           test "$(docker run --rm "$CRAB_SERVER_IMAGE" --version)" = "crab-server ${TAG#v}"
-          crates/crab-server/deploy/smoke-quickstart.sh
+          server/deploy/smoke-quickstart.sh
 
       - name: Reject fixable high-severity image vulnerabilities
         run: |
@@ -215,7 +215,7 @@ jobs:
           set -euo pipefail
           export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}"
           playground="$SERVER_IMAGE:playground-${TAG#v}"
-          deploy=crates/crab-server/deploy
+          deploy=server/deploy
           docker compose -f "$deploy/compose.quickstart.yaml" -f "$deploy/compose.demo.yaml" \
             publish --yes --resolve-image-digests "$playground"
           # Exercise the public package without checkout files or registry credentials.
@@ -245,7 +245,7 @@ jobs:
           set -euo pipefail
           export CRAB_SERVER_IMAGE="$SERVER_IMAGE:${TAG#v}"
           team="$SERVER_IMAGE:playground-team-${TAG#v}"
-          python3 crates/crab-server/deploy/playground/team.py > "$RUNNER_TEMP/team.yaml"
+          python3 server/deploy/playground/team.py > "$RUNNER_TEMP/team.yaml"
           docker compose -f "$RUNNER_TEMP/team.yaml" publish --yes --resolve-image-digests "$team"
           export DOCKER_CONFIG="$RUNNER_TEMP/anonymous"
           unset CRAB_SERVER_IMAGE

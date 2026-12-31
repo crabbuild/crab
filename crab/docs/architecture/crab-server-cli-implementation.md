@@ -38,11 +38,11 @@ identities for the selected host.
 
 ### Browser sign-in
 
-Phase E also adds [browser approval](../../../crates/crab-server/docs/sign-in.md#crab-cli-browser-approval).
+Phase E also adds [browser approval](../../../server/docs/sign-in.md#crab-cli-browser-approval).
 Interactive login defaults to `--web`. The [CLI](../../../crates/crab-cli/src/cmd/hosted/device.rs)
 prints a code and a same-origin URL on stderr. Use `--headless` to skip browser
 launch. The [consent page](../../../packages/ui/src/app/device-login.tsx) asks
-for explicit approval. The [server](../../../crates/crab-server/src/auth/device.rs)
+for explicit approval. The [server](../../../server/src/auth/device.rs)
 issues a one-day `repo read:org` token through the same authority as Settings.
 Manual login with `--with-token` remains available.
 See the [CLI reference](https://crab.build/docs/cli/reference/crab-auth).
@@ -90,7 +90,7 @@ saved head and request ID to the same path. A cleanup retry cannot merge a
 second time. PR cleanup refuses to delete a fork or retarget stacked branches.
 
 Phase I adds [hosted repository administration](../../../crates/crab-cli/README.md#administer-hosted-repositories)
-and [guarded API operations](../../../crates/crab-server/docs/github-api.md#repository-administration).
+and [guarded API operations](../../../server/docs/github-api.md#repository-administration).
 The [administration scenario](../../scripts/e2e/hosted_admin.py) uses two
 accounts, Git and Chromium. It checks initial files, versioned edits,
 rename and name reuse, archived push rejection, fork synchronization,
@@ -112,7 +112,7 @@ The RustFS scenario exercises the normal 30-second request deadlines.
 During one run on a busy shared volume, invitation acceptance took 29.9 s.
 A loopback proxy observed 587 GETs, 10 HEADs, 25 LISTs, 543 PUTs and 87
 DELETEs in that window, including background work. This setup step uses
-the [full catalog transaction](../../../crates/crab-server/docs/cellar-architecture.md)
+the [full catalog transaction](../../../server/docs/cellar-architecture.md)
 for membership changes.
 
 After HTTP 504 during invitation acceptance, the
@@ -152,13 +152,13 @@ and lazy Git LFS checkout, and revoked access.
 ### Hosted Xet transfers
 
 The hosted test also checks
-[negotiated Xet uploads](../../../crates/crab-server/docs/git.md#upload-changed-chunks-with-crab),
+[negotiated Xet uploads](../../../server/docs/git.md#upload-changed-chunks-with-crab),
 a 4 KiB edit, rejection of invalid batches and session recovery. Recovery
 covers object data within a live server process. Ref and expected-tip
 receipts and reconciliation of uncertain Git publication remain open.
 
 Phase J adds [issue and PR operations](../../../crates/crab-cli/README.md#manage-issue-discussions)
-through [guarded discussion endpoints](../../../crates/crab-server/docs/github-api.md#issue-and-pull-request-operations).
+through [guarded discussion endpoints](../../../server/docs/github-api.md#issue-and-pull-request-operations).
 The [two-account scenario](../../scripts/e2e/hosted_discussions.py) checks
 lock enforcement, pin order, transfers, linked branches, retargeting,
 reviewer races, inline anchors, author-private drafts and publication.
@@ -173,7 +173,7 @@ requires an explicit read from the CLI.
 
 Phase K adds [snapshot reads](../../../crates/crab-cli/README.md#browse-hosted-files),
 [workspace search and personal work](../../../crates/crab-cli/README.md#search-and-check-personal-work)
-using the [native read routes](../../../crates/crab-server/docs/github-api.md#browsing-search-and-personal-work).
+using the [native read routes](../../../server/docs/github-api.md#browsing-search-and-personal-work).
 The [discovery scenario](../../scripts/e2e/hosted_discovery.py) compares Git
 object IDs and binary bytes across a branch update, searches a historical
 revision without the default branch index, and revokes repository access
@@ -191,7 +191,7 @@ four repositories and 32 paths per repository on the unindexed path.
 There is no idle polling or client-side repository traversal.
 
 Phase L adds [project operations](../../../crates/crab-cli/README.md#plan-work-with-projects)
-and [effective rulesets](../../../crates/crab-server/docs/github-api.md#projects-and-effective-rulesets).
+and [effective rulesets](../../../server/docs/github-api.md#projects-and-effective-rulesets).
 The [planning scenario](../../scripts/e2e/hosted_planning.py) reads a CLI-created
 board in Chromium, races item updates, revokes access to linked work and compares
 an inherited rule with protected and unrestricted Git pushes.
@@ -207,7 +207,7 @@ The adapter adds no object-store scans, per-file requests or idle polling.
 ### Release commands
 
 Phase M adds [hosted Git releases](../../../crates/crab-cli/README.md#publish-a-git-release)
-through the [Crab token routes](../../../crates/crab-server/docs/github-api.md#hosted-git-releases).
+through the [Crab token routes](../../../server/docs/github-api.md#hosted-git-releases).
 The [release scenario](../../scripts/e2e/hosted_releases.py) uses a writer,
 a reader, native browser requests and a fresh Git clone. It tests a moving
 branch, draft privacy, interrupted upload recovery, mismatched bytes, stale
@@ -226,7 +226,7 @@ The wider qualification matrix below remains open, including live multi-peer
 failover, stacked-branch retargeting, interrupted
 operations, packaged upgrades and provider-backed CI in N.
 
-Build the UI as described in the [server README](../../../crates/crab-server/README.md#from-source).
+Build the UI as described in the [server README](../../../server/README.md#from-source).
 Use Git, OpenSSL 3, Caddy, the AWS CLI and either RustFS or `moto_server`
 on PATH. Set `TMPDIR` to the test volume. The launcher creates an isolated
 local bucket for each invocation.
@@ -284,7 +284,7 @@ and origin selection order. Push also honors push-specific configuration.
 The `--direct-lfs` scenario repeats the publication test through a separate
 HTTPS origin for RustFS. It checks a signed whole-object PUT, signed GETs,
 incremental chunk reuse, lazy checkout, ref-only fetch and revoked access.
-See [delegated transfers](../../../crates/crab-server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+See [delegated transfers](../../../server/docs/git.md#delegate-large-lfs-transfers-to-s3)
 for deployment requirements and costs.
 
 The `--failover` scenario starts a second server on the same bucket with
@@ -383,7 +383,7 @@ checks the commit and SHA-256 in the checkout.
 For eligible download batches, the server checks up to four objects
 concurrently. A matching checksum HEAD avoids a receipt GET. Older objects
 without a supported checksum require an extra HEAD before ordinary
-verification. The [transfer contract](../../../crates/crab-server/docs/git.md#delegate-large-lfs-transfers-to-s3)
+verification. The [transfer contract](../../../server/docs/git.md#delegate-large-lfs-transfers-to-s3)
 describes the supported checksums and the scope of signed actions.
 
 On RustFS 1.0.0-rc.1 the 129 MiB signed push went from four GETs
@@ -547,8 +547,8 @@ Installed executable
 | [Hosted commands](../../../crates/crab-cli/src/cmd/hosted/mod.rs) | Keep clap definitions, prompts, validation, request sequencing and rendering per family. Add modules as each family lands. The command owns partial outcomes and decides whether a second side effect is safe. |
 | [HTTP client](../../../crates/crab-cli/src/cmd/hosted/client.rs), [repository selection](../../../crates/crab-cli/src/cmd/hosted/repo.rs) and [Git](../../../crates/crab-cli/src/cmd/hosted/git.rs) | Share origin/remote selection, authenticated HTTP, pagination and Git execution. Use the existing Tokio cancellation path and [CLI dependencies](../../../crates/crab-cli/Cargo.toml). Deserialize narrow response types. Keep GraphQL documents beside the operation and send variables separately. |
 | [crab-auth token storage](../../../crates/crab-auth/src/token_cache.rs) | Share locking, encryption and atomic persistence mechanics with a distinct typed opaque-credential store. No HTTP command or server policy in this crate. |
-| [Server router](../../../crates/crab-server/src/server/http/mod.rs), [GitHub API](../../../crates/crab-server/src/github/mod.rs) and [native dispatch](../../../crates/crab-server/src/github/native.rs) | Keep one path per operation. Add missing GitHub-compatible translations here. Re-enter the native HTTP boundary with the delegated principal and resolved UUID. Native owners retain grants, revisions, lifecycle, audit and publication. |
-| [Account credentials](../../../crates/crab-server/src/auth/account_credentials/authority.rs) and [profile UI](../../../packages/ui/src/features/profile/personal-access-tokens.tsx) | Own credential issuance and revocation. Add consent in the embedded UI and use the existing session and security audit authorities. |
+| [Server router](../../../server/src/server/http/mod.rs), [GitHub API](../../../server/src/github/mod.rs) and [native dispatch](../../../server/src/github/native.rs) | Keep one path per operation. Add missing GitHub-compatible translations here. Re-enter the native HTTP boundary with the delegated principal and resolved UUID. Native owners retain grants, revisions, lifecycle, audit and publication. |
+| [Account credentials](../../../server/src/auth/account_credentials/authority.rs) and [profile UI](../../../packages/ui/src/features/profile/personal-access-tokens.tsx) | Own credential issuance and revocation. Add consent in the embedded UI and use the existing session and security audit authorities. |
 
 Keep the CLI independent of `crab-server`, the storage SDK and any external
 `gh` process for hosted operations. The existing CLI still needs its storage
@@ -610,7 +610,7 @@ direct prefixes separate, with distinct access grants.
    repository-scoped actions. A login alone cannot supply a repository.
    In a clone, prefer a validated default set by `repo set-default`, then the
    sole recognized HTTPS remote on a configured host. Exclude `crab://`,
-   local paths and unrelated Git hosts. Recognize both [Git layouts](../../../crates/crab-server/docs/github-api.md).
+   local paths and unrelated Git hosts. Recognize both [Git layouts](../../../server/docs/github-api.md).
    Prompt on ambiguity in a terminal and fail with candidate names in scripts.
    A default names a remote and must be revalidated if its URL changes.
 3. Outside a clone, infer only a single signed-in host. `repo create NAME`
@@ -711,7 +711,7 @@ retry the first HTTP 502 once, before streaming any bytes. Respect a numeric
 deadline.
 
 Raw `crab api` requests, asset transfers, GraphQL POSTs and mutations
-never use this retry. The [resolver](../../../crates/crab-server/src/github/objects/mutations.rs)
+never use this retry. The [resolver](../../../server/src/github/objects/mutations.rs)
 generates native request IDs unless a supported mutation provides one.
 `clientMutationId` alone does not deduplicate requests. After a lost reply,
 query the target and require a matching receipt before claiming success.
@@ -818,14 +818,14 @@ For deleted commands test absence and rejection. No service fixture is
 needed for the retired client.
 
 Build the CLI as a separate executable. Add a process test alongside the
-[server HTTP harness](../../../crates/crab-server/src/tests/http/mod.rs) that
+[server HTTP harness](../../../server/src/tests/http/mod.rs) that
 starts authenticated Crab Server with deterministic identities and isolated
 storage. Launch the exact staged binary via a test-only argument or harness
 input.
 
 Never resolve `crab` from the developer's PATH. Use private homes, Git
 config, disposable trust roots and isolated credential stores. Keep the
-[Unix gh comparison](../../../crates/crab-server/src/github/tests/gh.rs)
+[Unix gh comparison](../../../server/src/github/tests/gh.rs)
 independent. Native Crab tests must also work without Unix sockets or `gh`.
 
 **Exit gate.** The moved commands preserve their behavior. Reclaimed spellings
@@ -874,7 +874,7 @@ token, missing scope, suspended account and invalid certificate. Revoke in
 Settings and prove a subsequent private read fails. Check all output streams,
 trace sinks and persisted metadata for accidental secret disclosure.
 
-The [authentication test](../../../crates/crab-server/src/github/tests/server_auth.rs)
+The [authentication test](../../../server/src/github/tests/server_auth.rs)
 runs the CLI against the Crab Server router through a loopback HTTPS relay with an ephemeral test CA,
 an isolated home, a local identity provider and an in-memory object store.
 
@@ -954,7 +954,7 @@ and browser visibility across two users. Clone an empty repository, push
 and read from a fresh clone. Include duplicate names, unknown owner, a
 dropped create reply, failed local checkout and an existing remote.
 
-Test pagination, rename and sparse filters with the [catalog cases](../../../crates/crab-server/src/api/catalog_browse/tests.rs).
+Test pagination, rename and sparse filters with the [catalog cases](../../../server/src/api/catalog_browse/tests.rs).
 No unbounded catalog scan or per-result detail fetch is allowed. Pass the
 [coexistence tests](#migration-and-coexistence-tests) for the shipped verbs.
 
@@ -968,8 +968,8 @@ the selected credential before atomically changing the active account.
 
 Use [RFC 8628](https://www.rfc-editor.org/rfc/rfc8628.html) with a public CLI
 client. The following routes are new. Use the existing browser sign-in,
-[session verification](../../../crates/crab-server/src/auth/state.rs) and
-[account issuance](../../../crates/crab-server/src/auth/account_credentials/authority.rs).
+[session verification](../../../server/src/auth/state.rs) and
+[account issuance](../../../server/src/auth/account_credentials/authority.rs).
 Keep credential creation authorized by the approving browser session only.
 
 | Stage | Device login contract |
@@ -1000,7 +1000,7 @@ Each additional pending
 poll adds one GET and zero writes, with at most 120 scheduled polls per flow.
 No slot HEAD, LIST or DELETE is required. These counts exclude transport
 retries, session and account checks, credential issuance and API verification.
-The [request-count test](../../../crates/crab-server/src/auth/device_tests.rs)
+The [request-count test](../../../server/src/auth/device_tests.rs)
 checks the pending path at the storage boundary.
 
 At redemption load the approving session through its stored internal
@@ -1010,7 +1010,7 @@ Never save the raw browser cookie, PAT or device code in a flow record.
 A competing claimant or lost issuance response cannot retrieve the secret
 again. Expose non-secret status and allow the owner to cancel or revoke an
 orphan in Settings before starting over. Keep the existing [credential
-recovery rules](../../../crates/crab-server/docs/sign-in.md#exact-pats3-request-recovery).
+recovery rules](../../../server/docs/sign-in.md#exact-pats3-request-recovery).
 No refresh token is issued for a PAT.
 
 **Exit gate.** Drive an actual browser and terminal through approval and
@@ -1021,7 +1021,7 @@ accounts, recheck both API and Git identity. Revoke the PAT and test both.
 
 ### F. Labels, issues and repository search · after D
 
-Use the [REST label routes](../../../crates/crab-server/src/github/rest.rs)
+Use the [REST label routes](../../../server/src/github/rest.rs)
 for list, create, edit and delete. Implement clone as a bounded comparison
 of source and destination with per-label results. Refuse overwrites without
 explicit intent. Use GraphQL `createIssue`, `updateIssue`, `addComment`,
@@ -1036,13 +1036,13 @@ Reject unsupported filters and duplicate-close reasons before writing.
 **Exit gate.** Create an issue and PR with the same number, then comment,
 edit, label, close and reopen only the issue. Inspect both from another
 account. Test label clone conflict, pagination and permission loss halfway
-through a batch. Use [role boundaries](../../../crates/crab-server/docs/sign-in.md)
+through a batch. Use [role boundaries](../../../server/docs/sign-in.md)
 to distinguish participation from label definition management and deletion.
 
 ### G. PR authoring and review · after C and D
 
 Implement `pr create/list/view/status/checkout/diff/edit/comment/ready/review/close/reopen`.
-Use the [GraphQL operations](../../../crates/crab-server/src/github/schema.graphql)
+Use the [GraphQL operations](../../../server/src/github/schema.graphql)
 and the [PR sequencing rules](crab-server-cli.md#second-release-delivery-order).
 Resolve explicit numbers or URLs first. Without an argument, resolve the
 current pushed branch and exact head repository. Refuse ambiguous matches.
@@ -1056,7 +1056,7 @@ diverged branch. Keep unified diff bytes separate from human commentary.
 For approval and change requests, take the inspected OID from the verified
 checkout or a Crab-specific `pr review --match-head-commit OID`. Require
 the flag when the checkout cannot establish the reviewed commit. Compare
-it to live PR detail and send that exact `commitOID` in the [review mutation](../../../crates/crab-server/src/github/objects/mutations.rs).
+it to live PR detail and send that exact `commitOID` in the [review mutation](../../../server/src/github/objects/mutations.rs).
 
 Omitting it would let the server select a newer head. Support immediate
 comments. Use the separate Phase J operations for base changes, pending
@@ -1071,7 +1071,7 @@ a fork with a missing remote and then with a verified one.
 ### H. Checks, merge and cleanup · after G
 
 Use the head commit's `statusCheckRollup` for `pr checks`. Paginate contexts
-and prove the [resolver](../../../crates/crab-server/src/github/objects/discussions.rs)
+and prove the [resolver](../../../server/src/github/objects/discussions.rs)
 does not silently truncate its bounded native scan. If incomplete, report
 unknown until continuation is supported. Watch only when requested, with
 a deadline and cancellation. A moved head invalidates the original result.
@@ -1082,7 +1082,7 @@ Check the merged flag and resulting commit. Keep queued, rejected and
 uncertain outcomes distinct. Do not infer permission from a green rollup.
 
 For `--delete-branch` validate support before merging. Add a protected
-adapter to the [native head-branch operation](../../../crates/crab-server/src/api/pulls/head_branch/mod.rs)
+adapter to the [native head-branch operation](../../../server/src/api/pulls/head_branch/mod.rs)
 using the preview's source UUID, PR version, saved head OID and request ID.
 Require separate confirmation for any stacked-PR retargeting. A cleanup
 failure after merge reports the merge OID and retries cleanup only.
@@ -1109,7 +1109,7 @@ through Git LFS and stores the reconstructed file as a standard LFS object.
 | I-B.1 Remote selection | Resolve the explicit remote, branch push remote, Git push default, branch remote, then `origin`. Check the configured and effective push URLs before loading any project environment. Reject ambiguous or rewritten destinations. Keep the direct storage selector for checkouts without a Git default. | Use a checkout with HTTPS and `crab://` remotes. Switch the push destination. Test invalid overrides, multiple URLs, a missing login and revocation. No implicit mirroring or cross-transport retry. |
 | I-B.2 Existing local repositories | Add `repo create --source DIR [--remote NAME] [--push]` with the Phase D preflight. Bind publication to the confirmed clone URL and the selected local branch. | Reject a remote collision before creating. Verify that a rejected first push preserves the local history and reports the already-created repository. |
 | I-B.3 Git operations | Keep the native concurrent push and staging pipeline for storage. For HTTPS, pin the login generation, use Git receive and respect branch rules. Hosted ship uses Git filters before committing. Use the signed-in HTTPS transport for clone and pull without reading direct storage configuration. Keep Git branch tracking, cancellation and conflict detection. | Verify the commit in a fresh clone. Reject unsupported storage flags before local mutations. Check dry-run, local-only ship, JSON output, protected branches and a failed push after commit. |
-| I-B.4 Large files | Use installed Git LFS filters and pre-push hooks for tracked files. Require the server to verify content before publishing refs. Detect oversized untracked blobs early and explain tracking without rewriting history. | Push a file larger than the [128 MiB Git object limit](../../../crates/crab-server/docs/git.md#apply-receive-limits). Check the pointer in Git and SHA-256 of the reconstructed file. |
+| I-B.4 Large files | Use installed Git LFS filters and pre-push hooks for tracked files. Require the server to verify content before publishing refs. Detect oversized untracked blobs early and explain tracking without rewriting history. | Push a file larger than the [128 MiB Git object limit](../../../server/docs/git.md#apply-receive-limits). Check the pointer in Git and SHA-256 of the reconstructed file. |
 | I-B.5 Native Xet | Add a server-authorized, repository-bound upload session for batched missing-chunk queries, bounded payloads and integrity-checked recipes. Bind content to the repository before publishing refs. Do not expose storage credentials or deduplication results for inaccessible data. | Repeat a large upload, change a small region and measure bytes and requests. Reject corrupt or absent content and verify access revocation before commit. |
 | I-B.6 Recovery | Persist resumable transfer receipts bound to host, repository UUID, account, ref and expected tip. Report transfer progress and reconcile uncertain publication before retry. | Interrupt upload and publication separately. Resume verified bytes only and reject stale refs or changed accounts. |
 | I-B.7 Qualification | Exercise Git history and multi-GB content on RustFS and supported providers. Track per-operation requests, bytes, staging disk, memory and latency under contention. | Run clean and incremental pushes, failed transfers, mixed remotes and cold clones. Verify object IDs, file digests and untouched alternate remotes. |
@@ -1178,16 +1178,16 @@ after enrichment and before publication.
 
 | Work and prerequisites | Proposed API and CLI behavior | Independent proof |
 | --- | --- | --- |
-| I. Repository administration after D | Expose `repo edit/rename/archive/unarchive` through guarded metadata, name and archive operations. Use current field versions. Add initial-file options to creation from the native template catalog. Support `repo gitignore` and `repo license` list/view only for that catalog. Wrap [fork creation](../../../crates/crab-server/src/git_import/mod.rs) and [sync](../../../crates/crab-server/src/api/fork_sync.rs) with preview and captured upstream/fork OIDs. | Clone an initialized repo and check file contents. Rename without changing UUID, deny push while archived, then unarchive. Fork and fast-forward from upstream. Reject diverged tips and stale versions. |
-| I. Deletion after guarded identity is available | Add a deletion preview and conditional submit. Return UUID, canonical name, version, eligibility and private-fork impact from [deletion](../../../crates/crab-server/src/api/repository_deletion.rs). Require `delete_repo`, current rights, explicit target and confirmation. Abort on any change in confirmed identity or scope of deletion. | Deny personal repositories, wrong roles and missing scope. Race rename/name reuse. Confirm deletion removes only intended catalog entries and exercise restoration through the existing organization UI. |
+| I. Repository administration after D | Expose `repo edit/rename/archive/unarchive` through guarded metadata, name and archive operations. Use current field versions. Add initial-file options to creation from the native template catalog. Support `repo gitignore` and `repo license` list/view only for that catalog. Wrap [fork creation](../../../server/src/git_import/mod.rs) and [sync](../../../server/src/api/fork_sync.rs) with preview and captured upstream/fork OIDs. | Clone an initialized repo and check file contents. Rename without changing UUID, deny push while archived, then unarchive. Fork and fast-forward from upstream. Reject diverged tips and stale versions. |
+| I. Deletion after guarded identity is available | Add a deletion preview and conditional submit. Return UUID, canonical name, version, eligibility and private-fork impact from [deletion](../../../server/src/api/repository_deletion.rs). Require `delete_repo`, current rights, explicit target and confirmation. Abort on any change in confirmed identity or scope of deletion. | Deny personal repositories, wrong roles and missing scope. Race rename/name reuse. Confirm deletion removes only intended catalog entries and exercise restoration through the existing organization UI. |
 | [I-B. Publication](#phase-i-b-unified-hosted-and-serverless-publication) after C and D | Select the transport by Git remote and keep hosted writes under server policy. | Compare commit IDs and payload digests in fresh hosted and direct checkouts. |
-| J. Collaboration after F and G | Add repository-scoped `issue develop/lock/unlock/pin/unpin/transfer`, `pr lock/unlock/update-branch`, reviewer requests, base change, inline/pending review and [auto-merge](../../../crates/crab-server/src/api/pulls/auto_merge/mod.rs) as separate operations. Bind source, destination, author and comparison to current revisions. | Inspect created branch and linked issue, transferred destination and old link. Verify a locked discussion blocks an unauthorized reply. Review a specific diff position. Race reviewer removal, tip movement and revocation during queued merge. |
-| K. Browse and discovery after D and F | Map `repo read-dir/read-file` to commit-pinned tree/blob reads. Expose `search code/repos`, workspace `search issues/prs` and `status` through [catalog, search and personal work](../../../crates/crab-server/src/api/mod.rs). Use server cursors and honor indexing. | Compare bytes to Git at the pinned commit. Detect changed cursors, disabled indexing and mid-page revocation. A user's inbox must exclude inaccessible repositories without enumerating them client-side. |
-| L. Planning and policy after F | Add `project` list/view/create/edit/copy/close, field and item commands, links and templates only for supported [repository](../../../crates/crab-server/src/api/projects/mod.rs) or [organization](../../../crates/crab-server/src/api/organizations/projects/mod.rs) scope. Preserve item versions and collection revisions. Add `ruleset list/view/check` with server-computed inherited policy. | Read a CLI-created board in the UI. Simultaneously edit one item and show a conflict. Verify redaction on a linked private issue. Compare an effective rule result with a real protected push. |
-| M. Hosted releases after D | Map `release list/view/create/edit/delete` to [release](../../../crates/crab-server/src/api/releases/mod.rs) records by tag and number. Resolve the exact target OID. Stream `upload/download/delete-asset` operations with version, request ID where supported, size and SHA-256. | Verify draft privacy, tag OID in a fresh clone and attachment bytes by independent download. Interrupt upload, reject stale edit and digest mismatch, confirm deletion from another client. |
-| N. Hosted CI after H | Expose `workflow list/view` and `run list/view/watch/rerun` against [provider connection history and retry](../../../crates/crab-server/src/api/integrations/mod.rs). Bind repository, connection, provider, run and commit. Only expose actions the provider supports and the account may perform. | Dispatch a real test run, observe provider and Crab state, retry exactly one failed run, cancel the watcher without cancelling the job and check access revocation. Qualify each provider independently. |
+| J. Collaboration after F and G | Add repository-scoped `issue develop/lock/unlock/pin/unpin/transfer`, `pr lock/unlock/update-branch`, reviewer requests, base change, inline/pending review and [auto-merge](../../../server/src/api/pulls/auto_merge/mod.rs) as separate operations. Bind source, destination, author and comparison to current revisions. | Inspect created branch and linked issue, transferred destination and old link. Verify a locked discussion blocks an unauthorized reply. Review a specific diff position. Race reviewer removal, tip movement and revocation during queued merge. |
+| K. Browse and discovery after D and F | Map `repo read-dir/read-file` to commit-pinned tree/blob reads. Expose `search code/repos`, workspace `search issues/prs` and `status` through [catalog, search and personal work](../../../server/src/api/mod.rs). Use server cursors and honor indexing. | Compare bytes to Git at the pinned commit. Detect changed cursors, disabled indexing and mid-page revocation. A user's inbox must exclude inaccessible repositories without enumerating them client-side. |
+| L. Planning and policy after F | Add `project` list/view/create/edit/copy/close, field and item commands, links and templates only for supported [repository](../../../server/src/api/projects/mod.rs) or [organization](../../../server/src/api/organizations/projects/mod.rs) scope. Preserve item versions and collection revisions. Add `ruleset list/view/check` with server-computed inherited policy. | Read a CLI-created board in the UI. Simultaneously edit one item and show a conflict. Verify redaction on a linked private issue. Compare an effective rule result with a real protected push. |
+| M. Hosted releases after D | Map `release list/view/create/edit/delete` to [release](../../../server/src/api/releases/mod.rs) records by tag and number. Resolve the exact target OID. Stream `upload/download/delete-asset` operations with version, request ID where supported, size and SHA-256. | Verify draft privacy, tag OID in a fresh clone and attachment bytes by independent download. Interrupt upload, reject stale edit and digest mismatch, confirm deletion from another client. |
+| N. Hosted CI after H | Expose `workflow list/view` and `run list/view/watch/rerun` against [provider connection history and retry](../../../server/src/api/integrations/mod.rs). Bind repository, connection, provider, run and commit. Only expose actions the provider supports and the account may perform. | Dispatch a real test run, observe provider and Crab state, retry exactly one failed run, cancel the watcher without cancelling the job and check access revocation. Qualify each provider independently. |
 
-The [delegation helper](../../../crates/crab-server/src/github/native.rs)
+The [delegation helper](../../../server/src/github/native.rs)
 streams file and release bodies through the protected router. Keep bounded
 JSON metadata separate from these transfers. Preserve content
 length, media type, range semantics where supported, cancellation, admission
@@ -1421,7 +1421,7 @@ wrong service. Use one home for coexistence and separate homes for witnesses.
   [drift](../../../crates/crab-cli/tests/schema_drift.rs) and
   [validation](../../../crates/crab-cli/tests/schema_validate.rs). Preserve
   existing schema fixtures. Register new types as part of the API change.
-  Run the affected [server contract tests](../../../crates/crab-server/src/github/tests/mod.rs).
+  Run the affected [server contract tests](../../../server/src/github/tests/mod.rs).
 - **Dedicated integration gate.** Build the embedded UI from its lockfile
   before the server. Run UI type, unit and browser tests for consent. Run
   the staged CLI with real Git, an HTTPS server, native Cells and an isolated

@@ -5,7 +5,7 @@ requests, plan work and query datasets at a specific commit.
 
 ## Development
 
-Start [Crab Server locally](../../crates/crab-server/deploy/README.md#start-locally-with-docker-compose)
+Start [Crab Server locally](../../server/deploy/README.md#start-locally-with-docker-compose)
 on port 8788. Run these commands from `packages/ui/` with Node.js 22.12 or newer.
 
 ```sh
@@ -27,7 +27,7 @@ To trace the request behind the toolbar, [follow one preview](docs/previews.md#f
 ### Sign in locally
 
 Vite preserves the browser's Host and Origin. For
-[local SSO](../../crates/crab-server/deploy/oidc/README.md), use matching URLs.
+[local SSO](../../server/deploy/oidc/README.md), use matching URLs.
 
 | Setting | Value |
 | --- | --- |
@@ -54,7 +54,7 @@ npm run test:browser
 npm run build
 ```
 
-Rebuild the UI **before** [building Crab Server](../../crates/crab-server/README.md#from-source).
+Rebuild the UI **before** [building Crab Server](../../server/README.md#from-source).
 The Rust build embeds `dist/`.
 
 - [Check repository navigation](docs/browsing.md#check-repository-navigation)
@@ -92,7 +92,7 @@ cargo test -p crab-server --locked --lib \
   api::contracts::export_browser_contracts -- --ignored
 ```
 
-The [Rust generator](../../crates/crab-server/src/api/contracts.rs) maps JSON
+The [Rust generator](../../server/src/api/contracts.rs) maps JSON
 numbers to `number` and UUIDs to `string`. The server still checks input,
 permissions, versions and retries. See [enterprise coverage](../../crab/docs/architecture/enterprise-server-ui.md).
 

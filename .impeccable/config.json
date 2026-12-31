@@ -16,7 +16,7 @@
         "rule": "overused-font",
         "value": "geist",
         "files": [
-          "crates/crab-server/deploy/oidc/themes/crab/login/resources/css/crab.css"
+          "server/deploy/oidc/themes/crab/login/resources/css/crab.css"
         ],
         "createdAt": "2026-11-23T08:01:39.931Z",
         "reason": "Agent decision: Keycloak uses the same existing Geist typography as Crab’s shadcn UI, as requested for design consistency."

@@ -93,7 +93,7 @@ nothing about reading the corresponding data files.
 
 ## Format coverage
 
-The [engine suite](../../../crates/crab-server/tests/qualify_iceberg.py) and
+The [engine suite](../../../server/tests/qualify_iceberg.py) and
 [architecture workflow](../../../.github/workflows/architecture.yml) pin
 Spark 4.0.3 with Iceberg Java 1.11.0, PyIceberg 0.12.0, DuckDB 1.5.4 and Trino
 484. Each row describes what the code and fixtures cover. A passing run must
@@ -133,17 +133,17 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
 ## P0 — Protect published results and scale publication
 
 1. **Validate physical data.** The publication observer in
-   `crates/crab-server/src/iceberg/dependencies/mod.rs` decodes each distinct
+   `server/src/iceberg/dependencies/mod.rs` decodes each distinct
    manifest once per table and evaluates deletes separately in each owning
-   snapshot. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/physical/mod.rs)
+   snapshot. The [physical reader](../../../server/src/iceberg/dependencies/physical/mod.rs)
    checks Parquet ranges, decodes all Parquet columns and bounded Avro, and validates
-   explicit lineage values by field ID. The [equality reader](../../../crates/crab-server/src/iceberg/dependencies/equality/mod.rs)
+   explicit lineage values by field ID. The [equality reader](../../../server/src/iceberg/dependencies/equality/mod.rs)
    handles multi-column keys, nulls, strict sequence ordering and global
-   or partition-specific applicability. The [snapshot verifier](../../../crates/crab-server/src/iceberg/dependencies/lineage/mod.rs)
+   or partition-specific applicability. The [snapshot verifier](../../../server/src/iceberg/dependencies/lineage/mod.rs)
    reconciles stored IDs, inherited ranges and deleted positions. The
-   [delete verifier](../../../crates/crab-server/src/iceberg/dependencies/deletes/mod.rs)
+   [delete verifier](../../../server/src/iceberg/dependencies/deletes/mod.rs)
    checks retained files through branching and vector replacement. The
-   [rewrite comparison](../../../crates/crab-server/src/iceberg/dependencies/deletes/rewrite/mod.rs)
+   [rewrite comparison](../../../server/src/iceberg/dependencies/deletes/rewrite/mod.rs)
    binds live values to row IDs across changed files on retained replacement
    edges. Nested schema evolution, physical type compatibility and
    non-replacement operations still need independent checks. Extend the cross-path
@@ -152,7 +152,7 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
 2. **Scale to long histories.** A persistent, disposable per-server index
    reuses parsed summaries across commits. Bound, immutable provider versions
    can replace reads of manifests, lists, data files and Puffin vectors
-   with HEADs. The [physical reader](../../../crates/crab-server/src/iceberg/dependencies/source.rs)
+   with HEADs. The [physical reader](../../../server/src/iceberg/dependencies/source.rs)
    checks response identity across ranges. Other sources need fresh bytes.
    Larger inventories use streaming LIST for remaining partial reads. The
    server bounds distinct manifests, live file references and retained v3
@@ -167,7 +167,7 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    Measure long uploads that outlive a turn and contention with other engines
    that skip the queue. Keep schema edits separate from append retries.
 3. **Prove recovery and retention together.** Reuse the
-   [two-replica fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs).
+   [two-replica fixture](../../../server/src/server/peer_e2e_tests/iceberg.rs).
    It covers owner loss around catalog publication and after scheduled
    compaction, branch review, pinned reads and restore. The
    [mixed workload](iceberg-scale-qualification.md#mixed-traffic-during-compaction-failover)
@@ -210,7 +210,7 @@ distributed joins and shuffles.
 
 ### Tables priorities after handoff qualification
 
-Use the [Tables browser guide](../../../crates/crab-server/docs/browser.md#iceberg-sql-workbench)
+Use the [Tables browser guide](../../../server/docs/browser.md#iceberg-sql-workbench)
 as the baseline for these checks.
 
 1. **Resume large catalog searches.** Finder builds a server index with

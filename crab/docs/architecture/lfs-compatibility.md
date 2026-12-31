@@ -1,6 +1,6 @@
 # LFS Compatibility Layer
 
-For ordinary Git LFS over HTTPS, start with [Crab Server](../../../crates/crab-server/docs/git.md#git-lfs-transfers).
+For ordinary Git LFS over HTTPS, start with [Crab Server](../../../server/docs/git.md#git-lfs-transfers).
 This matrix covers the independent direct-storage CLI.
 
 ![Git holds a small pointer. The LFS object holds the corresponding payload.](../../../diagram/crab-lfs/pointer.svg)

@@ -87,7 +87,7 @@ does no range reads. The totals include overlapping maintenance work.
 ## How to reproduce
 
 Use the [fixture prerequisites](../../scripts/e2e/run_serverless_git_rustfs.py)
-and [server build instructions](../../../crates/crab-server/docs/development.md).
+and [server build instructions](../../../server/docs/development.md).
 Build the baseline and candidate in their own checkouts from each root.
 
 ```sh

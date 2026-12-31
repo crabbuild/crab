@@ -19,7 +19,7 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(path.join(root, 'crab/scripts/release'), { recursive: true });
   copyFileSync(bumpScript, path.join(root, 'crab/scripts/release/bump-version.sh'));
-  const members = [...manifests, ['crates/crab-server', 'crab-server']];
+  const members = [...manifests, ['server', 'crab-server']];
   writeFileSync(path.join(root, 'Cargo.toml'), `[workspace]\nresolver = "3"\nmembers = ${JSON.stringify(members.map(([dir]) => dir))}\n\n[workspace.dependencies]\ncrab-auth-server = { version = "=2.0.0", path = "crates/crab-auth-server" }\ncrab-cache-server = { version = "=2.0.0", path = "crates/crab-cache-server" }\n`);
   for (const [dir, name] of members) {
     mkdirSync(path.join(root, dir, 'src'), { recursive: true });

@@ -22,7 +22,7 @@ Open [Data Studio](/docs/server/datasets/data-studio) to inspect files and named
 
 ## Connect the Hugging Face CLI to Crab Server
 
-If your operator has enabled the [Hugging Face Hub listener](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/huggingface.md), you can upload and download directly with `hf`. Get the Hub endpoint from your operator or the repository’s **Code** menu. It can differ from the browser URL.
+If your operator has enabled the [Hugging Face Hub listener](https://github.com/crabbuild/crab/blob/main/server/docs/huggingface.md), you can upload and download directly with `hf`. Get the Hub endpoint from your operator or the repository’s **Code** menu. It can differ from the browser URL.
 
 For private repositories or uploads, create a Crab personal access token with the `repo` scope under **Settings → Personal access tokens**. Supply it as `HF_TOKEN` through your secret manager in a dedicated shell. Use your own endpoint and repository in these examples.
 
@@ -62,7 +62,7 @@ For a dataset with several shards, commit a root `crab-datasets.json` to group t
 | --- | --- | --- |
 | Parquet file or named split | Data Studio | Git commit |
 | Iceberg table | [Tables](/docs/server/tables) | Commit and snapshot ID |
-| Private Lance trial | [Managed Lance preview](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/managed-lance.md) | Exact Git-backed Lance revision |
+| Private Lance trial | [Managed Lance preview](https://github.com/crabbuild/crab/blob/main/server/docs/managed-lance.md) | Exact Git-backed Lance revision |
 
 Use disposable private repositories for managed Lance trials. Production qualification is still in progress.
 
@@ -83,7 +83,7 @@ SELECT count(*) AS rows_in_snapshot FROM data;
 In the development build on `main`, start from a trusted commit with a complete JSONL or Parquet profile. This workflow goes beyond the alpha.4 walkthrough.
 
 1. Open **Datasets → Profile → Quality report**. Choose **Require a quality check** and set the allowed decrease in rows.
-2. Review the generated workflow and file list before committing. Follow the [runner and approval steps](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#require-a-dataset-quality-check) to require the workflow in branch protection.
+2. Review the generated workflow and file list before committing. Follow the [runner and approval steps](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#require-a-dataset-quality-check) to require the workflow in branch protection.
 3. On a trusted test branch, remove a required field. Confirm the pull request blocks the merge, then restore the field and check that the comparison passes.
 
 ## Reuse the reviewed revision

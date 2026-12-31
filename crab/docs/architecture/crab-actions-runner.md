@@ -5,8 +5,8 @@ unchanged workflows in gVisor sandboxes on branch and tag pushes,
 same-repository pull requests, merge queue candidates, manual dispatches
 and UTC schedules. Required checks gate merges. Public and private
 repositories both require an operator to sign an
-[approval](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment) of
-the workflow. The [workflow guide](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
+[approval](../../../server/CELLAR.md#actions-executor-enrollment) of
+the workflow. The [workflow guide](../../../server/docs/checks.md#inspect-native-workflow-sources)
 lists what a workflow can use.
 
 ### Phase 6 progress
@@ -100,8 +100,8 @@ A repeated Cell request reads its original receipt. A replay from Git checks
 the wire request against the accepted transaction on either path. An annotated
 tag keeps both its tag object and the commit the runner checks out.
 
-See [the append and replay tests](../../../crates/crab-server/src/cells/repository/git_log/tests.rs)
-and [the Git and HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs).
+See [the append and replay tests](../../../server/src/cells/repository/git_log/tests.rs)
+and [the Git and HTTP tests](../../../server/src/api/actions_tests.rs).
 
 The sections below keep earlier decisions and measurements with their dates.
 
@@ -161,14 +161,14 @@ reflects the provider-neutral pipeline API on the qualification revision.
 
 | Surface | Existing behavior and source | Reuse or change |
 | --- | --- | --- |
-| Cell composition | `crates/crab-server/src/cells/runtime.rs`: external Cellar node, native class graph, `containers: None`, empty container declarations | Wire the engine and execution class deliberately |
-| Cell dispatch | `crates/crab-server/src/cells/address.rs`, `application.rs`: Repository/Directory/Organization addresses; synchronous transactional commands and bounded replies | Add the run authority and asynchronous orchestration outside SQL callbacks |
-| Durable recovery | `crates/crab-server/src/cells/application/issue_transfer_recovery.rs`: alarm-driven cross-Cell delivery and acknowledgement | Follow its transactional outbox pattern; coordinate the single alarm deadline |
-| Publication events | `crates/crab-server/src/git/receive/publish.rs`, `server/webhooks.rs`: reserve before publication; require exact immutable publication receipt | Native trigger reservation must not depend on a webhook subscription |
-| Connected CI | `crates/crab-server/src/api/integrations/pipelines/mod.rs` and `crates/crab-server/src/cells/repository/integrations/pipelines.rs` | Preserve dispatch identity, provider build binding and exact-SHA confirmation. Native workflows require no connection. |
-| Required checks | `crates/crab-server/src/cells/repository/checks/required.rs`: one Repository snapshot for head/candidate reports | Add native workflow provenance; preserve the final publication check |
-| Queue candidates | `crates/crab-server/src/api/pulls/candidate.rs`, `auto_merge/queue.rs` | Reuse the exact prepared candidate and its live prefix/order proof |
-| Machine identity | `crates/crab-server/src/auth/git_tokens.rs`: deploy/automation credentials deliberately Git-only | Add narrow attempt grants; do not widen existing tokens |
+| Cell composition | `server/src/cells/runtime.rs`: external Cellar node, native class graph, `containers: None`, empty container declarations | Wire the engine and execution class deliberately |
+| Cell dispatch | `server/src/cells/address.rs`, `application.rs`: Repository/Directory/Organization addresses; synchronous transactional commands and bounded replies | Add the run authority and asynchronous orchestration outside SQL callbacks |
+| Durable recovery | `server/src/cells/application/issue_transfer_recovery.rs`: alarm-driven cross-Cell delivery and acknowledgement | Follow its transactional outbox pattern; coordinate the single alarm deadline |
+| Publication events | `server/src/git/receive/publish.rs`, `server/webhooks.rs`: reserve before publication; require exact immutable publication receipt | Native trigger reservation must not depend on a webhook subscription |
+| Connected CI | `server/src/api/integrations/pipelines/mod.rs` and `server/src/cells/repository/integrations/pipelines.rs` | Preserve dispatch identity, provider build binding and exact-SHA confirmation. Native workflows require no connection. |
+| Required checks | `server/src/cells/repository/checks/required.rs`: one Repository snapshot for head/candidate reports | Add native workflow provenance; preserve the final publication check |
+| Queue candidates | `server/src/api/pulls/candidate.rs`, `auto_merge/queue.rs` | Reuse the exact prepared candidate and its live prefix/order proof |
+| Machine identity | `server/src/auth/git_tokens.rs`: deploy/automation credentials deliberately Git-only | Add narrow attempt grants; do not widen existing tokens |
 | UI | `packages/ui/src/features/settings/integrations.tsx`, `features/pull-requests/checks.tsx`, `lib/repository-route.ts` | Reuse check presentation; add native run navigation and controls |
 | Local pipelines | `crates/crab-workflow/src/{yaml,scheduler,executor}.rs`: `crab.yaml`, local DAG and stage execution | Leave its grammar and local scheduler contract with that product |
 
@@ -298,7 +298,7 @@ host-authenticated, target-bound control; a caller-supplied run UUID is no grant
 
 ### Process topology
 
-Use the [private runner](../../../crates/crab-server/CELLAR.md#private-actions-runners)
+Use the [private runner](../../../server/CELLAR.md#private-actions-runners)
 through the `crab-server runner` subcommand.
 It starts a Cellar execution node and private health/peer transport, without
 public repository routes. Share native application registration and product
@@ -318,12 +318,12 @@ third-party machines with access to only one repository.
 
 ### Small implementation ownership map
 
-- `crates/crab-server/src/actions/`: parsing, validated plan, execution policy,
+- `server/src/actions/`: parsing, validated plan, execution policy,
   native driver and output transport; split only around actual responsibilities.
-- `crates/crab-server/src/cells/repository/actions/`: registry, admission, run
+- `server/src/cells/repository/actions/`: registry, admission, run
   index, outboxes and provider-bound check receipts.
-- `crates/crab-server/src/cells/actions/`: ActionRun state, scheduling and recovery.
-- `crates/crab-server/src/api/actions/`: repository-authorized HTTP presentation
+- `server/src/cells/actions/`: ActionRun state, scheduling and recovery.
+- `server/src/api/actions/`: repository-authorized HTTP presentation
   and commands, checkout and output capability admission.
 - Existing `auth/`, `git/`, `server/`, `cli/`, and deployment owners retain their
   respective boundaries. Package the sandbox step executable from this product
@@ -728,7 +728,7 @@ an actionable error, rather than silently running tests on pointer text.
 The official [checkout v4 URL builder](https://github.com/actions/checkout/blob/11d5960a326750d5838078e36cf38b85af677262/src/url-helper.ts)
 requests `/{owner}/{name}` over HTTP without a `.git` suffix. The Phase 0
 probe observed both `info/refs` and `git-upload-pack` at this address.
-`crates/crab-server/src/git/mod.rs` requires the suffix in `transport_tail`,
+`server/src/git/mod.rs` requires the suffix in `transport_tail`,
 `advertise` and `upload_pack`. The shared HTTP boundary uses it to resolve
 repository identity. Phase 3 must serve the observed paths under the
 job-scoped origin using the existing read owner. Test the action against
@@ -863,7 +863,7 @@ and network combination in Phase 0.
 
 Cellar 0.3.0 starts `runsc` sandboxes without a network, and its helper needs
 `runc`. Crab therefore opens a path of its own for the servers that
-[an approval names](../../../crates/crab-server/CELLAR.md#network-access-for-jobs).
+[an approval names](../../../server/CELLAR.md#network-access-for-jobs).
 A small proxy runs in the sandbox under another user than the job. It passes
 each HTTPS request over the streams of a container exec to `crab-server`, which
 checks the host, port and TLS server name and opens the connection. A sandbox
@@ -952,7 +952,7 @@ Actions admission, and test unread result/DELETE replies across restore.
 ### Proposed initial product budgets
 
 These are the original design targets. For current enrollment, use the
-[signed v8 profile](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+[signed v8 profile](../../../server/CELLAR.md#concurrent-jobs)
 and [Linux CI timeout contract](crab-actions-implementation.md#1d-make-long-builds-predictable).
 The 150-minute limit supersedes the original one-hour proposal.
 
@@ -1114,7 +1114,7 @@ change/release requirement recorded here.
 #### Phase 0 results and remaining gates
 
 Evidence from 2026-12-12 on Crab `48c316ed31b8` plus the
-[qualification fixtures](../../../crates/crab-server/tests/actions/).
+[qualification fixtures](../../../server/tests/actions/).
 Select [act v0.2.99](https://github.com/nektos/act/tree/9ae6f10002ba61c3af7112d2a2df1458e22d872a)
 (MIT, Go 1.26.11) for the single-job prototype. This choice remains
 provisional pending the broader corpus and remaining lifecycle gates.
@@ -1161,7 +1161,7 @@ resolves `runs-on` expressions in place.
 
 #### Unchanged Node workflow
 
-The [section 4 fixture](../../../crates/crab-server/tests/actions/node.yml)
+The [section 4 fixture](../../../server/tests/actions/node.yml)
 ran unchanged in two push events. Both started after `main` advanced to the
 broken revision. The test created a real repository containing the workflow,
 a package and a lockfile with no external dependencies. It served Git protocol
@@ -1192,7 +1192,7 @@ both passing and failing npm runs. These checks
 cover stock Git. Crab authentication, actor permissions, real registry
 dependencies, cache services and artifacts remain unqualified.
 
-The [SHA-pinned fixture](../../../crates/crab-server/tests/actions/node-pinned.yml)
+The [SHA-pinned fixture](../../../server/tests/actions/node-pinned.yml)
 also ran unchanged with the branch already moved. On the captured commit
 `3620b06540ac36a72b66886671db1436eb837f60`, both npm steps recorded
 Node 22.24.0. The probe maps only revisions from the verified archive list
@@ -1207,7 +1207,7 @@ Use a Git checkout containing the mixed-platform blob below, Go, jq, shasum,
 Docker with [gVisor registered as runsc](https://gvisor.dev/docs/user_guide/quick_start/docker/)
 and a local Linux image with Bash, GNU tar, coreutils, gzip, Git and
 `git-http-backend`. Supply the two action archives and both matching
-Linux Node archives named in [inputs.sha256](../../../crates/crab-server/tests/actions/inputs.sha256).
+Linux Node archives named in [inputs.sha256](../../../server/tests/actions/inputs.sha256).
 Use the archive filenames exactly as listed. For development, the source
 URLs are `https://codeload.github.com/actions/<action>/tar.gz/<commit>`
 and `https://nodejs.org/dist/v<version>/<filename>`. A disconnected test host
@@ -1220,7 +1220,7 @@ The second uses that scratch directory's prepared Go cache.
 
 ```sh
 scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/crab-scratch.XXXXXXXX") || exit
-probe=crates/crab-server/tests/actions/qualify_engine.sh
+probe=server/tests/actions/qualify_engine.sh
 "$probe" "$image" "$scratch" "$inputs"
 GOPROXY=off "$probe" "$image" "$scratch" "$inputs"
 ```
@@ -1233,7 +1233,7 @@ test shell. The probe streams inputs into a fresh filesystem, disables image
 pulls and external networking, and records input hashes and job results in
 `engine.log`. No GitHub runner service or registration participates.
 Keep the successful run's `probe.tar` and its SHA-256 from that log.
-The [input installer](../../../crates/crab-server/tests/actions/install_inputs.sh)
+The [input installer](../../../server/tests/actions/install_inputs.sh)
 checks the staged hashes again before unpacking the action archives,
 action runtime and Node tool cache in both environments. Appending bytes
 to a staged checkout archive failed verification before extraction.
@@ -1247,23 +1247,23 @@ distribution and request tracing remain open.
 
 | Initial corpus input | Git blob ID | Evidence |
 | --- | --- | --- |
-| `crates/crab-server/tests/actions/workflow.yml` | `21918af73ac37d9d5145395c6714fabd8ed11018` | Four cases above |
-| `crates/crab-server/tests/actions/action.yml` | `dd53a64f39e15507d2d4186c87e7253e7a4a7667` | Local composite action |
-| `crates/crab-server/tests/actions/node.yml` | `140a09423c02475b5c94571f26d3f8ebf3eead72` | Exact section 4 bytes, two push cases above |
-| `crates/crab-server/tests/actions/node-pinned.yml` | `5bbe222a2d4116782355fd0f1406488b368eabf8` | Full SHA checkout and setup-node, then refusal with the checkout pin missing |
+| `server/tests/actions/workflow.yml` | `21918af73ac37d9d5145395c6714fabd8ed11018` | Four cases above |
+| `server/tests/actions/action.yml` | `dd53a64f39e15507d2d4186c87e7253e7a4a7667` | Local composite action |
+| `server/tests/actions/node.yml` | `140a09423c02475b5c94571f26d3f8ebf3eead72` | Exact section 4 bytes, two push cases above |
+| `server/tests/actions/node-pinned.yml` | `5bbe222a2d4116782355fd0f1406488b368eabf8` | Full SHA checkout and setup-node, then refusal with the checkout pin missing |
 | `.github/workflows/workflow-native.yml` at `48c316ed31b8` | `0167e4c100f045ac3d98d4e06e4f42b7a8ea783f` | Two unsupported legs returned empty results |
 
 #### Offline workflow inventory
 
-Run the [inventory](../../../crates/crab-server/tests/actions/qualify_corpus.py)
-with PyYAML from `crates/crab-server/tests/process-requirements.txt` and Git
+Run the [inventory](../../../server/tests/actions/qualify_corpus.py)
+with PyYAML from `server/tests/process-requirements.txt` and Git
 with `--no-lazy-fetch` support. Supply an existing local checkout and the
 full commit. Uncommitted edits, replacement objects, subdirectories and
 other branches cannot supply fixture bytes.
 
 ```sh
-python3 crates/crab-server/tests/actions/qualify_corpus.py . ec94a4feb8ad32997bcd1d6bcd0de2067f578634
-python3 -m unittest discover -s crates/crab-server/tests/actions
+python3 server/tests/actions/qualify_corpus.py . ec94a4feb8ad32997bcd1d6bcd0de2067f578634
+python3 -m unittest discover -s server/tests/actions
 ```
 
 The report retains rejected paths and object IDs. It separates step actions
@@ -1277,7 +1277,7 @@ diagnostics relative to each caller.
 
 Read `catalog_gaps` to distinguish missing actions from missing revisions.
 Each workflow includes direct steps and reachable local calls. The scanner
-uses its own [pinned archives](../../../crates/crab-server/tests/actions/inputs.sha256)
+uses its own [pinned archives](../../../server/tests/actions/inputs.sha256)
 and the major tags that Crab implements. It never substitutes a tag for an exact
 commit. An empty map covers references only. Check the inputs, runner
 profile and signed release separately.
@@ -1390,7 +1390,7 @@ compiler in the runner image, package registries and a larger disk.
 
 #### Cellar qualification
 
-The [qualification script](../../../crates/crab-server/tests/actions/qualify_cellar.py)
+The [qualification script](../../../server/tests/actions/qualify_cellar.py)
 runs the adapter's original `child_execution` and `named_allocations` suites
 at the Cellar revision that `Cargo.lock` pins for both the SDK and the adapter.
 It clones that commit from a local Cellar checkout into the scratch directory,
@@ -1417,7 +1417,7 @@ to repeat the tests without network access.
 ```sh
 scratch=$(mktemp -d "$HOME/Workspace/crabbuild-target/ac.XXXXXX") || exit
 export TMPDIR="$scratch"
-python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch"
+python3 server/tests/actions/qualify_cellar.py "$cellar" "$scratch"
 ```
 
 The adapter exposes `container.execution.submit`, `.observe`, `.read`, `.ack`
@@ -1465,7 +1465,7 @@ With an empty directory a 129 MiB write there succeeded despite a 128 MiB
 root quota. With the job directory present the same write stopped at
 134,217,728 bytes. This addresses the root overlay and job workspace only.
 
-Build the [test](../../../crates/crab-server/tests/actions/runsc/main.rs) from the
+Build the [test](../../../server/tests/actions/runsc/main.rs) from the
 repository root with the same scratch and Cellar checkout as above. Set
 `target` to the VM's Rust target, for example `aarch64-unknown-linux-gnu`.
 Cross-compiling needs a matching C/C++ toolchain and Cargo linker. The
@@ -1473,12 +1473,12 @@ script registers a test in the temporary adapter manifest and uses Cellar's
 dependency lock unchanged.
 
 ```sh
-python3 crates/crab-server/tests/actions/qualify_cellar.py "$cellar" "$scratch" --linux-target "$target"
+python3 server/tests/actions/qualify_cellar.py "$cellar" "$scratch" --linux-target "$target"
 ```
 
 Stage the resulting `cellar-runsc`, the engine probe's `probe.tar` and
 `engine.log` in a fresh directory on the VM. The tar contains the
-[Dockerfile](../../../crates/crab-server/tests/actions/Runsc.Dockerfile),
+[Dockerfile](../../../server/tests/actions/Runsc.Dockerfile),
 the Go test and its offline inputs. Use the same local base image ID as the
 engine test. Prepare the [Cellar fence image](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar/cli/deploy/mod.rs#L896)
 before running the test.
@@ -1560,7 +1560,7 @@ At the time of that source build both published crates were at 0.2.1.
 For source qualification only, stage the harness under
 `crates/cellar-container/tests/runsc/` in an isolated Cellar checkout.
 Include `executor.rs`, `sandbox.rs` and `shell.cjs` from
-`crates/crab-server/src/cells/` alongside `main.rs` and `host.rs`. Build with
+`server/src/cells/` alongside `main.rs` and `host.rs`. Build with
 `cargo test -p cellar-container --locked --no-run --target "$target" --test runsc`.
 Run that executable in the disposable VM. Use the published build procedure
 above for release qualification. The test image
@@ -1596,7 +1596,7 @@ records intent and cannot establish process liveness. All three recovery
 cases confirmed retirement and exact container and cgroup absence. No helper
 with the same host label appeared during the ten-second shutdown checks.
 
-The [two-node fixture](../../../crates/crab-server/tests/actions/runsc/host.rs)
+The [two-node fixture](../../../server/tests/actions/runsc/host.rs)
 uses distinct Cellar identities, signed peer requests and a shared development
 bucket in one process. The first admission immediately after retirement
 still received a capacity refusal. Fleet slot samples can lag the Engine.
@@ -1664,10 +1664,10 @@ no late helpers and the daemon had no remaining containers.
 
 #### Signed offline bundle probe
 
-The [bundle verifier](../../../crates/crab-server/tests/actions/qualify_bundle.sh)
+The [bundle verifier](../../../server/tests/actions/qualify_bundle.sh)
 binds the exact tar and planning catalog digests to the installed base image
 ID, OS and architecture. Before Docker consumes the private copy, the
-[archive check](../../../crates/crab-server/tests/actions/verify_catalog.py)
+[archive check](../../../server/tests/actions/verify_catalog.py)
 requires one regular file per expected member. It compares the installer,
 Dockerfile, architecture-specific manifest and each action and Node archive
 against local pins. The signature covers the engine and workflow fixture.
@@ -1677,17 +1677,17 @@ producer must verify the base and build inputs before signing.
 
 ```sh
 base=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image")
-catalog=$(shasum -a 256 <crates/crab-server/tests/actions/inputs.sha256)
+catalog=$(shasum -a 256 <server/tests/actions/inputs.sha256)
 digest=$(shasum -a 256 <probe.tar)
 printf 'crab-actions-probe-v2\n%s\n%s\n%s\n' "$base" "${catalog%% *}" "${digest%% *}" |
   openssl dgst -sha256 -sign "$signing_key" -out probe.sig
-crates/crab-server/tests/actions/qualify_bundle.sh "$trusted_key" "$image" probe.tar probe.sig
+server/tests/actions/qualify_bundle.sh "$trusted_key" "$image" probe.tar probe.sig
 ```
 
 On ARM64 the v2 verifier refused an altered tar, a signature over the wrong
 catalog and a correctly signed tar with a changed checkout archive. The
 valid context rebuilt the same image offline. Run `python3 -B -m unittest
-test_verify_catalog` in `crates/crab-server/tests/actions` for malformed
+test_verify_catalog` in `server/tests/actions` for malformed
 member and architecture cases. This experiment
 used a temporary test key. Production key provisioning, revocation, version
 retention and upgrade testing remain open. The serving process cannot load
@@ -1695,7 +1695,7 @@ or execute this test bundle.
 
 #### Direct sandbox pressure probe
 
-Run [qualify_limits.sh](../../../crates/crab-server/tests/actions/qualify_limits.sh)
+Run [qualify_limits.sh](../../../server/tests/actions/qualify_limits.sh)
 only on the disposable, idle Linux VM after verifying the offline image.
 The script runs three bounded workloads with the same image, `runsc`,
 network disabled, 0.25 CPU and 1 GiB memory with no extra swap allowance.
@@ -1711,7 +1711,7 @@ the probe. It does not establish the guest process count at Cellar's limit.
 
 #### Managed pressure and host lifetime
 
-The [managed fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
+The [managed fixture](../../../server/tests/actions/runsc/main.rs)
 now holds 576 MiB of touched buffers and twelve sleeping children, reports
 the live cgroup charge and task count, and cancels the exact execution.
 A separate allocation repeats that load before crossing the memory ceiling.
@@ -1984,11 +1984,11 @@ use two nodes on one VM with a SQLite bucket and a fixture parent.
 Neither exercises HTTP workflow admission or real object storage.
 
 On a disposable Linux VM with the two pinned images above, stage
-[qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+[qualify_pressure.py](../../../server/tests/actions/qualify_pressure.py)
 beside the binary. Use the same disk as the fleet databases and an empty
 scratch directory. Run one probe at a time. Use separate disposable hosts
 for the 128 MiB `basic` fault fixture and the 64 GiB `memory-4` probe.
-For the latter follow the [current slot requirements](../../../crates/crab-server/CELLAR.md#concurrent-jobs).
+For the latter follow the [current slot requirements](../../../server/CELLAR.md#concurrent-jobs).
 
 ```sh
 mkdir scratch
@@ -2070,7 +2070,7 @@ after handoff. No containers or custom bridges remained. These were two
 nodes on one host using a local SQLite bucket.
 
 The 0.2.3 ARM64 probe with the shared
-[disposable host cleanup](../../../crates/crab-server/tests/actions/runsc/cleanup.rs)
+[disposable host cleanup](../../../server/tests/actions/runsc/cleanup.rs)
 passed on one three-CPU VM in 104.76 seconds. Both nodes sealed their logs.
 Linux recorded 44.99 seconds of I/O stalls during the trial with concurrent
 host compilation. There was no synthetic writer. No containers remained
@@ -2086,7 +2086,7 @@ and after each trial. This excludes whole-host loss and partitions.
 #### Recovery across two hosts
 
 The ignored `host::live_parent_handoff_between_hosts` case in the
-[host fixture](../../../crates/crab-server/tests/actions/runsc/host.rs)
+[host fixture](../../../server/tests/actions/runsc/host.rs)
 uses two isolated Linux hosts with independent disks. Only the runner
 has the test images, gVisor and Engine service. The API starts the parent,
 the runner executes the fixed `lost` job and the surviving parent observes
@@ -2244,7 +2244,7 @@ upstream checkout independently.
 
 This trial used the published 0.3.0 SDK and adapter. The enrolled
 `crab-steps-v6` profile defaulted to one `compute-2` instance with 4 GiB
-of capacity. A [signed second slot](../../../crates/crab-server/CELLAR.md#concurrent-jobs)
+of capacity. A [signed second slot](../../../server/CELLAR.md#concurrent-jobs)
 required another 4 GiB. The SDK charges a retained spool against its slot
 through the last reader. Its encrypted payload is limited to 8 MiB
 and 4,096 frames. Reissue approvals and drain peers before changing
@@ -2285,7 +2285,7 @@ exit 2 without an OOM kill. With Docker's guest `nproc` limits set to
 400, all 12 direct bursts reached 392 children, reported EAGAIN and
 left the container running.
 
-The [managed command](../../../crates/crab-server/src/cells/executor.rs)
+The [managed command](../../../server/src/cells/executor.rs)
 sets the same soft and hard limits in the guest before Node starts.
 The bound applies to the job user. The host still enforces 1,024 tasks
 across the runtime and workload. Do not infer a fixed ratio between guest
@@ -2324,7 +2324,7 @@ job containers by ID after both commands exit.
 TMPDIR="$PWD/scratch" python3 qualify_pressure.py ./cellar-runsc --profile spool --trials 3
 ```
 
-The [probe](../../../crates/crab-server/tests/actions/runsc/host.rs)
+The [probe](../../../server/tests/actions/runsc/host.rs)
 leaves 6 MiB each on stdout and stderr in separate jobs. A second
 parent can start a container but must see two explicit output capacity
 refusals with revision zero and no execution target. The first precedes
@@ -2334,7 +2334,7 @@ allows the saved command to run while the other job retains stderr.
 The test verifies every sequence, channel, byte and digest across both
 streams, each cgroup and the final inventory.
 
-The [executor](../../../crates/crab-server/src/cells/executor.rs)
+The [executor](../../../server/src/cells/executor.rs)
 uses the existing dispatch alarm and command key. Each refused submit
 adds one synchronized checkpoint of the command, bounded by Cellar's
 256 KiB request limit plus checkpoint metadata. The next attempt replaces
@@ -2398,7 +2398,7 @@ cleanup and full host loss open.
 **Dependencies:** Phase 0's interface decisions. **Owners:** `actions/`,
 Repository actions, ActionRun, Cell address/application registration.
 
-The [planning API](../../../crates/crab-server/docs/checks.md#inspect-native-workflow-sources)
+The [planning API](../../../server/docs/checks.md#inspect-native-workflow-sources)
 can proceed independently of the execution driver. Discovery and event
 preview read an authorized default-branch snapshot. Manual admission binds
 the submission to the actor, repository, ownership epoch, filename, inputs,
@@ -2492,9 +2492,9 @@ A delayed opener rechecks its permit under the same lock. An absent
 reservation releases only the unbound claim for that revoked job.
 This requires Cellar to fence previous activations and persist a
 reservation before any provider request. See the
-[executor claim lifecycle](../../../crates/crab-server/CELLAR.md#cell-classes).
+[executor claim lifecycle](../../../server/CELLAR.md#cell-classes).
 
-On 2026-12-19 the [signed enrollment test](../../../crates/crab-server/src/cells/native_tests.rs)
+On 2026-12-19 the [signed enrollment test](../../../server/src/cells/native_tests.rs)
 exercised this gap with Cellar 0.2.4 on macOS ARM64. It observed the
 matching intent in the ActionRun alarm before the first reservation,
 then restarted Cellar on the same disk. A second signed submission
@@ -2517,7 +2517,7 @@ receipt arrives. These records grant no execution or check-publication
 authority.
 
 The planning subset covers typed manual inputs, branch and path previews,
-dependency ordering, static matrix expansion, [bounded conditions](../../../crates/crab-server/docs/checks.md#planning-conditions)
+dependency ordering, static matrix expansion, [bounded conditions](../../../server/docs/checks.md#planning-conditions)
 and local reusable jobs. A fully skipped prerequisite propagates through
 implicit success conditions. Explicit status checks can queue work when
 all prerequisites have settled. A skipped matrix or local call contributes
@@ -2535,9 +2535,9 @@ Until verified external plan storage is available, refuse encoded plans over 96 
 stay within the 128 KiB Cell document limit.
 This is more restrictive than the proposed 256 KiB product budget.
 
-The [private report command](../../../crates/crab-server/src/cells/repository/actions/reports.rs)
+The [private report command](../../../server/src/cells/repository/actions/reports.rs)
 accepts signed heartbeats and terminal observations for a matching ready
-allocation. The [scheduler](../../../crates/crab-server/src/actions/plan/schedule.rs)
+allocation. The [scheduler](../../../server/src/actions/plan/schedule.rs)
 reads those observations to resolve job outputs, including step outputs,
 runner fields and `hashFiles`. An inventory contains only relative names
 and SHA-256 values from the executor. The server hashes the selected
@@ -2571,7 +2571,7 @@ place of a plan digest it can also say `any`. Whoever changes the workflow file
 on that branch then decides its jobs as well.
 
 A server reads up to 256 of these policies from
-[one directory](../../../crates/crab-server/src/cells/approvals.rs) and follows
+[one directory](../../../server/src/cells/approvals.rs) and follows
 its changes every five seconds. A document that does not match the server
 approves nothing, but stops neither Git nor the other workflows. The automatic
 policies of a repository name the same trusted branch, and one event starts up
@@ -2649,7 +2649,7 @@ and hides the values that a step names with `add-mask`. A job holds no token
 or service grant, so nothing else needs redaction yet. Filter credentials at
 this boundary before any job receives one.
 
-[Writers can page through logs](../../../crates/crab-server/docs/checks.md#execution-logs)
+[Writers can page through logs](../../../server/docs/checks.md#execution-logs)
 as commands run. ActionRun keeps a checksummed manifest per job.
 Repository storage holds up to 64 immutable pages per job. A page ends at
 256 lines of a stream or 31 KiB of encoded lines. Each step allows 4 MiB per
@@ -2683,7 +2683,7 @@ collector reports only a code, such as `timeout` or `directory`. The server
 adds the matching sentence after the output. The guest cannot place
 text in a log this way.
 
-The [log ledger](../../../crates/crab-server/src/cells/action_logs.rs)
+The [log ledger](../../../server/src/cells/action_logs.rs)
 reserves the next page's size and digest before any upload. The parent
 reserves billed storage before a conditional PUT. A lost reply requires
 an exact match at the same repository, run, attempt, job and cursor.
@@ -2692,7 +2692,7 @@ pages stay out of the visible count and digest. An authorized read checks
 the attempt, up to 32 job IDs, the deadline and one manifest. It verifies
 the requested object's length and SHA-256 before decoding or rendering.
 
-The [storage test](../../../crates/crab-server/src/cells/application/action_output_tests.rs)
+The [storage test](../../../server/src/cells/application/action_output_tests.rs)
 covers lost replies, revoked permits, corruption and expiry. Budget one
 PUT and up to two verification reads per page attempt, one GET per page
 view and one DELETE per key per collection attempt. No LIST, Git read
@@ -2762,7 +2762,7 @@ The [image check](../../scripts/release/actions_image.py) compares the installed
 checkout and setup-node trees, Node 20 binary and Node 22 tool cache with the
 verified inputs. It checks regular file contents, modes, npm links and the
 completion marker without extracting files to the host. Build with the
-[offline installer](../../../crates/crab-server/tests/actions/install_inputs.sh)
+[offline installer](../../../server/tests/actions/install_inputs.sh)
 and its standard umask. Use a numeric non-root user, no image volumes and no
 entrypoint. The server's idle command would only become its arguments.
 The selected trees must be installed once. Later replacements and
@@ -2840,7 +2840,7 @@ verified the immutable IDs and ownership labels before removing them.
 After resizing, the VM lost its `runsc` registration. One launch failed
 and retirement remained pending through the six-minute test deadline.
 The startup check covers a missing runtime at enrollment. The
-[start check](../../../crates/crab-server/src/cells/watchdog.rs)
+[start check](../../../server/src/cells/watchdog.rs)
 also runs on the selected host before calling the container provider.
 Losing the runtime during a provider call still requires reconciliation.
 
@@ -2903,7 +2903,7 @@ If import fails, keep the host drained and inspect both image IDs
 before retrying. Compare the receipt with the build record before pointing
 `catalog` and `catalog_signature` at the new directory's `catalog.json` and
 `catalog.sig`. Retain previous media and images for outstanding jobs and
-cleanup. Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+cleanup. Follow [executor enrollment](../../../server/CELLAR.md#actions-executor-enrollment)
 before admitting work.
 
 On 2026-12-20, two ARM64 builds from the same signed inputs produced
@@ -2940,7 +2940,7 @@ revision change remain open.
 #### Measure offline installation and execution
 
 Use only a disposable Linux VM with console access. The
-[test firewall](../../../crates/crab-server/tests/actions/offline.nft)
+[test firewall](../../../server/tests/actions/offline.nft)
 blocks outbound traffic, including DNS and clock sync, and drops all
 forwarded traffic. It permits loopback except DNS and replies to inbound
 SSH on port 22. Applying it on a shared host can disconnect users and
@@ -3021,7 +3021,7 @@ A runtime binary and loaded images alone cannot start an executor.
 The probe checks the active daemon before creating replacement Cellar
 state and when confirming runtime restoration.
 
-Follow [executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+Follow [executor enrollment](../../../server/CELLAR.md#actions-executor-enrollment)
 to embed the source revision during the build. On a fresh trial the
 probe checks `cells runtime` against the verified catalog before creating
 the repository. Both placements require the configured source to match
@@ -3033,7 +3033,7 @@ Set `AWS_ENDPOINT_URL_S3` to `http://127.0.0.1:PORT` and `TMPDIR` to a
 private writable volume. Run from the repository root.
 
 ```sh
-python3 -B crates/crab-server/tests/actions/qualify_process.py \
+python3 -B server/tests/actions/qualify_process.py \
   --binary "$server" --bucket "$bucket" --media "$media" \
   --key "$trusted_key" --source "$source"
 ```
@@ -3042,8 +3042,8 @@ On a host without a checkout, copy the process script, `qualify_pressure.py`
 and `artifact-context.yml` together. Pass `--installer /path/to/crab-actions.pyz`
 after authenticating it as above and set `media` to the verified directory.
 
-The [process test](../../../crates/crab-server/tests/actions/qualify_process.py)
-verifies the media again, pushes the [two-job fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+The [process test](../../../server/tests/actions/qualify_process.py)
+verifies the media again, pushes the [two-job fixture](../../../server/tests/actions/artifact-context.yml)
 over Git HTTP, signs the returned plan with a disposable issuer and
 restarts with execution enabled. Expect two successful jobs, an exact
 ZIP digest and contents, the same dispatch response, download and nine
@@ -3055,7 +3055,7 @@ check. Only the trusted local operator path is exercised. Dispose of the
 VM and bucket after inspection. Failed runs retain private keys and logs
 under `TMPDIR`.
 
-For retained checkout, stage [artifact-rerun.yml](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+For retained checkout, stage [artifact-rerun.yml](../../../server/tests/actions/artifact-rerun.yml)
 beside the script. Use a disposable repository. The test grants permission
 to replace its only branch and pushes an unrelated root with a lease
 on the original tip. Append `--rerun`. Add `--split late` for separate
@@ -3079,7 +3079,7 @@ The harness waits up to 70 minutes for completion. Repeat on a fresh
 two-slot host with `--long-job --parallel`. Run outage cases separately.
 
 For a two-slot host, repeat with `--parallel` on a fresh deployment.
-The [three-job workflow](../../../crates/crab-server/tests/actions/parallel.yml)
+The [three-job workflow](../../../server/tests/actions/parallel.yml)
 starts two independent 80-second shell commands. The test observes
 two live Docker execs and both HTTP claims. A dependent job checks
 that the commands overlapped for more than the 60-second lease and
@@ -3141,7 +3141,7 @@ process trial with RustFS the server activated 24 distinct Cells. The
 sandbox handed off during execution, the container exited with status
 137 and the first job was cancelled. Memory shedding did not fire.
 A catalog read alone visits 17 row partitions. The server now requires
-room for the [catalog and execution Cells](../../../crates/crab-server/docs/limits.md#resource-and-lifecycle-limits)
+room for the [catalog and execution Cells](../../../server/docs/limits.md#resource-and-lifecycle-limits)
 and a full 1 GiB below the high watermark after the sandbox charge.
 After resizing to 8 GiB, the server refused the missing runtime before
 dispatch. Restoring the overlay registration allowed the signed run
@@ -3158,12 +3158,12 @@ not establish survival under contention or cross-host recovery.
 
 #### Run detail after storage recovery
 
-The [read policy](../../../crates/crab-server/CELLAR.md#receipts-and-retries)
+The [read policy](../../../server/CELLAR.md#receipts-and-retries)
 limits replay to the Repository lookup and ActionRun inspection. The
-[native restart test](../../../crates/crab-server/src/cells/native_tests.rs)
+[native restart test](../../../server/src/cells/native_tests.rs)
 discards the first reply from each owner after it succeeds. It checks
 the admitted run, permit, queued job and eventual terminal receipt.
-The [client tests](../../../crates/crab-server/src/cells/client_tests.rs)
+The [client tests](../../../server/src/cells/client_tests.rs)
 cover a second failure, explicit overload, backoff, closed admission,
 denied access, other status codes and ordinary reads.
 
@@ -3209,18 +3209,18 @@ separate from Cell ingress failures and public HTTP status codes.
 
 #### Concurrent startup under disk pressure
 
-The [ActionRun alarm](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+The [ActionRun alarm](../../../server/src/cells/application/action_recovery.rs)
 advances the whole grant, bounded at two jobs. A fresh claim can reach
-submission in one alarm. The [dispatcher](../../../crates/crab-server/src/cells/application/action_dispatch.rs)
+submission in one alarm. The [dispatcher](../../../server/src/cells/application/action_dispatch.rs)
 reads back the committed lease and allocation before submitting. Each
 job has its own open guard. Retirement still takes a separate turn.
-The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
+The [native test](../../../server/src/cells/native_tests.rs)
 checks both durable opening records after the first open attempts fail
 without a provider.
 
 On a disposable two-slot host, add `--startup-pressure` to
 `--parallel --storage-partition`. Use the same scratch disk for
-`TMPDIR` and the Cellar directory. The [writer](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+`TMPDIR` and the Cellar directory. The [writer](../../../server/tests/actions/qualify_pressure.py)
 reuses 8 MiB, syncing 64 KiB at a time. It runs from dispatch through
 confirmation of both HTTP claims on each attempt. Require completed
 syncs and measurable Linux I/O stalls. The probe reports the time from
@@ -3318,7 +3318,7 @@ Run the [signed process trial](#signed-media-through-process-restart)
 from the runner with `--api-host qual-api` and one of the split modes.
 Use two trusted, disposable Linux hosts with Python 3.11 or newer.
 
-1. Stage the same server binary, [controller helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+1. Stage the same server binary, [controller helper](../../../server/tests/actions/qualify_api.py),
    `catalog.json` and `catalog.sig` at matching absolute paths. Create
    private scratch parents at the same path on separate disks. Keep the
    engine, images and action archives on the runner only.
@@ -3342,7 +3342,7 @@ The CA and issuer private keys stay on the runner. Cold replay rotates
 both peers' local Cellar directories after clean shutdown.
 
 The partition trial starts both 80-second commands from
-[parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml).
+[parallel.yml](../../../server/tests/actions/parallel.yml).
 It checks both commands wrote their start markers and suspends only
 the SSH process carrying the two private peer routes for 70 seconds.
 HTTP, storage and both servers stay up. No firewall changes are needed
@@ -3542,9 +3542,9 @@ attempt and deadline in Unix milliseconds. Never adjust a shared host.
 The peer certificate covers four days. The short job approval expires
 before either restart.
 
-The [output worker](../../../crates/crab-server/src/cells/action_output.rs)
+The [output worker](../../../server/src/cells/action_output.rs)
 issues one storage operation per exact key. A provider can retry within
-that operation. The [ActionRun alarm](../../../crates/crab-server/src/cells/application/action_recovery.rs)
+that operation. The [ActionRun alarm](../../../server/src/cells/application/action_recovery.rs)
 waits up to ten seconds per acknowledgment and schedules another wake
 in 60 seconds or sooner if other work is due. A missing reply can repeat
 a deletion. The worker accepts an absent key and releases any storage
@@ -3605,7 +3605,7 @@ Cold fleet bootstrap remains a separate release gate.
 
 #### Nested checkout and cold restart
 
-The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+The [rerun fixture](../../../server/tests/actions/artifact-rerun.yml)
 at `ed3274d7a96` used the same Linux ARM64 profile, Cellar 0.2.4,
 RustFS 1.0.3 and test-signed media. Both attempts checked out the
 original commit in `project/src`. The shell started there, a later
@@ -3643,7 +3643,7 @@ containers or observed cgroups remained. Clean shutdown leaves
 
 #### Shell command files and setup-node
 
-The [artifact fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+The [artifact fixture](../../../server/tests/actions/artifact-context.yml)
 installs a tool under `$HOME/.local/bin`, adds that directory through
 `GITHUB_PATH` and writes multiline environment and output values. After a
 tolerated upload failure and `actions/setup-node@v4`, a later shell step
@@ -3653,7 +3653,7 @@ checks that the environment and search paths were isolated.
 
 On 2026-12-21 a Linux ARM64 VM used server `6ce1cccbbf8`, Cellar 0.2.4,
 test-signed media, two CPUs, 8 GiB of RAM and a 6,400 MiB service limit.
-The [collector tests](../../../crates/crab-server/tests/actions/workspace.test.cjs)
+The [collector tests](../../../server/tests/actions/workspace.test.cjs)
 passed all 40 cases on Linux and macOS with Node 22.24.0. The offline
 gVisor trial resolved Node before the shell-added path. Each successful
 dispatch replayed nine sealed log pages and the same 300,206-byte ZIP.
@@ -3693,12 +3693,12 @@ were reported. These measurements use test keys and local RustFS.
 
 #### Commit and workspace across attempts
 
-The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+The [rerun fixture](../../../server/tests/actions/artifact-rerun.yml)
 at `1d39c32172c` checks the admitted commit against `git rev-parse HEAD`,
 `github.sha` and `GITHUB_SHA` before and after replacing the branch.
 Both attempts resolve `github.workspace` in an environment value, a
 step directory, a job default and an upload path. The second job checks
-its own job ID and restored files. The [planner](../../../crates/crab-server/src/actions/plan/runtime.rs)
+its own job ID and restored files. The [planner](../../../server/src/actions/plan/runtime.rs)
 adds a fixed list of job defaults to the first instruction, even if
 the first step is skipped. This adds no storage lookup.
 
@@ -3848,7 +3848,7 @@ For **storage isolation**, leave the VM and daemon running.
 
 Repeat with `--storage-partition --supervise` and Linux `ps` installed.
 Keep the same tunnel procedure. The probe starts the standalone
-[supervisor](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing) before
+[supervisor](../../../server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing) before
 dispatch. It checks that the serving child exits, samples the parent for
 premature replacement during isolation and requires a different serving
 PID under that same parent after reconnect. The probe never starts a
@@ -3903,8 +3903,8 @@ trial simulates delayed writes or loss of the entire Docker host.
 Run the [signed process test](#signed-media-through-process-restart)
 with `--renewal-faults --parallel`, Linux `ps` and a fresh RustFS bucket.
 Keep the loopback tunnel open throughout. On a host without a checkout,
-include [qualify_renewal.py](../../../crates/crab-server/tests/actions/qualify_renewal.py)
-and [parallel.yml](../../../crates/crab-server/tests/actions/parallel.yml)
+include [qualify_renewal.py](../../../server/tests/actions/qualify_renewal.py)
+and [parallel.yml](../../../server/tests/actions/parallel.yml)
 beside the probe. Use disposable credentials. The local proxy holds a
 signed request in memory until takeover.
 
@@ -3922,7 +3922,7 @@ signed request in memory until takeover.
    that version's ETag in the same generation. The child PID must stay
    unchanged. Verify completed jobs, logs, artifact replay and cleanup.
 
-Add `--recovery-pressure` to keep the [bounded scratch writer](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+Add `--recovery-pressure` to keep the [bounded scratch writer](../../../server/tests/actions/qualify_pressure.py)
 active from the first service start through the replacement's shutdown.
 The clean replay runs after the writer stops. This option also supports
 `--worker-loss` and `--storage-partition`. Choose `--startup-pressure`
@@ -3988,7 +3988,7 @@ the same logical node identity could run work concurrently.
 | `approvals/`, `executor.der` | Signed approval and test executor key |
 | `interrupted.json` | Pre-cut inventory, receipt and original replay request |
 
-The [server](../../../crates/crab-server/src/server/mod.rs) derives
+The [server](../../../server/src/server/mod.rs) derives
 the Cellar node name from the advertised address. After verifying
 the original configuration digest, `--new-peer` changes the management
 port and advertised address together in a separate file. It preserves
@@ -3999,7 +3999,7 @@ over the parsed URL including the trailing slash, without a newline.
 Exclude the `crab-maintenance-` lease written by repository creation.
 
 To test a pending lease write across disk loss, run the
-[renewal proxy](../../../crates/crab-server/tests/actions/qualify_renewal.py)
+[renewal proxy](../../../server/tests/actions/qualify_renewal.py)
 on the external storage host. Use `--parallel` with the same advertised
 address on both VMs. A different address writes a different lease key.
 Keep a single Python `qualify_renewal.faults(endpoint)` context open
@@ -4091,10 +4091,10 @@ lease.
 Use three disposable Linux VMs. Place the API without a Docker socket on
 one VM. Use the other two as the original and replacement runners in
 [replacement after disk loss](#replacement-after-disk-loss). Install the
-[API helper](../../../crates/crab-server/tests/actions/qualify_api.py),
+[API helper](../../../server/tests/actions/qualify_api.py),
 server binary and signed catalog as in [independent API and runner VMs](#independent-api-and-runner-vms).
 
-Run the [process probe](../../../crates/crab-server/tests/actions/qualify_process.py)
+Run the [process probe](../../../server/tests/actions/qualify_process.py)
 with `--external-api --parallel` on both runners, first with `--host-loss`
 and then with `--replace-host TRIAL`. The replacement uses the original
 runner address and grant. Keep the API's lifecycle and storage tunnel
@@ -4197,7 +4197,7 @@ An earlier single-image qualification key verified the cached ARM64 base manifes
 `sha256:07b2e8de9e0a6a879578d0103012b6cea1317f765d92d9e163ab72efc25d9da4`
 and the matching action and Node archives. This checked media integrity
 only. The release owner must still certify image contents, tool versions,
-label compatibility and redistribution rights. [Executor enrollment](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+label compatibility and redistribution rights. [Executor enrollment](../../../server/CELLAR.md#actions-executor-enrollment)
 requires the signed two-image catalog itself and a separately signed
 deployment approval. Never install a qualification key as a trust root.
 
@@ -4211,7 +4211,7 @@ Crab controls context availability, work limits and deferred values. It
 checks every operand, including the inactive side of a logical operation.
 A planner must never read the workspace to implement `hashFiles`.
 
-The [offline comparison](../../../crates/crab-server/src/actions/plan/language_tests.rs)
+The [offline comparison](../../../server/src/actions/plan/language_tests.rs)
 runs [GitHub's language services](https://github.com/actions/languageservices)
 against the same fixture bytes and expressions. The Node dependencies
 `@actions/workflow-parser` and `@actions/expressions` are pinned to 0.3.62.
@@ -4227,7 +4227,7 @@ or 24. The dependency installation needs the npm registry or a populated
 cache. The comparison itself uses local inputs and no GitHub credentials.
 
 ```sh
-npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
+npm ci --prefix server/tests/actions/language --ignore-scripts
 cargo test -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 ```
 
@@ -4303,7 +4303,7 @@ container ID so a delayed stop cannot affect the next case. One earlier
 attempt hit a conflict after restarting the same ID. Three fresh-ID trials
 passed in 27.34, 16.57 and 17.90 seconds, with no remaining containers.
 
-The [HTTP test runtime](../../../crates/crab-server/src/cells/runtime.rs)
+The [HTTP test runtime](../../../server/src/cells/runtime.rs)
 owns a temporary state directory. After a complete shutdown it derives the
 host label from the node ID and absolute state path, matching Cellar 0.3.0.
 The standalone probe reads the same label from the observed container.
@@ -4313,7 +4313,7 @@ container fails the test. Production nodes retain their bridges for restart.
 
 To exercise Git publication under disk pressure, stage the Linux
 `crab-server` library test executable as `server-test` beside
-[qualify_pressure.py](../../../crates/crab-server/tests/actions/qualify_pressure.py)
+[qualify_pressure.py](../../../server/tests/actions/qualify_pressure.py)
 on the same dedicated host. Run from that directory with the offline
 images already loaded and a fresh scratch directory on the data disk.
 
@@ -4407,7 +4407,7 @@ on a 3 GiB VM. This verifies the settings only.
 
 After log pages moved to repository storage, both checkout cases timed
 out waiting for purge with zero DELETEs. The HTTP harness held the
-output queue without running the [serving worker](../../../crates/crab-server/src/server/management/action_sources.rs).
+output queue without running the [serving worker](../../../server/src/server/management/action_sources.rs).
 Starting that worker restored the deletion receipt within the original
 45-second timeout. The page count matched the final cursor's `next`
 value and both run histories retained success.
@@ -4454,8 +4454,8 @@ or unattended recovery after a node fence.
 | 2,500 | 768 | 64 | 192 | 32 | 24 MiB | 1 MiB |
 
 For standalone node recovery, follow the
-[Unix supervisor guide](../../../crates/crab-server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing).
-The [RustFS process test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+[Unix supervisor guide](../../../server/deploy/operations.md#recover-a-standalone-unix-server-after-lease-fencing).
+The [RustFS process test](../../../server/src/server/peer_e2e_tests/iceberg.rs)
 queues a workflow without an enrolled executor. It requires a confirmed
 job reservation before denying storage, a failed lease check while the
 public port is closed, and identical run details after the replacement
@@ -4557,7 +4557,7 @@ The earlier focused server suite used the published Cellar 0.2.2 SDK. It covers
 the manual admission exit scenario with a bounded planning subset.
 The admission fixtures below use the default configuration with execution disabled.
 
-- Run `node --test crates/crab-server/tests/actions/workspace.test.cjs` to
+- Run `node --test server/tests/actions/workspace.test.cjs` to
   check the collector without Cellar. It runs fixed shell commands in
   temporary directories.
 - On 2026-12-17 the Linux ARM64 `managed_workspace_observations` fixture
@@ -4573,7 +4573,7 @@ The admission fixtures below use the default configuration with execution disabl
   admission.
 
 - On 2026-12-19, Cellar 0.2.4 on Linux ARM64 passed
-  [lost start reply recovery](../../../crates/crab-server/tests/actions/runsc/main.rs)
+  [lost start reply recovery](../../../server/tests/actions/runsc/main.rs)
   alongside normal workspace execution, collector disconnect, lease expiry
   and checkout message sizing in 66.61 seconds. The fixture returned
   `Unknown` after the provider started. The parent rejected a stale scope,
@@ -4583,7 +4583,7 @@ The admission fixtures below use the default configuration with execution disabl
   stayed unconfirmed until retirement. Neither trial qualifies a host
   partition during HTTP dispatch.
 
-- The [HTTP tests](../../../crates/crab-server/src/api/actions_tests.rs)
+- The [HTTP tests](../../../server/src/api/actions_tests.rs)
   pushed real Git commits and previewed an unchanged Node workflow.
   A matrix preview resolved two Ubuntu labels and blocked its dependent.
   A second push changed the output to reference an unknown step. The
@@ -4624,7 +4624,7 @@ The admission fixtures below use the default configuration with execution disabl
   confined to the restart test, the delayed Linux ARM64 run passed in
   64.02 seconds. Cleanup refused the queued run with HTTP 409 and
   removed the completed run's roots. Production deadlines are unchanged.
-- The [native test](../../../crates/crab-server/src/cells/native_tests.rs)
+- The [native test](../../../server/src/cells/native_tests.rs)
   rejected confirmation for a different commit without consuming the
   reservation. It dropped both replies after the matching confirmation,
   restarted the node and
@@ -4647,7 +4647,7 @@ The admission fixtures below use the default configuration with execution disabl
   the Cells refused further step preparation, a late heartbeat and completion.
   The original charge survived until the matching deletion receipt.
   This exercised the real Cell ledger with simulated child evidence.
-- The [Linux child test](../../../crates/crab-server/tests/actions/runsc/main.rs)
+- The [Linux child test](../../../server/tests/actions/runsc/main.rs)
   ran a fixed command in a dedicated Cellar 0.2.2 runsc allocation. The
   parent armed a two-second deadline before submit. After observing
   running state and output, the client only polled the allocation. The
@@ -4659,13 +4659,13 @@ The admission fixtures below use the default configuration with execution disabl
   owner exits. Retrying an already deleted generation after owner loss
   must bypass the initial crash hook and reconcile its original permit.
   Both the explicit cancel and deadline cases preserved their outcomes.
-- The [workflow identity test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
+- The [workflow identity test](../../../server/src/server/peer_e2e_tests/fence_requests.rs)
   used a native catalog owner, three Git pushes and four HTTP dispatches.
   Deleting and restoring a workflow between dispatches gave it a new ID.
   Its unchanged neighbor kept its ID. This test runs independently of
   the [steady-state GC request check](../benchmarks/hosted-tiny-push.md)
   so a storage cost regression cannot mask an identity failure.
-- The [issue-transfer test](../../../crates/crab-server/src/cells/repository/issues/transfer/tests.rs)
+- The [issue-transfer test](../../../server/src/cells/repository/issues/transfer/tests.rs)
   verified publication and Actions delivery during the same restart.
   Planner tests rejected duplicate YAML keys, aliases, dependency and call
   cycles, oversized matrices and unsupported runners. Conditions were checked
@@ -4692,7 +4692,7 @@ cargo nextest run --locked -p crab-server --lib -j 2 -E \
   deadlines, bounded logs and confirmed destruction.
 - Keep step code in the sandbox and provider/check authority on trusted hosts.
 
-The [disposable Linux fixture](../../../crates/crab-server/tests/actions/runsc/main.rs)
+The [disposable Linux fixture](../../../server/tests/actions/runsc/main.rs)
 now checkpoints outcomes in the trusted parent Cell. It reads the managed
 execution directly. A success requires a recorded zero exit and an
 acknowledged cursor at the observed output position. Only an infrastructure
@@ -4718,14 +4718,14 @@ matching deletion record releases it. A lost retirement
 reply can be reconciled from that record before returning the saved result.
 The two fixture slots remain local to the trusted parent. The Repository
 has a separate durable executor claim. The
-[retirement driver](../../../crates/crab-server/src/cells/executor.rs)
+[retirement driver](../../../server/src/cells/executor.rs)
 runs in the ActionRun alarm and in the live cross-host probe. Partial
 cancellation targets only revoked job indexes. Terminal processing checks
 all active assignments before releasing the attempt. A missing or newer
 generation cannot stand in for the original target. A failed cleanup
 retains a retry. The [enrolled server](#signed-media-through-process-restart)
 opens children from signed assignments and stores bounded redacted
-[job logs](../../../crates/crab-server/docs/checks.md#execution-logs).
+[job logs](../../../server/docs/checks.md#execution-logs).
 The [private runner](#private-runner-qualification) can join after
 dispatch. Recovery after runner loss, production release trust and
 qualification at the full log budget remain open.
@@ -4752,9 +4752,9 @@ survives an unread reply. No green check is published in this phase.
 The [offline checkout probe](#unchanged-node-workflow) exercises the
 pinned v4 action's workspace path and credential persistence options.
 The planner checks the path after input and matrix expansion and rejects
-source and token overrides. The [enrolled profile](../../../crates/crab-server/CELLAR.md#actions-executor-enrollment)
+source and token overrides. The [enrolled profile](../../../server/CELLAR.md#actions-executor-enrollment)
 supports a leading checkout at the workspace root or a validated
-[relative path](../../../crates/crab-server/docs/checks.md#run-directories).
+[relative path](../../../server/docs/checks.md#run-directories).
 The Repository authorizes an exact commit in the current ownership
 epoch. The server holds transfer admission while producing one pack,
 then rechecks authority before launch. By default only the approved tree
@@ -4791,7 +4791,7 @@ the files in the plan, so its digest covers them. Their steps then run in place
 of the step that uses them. The parent evaluates the inputs before the first of
 these steps and the outputs after the last one. In between, the runner keeps the
 inputs, step results and status of each open action beside those of the job, in
-the same 16 KiB. The [evaluator](../../../crates/crab-server/src/actions/plan/composite.rs)
+the same 16 KiB. The [evaluator](../../../server/src/actions/plan/composite.rs)
 compares the file in the workspace with the plan before an action starts.
 
 A JavaScript action is one step for its `main` program and one at the end of the
@@ -4834,7 +4834,7 @@ for a refusal are now commits of native actions (96 files) and write permissions
 that it downloads from.
 
 An action of another repository on the server runs the same way. While
-[planning](../../../crates/crab-server/src/actions/imports.rs) an event, the
+[planning](../../../server/src/actions/imports.rs) an event, the
 server resolves its revision to a commit and keeps this commit and the
 definition in the plan. A preview reads what its reader can read. Everything else
 reads public repositories and the private ones that an approval of the repository
@@ -4844,10 +4844,10 @@ the files of the commit beside those of the checkout. The runner unpacks them
 outside the workspace. Planning takes 64 of these actions at most. For each
 repository it verifies the current refs once, so it sees a tag that has just moved.
 
-The [Git push test](../../../crates/crab-server/src/api/pulls/tests/candidate.rs)
+The [Git push test](../../../server/src/api/pulls/tests/candidate.rs)
 verified that writers cannot create a source ref in the reserved event tree
 or block it by creating an ancestor. A neighboring ref succeeded. This
-covers the shared server write path. A [protocol test](../../../crates/crab-server/src/git/mod.rs)
+covers the shared server write path. A [protocol test](../../../server/src/git/mod.rs)
 checks the listing and fetch roots, including an explicit prefix and a
 symbolic HEAD pointing into the reserved tree.
 
@@ -4865,7 +4865,7 @@ for the local publisher to finish before inspecting a pending decision.
 This avoids competing for an active writer's plan. Storage leases and
 the Repository epoch still fence other processes.
 
-The [server publisher](../../../crates/crab-server/src/git/receive/publish.rs)
+The [server publisher](../../../server/src/git/receive/publish.rs)
 creates `refs/crab/actions/events/<submission>/source` in one Capsule
 transaction. It points to the selected commit, where manual dispatch also
 reads the workflow and its local calls. The default branch
@@ -4881,7 +4881,7 @@ refs survive cancellation and terminal
 delivery. Terminal acceptance schedules one durable Repository alarm entry
 for 30 days after admission. That alarm ends the hold of the finished run on
 its commits. Every run of an event holds the same
-[root](../../../crates/crab-server/src/cells/repository/actions/lines.rs), and
+[root](../../../server/src/cells/repository/actions/lines.rs), and
 the last one to give it up schedules its removal. A bounded worker verifies
 the original publication and removes the ref in one fenced transaction.
 Retries recover the deletion receipt. The submission identity stays
@@ -4907,7 +4907,7 @@ the epoch and resumes the work as after a transfer. If that report is lost, the
 next Git publication or approved pull request event repeats it. Logs, artifacts
 and caches need no publication and expire on schedule.
 
-A [storage fixture](../../../crates/crab-server/src/git/receive/tests/faults.rs)
+A [storage fixture](../../../server/src/git/receive/tests/faults.rs)
 publishes independent orphan histories for source and definition in one
 Capsule transaction with no user branch. It checks the exact ref edits
 in the plan receipt, forces a logical checkpoint, previews GC beyond
@@ -4916,7 +4916,7 @@ Current and cached server readers must reject both hidden names and SHAs.
 This covers Git only. Xet and LFS data, physical repack, destructive GC
 and release after the last reference remain open.
 
-The [cache workflow](../../../crates/crab-server/tests/actions/cache.yml)
+The [cache workflow](../../../server/tests/actions/cache.yml)
 uses the [v4 restore contract](https://raw.githubusercontent.com/actions/cache/v4/src/restoreImpl.ts)
 and [success-only post step](https://raw.githubusercontent.com/actions/cache/v4/action.yml).
 The [standalone restore](https://raw.githubusercontent.com/actions/cache/v4/restore/action.yml)
@@ -4932,7 +4932,7 @@ save for its own later commits. Crab does not, because an earlier commit could
 then influence the required check of a clean one.
 
 The parent freezes the hit or miss in ActionRun storage before delivery.
-The [repository index](../../../crates/crab-server/src/cells/repository/actions/cache.rs)
+The [repository index](../../../server/src/cells/repository/actions/cache.rs)
 charges concurrent reservations before PUT. Only the signed successful
 job transaction can publish a cache ID. The repository records recency
 and protects each selected object through the reader's dispatch deadline.
@@ -4942,7 +4942,7 @@ Only the repository can collect caches across attempts.
 The first reservation creates a bounded SQLite index. The shared alarm
 selects expired, abandoned or least recently used eligible entries and
 commits a retry before crossing the storage boundary. The
-[output worker](../../../crates/crab-server/src/server/management/action_sources.rs)
+[output worker](../../../server/src/server/management/action_sources.rs)
 rechecks the repository and owner epoch, deletes the exact key and releases
 billing before acknowledging collection. An uncertain reply retains quota
 and reschedules the same key after 60 seconds. Pending deletes count against
@@ -4966,7 +4966,7 @@ a miss or lookup needs no object requests. A restore reads one verified
 ZIP with one GET. A save uses one conditional PUT plus up to two GET or
 HEAD requests for storage accounting. Cleanup targets one exact key per
 reservation. No object LIST or idle polling. See the
-[cache limits](../../../crates/crab-server/docs/checks.md#dependency-caches).
+[cache limits](../../../server/docs/checks.md#dependency-caches).
 The shared storage test measured one PUT and one GET for a 105-byte ZIP
 and one GET to restore it. Both paths issued zero LIST and HEAD requests.
 
@@ -5010,20 +5010,20 @@ with the pressure writer passed with unchanged Docker inventories.
 | 215.07 | 5,690 | 19.0% |
 | 240.44 | 5,444 | 23.1% |
 
-The [repository tests](../../../crates/crab-server/src/cells/repository/actions/cache_tests.rs)
+The [repository tests](../../../server/src/cells/repository/actions/cache_tests.rs)
 fill both quota limits using metadata. The lost-reply test issues two
 DELETEs and zero LISTs, preserves the same ID in a different attempt and
 keeps the reservation charged until the second response. Its retry delay
 is five seconds. Larger payloads and sustained production-scale eviction
 remain open.
 
-The [native artifact fixture](../../../crates/crab-server/tests/actions/artifacts.yml)
+The [native artifact fixture](../../../server/tests/actions/artifacts.yml)
 uses v4 upload and download tags across two isolated jobs. The
-[parent](../../../crates/crab-server/src/cells/application/artifact_transfer.rs)
+[parent](../../../server/src/cells/application/artifact_transfer.rs)
 checks the permit and lease, builds a deterministic stored ZIP and
-verifies its digest on read. The [ActionRun ledger](../../../crates/crab-server/src/cells/action_artifacts.rs)
+verifies its digest on read. The [ActionRun ledger](../../../server/src/cells/action_artifacts.rs)
 reserves a name and bytes before PUT. Only sealed, unexpired records
-appear in the [run view](../../../crates/crab-server/docs/checks.md#workflow-artifacts).
+appear in the [run view](../../../server/docs/checks.md#workflow-artifacts).
 
 On a disposable ARM64 Linux host running Cellar 0.2.4 and gVisor, two
 signed HTTP runs finished in 61 and 57 seconds. Both restored a nested
@@ -5032,14 +5032,14 @@ a duplicate upload and served a digest-verified ZIP only to the authorized
 client. The initial 128 KiB read request was refused before guest execution.
 Keep upload reads within Cellar's 64 KiB output limit.
 
-The [alarm tests](../../../crates/crab-server/src/cells/application/action_output_tests.rs)
+The [alarm tests](../../../server/src/cells/application/action_output_tests.rs)
 advance the transaction clock to check retries and independent deadlines.
-The [storage tests](../../../crates/crab-server/src/cells/application/artifact_transfer_tests.rs)
+The [storage tests](../../../server/src/cells/application/artifact_transfer_tests.rs)
 verify exact-key deletion and owner fencing. Cellar reported missing
 wake sources during shutdown. Exercise billing and ownership transfer
 before widening the limits or enabling this for untrusted jobs.
 
-The [rerun fixture](../../../crates/crab-server/tests/actions/artifact-rerun.yml)
+The [rerun fixture](../../../server/tests/actions/artifact-rerun.yml)
 checks out the original commit under `project/src` after branch movement.
 The build inherits that directory, then a step returns to the workspace
 root and checks `hashFiles`. Each attempt produces a ZIP named `bundle`
@@ -5076,11 +5076,11 @@ and removed the observed cgroups. See [artifact expiry after
 restart](#artifact-expiry-after-restart) for the separate storage trial.
 Catalog rotation and sustained heavy pressure remain open.
 
-The [run identity fixture](../../../crates/crab-server/tests/actions/artifact-context.yml)
+The [run identity fixture](../../../server/tests/actions/artifact-context.yml)
 combines the common corpus inputs. The ActionRun binds decimal run and
 attempt IDs to a copy of the approved plan for step and output evaluation.
 The executor passes the same strings to the shell. Each job gets a fresh
-temporary directory. The parent [selects paths](../../../crates/crab-server/src/actions/plan/artifact.rs)
+temporary directory. The parent [selects paths](../../../server/src/actions/plan/artifact.rs)
 from a bounded inventory before requesting file data. The signed Linux
 ARM64 trial passed in 66.09 seconds on Cellar 0.2.4 and gVisor. The
 producer rejected a path derived from a step output that targeted the
@@ -5126,14 +5126,14 @@ Changing the event or its inputs invalidates the preview. Only manual
 dispatch creates a submission from the browser.
 
 The [input controls](../../../packages/ui/src/features/actions/inputs.tsx)
-use the [planner's declarations](../../../crates/crab-server/src/actions/plan/inputs.rs)
+use the [planner's declarations](../../../server/src/actions/plan/inputs.rs)
 for strings, numbers, booleans and choices. Discovery parses the writer's
 existing snapshot off the async worker. It reads at most 32 files and
 1 MiB of source with no extra object-store requests. Unedited defaults
 resolve on the server. A manual input with no type defaults to a string.
 Reusable workflows still require explicit types.
 
-The [embedded server](../../../crates/crab-server/src/assets.rs) serves
+The [embedded server](../../../server/src/assets.rs) serves
 both the Actions overview and individual run links on reload. To verify,
 build the UI, install `agent-browser` with Chromium and run this from
 the repository root.
@@ -5143,7 +5143,7 @@ cargo nextest run -p crab-server --lib --locked --run-ignored only \
   -E 'test(embedded_browser_dispatches_typed_inputs_at_the_previewed_commit)'
 ```
 
-The [browser test](../../../crates/crab-server/src/api/actions_tests.rs)
+The [browser test](../../../server/src/api/actions_tests.rs)
 pushes a private workflow, signs in and previews all four input types.
 Preview must leave history empty. The browser drops the accepted response,
 clears session storage and reloads. Checking the saved ID must open the
@@ -5152,9 +5152,9 @@ job and **Needs** back to its prerequisite. Cancel and rerun must show a
 second attempt at that commit and preserve the first result. Execution remains disabled in
 this test.
 
-[Reruns](../../../crates/crab-server/docs/checks.md#rerun-or-cancel-a-workflow)
+[Reruns](../../../server/docs/checks.md#rerun-or-cancel-a-workflow)
 require the delivering ActionRun to acknowledge the terminal receipt.
-The [Repository mutation](../../../crates/crab-server/src/cells/repository/actions/rerun.rs)
+The [Repository mutation](../../../server/src/cells/repository/actions/rerun.rs)
 checks retirement, retained source, authority and the expected attempt
 before archiving the terminal row and queuing the original plan together.
 The new attempt uses its own ActionRun, executor receipts, logs and artifacts.
@@ -5174,7 +5174,7 @@ its check. The command rereads the check slot and, for a pull request or
 candidate, the open pull and its selected event. It moves the event's receipt
 to the new attempt and keeps the original binding, so the merge gate and queue
 cancellation follow the new result. These are keyed Cell reads with no object
-requests. The [Cell tests](../../../crates/crab-server/src/cells/repository/actions/tests.rs)
+requests. The [Cell tests](../../../server/src/cells/repository/actions/tests.rs)
 repeat all three kinds on a native Cell and check each refusal. They start no
 sandbox, so repeated automatic attempts still need a signed Linux trial.
 
@@ -5190,7 +5190,7 @@ ID before accepting a receipt. A refusal on retry leaves the request intact.
 Cross-tab recovery persists only the submission UUID under a hash of the
 account and repository. Separate keys keep simultaneous submissions from
 overwriting one another. **Check submission** makes one authenticated
-[receipt lookup](../../../crates/crab-server/src/api/actions.rs) for the
+[receipt lookup](../../../server/src/api/actions.rs) for the
 original writer. It reads one keyed Repository document at any repository
 size. It adds no Git reads, scans, writes or idle requests. A reservation
 has no receipt until admission commits. A missing or mismatched response
@@ -5210,7 +5210,7 @@ needed to list history. The browser refreshes active history every ten
 seconds and active detail or an empty live log page every three seconds.
 Before the first flush, repeated 404 responses use the same polling
 interval. Discovery is independent of polling. Run IDs and pagination use the
-existing UUIDv7 admission index. See the [API](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+existing UUIDv7 admission index. See the [API](../../../server/docs/checks.md#browse-native-runs).
 
 The job details let users follow the dependency graph in either direction.
 The browser derives the direct edges from the displayed attempt’s job list.
@@ -5226,7 +5226,7 @@ a final refresh. The browser stops polling at expiry, completion or
 retirement. Each request uses the existing authorized Repository and
 ActionRun reads. It adds no Git object lookups or background scans.
 
-[Trusted branch pushes](../../../crates/crab-server/docs/checks.md#trusted-branch-pushes)
+[Trusted branch pushes](../../../server/docs/checks.md#trusted-branch-pushes)
 opt in through an expiring signed approval. Every publication that moves
 the branch is captured, including a merge by hand, auto-merge or the
 queue. Only imports and mirror syncs are not. The publication decision
@@ -5247,7 +5247,7 @@ releases its slot at once. Admitted runs use ordinary source expiry.
 
 A push event needs no private root while its branch reaches its commit.
 The Repository Cell counts the pending events and retained runs of each
-branch as one [line](../../../crates/crab-server/src/cells/repository/actions/lines.rs).
+branch as one [line](../../../server/src/cells/repository/actions/lines.rs).
 A publication that rewrites or deletes a branch with a line creates one
 root at the previous tip in its own Capsule transaction. That closes the
 line, and the next event starts another. A worker removes the root after the
@@ -5328,7 +5328,7 @@ runner labels or credentials.
 
 #### Testing on PR creation and updates
 
-[PR opening approvals](../../../crates/crab-server/docs/checks.md#pull-request-openings)
+[PR opening approvals](../../../server/docs/checks.md#pull-request-openings)
 can share a signed branch policy with pushes. Each event requires
 explicit opt-in and a separate plan digest. Manual execution remains
 separate. With updates enabled, a matching base push can reserve a push
@@ -5337,7 +5337,7 @@ existing PR refresh and per-comparison costs. The policy check uses
 the loaded approval and adds no storage requests or idle polling.
 
 On 2026-12-21 three Linux ARM64 trials of the
-[combined workflow](../../../crates/crab-server/src/api/actions_tests.rs)
+[combined workflow](../../../server/src/api/actions_tests.rs)
 each ran four gVisor jobs through HTTP and Git, including one trial
 after a VM restart. From token setup completion through shutdown, the
 in-memory store saw 1,750–1,853 GETs (551–596 range reads), 116–120
@@ -5355,7 +5355,7 @@ A signed `include_updates` opt-in extends the PR approval. Reopening
 captures the current comparison under the Git leases used by single,
 comment and bulk state changes. Branch switches and retargets use the
 comparison from the same PR transaction. The public Git decision
-[records the affected PRs](../../../crates/crab-server/src/cells/repository/actions/refresh.rs)
+[records the affected PRs](../../../server/src/cells/repository/actions/refresh.rs)
 before ref visibility. The retirement transaction hands off work after
 materialization, including on repair. Private test merges never feed
 back into this trigger.
@@ -5372,10 +5372,10 @@ advance a newer cursor. An atomic push changing both sides uses only
 the base sweep. Crab maps base changes to `synchronize` for workflows
 that opt in, with path filters still relative to the merge base.
 
-The [worker](../../../crates/crab-server/src/server/management/action_pulls.rs)
+The [worker](../../../server/src/server/management/action_pulls.rs)
 calls the ordinary merge builder with two parents and a deterministic
 message, identity and timestamp. Under the plan and ref leases it rechecks
-both tips and the default branch. The [Repository owner](../../../crates/crab-server/src/cells/repository/actions/pull.rs)
+both tips and the default branch. The [Repository owner](../../../server/src/cells/repository/actions/pull.rs)
 freezes the generated SHA before the internal Git publication. Recovery
 can resolve the matching receipt after either branch moves. Publication
 retains the merge under a private source ref. Discovery reads both the
@@ -5399,7 +5399,7 @@ the current comparison as described below.
 A full queue skips direct PR events. The skipped event still replaces the
 old result. A base sweep retries the page after 30 seconds and skips
 candidates it already reserved. It covers events that a full queue skipped.
-The command that refuses an event also [stores its reason](../../../crates/crab-server/src/cells/repository/actions/skips.rs)
+The command that refuses an event also [stores its reason](../../../server/src/cells/repository/actions/skips.rs)
 in the Repository Cell. The merge panel shows that reason for a required
 workflow. The log keeps 50 pushes and the latest reason for each of 50 PRs,
 so a base sweep that refuses many PRs cannot displace a push. A refusal adds
@@ -5469,7 +5469,7 @@ in the same ownership epoch, because publishers keep the replaced commits of
 that branch only. A push that rewrote the branch is not kept, because nothing
 retains the commit that it would be compared with.
 
-The [selection owner](../../../crates/crab-server/src/cells/repository/actions/gate.rs)
+The [selection owner](../../../server/src/cells/repository/actions/gate.rs)
 resolves the latest reservation, immutable submission and matching run,
 current registry identity, active signed plan and native check owner.
 The signed plan covers definition bytes, local calls and catalog pins.
@@ -5487,7 +5487,7 @@ IDs and manually prepared candidates fail closed.
 
 #### Advisory checks on branch pushes
 
-The [native check owner](../../../crates/crab-server/src/cells/repository/checks/native.rs)
+The [native check owner](../../../server/src/cells/repository/checks/native.rs)
 reserves the canonical check in the same Repository transaction as the
 approved push run and start outbox. The first executor claim marks the
 check in progress. The Repository retirement receipt publishes the
@@ -5520,7 +5520,7 @@ release-20261207.4 and a RustFS instance outside the VM. The build has
 the product code of `958124a908b`.
 
 Two small Node projects used the unchanged
-[section 4 workflow](../../../crates/crab-server/tests/actions/node.yml),
+[section 4 workflow](../../../server/tests/actions/node.yml),
 one of them with a local dependency.
 
 1. The first push started a run, which passed and published its check.
@@ -5675,10 +5675,10 @@ publication. Publish the compatibility matrix and evidence with the release.
 
 **Dependencies:** Phase 4. **Owners:** existing candidate/queue and Actions owners.
 
-The [queue worker](../../../crates/crab-server/src/api/pulls/auto_merge/queue.rs)
+The [queue worker](../../../server/src/api/pulls/auto_merge/queue.rs)
 uses the existing bounded window, verifies the published comparison and
 only dispatches for a required workflow with a signed merge group plan.
-The [Repository](../../../crates/crab-server/src/cells/repository/actions/queue.rs)
+The [Repository](../../../server/src/cells/repository/actions/queue.rs)
 binds the head event, ordered queue identity, test request, settings version,
 prefix, exact commit and candidate ref transaction to one reservation per PR.
 A retry reads the same reservation. The source worker leases the candidate
@@ -5711,7 +5711,7 @@ Planning jobs still count toward the repository limit. When the host
 fills, the next enrolled job waits until the previous job has released
 its permit and the executor has confirmed that its child retired.
 
-The [HTTP and Git test](../../../crates/crab-server/src/api/actions_tests.rs)
+The [HTTP and Git test](../../../server/src/api/actions_tests.rs)
 `merge_group_runs_exact_candidates_and_rebuilds_after_removal` passed
 twice on Linux ARM64 with Cellar 0.2.3 and offline gVisor, in 109.13 and
 108.13 seconds. Each trial ran three PR jobs and three queue jobs. A
@@ -5743,7 +5743,7 @@ LISTs and DELETEs to 1,024 each, reads to 128 MiB and writes to 16 MiB.
 The first two trials each reported 16 missing wake-source warnings.
 
 A mixed planning and execution test then exposed a blocked approved job.
-With separate slot counts, the [enrollment test](../../../crates/crab-server/src/cells/native_tests.rs)
+With separate slot counts, the [enrollment test](../../../server/src/cells/native_tests.rs)
 observed both permits and an open intent for only the approved run.
 The live queue scenario passed again in 119.61 seconds with 15 missing
 wake-source warnings. Across all three trials, the 18 observed cgroups
@@ -5862,16 +5862,16 @@ Regression coverage must preserve existing external CI dispatch and reporting,
 required-check snapshots, all publication transports, issue-transfer alarm
 recovery, checkout authorization, GC roots and ordered shutdown. Starting points:
 
-- On the original baseline, `crates/crab-server/src/api/integrations/tests.rs`
-  and `crates/crab-server/src/api/integrations/tests/dispatch.rs`. On
+- On the original baseline, `server/src/api/integrations/tests.rs`
+  and `server/src/api/integrations/tests/dispatch.rs`. On
   `main` at `ec94a4feb8a`, exercise the connected pipeline tests in
-  `crates/crab-server/src/api/integrations/pipelines/tests/mod.rs` and
-  `crates/crab-server/src/api/integrations/pipelines/github_tests.rs`.
+  `server/src/api/integrations/pipelines/tests/mod.rs` and
+  `server/src/api/integrations/pipelines/github_tests.rs`.
   Run native qualification with those connections absent as well.
-- `crates/crab-server/src/api/integrations/outbound_tests/mod.rs` and `outbound_tests/`.
-- `crates/crab-server/src/git/receive/tests/`.
-- `crates/crab-server/src/server/peer_e2e_tests/`.
-- `crates/crab-server/tests/qualify_cellar_process.py` and Kubernetes qualification.
+- `server/src/api/integrations/outbound_tests/mod.rs` and `outbound_tests/`.
+- `server/src/git/receive/tests/`.
+- `server/src/server/peer_e2e_tests/`.
+- `server/tests/qualify_cellar_process.py` and Kubernetes qualification.
 - Pinned Cellar [child execution tests](https://github.com/crabbuild/cellar/blob/f8ce5f3e59754919ab6d3c44f81686c0f628fcc9/crates/cellar-container/tests/child_execution.rs)
   and native engine tests; distinguish protocol peers from real Linux sandbox
   evidence.
@@ -5945,14 +5945,14 @@ spool admission and the Linux isolation checks remain open.
 
 | Audited invariant | Evidence / sibling surface | Design closure and acceptance |
 | --- | --- | --- |
-| Entry and owner boundary | `src/cli/mod.rs` -> `src/server/mod.rs` -> `src/cells/runtime.rs` under `crates/crab-server`; Cellar native/child executor contracts | Dedicated runner role, ActionRun authority and explicit upstream execution interface; Phases 0–2 |
-| Caller/callee durability | `crates/crab-server/src/git/receive/publish.rs` -> shared prepared Capsule commit; `crates/crab-remote/src/publication.rs` leases | Receipt-bound capture roots before source protection ends; GC race and lost-reply proof in Phase 3 |
+| Entry and owner boundary | `src/cli/mod.rs` -> `src/server/mod.rs` -> `src/cells/runtime.rs` under `server`; Cellar native/child executor contracts | Dedicated runner role, ActionRun authority and explicit upstream execution interface; Phases 0–2 |
+| Caller/callee durability | `server/src/git/receive/publish.rs` -> shared prepared Capsule commit; `crates/crab-remote/src/publication.rs` leases | Receipt-bound capture roots before source protection ends; GC race and lost-reply proof in Phase 3 |
 | Direct-writer siblings | `crates/crab-sdk/src/client/mutation/commit.rs`, hosted SDK receive test and native/browser/S3 publication | Direct storage excluded from automatic events; hosted writers share reservation; no imaginary server hook for bypass writes |
-| Authorization | `crates/crab-server/src/app.rs`, `auth/git_tokens/mod.rs`, catalog policy leases | Finite host-enforced admission lease, token scope unchanged, transfer/delete draining and current disclosure checks |
+| Authorization | `server/src/app.rs`, `auth/git_tokens/mod.rs`, catalog policy leases | Finite host-enforced admission lease, token scope unchanged, transfer/delete draining and current disclosure checks |
 | Cancellation/reruns | Cellar Exec drop/monitor semantics and exact-child retirement | Repository-linearized selection/cancel, new-attempt CAS, no rerun before old retirement and no false success from missing processes |
-| Output and check limits | `crates/crab-server/src/cells/repository/checks/mod.rs`, `api/checks.rs`; child output bounds | Trusted collection, cursor acknowledgements after manifest durability, slot reuse and bounded check projection |
-| Alarm/recovery siblings | Repository issue-transfer and Organization project recovery in `crates/crab-server/src/cells/application/` | Earliest-deadline composition preserves current owners; fault and starvation regression tests |
-| Required-check provenance | `crates/crab-server/src/cells/repository/checks/required.rs`, `crates/crab-server/src/api/integrations/pipelines/tests.rs` | Exact native target identity, same-name forgery refusal and final publication recheck; existing GitHub authority remains distinct |
+| Output and check limits | `server/src/cells/repository/checks/mod.rs`, `api/checks.rs`; child output bounds | Trusted collection, cursor acknowledgements after manifest durability, slot reuse and bounded check projection |
+| Alarm/recovery siblings | Repository issue-transfer and Organization project recovery in `server/src/cells/application/` | Earliest-deadline composition preserves current owners; fault and starvation regression tests |
+| Required-check provenance | `server/src/cells/repository/checks/required.rs`, `server/src/api/integrations/pipelines/tests.rs` | Exact native target identity, same-name forgery refusal and final publication recheck; existing GitHub authority remains distinct |
 | Retention and operations | Capture refs, Cellar cleanup/retirement and shared object-store boundaries | Explicit expiring/deleting ledger, irreversible admission fence, minimal permanent receipts, bounded GC and complete-root isolated restore |
 
 Implementation acceptance must also inject run initialization failure after

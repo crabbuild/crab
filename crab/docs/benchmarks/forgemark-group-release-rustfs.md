@@ -1,6 +1,6 @@
 # Crab Server object-store group commits on RustFS
 
-[Raw results](forgemark-group-release-rustfs.json) · [ForgeMark harness](../../scripts/e2e/benchmark_forgemark.py) · [Group publication](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw results](forgemark-group-release-rustfs.json) · [ForgeMark harness](../../scripts/e2e/benchmark_forgemark.py) · [Group publication](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **The PR completed 33 pushes versus 22 on main in the longer four-writer
 run, a 50% increase.** Median latency fell from 23.16 to 17.22 seconds.

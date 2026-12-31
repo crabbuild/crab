@@ -1,7 +1,7 @@
 # Git protocol v2 and partial-clone boundary
 
 For a `crab://` remote, Git talks to a local helper over standard input
-and output. For HTTPS on Crab Server, use [the server Git reference](../../../crates/crab-server/docs/git.md).
+and output. For HTTPS on Crab Server, use [the server Git reference](../../../server/docs/git.md).
 
 ```mermaid
 sequenceDiagram

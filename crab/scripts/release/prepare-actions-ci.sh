@@ -14,7 +14,7 @@ done <source/crab/scripts/release/ci-amd64.sha256
 # credentials, unrelated repositories and executable configuration.
 cd source
 CARGO_HOME="$work/cargo" CARGO_NET_GIT_FETCH_WITH_CLI=true GIT_TERMINAL_PROMPT=0 cargo fetch --locked
-for package in packages/ui packages/web crates/crab-server/tests/actions/language; do
+for package in packages/ui packages/web server/tests/actions/language; do
     npm ci --prefix "$package" --cache "$work/npm" --ignore-scripts --no-fund --no-audit
 done
 cd "$work"

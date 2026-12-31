@@ -39,7 +39,7 @@ version=$(actionlint -version | head -n1)
 actionlint
 cargo fetch --offline --locked
 /usr/bin/time -v cargo check-layout
-npm ci --offline --prefix crates/crab-server/tests/actions/language --ignore-scripts
+npm ci --offline --prefix server/tests/actions/language --ignore-scripts
 npm ci --offline --prefix packages/web
 cd packages/ui
 npm ci --offline

@@ -1,0 +1,45 @@
+listen = "0.0.0.0:8788"
+management_listen = "0.0.0.0:8789"
+# Also serve S3 clients from this process. The gateway configuration keeps its
+# own listeners, buckets, and access keys; see server/docs/s3.md#host-the-s3-gateway.
+# s3_gateway = "/etc/crab/s3-gateway.toml"
+
+[cells]
+data_dir = "/var/lib/crab/cells"
+local_disk_limit_bytes = 34359738368
+peer_advertise = "https://node-1.internal.example:8789"
+failure_zone = "us-west-2a"
+peer_tls_server_name = "node-1.internal.example"
+peer_certificate = "/run/secrets/crab-peer/tls.crt"
+peer_private_key = "/run/secrets/crab-peer/tls.key"
+peer_ca = "/run/secrets/crab-peer/ca.crt"
+
+[storage]
+url = "s3://my-git-bucket/repositories"
+# The single-container profile discovers and persists this for later exec commands.
+# region = "us-west-2"
+
+[import]
+allowed_hosts = ["github.com", "git.example.com"]
+
+[auth]
+provider = "oidc"
+issuer = "https://identity.example.com/realms/team"
+client_id = "crab-browser"
+public_url = "https://git.example.com"
+client_secret_file = "/run/secrets/crab-oidc-client-secret"
+state_key_file = "/run/secrets/crab-state-key"
+# Require SCIM User provisioning for this issuer before sign-in.
+# scim_token_file = "/run/secrets/crab-scim-token"
+
+# CDN-fronted logical LFS/Xet downloads; deploy/downloads/README.md owns the
+# edge gate and cache policy. The ordinary UI previews stay on this origin.
+# [downloads]
+# url = "https://DISTRIBUTION.cloudfront.net"
+
+# Serve catalog repositories to S3 clients with accounts' S3 access keys:
+# s3://<owner>/<repository>/<ref>/<path>. Requires auth.state_key_file; see
+# server/docs/s3.md#serve-s3-to-accounts.
+# [s3]
+# listen = "0.0.0.0:9000"
+# url = "https://s3.git.example.com"

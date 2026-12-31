@@ -11,7 +11,7 @@ meta:
 
 Crab Server combines the repository UI, Git transport and APIs in one Rust binary. For a shared service, the operator runs the server, connects storage and configures sign-in. Repository owners manage access for their teams.
 
-**Release status.** Production deployments still require [native Cellar qualification](https://github.com/crabbuild/crab/blob/main/crates/crab-server/CELLAR.md). Use the published [Crab Playground alpha](/docs/server/quickstart) for local evaluation. Keep its trusted loopback configuration private.
+**Release status.** Production deployments still require [native Cellar qualification](https://github.com/crabbuild/crab/blob/main/server/CELLAR.md). Use the published [Crab Playground alpha](/docs/server/quickstart) for local evaluation. Keep its trusted loopback configuration private.
 
 ## Plan the service
 
@@ -30,7 +30,7 @@ Developer ── HTTPS ──→ Crab Server ──→ Object storage
 | Repository access | Assign organization roles, grant team access and set rules for protected branches. |
 | Recovery | Plan persistence and recovery for both repository objects and the collaboration state managed by Cellar. |
 
-Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/sign-in.md) for identity provider setup.
+Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/server/docs/sign-in.md) for identity provider setup.
 
 <PathTrace view="network" title="Which listener gets the request?" steps={[["Users","Team","The public HTTPS origin handles browser sign-in, Git and application API requests."],["Server","Service","Keep the management listener on the private network. Use mutual TLS for operator access."],["Cloud","Storage","Grant the workload access to its storage root. Developers authenticate to the server."]]} />
 

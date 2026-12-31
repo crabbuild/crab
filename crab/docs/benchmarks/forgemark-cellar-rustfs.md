@@ -3,7 +3,7 @@
 See the [release comparison](forgemark-group-release-rustfs.md) for the
 subsequent shared object-store commit implementation.
 
-[Raw ForgeMark results](forgemark-cellar-rustfs.json) · [Harness](../../scripts/e2e/benchmark_forgemark.py) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw ForgeMark results](forgemark-cellar-rustfs.json) · [Harness](../../scripts/e2e/benchmark_forgemark.py) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes)
 
 Measured on a shared Apple M2 Max with 32 GiB of memory on 2026-12-19.
 Both Crab builds use the locked Cargo dev profile. Main is `8246b846b0c`

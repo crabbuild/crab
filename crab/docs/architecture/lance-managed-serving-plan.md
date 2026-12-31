@@ -9,7 +9,7 @@ qualification. A merged PR alone proves none of the performance targets below.
 
 ## Merge order and gates
 
-| PR | Requires | Owning surface under crates/crab-server | Observable gate |
+| PR | Requires | Owning surface under server | Observable gate |
 | --- | --- | --- | --- |
 | 1 | main | examples/ci, retrieval policy, search and releases | Serve only the evaluated ranking parameters |
 | 2 | main | Repository Cell and managed routes | No lifetime request ceiling or whole-history rewrite |
@@ -164,7 +164,7 @@ writers and restore a consistent backup before downgrading.
 
 ## Evidence before claiming parity
 
-Run the [Crab Server checks](../../../crates/crab-server/docs/checks.md)
+Run the [Crab Server checks](../../../server/docs/checks.md)
 on a disposable private repository. Record exact revisions, clients, topology
 and failure points. For performance comparisons use identical 768-dimensional
 data, 1 and 32 clients, at least 1,000 queries per slice and matching quality

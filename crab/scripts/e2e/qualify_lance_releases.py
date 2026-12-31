@@ -21,7 +21,7 @@ import requests
 from qualify_dataset_lance_private import git, manifest
 from verify_lance_replicas import verify_replicas
 
-CI = Path(__file__).resolve().parents[3] / "crates/crab-server/examples/ci"
+CI = Path(__file__).resolve().parents[3] / "server/examples/ci"
 RUNNER = CI / "retrieval_checks.py"
 POLICY = CI / "retrieval_policy.json"
 

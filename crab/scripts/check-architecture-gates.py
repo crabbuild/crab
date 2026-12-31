@@ -1611,6 +1611,7 @@ DELETED_METADATA_REEXPORT_ADAPTER_SCAN_PATHS = (
     "crates/crab-cli/src",
     "crates/crab-cli/tests",
     "crates",
+    "server",
 )
 DELETED_METADATA_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "crate::metadata::file_index_lookup",
@@ -1828,7 +1829,7 @@ ALLOWED_SERVER_DEV_FIXTURES = {
     "crab-cache-server": {"crab-cli", "crab-cache-store"},
     "crab-s3-gateway": set(),
 }
-CELL_RUNTIME_SERVER_SOURCE_PATHS = ("crates/crab-server/src",)
+CELL_RUNTIME_SERVER_SOURCE_PATHS = ("server/src",)
 LEGACY_CELL_PACKAGES = frozenset(
     {"crab-cell-runtime", "crab-cell-app", "crab-cell-host", "crab-cell-peer-http", "crab-ltx", "cellule-runtime", "cellule-app", "cellule-host", "cellule-store", "cellule-ltx"}
 )
@@ -2027,7 +2028,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
 }
 WORKSPACE_DEPENDENCY_PATHS = {
     "crab-write": "crates/crab-write",
-    "crab-server": "crates/crab-server",
+    "crab-server": "server",
     "crab-auth": "crates/crab-auth",
     "crab-auth-server": "crates/crab-auth-server",
     "crab-auth-store": "crates/crab-auth-store",
@@ -2573,12 +2574,12 @@ def check_cell_runtime_server_boundary(root: Path, metadata: dict) -> bool:
                 if (
                     any(pattern in line for pattern in CELL_RUNTIME_SERVER_CONSTRUCTOR_PATTERNS)
                     and number not in allowed_lines
-                    and relative != "crates/crab-server/src/cells/runtime.rs"
+                    and relative != "server/src/cells/runtime.rs"
                 ):
                     violations.append(
                         f"{relative}:{number}: native Cellar construction belongs in cells/runtime.rs"
                     )
-            if relative == "crates/crab-server/src/server/mod.rs":
+            if relative == "server/src/server/mod.rs":
                 escaped = production_struct_fields(text, "Server") & CELL_RUNTIME_SERVER_COMPONENT_FIELDS
                 for field in sorted(escaped):
                     violations.append(

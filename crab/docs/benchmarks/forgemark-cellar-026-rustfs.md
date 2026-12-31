@@ -1,6 +1,6 @@
 # Managed Git with Cellar 0.2.6 on RustFS
 
-[Raw ForgeMark results](forgemark-cellar-026-rustfs.json) · [Previous comparison](forgemark-managed-admission-cleanup-rustfs.md) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw ForgeMark results](forgemark-cellar-026-rustfs.json) · [Previous comparison](forgemark-managed-admission-cleanup-rustfs.md) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **Four writers averaged 103.9 storage requests per HTTP 200 receive-pack
 response**, down 22.5% from the paired baseline of 134.1 and 2.3% from
@@ -54,7 +54,7 @@ If-Match respectively. Each column is per HTTP 200 receive-pack response.
 | 7d0125d | 4 | 5.10 | 7.47 | 12.68 | 4.01 | 1.07 | 7.97 |
 | Updated | 4 | 2.08 | 7.34 | 9.42 | 0.98 | 0.26 | 7.31 |
 
-The [browse projection](../../../crates/crab-server/docs/browse-projection.md#build-protocol)
+The [browse projection](../../../server/docs/browse-projection.md#build-protocol)
 saves one durable command per non-empty build by promoting the final
 128 or fewer refs with the epoch after checking the object-store snapshot.
 The number of earlier batches still scales with ref count. Unchanged
@@ -65,7 +65,7 @@ marker and epoch checks remain mandatory for a successful batch in the
 normal path. An uncertain completion leaves durable recovery state.
 
 Successive moves of an existing personal branch can share a
-[scheduled rebuild](../../../crates/crab-server/DESIGN.md#keep-readiness-separate-from-acceptance)
+[scheduled rebuild](../../../server/DESIGN.md#keep-readiness-separate-from-acceptance)
 for 30 seconds. The first request can start immediately. Another move
 can queue a single build without holding a maintenance permit. The timer
 does not slide. A repair wakes it early. Browse and search freshness can

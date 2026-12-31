@@ -27,7 +27,7 @@ else:
 if __spec__ and isinstance(__spec__.loader, zipimporter):
     PINS = zipfile.Path(__spec__.loader.archive, "inputs.sha256")
 else:
-    PINS = Path(__file__).resolve().parents[3] / "crates/crab-server/tests/actions/inputs.sha256"
+    PINS = Path(__file__).resolve().parents[3] / "server/tests/actions/inputs.sha256"
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 CONFIG = "application/vnd.oci.image.config.v1+json"
 

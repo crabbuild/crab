@@ -19,7 +19,7 @@ Dependencies are merge prerequisites. Parallel work may use fixtures before
 its prerequisites land. Owners are proposed teams. No release or customer
 commitment follows from an individual merge.
 
-The [native suite and release pilot](../../../crates/crab-server/docs/checks.md#promote-and-roll-back-a-protected-lance-release)
+The [native suite and release pilot](../../../server/docs/checks.md#promote-and-roll-back-a-protected-lance-release)
 uses one Git tree, one protected default branch and one evaluated split.
 [Adaptive search measurements](crab-datasets-lance.md#native-indexed-retrieval)
 cover synthetic workloads. Multi-shard readiness, managed index promotion
@@ -32,11 +32,11 @@ and the production rollout gates below remain open.
 | 01 reconciles the staged JSONL editor with the Lance grid and preserves large IDs in ranked results. | Reproduce two adjacent IDs in Chromium. Review the exact value after following a result. Exercise both editors. |
 | 02–04 verify the packaged sibling reader, negotiate a protocol, bound worker concurrency and record admission and decoding time. | Build and launch the release image. Qualify both sandboxes, cancellation and the full scale matrix. |
 | 05 adds repository read-token access and opt-in whole-split key validation to exact retrieval. | Run the new Rust rank and private routing tests. Verify denial outside the repository and after revocation. |
-| 06 adds the [trusted runner](../../../crates/crab-server/examples/ci/retrieval_checks.py), [HTTP tests](../../../crates/crab-server/examples/ci/test_retrieval_checks.py) and a [private integration scenario](../../scripts/e2e/qualify_dataset_lance_private.py). | Run both the standalone tests and the live fixture. A simulated HTTP response alone cannot clear this gate. |
-| 07–08 bind [confirmation](../../../crates/crab-server/docs/checks.md#require-retrieval-evidence) to a trusted pipeline and display per-query scores and pinned hits in check details. | Demonstrate blocked merge, repair, queue promotion, revocation and policy rotation on the running service. |
-| 09–12 add [managed snapshots](../../../crates/crab-server/docs/managed-lance.md), verified multipart uploads and one append over a Git parent. | Use the [two-writer fixture](../../scripts/e2e/managed_lance.py). Confirm receipt recovery, exact pins and no grant through a Git marker. |
+| 06 adds the [trusted runner](../../../server/examples/ci/retrieval_checks.py), [HTTP tests](../../../server/examples/ci/test_retrieval_checks.py) and a [private integration scenario](../../scripts/e2e/qualify_dataset_lance_private.py). | Run both the standalone tests and the live fixture. A simulated HTTP response alone cannot clear this gate. |
+| 07–08 bind [confirmation](../../../server/docs/checks.md#require-retrieval-evidence) to a trusted pipeline and display per-query scores and pinned hits in check details. | Demonstrate blocked merge, repair, queue promotion, revocation and policy rotation on the running service. |
+| 09–12 add [managed snapshots](../../../server/docs/managed-lance.md), verified multipart uploads and one append over a Git parent. | Use the [two-writer fixture](../../scripts/e2e/managed_lance.py). Confirm receipt recovery, exact pins and no grant through a Git marker. |
 | 13 keeps in-flight publication pinned and exposes bounded pre-publication reclamation. | Kill the owner at each transition. Restore the ledger, retry lost receipts and compare dry-run counts before deleting any bytes. |
-| 14 adds [local inventory](../../../crates/crab-server/examples/lance_inventory.py) and exact read-only attachment. | Recheck source identity and the approved pin, then compare source and attached results under both principals. |
+| 14 adds [local inventory](../../../server/examples/lance_inventory.py) and exact read-only attachment. | Recheck source identity and the approved pin, then compare source and attached results under both principals. |
 
 These entries describe the local implementation and remaining gates.
 Keep enforcement and managed uploads out of production until the required
@@ -50,12 +50,12 @@ separate work.
 
 | Change | Depends on | Required proof |
 | --- | --- | --- |
-| [Managed recovery](../../../crates/crab-server/docs/managed-lance.md) | 09–13 | Race two writers, abort the loser, restore both appends at a new prefix, withhold one part, then restore it. Verify the chain and grant reset. |
-| [Retrieval enforcement](../../../crates/crab-server/docs/checks.md#require-retrieval-evidence) | 05–08 | Reject altered runner or policy, omitted judgments and wrong verdicts. Block a regression and merge a freshly tested repair. |
-| [Remote QueryTable](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog) | Pinned retrieval | Read via the Python namespace client using a repository read token alone. Validate Arrow keys and revocation. |
-| [IVF-flat search](../../../crates/crab-server/docs/repository-apis.md#indexed-retrieval) | QueryTable | Count cold range reads for one probe and compare full probes to exact after a shard change. Measure recall and cost before selecting a default. |
-| [Release manifests](../../../crates/crab-server/docs/repository-apis.md#protected-lance-releases) | All four | Promote two compatible releases. Reject stale generation and failed checks. Restore the original manifest and reject a stale reader. |
-| [Replica serving](../../../crates/crab-server/docs/repository-apis.md#query-the-active-release-on-a-replica) | Release manifests | Race promotions, read each listener during cutover, withhold a warm rollback root and verify restored rows under a fresh activation. |
+| [Managed recovery](../../../server/docs/managed-lance.md) | 09–13 | Race two writers, abort the loser, restore both appends at a new prefix, withhold one part, then restore it. Verify the chain and grant reset. |
+| [Retrieval enforcement](../../../server/docs/checks.md#require-retrieval-evidence) | 05–08 | Reject altered runner or policy, omitted judgments and wrong verdicts. Block a regression and merge a freshly tested repair. |
+| [Remote QueryTable](../../../server/docs/repository-apis.md#read-only-lance-rest-catalog) | Pinned retrieval | Read via the Python namespace client using a repository read token alone. Validate Arrow keys and revocation. |
+| [IVF-flat search](../../../server/docs/repository-apis.md#indexed-retrieval) | QueryTable | Count cold range reads for one probe and compare full probes to exact after a shard change. Measure recall and cost before selecting a default. |
+| [Release manifests](../../../server/docs/repository-apis.md#protected-lance-releases) | All four | Promote two compatible releases. Reject stale generation and failed checks. Restore the original manifest and reject a stale reader. |
+| [Replica serving](../../../server/docs/repository-apis.md#query-the-active-release-on-a-replica) | Release manifests | Race promotions, read each listener during cutover, withhold a warm rollback root and verify restored rows under a fresh activation. |
 
 ## Replica activation and verification
 
@@ -71,8 +71,8 @@ Reader -> replica -> resolve release in Cell
                   -> recheck activation in Cell -> rows or conflict
 ```
 
-For the [three-listener test](../../../crates/crab-server/src/api/integrations/pipelines/tests/policies.rs),
-build the UI and [debug decoder](../../../crates/crab-server/docs/repository-apis.md#read-only-lance-rest-catalog).
+For the [three-listener test](../../../server/src/api/integrations/pipelines/tests/policies.rs),
+build the UI and [debug decoder](../../../server/docs/repository-apis.md#read-only-lance-rest-catalog).
 Use Python 3.14 with Lance, Lance Namespace, LanceDB, PyArrow, Playwright
 and requests. Put that Python and OpenSSL 3 on PATH for the peer TLS fixture.
 Run from the repository root on macOS or Linux.
@@ -89,7 +89,7 @@ RustFS URL, `CRAB_HTTP_CELL_TEST_BUCKET` to a disposable bucket and
 storage prefixes. The fixture deliberately removes and restores a test root.
 
 With the disposable RustFS settings above, run the owner-loss test. It starts
-two [replica processes](../../../crates/crab-server/src/server/peer_e2e_tests/lance_fleet.rs)
+two [replica processes](../../../server/src/server/peer_e2e_tests/lance_fleet.rs)
 with separate clients, caches, listeners and local directories. The harness
 cancels the owning Cell node without a graceful transfer after rollback.
 Survivors must serve the restored generation and reject stale pins. They
@@ -106,7 +106,7 @@ The private release cycle also pushes a native table of 8,161 vectors at
 retrieves the last row by its original ordinal. Run it with the same Python
 and decoder setup using the filter `private_lance_retrieval_release_cycle`.
 
-The [routing test](../../../crates/crab-server/src/api/datasets/search/directory_tests.rs)
+The [routing test](../../../server/src/api/datasets/search/directory_tests.rs)
 covers 10M logical ordinals at 768 dimensions with four distinct selected payloads
 and repeated unselected windows.
 It checks global ties, two peers and loss of a scoring reply. The coordinator
@@ -115,7 +115,7 @@ scoring only. One host cannot establish cross-host recovery time or zone
 isolation. Full ingestion, recall, per-tenant load and cold and warm tail
 latency on 10M distinct vectors remain production gates.
 
-Run the [deployment drill](../../../crates/crab-server/docs/repository-apis.md#check-a-deployment-after-promotion-or-rollback)
+Run the [deployment drill](../../../server/docs/repository-apis.md#check-a-deployment-after-promotion-or-rollback)
 on independent hosts before sending traffic to a new generation.
 
 ## Qualification record for the local stack
@@ -207,11 +207,11 @@ Leave ordinary mutation decoding, request cancellation and error handling intact
 
 ### 02 · Package the isolated reader
 
-**Depends on 01. Release engineering.** Build the [reader](../../../crates/crab-server/lance-reader/Cargo.toml)
+**Depends on 01. Release engineering.** Build the [reader](../../../server/lance-reader/Cargo.toml)
 with its own lockfile. Install it beside `crab-server` in the
-[server image](../../../crates/crab-server/deploy/Dockerfile) and release
+[server image](../../../server/deploy/Dockerfile) and release
 archives. Linux needs the launcher expected by the
-[broker](../../../crates/crab-server/src/api/datasets/lance/worker.rs).
+[broker](../../../server/src/api/datasets/lance/worker.rs).
 Test unprivileged namespaces under actual deployment restrictions.
 
 - **Accept** a clean release image opens one Git, LFS and Crab-backed table
@@ -265,8 +265,8 @@ global limits to make the load test pass.
 
 **Depends on 01. Dataset API and identity.** Limit token admission to the
 existing exact `POST /datasets/retrieve` route at the
-[HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs).
-In [rank](../../../crates/crab-server/src/api/datasets/search/mod.rs), check
+[HTTP boundary](../../../server/src/server/http/boundary.rs).
+In [rank](../../../server/src/api/datasets/search/mod.rs), check
 an optional projected key across every sealed partition before filtering.
 Keep the existing commit, job specification and model bindings.
 
@@ -282,7 +282,7 @@ Keep the existing commit, job specification and model bindings.
 ### 06 · Compare two exact rankings
 
 **Depends on 05. Search quality.** Follow the
-[runner contract](../../../crates/crab-server/docs/checks.md#compare-pinned-retrieval-results).
+[runner contract](../../../server/docs/checks.md#compare-pinned-retrieval-results).
 Use protected judgments with a stable business key and independent query
 vectors per model revision. Record both commits, both preparation IDs, the
 policy digest, scores and regressing query labels.
@@ -369,7 +369,7 @@ and resource without payloads.
 **Depends on 10. Storage and Cellar.** Reserve an intent under the current
 owner epoch. Track object length, checksum, immutable part IDs, quota and
 expiry. Support resumable multipart transfer, seal, inspect and abort.
-Use [table storage](../../../crates/crab-server/src/s3/tables.rs) for ownership
+Use [table storage](../../../server/src/s3/tables.rs) for ownership
 patterns. Validate Lance dependencies separately.
 
 - **Accept** a 64 MiB append exceeds the inline path's cap without splitting
@@ -405,7 +405,7 @@ reserved → uploading → sealed → validated → published → receipted
 ### 13 · Survive transfer and reclaim abandoned objects
 
 **Depends on 12. Reliability and storage.** Extend the
-[peer failure harness](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+[peer failure harness](../../../server/src/server/peer_e2e_tests/iceberg.rs)
 with Lance-specific inputs. Keep reachable commits, tags, active readers,
 proposals, jobs, receipts, releases and backups as roots. Sweep only the
 repository's expired, unreachable objects after rechecking ownership.
@@ -466,7 +466,7 @@ and reconcile receipts separately from reverting the read release.
 | PR and owner | Depends on | Implementation and acceptance |
 | --- | --- | --- |
 | 24 · Multi-zone durability · Reliability | 23 | Define recovery point and recovery time per provider. Lose one zone under writes. Validate acknowledged commits, grants, evidence and all payloads after failover and independent backup restore. Report recovery times separately. |
-| 25 · Upgrades and placement · Fleet | 24 | Version wire and persisted formats. Test mixed-version reads, draining, placement change, key rotation and rollback. Reject a writer lacking a required feature. Close the [Cellar gates](../../../crates/crab-server/CELLAR.md#scope-and-release-gate) for the supported topology. |
+| 25 · Upgrades and placement · Fleet | 24 | Version wire and persisted formats. Test mixed-version reads, draining, placement change, key rotation and rollback. Reject a writer lacking a required feature. Close the [Cellar gates](../../../server/CELLAR.md#scope-and-release-gate) for the supported topology. |
 | 26 · TypeScript and Rust clients · SDK | 16, 19, 23 | Replay the Python contract corpus on pinned client versions. Cover exact IDs, retry, nullable fields, cancellation, authorization and stale versions. Publish a per-operation compatibility matrix. |
 | 27 · Flight SQL · Query | 19, 23 | Add authenticated streaming statements on one pinned table. Exercise cancellation, slow consumers, expiration, bounded spill and session revocation. Verify output against a reference query suite. |
 | 28 · Multi-table plans · Query | 27, 22 | Resolve a release once for all inputs. Join Lance with supported repository tables. Verify independent grants, pushdown, scan budgets and deterministic snapshots under concurrent publication. |
@@ -526,13 +526,13 @@ npm run typecheck --prefix packages/ui
 npm test --prefix packages/ui
 npm run test:browser --prefix packages/ui -- -g 'Lance|staged JSONL|retrieval judgments|live head checks'
 npm run build --prefix packages/ui
-python -B -m unittest discover -s crates/crab-server/examples/ci -p 'test_retrieval_checks.py'
-python -B -m unittest discover -s crates/crab-server/examples/ci -p 'test_lance_release.py'
+python -B -m unittest discover -s server/examples/ci -p 'test_retrieval_checks.py'
+python -B -m unittest discover -s server/examples/ci -p 'test_lance_release.py'
 RUST_MIN_STACK=16777216 cargo test -p crab-server --locked --lib private_lance_release_requires_verified_promotion_and_rollback -- --ignored --nocapture
-python -B -m unittest discover -s crates/crab-server/examples -p 'test_lance_inventory.py'
+python -B -m unittest discover -s server/examples -p 'test_lance_inventory.py'
 python -B -m unittest discover -s crab/scripts/e2e -p 'test_lance_ranges.py'
 cargo nextest run -p crab-server --locked dataset_read_token_can_query search::tests retrieval_ lance::tests lance::worker::tests
-cargo build --locked --manifest-path crates/crab-server/lance-reader/Cargo.toml
+cargo build --locked --manifest-path server/lance-reader/Cargo.toml
 ```
 
 Run the [private qualification commands](crab-datasets-lance.md#qualification-commands)

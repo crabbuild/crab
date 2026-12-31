@@ -119,7 +119,7 @@ const workflows = [
     detail:
       "Connect your CI pipeline and require its result on a protected branch. Reviewers can see which commit passed and which checks are still missing.",
     link: "Configure required checks",
-    href: "https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#evaluate-required-checks",
+    href: "https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#evaluate-required-checks",
     example: (
       <div className="space-y-4">
         <p className="flex items-center gap-2 font-mono text-sm">

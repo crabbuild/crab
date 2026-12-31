@@ -153,13 +153,13 @@ The normal Cargo lab profile above can produce different timings. Use
 
 1. Add a Raft class for the repository with versioned methods, durable
    callbacks, stable placement and a bootstrap and recovery procedure.
-   [Crab's runtime](../../../crates/crab-server/src/cells/runtime.rs) currently
+   [Crab's runtime](../../../server/src/cells/runtime.rs) currently
    selects a boolean Fleet policy. Disabling it selects the bucket proof.
-2. Bind the [push session and authorization deadline](../../../crates/crab-server/src/cells/repository/git_log/mod.rs)
+2. Bind the [push session and authorization deadline](../../../server/src/cells/repository/git_log/mod.rs)
    to the active authority. A deadline measured since one process started
    cannot be compared on another process. Test a leader change while the old
    session has an in-flight write and reject stale publication.
-3. Preserve [grouped admission](../../../crates/crab-server/src/git/receive/push_log/appends.rs),
+3. Preserve [grouped admission](../../../server/src/git/receive/push_log/appends.rs),
    individual retry outcomes and the unpublished ref overlay. Measure
    group fill, queue time and commit time separately using real Git pushes.
 4. Test an acknowledged push during leader loss, disk replacement and

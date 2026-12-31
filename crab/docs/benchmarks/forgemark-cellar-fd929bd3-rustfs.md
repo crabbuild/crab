@@ -7,7 +7,7 @@ led on all four metrics in both orders. The overall target failed.
 
 [Machine-readable results and binary hashes](forgemark-cellar-fd929bd3-rustfs.json)
 · [Cellar revision](https://github.com/crabbuild/cellar/commit/fd929bd3a47d457ac5027700b20ca8fca14d7ebb)
-· [Pack sharing](../../../crates/crab-server/src/git/clones.rs)
+· [Pack sharing](../../../server/src/git/clones.rs)
 · [Previous measurements](forgemark-cellar-7620a700-rustfs.md)
 
 ## Comparison
@@ -42,7 +42,7 @@ With four writers, Crab's push p99 reached 199 and 201 ms. Git recorded
 79 and 86 ms. Inside Crab, appending a push to the replicated log took
 117 and 122 ms at p99. That phase alone exceeded Git's end-to-end p99.
 The first run logged two expired grants. All pushes completed.
-The [write path](../../../crates/crab-server/DESIGN.md#follow-the-end-to-end-write)
+The [write path](../../../server/DESIGN.md#follow-the-end-to-end-write)
 requires the replicated decision before success.
 
 In the second four-client clone window, the host load rose above 14.
@@ -80,9 +80,9 @@ alone did not eliminate the variation.
 
 Each fetch negotiates its own visible history. Requests with the same
 snapshot, selected objects, common bases and thin-pack mode can then
-[share the pack](../../../crates/crab-server/docs/git.md). A change
+[share the pack](../../../server/docs/git.md). A change
 to the bases must separate thin packs, even when the tip matches.
-[Regression test](../../../crates/crab-server/src/git/clones_tests.rs)
+[Regression test](../../../server/src/git/clones_tests.rs)
 
 A separate trace used the same CLI binary before and after the change.
 Four readers made 404 incremental requests including warmup. Both

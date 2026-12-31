@@ -45,9 +45,9 @@ Users should need only `crab` and Git for basic hosted repository access.
 The tables below classify all 35 top-level entries in that reference, including
 help and previews. They describe proposed work. For commands people can run
 today, see [using gh with Crab Server](https://crab.build/docs/server/github-cli)
-and the [compatibility contract](../../../crates/crab-server/docs/github-api.md).
+and the [compatibility contract](../../../server/docs/github-api.md).
 
-The [real gh test](../../../crates/crab-server/src/github/tests/gh.rs) invokes
+The [real gh test](../../../server/src/github/tests/gh.rs) invokes
 24 distinct commands. These are the strongest starting points for parity.
 The test is opt-in and this review did not execute it.
 
@@ -65,7 +65,7 @@ The test is opt-in and this review did not execute it.
 The CLI in `v1.2.4` and `v2.0.0-alpha.1` included `managed_admin::run_repository` for a planned service. There is no deployed administration service to migrate. Phase A removes those commands and the desktop picker. The [dispatcher](../../../crates/crab-cli/src/main.rs) assigns `auth`, `api` and `repo` to Crab Server.
 
 Use Crab Server for repository administration. Implement each hosted operation
-against the [server API](../../../crates/crab-server/docs/github-api.md) only
+against the [server API](../../../server/docs/github-api.md) only
 when its semantics and permissions are supported. See the
 [cleanup plan](crab-server-cli-implementation.md#remove-the-planned-administration-client).
 
@@ -112,7 +112,7 @@ All unlisted paths retain their owners. This includes `init`, `configure`,
 `hydrate`, `dehydrate`, `mount`, `lfs`, `gc`, `fsck`, `doctor`, `optimize`,
 `replica` and Git's hidden drivers. Hosted clones use `crab repo clone` for shorthand or
 `crab clone` for the repository URL. On signed-in hosts, clone and pull
-use a scoped helper for [Git over HTTPS](../../../crates/crab-server/docs/git.md).
+use a scoped helper for [Git over HTTPS](../../../server/docs/git.md).
 
 ### Breaking release and migration
 
@@ -200,18 +200,18 @@ where meaningful. Reject unsupported flags before performing any write.
    account suspension. Keep token login for automation. Never import browser
    cookies or reuse an upstream identity provider's token as a Crab PAT.
 
-The [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs)
+The [HTTP boundary](../../../server/src/server/http/boundary.rs)
 accepts PATs on the GitHub-compatible API and Git transport. It does not
 authorize general browser routes such as `/api/repos` with a PAT.
-The [scope definitions](../../../crates/crab-server/src/auth/personal_tokens.rs)
-and [authentication tests](../../../crates/crab-server/src/github/tests/mod.rs)
+The [scope definitions](../../../server/src/auth/personal_tokens.rs)
+and [authentication tests](../../../server/src/github/tests/mod.rs)
 cover that distinction. Keep it when adding endpoints.
 
 ### Repository commands and request contracts
 
-Use a single HTTP client in `crab-cli` for the [REST routes](../../../crates/crab-server/src/github/rest.rs)
-and [GraphQL schema](../../../crates/crab-server/src/github/schema.graphql).
-Both already delegate to [native handlers](../../../crates/crab-server/src/github/native.rs)
+Use a single HTTP client in `crab-cli` for the [REST routes](../../../server/src/github/rest.rs)
+and [GraphQL schema](../../../server/src/github/schema.graphql).
+Both already delegate to [native handlers](../../../server/src/github/native.rs)
 that enforce repository identity and permissions. Keep authorization on the
 server. An API client needs neither bucket credentials nor a dependency on
 the server binary.
@@ -225,7 +225,7 @@ the server binary.
 | `org list` | GraphQL `viewer.organizations` with cursors. REST `GET /api/v3/user/orgs` asks for only the first 100. Explain missing `read:org` before presenting an empty membership list. |
 | `browse`, `api` | Open the verified web URL. Resolve `api user` under `/api/v3` and `api graphql` under `/api/graphql`. Restrict requests and pagination to the selected API origin and paths. Report GraphQL errors even on HTTP 200. |
 
-The [creation resolver](../../../crates/crab-server/src/github/objects/mutations.rs)
+The [creation resolver](../../../server/src/github/objects/mutations.rs)
 creates a repository with a new server-side request ID. It defaults to an
 empty repository. Use `--add-readme`, `--license` and `--gitignore` for
 initial files from the native catalog. After a lost
@@ -240,10 +240,10 @@ Report a failed attach or push separately from repository creation.
 Reject `--internal` because Crab supports private and public visibility.
 
 For lists, request only `nameWithOwner`, `description`, `visibility`,
-`isArchived`, `isFork`, `url` and page information. The [repository resolver](../../../crates/crab-server/src/github/objects/repository.rs)
+`isArchived`, `isFork`, `url` and page information. The [repository resolver](../../../server/src/github/objects/repository.rs)
 can answer these fields from browse rows. REST's standard fragment also
 requests stars and refs for each row. Avoid `totalCount` and per-row detail
-reads. The [owner resolver](../../../crates/crab-server/src/github/objects/actors.rs)
+reads. The [owner resolver](../../../server/src/github/objects/actors.rs)
 uses the personal namespace for the viewer, even when REST asks for multiple
 affiliations.
 
@@ -287,11 +287,11 @@ separate product decision. A family can span multiple stages.
 
 | gh family | Proposed scope | Reason |
 | --- | --- | --- |
-| `project` | Extend list, view, create, edit, close, copy, field and item operations, link/unlink and mark-template where supported. Defer project deletion. | [Projects](../../../crates/crab-server/docs/projects.md) have repository and organization scopes, access redaction, item revisions and different template capabilities. Map close to archive only with explicit semantics. |
-| `release` | [Hosted commands](../../../crates/crab-cli/README.md#publish-a-git-release) cover list, view, create, edit, delete, upload, download and delete-asset. Defer verify and verify-asset. | [Hosted releases](../../../crates/crab-server/src/api/releases/mod.rs) use tags, drafts, numbered releases and assets. Provenance verification needs a separate trust contract. |
-| `ruleset` | Extend list and view, then check. | [Repository rulesets](../../../crates/crab-server/src/api/rulesets.rs) include inherited rules. Require server evaluation for effective policy. |
-| `run` | Extend list, view, watch and rerun as `crab run` where provider history and retry exist. Defer cancel, delete and download. | [Integration runs](../../../crates/crab-server/src/api/integrations/mod.rs) belong to specific connections. A check result is insufficient to infer job logs or artifacts. |
-| `workflow` | Extend list and view as `crab workflow` for configured providers. Defer run, enable and disable until corresponding controls exist. | [Provider connections](../../../crates/crab-server/docs/checks.md) can dispatch external CI. [Native Actions](crab-actions-runner.md) is a proposal. |
+| `project` | Extend list, view, create, edit, close, copy, field and item operations, link/unlink and mark-template where supported. Defer project deletion. | [Projects](../../../server/docs/projects.md) have repository and organization scopes, access redaction, item revisions and different template capabilities. Map close to archive only with explicit semantics. |
+| `release` | [Hosted commands](../../../crates/crab-cli/README.md#publish-a-git-release) cover list, view, create, edit, delete, upload, download and delete-asset. Defer verify and verify-asset. | [Hosted releases](../../../server/src/api/releases/mod.rs) use tags, drafts, numbered releases and assets. Provenance verification needs a separate trust contract. |
+| `ruleset` | Extend list and view, then check. | [Repository rulesets](../../../server/src/api/rulesets.rs) include inherited rules. Require server evaluation for effective policy. |
+| `run` | Extend list, view, watch and rerun as `crab run` where provider history and retry exist. Defer cancel, delete and download. | [Integration runs](../../../server/src/api/integrations/mod.rs) belong to specific connections. A check result is insufficient to infer job logs or artifacts. |
+| `workflow` | Extend list and view as `crab workflow` for configured providers. Defer run, enable and disable until corresponding controls exist. | [Provider connections](../../../server/docs/checks.md) can dispatch external CI. [Native Actions](crab-actions-runner.md) is a proposal. |
 | `cache` | Defer Actions cache list and delete. | Local Crab cache management has a different owner and lifetime. |
 | `secret`, `variable` | Defer all scopes. | Provider credentials do not define repository, environment and organization workflow variables or secrets. |
 | `event` | Defer listen and subscription management. | [Live event subscriptions](https://cli.github.com/manual/gh_event) require a client subscription API. Outbound webhooks are a separate integration. |
@@ -338,9 +338,9 @@ separate product decision. A family can span multiple stages.
    the tip at deletion time. Require a comparison against the reviewed tip
    before offering automatic cleanup.
 
-The [discussion resolvers](../../../crates/crab-server/src/github/objects/discussions.rs)
+The [discussion resolvers](../../../server/src/github/objects/discussions.rs)
 implement repository-scoped search and check aggregation. The
-[mutation resolvers](../../../crates/crab-server/src/github/objects/mutations.rs)
+[mutation resolvers](../../../server/src/github/objects/mutations.rs)
 define the supported edits, head checks and review states.
 
 ## Server backlog
@@ -352,27 +352,27 @@ Crab-specific operations, define a narrow token-authorized contract with
 explicit scopes. Do not enable PATs across all browser routes.
 
 **Gate repository deletion separately.** REST delete exists and checks
-`delete_repo`. The [native eligibility check](../../../crates/crab-server/src/api/repository_deletion.rs)
+`delete_repo`. The [native eligibility check](../../../server/src/api/repository_deletion.rs)
 limits it to organization repositories and applies administrator and
 organization policy. The REST path resolves the name at request time.
-The [CLI extension](../../../crates/crab-server/docs/github-api.md#repository-administration)
+The [CLI extension](../../../server/docs/github-api.md#repository-administration)
 previews the affected forks and binds deletion to the confirmed UUID, name
 version and catalog revision. Private fork removal requires explicit
-consent. [Restoration](../../../crates/crab-server/docs/repository-apis.md#delete-and-restore-an-organization-repository)
+consent. [Restoration](../../../server/docs/repository-apis.md#delete-and-restore-an-organization-repository)
 remains in organization settings.
 
 | Priority | Native operations to expose | Boundary to preserve |
 | --- | --- | --- |
-| 1 | Browser approval and revocation, repository metadata, [rename](../../../crates/crab-server/src/api/repository_name.rs), [archive](../../../crates/crab-server/src/api/branches.rs), initial files, [fork](../../../crates/crab-server/src/git_import/mod.rs) and [fork sync](../../../crates/crab-server/src/api/fork_sync.rs) | Account lifecycle, creation policy, captured repository UUID and version. Sync only from the actual upstream with previewed branch tips. Defer force reset. |
-| 2 | [Development branches](../../../crates/crab-server/src/api/links/mod.rs), [issue pins and transfer](../../../crates/crab-server/src/api/issues/mod.rs), [locks](../../../crates/crab-server/src/api/discussion_lock.rs), [PR review requests](../../../crates/crab-server/src/api/pulls/review_requests/mod.rs) and [branch updates](../../../crates/crab-server/src/api/pulls/branch_update/mod.rs) | Match triage, team, source, destination and fork permissions. [Issue artifacts](https://cli.github.com/manual/gh_issue_artifact) need richer semantics than comment attachments. |
-| 3 | [Tree, blob, catalog and code search](../../../crates/crab-server/docs/repository-apis.md), [personal work](../../../crates/crab-server/src/api/personal_work.rs) and [notifications](../../../crates/crab-server/src/api/notifications/mod.rs) | Pin reads to commits, honor indexing and pagination, bound downloads and retain visibility checks. Avoid a client loop over every repository. |
+| 1 | Browser approval and revocation, repository metadata, [rename](../../../server/src/api/repository_name.rs), [archive](../../../server/src/api/branches.rs), initial files, [fork](../../../server/src/git_import/mod.rs) and [fork sync](../../../server/src/api/fork_sync.rs) | Account lifecycle, creation policy, captured repository UUID and version. Sync only from the actual upstream with previewed branch tips. Defer force reset. |
+| 2 | [Development branches](../../../server/src/api/links/mod.rs), [issue pins and transfer](../../../server/src/api/issues/mod.rs), [locks](../../../server/src/api/discussion_lock.rs), [PR review requests](../../../server/src/api/pulls/review_requests/mod.rs) and [branch updates](../../../server/src/api/pulls/branch_update/mod.rs) | Match triage, team, source, destination and fork permissions. [Issue artifacts](https://cli.github.com/manual/gh_issue_artifact) need richer semantics than comment attachments. |
+| 3 | [Tree, blob, catalog and code search](../../../server/docs/repository-apis.md), [personal work](../../../server/src/api/personal_work.rs) and [notifications](../../../server/src/api/notifications/mod.rs) | Pin reads to commits, honor indexing and pagination, bound downloads and retain visibility checks. Avoid a client loop over every repository. |
 | 4 | Hosted releases, projects, rulesets and provider run history | Qualify each resource and write independently. Preserve project item versions, release asset identities and provider boundaries. |
 
 ## Acceptance gates
 
 Use the isolated home and Git environment from the `gh` fixture. Extend
-coverage beyond its personal repository example with the [catalog creation](../../../crates/crab-server/src/api/catalog_tests.rs)
-and [organization paging](../../../crates/crab-server/src/api/catalog_browse/tests.rs)
+coverage beyond its personal repository example with the [catalog creation](../../../server/src/api/catalog_tests.rs)
+and [organization paging](../../../server/src/api/catalog_browse/tests.rs)
 cases. Run these scenarios in a dedicated test environment.
 
 - **Login and repositories.** Run the built `crab` binary against a fresh

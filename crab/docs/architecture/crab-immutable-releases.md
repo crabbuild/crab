@@ -34,14 +34,14 @@ restrict repository access during an incident without changing the release.
 
 ## Implementation status
 
-The first implementation uses [Repository Cell documents](../../../crates/crab-server/src/cells/repository/releases/protection.rs)
+The first implementation uses [Repository Cell documents](../../../server/src/cells/repository/releases/protection.rs)
 for the policy, change receipts and tag claims. A missing policy means off
 at version zero. Existing release rows need no backfill. A pending publication
 stores its sealing decision. Its release number and expected version identify
 the attempt. A direct Git decision records acceptance on the claim, preventing
 a later refusal from releasing the tag. A proven refusal before acceptance
 can return the release to draft. Ambiguous outcomes require an exact retry.
-The [HTTP guide](../../../crates/crab-server/docs/repository-apis.md#lock-future-releases)
+The [HTTP guide](../../../server/docs/repository-apis.md#lock-future-releases)
 describes the settings and publication contracts.
 
 Keep production adoption gated on the qualification below. Automatic owner
@@ -53,20 +53,20 @@ extending the guarantee to those operations.
 
 ## Baseline path and ownership
 
-Follow [create and finish publication](../../../crates/crab-server/src/api/releases/mod.rs)
-through [the Repository Cell](../../../crates/crab-server/src/cells/repository/releases/operations.rs)
-and [the browser integration test](../../../crates/crab-server/src/api/releases/tests.rs).
+Follow [create and finish publication](../../../server/src/api/releases/mod.rs)
+through [the Repository Cell](../../../server/src/cells/repository/releases/operations.rs)
+and [the browser integration test](../../../server/src/api/releases/tests.rs).
 A draft claims a unique tag name. Publication checks an existing tag or
 creates one through Git receive, then records its object ID and notifies
 watchers. Deleting a release currently frees its name. The
-[asset ledger](../../../crates/crab-server/src/cells/repository/releases/assets.rs)
+[asset ledger](../../../server/src/cells/repository/releases/assets.rs)
 stores immutable bytes but permits membership changes.
 
 The critical race is a Git edit between checking the tag and completing
 publication. A check in the release handler alone cannot protect the tag.
 Keep enforcement in the Repository Cell that accepts ref mutations. Keep Git
-leases and publication in [receive](../../../crates/crab-server/src/git/receive/publish.rs).
-Paths below are relative to `crates/crab-server/src/` on the design baseline.
+leases and publication in [receive](../../../server/src/git/receive/publish.rs).
+Paths below are relative to `server/src/` on the design baseline.
 
 ## Records and HTTP surface
 

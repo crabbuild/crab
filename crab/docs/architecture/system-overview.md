@@ -1,7 +1,7 @@
 # Crab CLI system overview
 
 For managed repositories and team collaboration, start with the
-[Crab Server architecture](../../../crates/crab-server/docs/architecture.md).
+[Crab Server architecture](../../../server/docs/architecture.md).
 This page describes the independent direct-storage path.
 
 ## Direct storage

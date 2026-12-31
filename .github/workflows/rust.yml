@@ -100,7 +100,7 @@ jobs:
           assert_classification 'crab/docs/design/layout.md' 'false false false true'
           assert_classification 'docs/design/layout.md' 'false false false true'
           # Mixed changes exercise explicit matches even when the Rust fallback is off.
-          for path in crates/crab-server/src/lib.rs crates/crab-cli/src/main.rs server/src/lib.rs cli/src/main.rs scripts/ci-test.py deploy/cli/Dockerfile Makefile; do
+          for path in crates/crab-cli/src/main.rs server/src/lib.rs cli/src/main.rs scripts/ci-test.py deploy/cli/Dockerfile Makefile; do
             assert_classification "$path"$'\ndocs/design/layout.md' 'true false false true'
           done
           assert_classification 'crates/crab-cli/src/main.rs' 'true false false false'
@@ -206,7 +206,7 @@ jobs:
           cache: npm
           cache-dependency-path: |
             packages/ui/package-lock.json
-            crates/crab-server/tests/actions/language/package-lock.json
+            server/tests/actions/language/package-lock.json
 
       - name: Build and verify embedded repository frontend
         run: |
@@ -218,7 +218,7 @@ jobs:
       - name: Verify offline Actions catalog and runner probes
         run: |
           python3 crab/scripts/ci-test.py catalog python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
-          cd crates/crab-server/tests/actions
+          cd server/tests/actions
           python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" probes python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog test_qualify_linux_ci
           python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" collector node --test workspace.test.cjs
 
@@ -238,7 +238,7 @@ jobs:
 
       - name: Compare native planning with GitHub Actions language services
         run: |
-          npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
+          npm ci --prefix server/tests/actions/language --ignore-scripts
           python3 crab/scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy

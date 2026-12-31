@@ -124,7 +124,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Exercise external CI provider contract
-        run: python3 -m unittest discover -s crates/crab-server/examples/ci
+        run: python3 -m unittest discover -s server/examples/ci
 
       - name: Run auth helper packaging check
         working-directory: crab
@@ -541,7 +541,7 @@ jobs:
 
       - name: Qualify repository creation, Git push, and real process restart
         run: |
-          python3 crates/crab-server/tests/qualify_cellar_process.py \
+          python3 server/tests/qualify_cellar_process.py \
             --binary "$CARGO_TARGET_DIR/debug/crab-server" \
             --artifacts "${RUNNER_TEMP}/crab-cellar-process-proof"
 
@@ -556,9 +556,9 @@ jobs:
           set -euo pipefail
           git cat-file -e "$BASE_SHA^{commit}"
           if git diff --quiet "$BASE_SHA" HEAD -- \
-            crates/crab-server/src/packages/ crates/crab-server/src/api/packages.rs \
-            'crates/crab-server/src/cells/package_registry*' \
-            crates/crab-server/src/server/peer_e2e_tests/package_registry.rs; then
+            server/src/packages/ server/src/api/packages.rs \
+            'server/src/cells/package_registry*' \
+            server/src/server/peer_e2e_tests/package_registry.rs; then
             exit 0
           fi
           export AWS_ENDPOINT_URL_S3="$CRAB_HTTP_CELL_TEST_ENDPOINT"

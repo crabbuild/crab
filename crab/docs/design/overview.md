@@ -1,6 +1,6 @@
 # How the Crab CLI stores a Git repository
 
-For team hosting, see the [Crab Server architecture](../../../crates/crab-server/docs/architecture.md).
+For team hosting, see the [Crab Server architecture](../../../server/docs/architecture.md).
 This guide follows a file through a serverless `crab://` remote. The
 [CLI setup guide](../../../crates/crab-cli/README.md) covers installation
 and the first push.

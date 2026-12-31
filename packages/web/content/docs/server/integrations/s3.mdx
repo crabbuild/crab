@@ -42,4 +42,4 @@ aws --profile crab --region us-east-1 --endpoint-url https://s3.crab.example.com
 
 A write publishes a commit. A missing branch can start a new history with a root commit. Verify spelling and target an existing topic branch first. Protected branches, archive status and organization S3 policy still apply.
 
-If Git succeeds but S3 returns `AccessDenied`, check the key scope and **Settings → Member privileges**. The separately configured [S3 gateway](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/s3.md#host-the-s3-gateway) has its own credentials, listener and bucket mappings.
+If Git succeeds but S3 returns `AccessDenied`, check the key scope and **Settings → Member privileges**. The separately configured [S3 gateway](https://github.com/crabbuild/crab/blob/main/server/docs/s3.md#host-the-s3-gateway) has its own credentials, listener and bucket mappings.

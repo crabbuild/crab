@@ -1,6 +1,6 @@
 # Managed Git push costs with shared credential reads
 
-[Raw counters](forgemark-managed-credential-reads-rustfs.json) · [Earlier 43.34-call study](forgemark-managed-branch-grant-rustfs.md) · [Publication and recovery](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw counters](forgemark-managed-credential-reads-rustfs.json) · [Earlier 43.34-call study](forgemark-managed-branch-grant-rustfs.md) · [Publication and recovery](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **The four-request budget remains open.** In two complete pairs, four
 writers used 34.15 calls per receive including cleanup, down 21% from

@@ -161,7 +161,7 @@ export default function HomePage() {
             </Link>
             <a
               className="inline-flex items-center gap-2 hover:text-primary"
-              href="https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#evaluate-required-checks"
+              href="https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#evaluate-required-checks"
             >
               How required checks work <ArrowUpRight size={16} />
             </a>
@@ -342,7 +342,7 @@ export default function HomePage() {
               </p>
               <a
                 className="my-5 inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
-                href={`https://github.com/crabbuild/crab/blob/main/crates/crab-server/${guide}`}
+                href={`https://github.com/crabbuild/crab/blob/main/server/${guide}`}
               >
                 {action}
                 <ArrowUpRight size={16} />
@@ -398,13 +398,13 @@ export default function HomePage() {
                 name: "Dataset quality checks",
                 description:
                   "Turn a trusted dataset profile into a required workflow that catches missing fields and unexpected drops in row count.",
-                path: "crates/crab-server/docs/checks.md#require-a-dataset-quality-check",
+                path: "server/docs/checks.md#require-a-dataset-quality-check",
               },
               {
                 name: "Managed Lance snapshots",
                 description:
                   "Evaluate versioned Lance data in a disposable private repository while production qualification continues.",
-                path: "crates/crab-server/docs/managed-lance.md",
+                path: "server/docs/managed-lance.md",
               },
             ].map(({ name, description, path }) => (
               <a

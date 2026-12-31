@@ -32,7 +32,7 @@ as the worker.
 
 What runs:
 
-- **Table storage** (`crates/crab-server/src/s3/tables.rs`). The bucket
+- **Table storage** (`server/src/s3/tables.rs`). The bucket
   `<repository id>--tables` on the S3 listener holds keys
   `<table uuid>/<path>`, stored at `StoreLayout::table_path`. Writes of up to
   5 GiB are create-only, in one request or a multipart upload. Large files
@@ -41,9 +41,9 @@ What runs:
   support ranges and conditions, and `ListObjectsV2` lists keys. Deletes and
   copies are refused. Writes need a write-scoped key with write access to a
   repository that is neither archived nor a mirror.
-- **Catalog** (`crates/crab-server/src/iceberg/`). The REST routes under
+- **Catalog** (`server/src/iceberg/`). The REST routes under
   `/api/iceberg/v1` on the public listener, signed with SigV4 and an S3 access
-  key (`crates/crab-server/src/auth/s3_keys/sigv4/`): configuration,
+  key (`server/src/auth/s3_keys/sigv4/`): configuration,
   paginated namespace, table, and view listings, namespace properties, table
   creation and registration, SQL views, multi-table transactions, and
   table-scoped S3 credential vending.
@@ -62,7 +62,7 @@ What runs:
   changes share a guard over `.iceberg` pointers. It verifies that metadata,
   manifest lists, manifests, live data and delete files, and statistics belong
   to the target table and exist at the declared sizes where available.
-- **Metadata rules** (`crates/crab-server/src/iceberg/metadata/`). The default
+- **Metadata rules** (`server/src/iceberg/metadata/`). The default
   table format is v2. V3 accepts row lineage, deletion vector references,
   schema defaults, and wrapped encryption key metadata. Managed tables
   require `gc.enabled=false`.
@@ -139,15 +139,15 @@ Not yet:
 - Full v3 engine qualification, encrypted manifest publication, OAuth2, and
   the S3 Tables control plane.
 
-`crates/crab-server/src/iceberg/tests/mod.rs` covers the catalog through real
-listeners. `crates/crab-server/tests/demo_iceberg.py` runs the workflow with
+`server/src/iceberg/tests/mod.rs` covers the catalog through real
+listeners. `server/tests/demo_iceberg.py` runs the workflow with
 PyIceberg against a running server. The [Iceberg CI job](../../../.github/workflows/architecture.yml)
 runs the pinned Spark, PyIceberg, DuckDB and Trino suite with RustFS. It
 reports catalog, Java compatibility, transaction recovery, engine,
 coordinator loss, lifecycle, compaction, repository GC and index checks
 separately. GCS and Azure require their own provider runs.
 
-The [catalog probe](../../../crates/crab-server/tests/qualify_iceberg.py)
+The [catalog probe](../../../server/tests/qualify_iceberg.py)
 checks each advertised method, path and response status against Apache
 Iceberg 1.11.0. It checks selected response bodies, pagination across a Git
 update, staged and two-table retries, transaction conflicts and purge refusal.
@@ -160,7 +160,7 @@ mixed-case name. Crab rejects both under its location and naming rules.
 
 ## Spark operator jobs
 
-Submit [iceberg_jobs.py](../../../crates/crab-server/deploy/iceberg_jobs.py)
+Submit [iceberg_jobs.py](../../../server/deploy/iceberg_jobs.py)
 from a trusted operator environment with Spark 4.0.3 and both Iceberg
 1.11.0 jars (`iceberg-spark-runtime-4.0_2.13` and `iceberg-aws-bundle`).
 Give the isolated driver and executors access to the Crab account's S3
@@ -168,11 +168,11 @@ credentials using the AWS SDK credential chain. Keep secrets out of command
 arguments. The server and S3 origins must be reachable from the cluster.
 
 ```sh
-spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+spark-submit --jars "$ICEBERG_JARS" server/deploy/iceberg_jobs.py \
   --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
   compact analytics.sales --sort id --target-mib 256
 
-spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+spark-submit --jars "$ICEBERG_JARS" server/deploy/iceberg_jobs.py \
   --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
   sql report.sql --explain
 ```
@@ -190,11 +190,11 @@ exception fails the job. Command-line errors also exit 2, so require the
 JSON status. Keep SQL and exception logs restricted to operators.
 
 ```sh
-spark-submit --jars "$ICEBERG_JARS" crates/crab-server/deploy/iceberg_jobs.py \
+spark-submit --jars "$ICEBERG_JARS" server/deploy/iceberg_jobs.py \
   --server "$CRAB_ORIGIN" --storage "$CRAB_S3" --warehouse team/private/dev \
   check violations.sql
 
-python3 crates/crab-server/deploy/iceberg_jobs.py trino-check violations.sql \
+python3 server/deploy/iceberg_jobs.py trino-check violations.sql \
   --coordinator "$TRINO_ORIGIN" --user "$TRINO_USER" --catalog crab
 ```
 
@@ -347,17 +347,17 @@ Spark, Trino, PyIceberg or DuckDB
 ```
 
 The catalog and the S3 listener share the server's repository admission
-(`app::membership`, `crates/crab-server/src/app.rs:1244`). Catalog commits
+(`app::membership`, `server/src/app.rs:1244`). Catalog commits
 publish through native receive, as S3 writes
-(`crates/crab-server/src/git/receive/mod.rs:218`) and browser edits
-(`crates/crab-server/src/git/receive/mod.rs:246`) do. Table files never pass
+(`server/src/git/receive/mod.rs:218`) and browser edits
+(`server/src/git/receive/mod.rs:246`) do. Table files never pass
 through publication. They are plain objects that become part of a table only
 when a catalog commit references them.
 
 Catalog requests run on the replica that owns the repository, so a load that
 follows a commit sees it. The boundary resolves the repository from the
 `warehouse` parameter or the prefix and dispatches as it does for other
-repository requests (`crates/crab-server/src/server/http/owner.rs:85`). Table
+repository requests (`server/src/server/http/owner.rs:85`). Table
 file requests resolve the repository from the bucket name.
 
 ## Addressing
@@ -390,7 +390,7 @@ and `.`, because clients differ in how they encode it into request paths.
 A
 catalog that is configured with a repository's earlier name resolves through
 the catalog's retained name claims, which recheck the account's grant
-(`crates/crab-server/src/server/repository_route.rs:17`). Engines configure
+(`server/src/server/repository_route.rs:17`). Engines configure
 one catalog per ref, for example `crab_main` and `crab_dev`.
 
 Engines with statically configured catalogs, such as Trino's catalog
@@ -463,7 +463,7 @@ s3://0190f3c1a2b37000800000000000001a--tables/6f1c2a4e-…/data/00000-0-<uuid>.p
 
 `<repository-id>` is the repository UUID as 32 lowercase hexadecimal digits.
 The server resolves it with `by_id`
-(`crates/crab-server/src/repository/catalog.rs:49`). The repository's storage
+(`server/src/repository/catalog.rs:49`). The repository's storage
 prefix is stored on its catalog record, so renames, transfers, and a restore
 after deletion keep both the UUID and the files.
 
@@ -473,7 +473,7 @@ Table files cannot use `s3://<owner>/<repository>/<ref>/...` addresses:
   ([table specification](https://iceberg.apache.org/spec/)), and manifests are
   immutable.
 - Renames and transfers move owner-based S3 addresses, and S3 has no
-  redirects (`crates/crab-server/docs/s3.md:185`). A rename would orphan every
+  redirects (`server/docs/s3.md:185`). A rename would orphan every
   table in the repository.
 - A branch-based address would make a manifest written on `dev` unreadable
   once `dev` is deleted, even after `main` merged it.
@@ -482,9 +482,9 @@ Table files cannot use `s3://<owner>/<repository>/<ref>/...` addresses:
 
 The `--` suffix cannot collide with an account or organization: their
 handles never contain `--`
-(`crates/crab-server/src/cells/directory/profiles.rs:47`,
-`crates/crab-server/src/catalog/mod.rs:643`). Operator-configured owners can
-(`crates/crab-server/src/config.rs:699`), so configuration validation
+(`server/src/cells/directory/profiles.rs:47`,
+`server/src/catalog/mod.rs:643`). Operator-configured owners can
+(`server/src/config.rs:699`), so configuration validation
 must reject the reserved shape. `ListBuckets` never lists table storage.
 
 | Operation | Behavior |
@@ -532,7 +532,7 @@ creates fail instead of overwriting
 (`crates/crab-storage/src/provider_store/mod.rs:742`).
 
 Multipart uploads reuse the listener's upload store
-(`crates/crab-server/src/s3/multipart.rs`). PyArrow can stream concurrent
+(`server/src/s3/multipart.rs`). PyArrow can stream concurrent
 parts without a declared length. Each such part reserves local disk as it
 arrives, rounded up to the next MiB. Upload quota still reserves the full
 part limit until the length is known.
@@ -551,7 +551,7 @@ store. Keys are stored exactly as sent. Partition segments such as
 Writes require repository write access, capped by the key's scope, and the
 organization's S3 policy. They also require that the repository is neither
 archived nor a read-only mirror. Publication enforces those two for every ref
-update (`crates/crab-server/src/git/receive/publish.rs:1753`, `:1762`).
+update (`server/src/git/receive/publish.rs:1753`, `:1762`).
 
 Table
 file writes never reach publication, so they check the same state through a
@@ -565,9 +565,9 @@ commit references once a safety window has passed.
 
 Table file traffic gets its own admission. Each branch write publishes a
 commit, and branch writes share four slots across the server
-(`crates/crab-server/src/s3/mod.rs:59`). S3 reads of repository files draw on
+(`server/src/s3/mod.rs:59`). S3 reads of repository files draw on
 twelve bulk-read slots that other bulk reads share
-(`crates/crab-server/src/server/mod.rs:35`).
+(`server/src/server/mod.rs:35`).
 
 Both answer `SlowDown` when
 full. A table file write publishes nothing, a table file read is one byte
@@ -577,7 +577,7 @@ files must not draw on those pools.
 Milestone 1 sizes separate pools from
 measurement. It also decides whether any replica may serve table reads. Today
 the S3 listener forwards each request to the replica that owns the repository
-(`crates/crab-server/src/s3/mod.rs:115`), which would send every table byte
+(`server/src/s3/mod.rs:115`), which would send every table byte
 through one replica.
 
 This adds one repository-local namespace to the
@@ -652,8 +652,8 @@ works against a self-hosted catalog address. Milestone 2 qualifies it.
 ### Concurrent PyIceberg appends
 
 For multiple producers in one ingestion process, share a
-[TableAppender](../../../crates/crab-server/deploy/iceberg_append.py) per
-identity, Git branch and table. Add `crates/crab-server/deploy` to
+[TableAppender](../../../server/deploy/iceberg_append.py) per
+identity, Git branch and table. Add `server/deploy` to
 `PYTHONPATH`. With PyIceberg 0.12 and the catalog above, prepare nonempty
 Arrow batches before calling the writer.
 
@@ -676,13 +676,13 @@ writer = TableAppender(catalog.load_table("analytics.events"), server_coordinate
 snapshot_id = writer.append(batch)
 ```
 
-The [server](../../../crates/crab-server/src/iceberg/append.rs)
+The [server](../../../server/src/iceberg/append.rs)
 queues participating clients by repository, branch and table. The producer
 refreshes the table **after** acquiring a turn and releases it after the
 append. This adds two signed catalog requests and one table refresh per
 batch. Use prepared batches small enough to finish within the 60-second turn.
 
-The [Repository Cell](../../../crates/crab-server/src/cells/repository/iceberg_append.rs)
+The [Repository Cell](../../../server/src/cells/repository/iceberg_append.rs)
 persists grants across owner changes. If the reply is lost, retry with
 the same `X-Crab-Append-Request` UUID and account on that branch and table.
 The server returns the active grant with its remaining lifetime. A new
@@ -750,7 +750,7 @@ errors and validation failures stop immediately.
 ### Resume a producer after a restart
 
 Give each producer its own SQLite file on persistent local storage. Keep
-the directory private. The [journal](../../../crates/crab-server/deploy/iceberg_journal.py)
+the directory private. The [journal](../../../server/deploy/iceberg_journal.py)
 contains commit metadata and manifest paths. It stores no credentials or
 Arrow batches. Use the same Crab deployment, account, warehouse and table
 when reopening the file. Keep a single active writer per file.
@@ -1186,7 +1186,7 @@ and `transactions/commit` share one path:
      retries always go through the reservation path after admission.
 3. **Reserve.** Bind the `Idempotency-Key` to the repository, ref, account
    and request digest in the Repository Cell. Reusing the key with a
-   different request returns 400. The [reservation](../../../crates/crab-server/CELLAR.md#browser-file-command-persistence)
+   different request returns 400. The [reservation](../../../server/CELLAR.md#browser-file-command-persistence)
    holds the binding, frozen plan and digest of the immutable replay object.
    - A retry reads and verifies the stored object. The native receipt
      settles a committed plan even if the branch has since moved. Otherwise
@@ -1218,12 +1218,12 @@ and `transactions/commit` share one path:
    same mechanism. Policy refusals answer 403.
 9. **Rebuild an unkeyed request on a moved branch.** A Git push, a merge, or an S3 write can move
    the branch between steps 4 and 8 (`branch_moved`,
-   `crates/crab-server/src/s3/writes.rs:872`). Reread the affected pointers
+   `server/src/s3/writes.rs:872`). Reread the affected pointers
    and markers at the new head and repeat the name checks. A table whose
    pointer is unchanged keeps its new metadata file, and only the Git commit
    is rebuilt. A table whose pointer changed repeats step 5 against the new
    metadata. Stop after four attempts, as S3 writes do
-   (`crates/crab-server/src/s3/writes.rs:48`), and answer 409. A keyed request
+   (`server/src/s3/writes.rs:48`), and answer 409. A keyed request
    rechecks the native receipt after a conflict or uncertain publication
    in case another owner committed the plan during the attempt. A confirmed
    lost race returns 409. An unresolved publication stays uncertain.
@@ -1440,7 +1440,7 @@ purge remain design work. Deleting a repository does not purge its storage.
 - Catalog requests are signed with SigV4, using an S3 access key.
   `auth/s3_keys` owns verification on the public listener and resolves the key
   as the S3 listener does (`s3_credential`,
-  `crates/crab-server/src/auth/s3_keys/mod.rs:175`). The S3 listener's own
+  `server/src/auth/s3_keys/mod.rs:175`). The S3 listener's own
   verifier cannot be reused. `s3s` 0.14.1 keeps its signature module private
   and accepts only the `s3` and `sts` signing names
   (`src/ops/signature.rs`), and catalog clients sign for `execute-api` by
@@ -1454,17 +1454,17 @@ purge remain design work. Deleting a repository does not purge its storage.
   public listener must pass that header through unchanged.
 - Cookies and personal access tokens never authenticate catalog requests. The
   server refuses personal access tokens outside Git transport and the GitHub
-  API (`crates/crab-server/src/auth/git_tokens.rs:66`). They also have no
+  API (`server/src/auth/git_tokens.rs:66`). They also have no
   read-only scope: `repo` allows up to Admin
-  (`crates/crab-server/src/auth/personal_tokens.rs:112`). S3 keys have
-  read and write scopes (`crates/crab-server/src/auth/s3_keys/mod.rs:63`).
+  (`server/src/auth/personal_tokens.rs:112`). S3 keys have
+  read and write scopes (`server/src/auth/s3_keys/mod.rs:63`).
 - Every request runs `app::membership` and the organization's S3 policy: read
   for loads and write for changes, capped by the key's scope. A signed key can
   read a public repository. Unsigned requests answer 401, as the S3 listener
   refuses them today.
 - A key acts with its account's individual, organization, and team grants and
   no identity-provider group claims
-  (`crates/crab-server/src/auth/s3_keys/mod.rs`). Access that is granted only
+  (`server/src/auth/s3_keys/mod.rs`). Access that is granted only
   through an identity-provider group therefore does not reach tables. This is
   the S3 listener's rule today.
 - A client can request `vended-credentials` through
@@ -1487,7 +1487,7 @@ purge remain design work. Deleting a repository does not purge its storage.
 Each item changes or adds a contract that other code and operators rely on.
 The first three change written rules and need explicit approval.
 
-1. **S3 writes go through publication.** `crates/crab-server/AGENTS.md` says
+1. **S3 writes go through publication.** `server/AGENTS.md` says
    that `src/s3/` writes only through `receive::publish_objects`. Table
    storage writes create objects directly and never touch a ref. Branch writes
    are unchanged.
@@ -1514,18 +1514,18 @@ The first three change written rules and need explicit approval.
 ## Implementation ownership
 
 The preview keeps the `crab-iceberg` responsibilities below in
-`crates/crab-server/src/iceberg/` (`names.rs`, `tree.rs`, `metadata/`) until
+`server/src/iceberg/` (`names.rs`, `tree.rs`, `metadata/`) until
 the metadata engine decision is made.
 
 | Owner | Responsibility |
 | --- | --- |
 | `crates/crab-storage` | The `tables/` keys in `StoreLayout`, which owns every repository-local path. |
 | `crates/crab-iceberg` (new) | Name rules, the pointer and namespace marker formats, pointer validation, requirement and update application through `iceberg`, the table rules, metadata file naming, and reachability walks. No HTTP, authorization, or publication policy. |
-| `crates/crab-server/src/iceberg/` (new) | REST routes, warehouse and prefix resolution, the commit protocol and its branch turns, idempotency reservations, limits, and error mapping. Publishes only through native receive, with a table-commit publication that carries its plan ID. |
-| `crates/crab-server/src/auth/s3_keys/` | SigV4 verification of catalog requests. |
-| `crates/crab-server/src/server/http/boundary.rs` | The catalog request class: SigV4 only, no cookies, and repository resolution for owner dispatch. |
-| `crates/crab-server/src/s3/` | Table storage buckets: create-only writes, reads, listing, multipart uploads, refused deletes, and their admission pools. |
-| `crates/crab-server/src/git/receive/` | The archive and mirror check, shared by publication and table file writes. |
+| `server/src/iceberg/` (new) | REST routes, warehouse and prefix resolution, the commit protocol and its branch turns, idempotency reservations, limits, and error mapping. Publishes only through native receive, with a table-commit publication that carries its plan ID. |
+| `server/src/auth/s3_keys/` | SigV4 verification of catalog requests. |
+| `server/src/server/http/boundary.rs` | The catalog request class: SigV4 only, no cookies, and repository resolution for owner dispatch. |
+| `server/src/s3/` | Table storage buckets: create-only writes, reads, listing, multipart uploads, refused deletes, and their admission pools. |
+| `server/src/git/receive/` | The archive and mirror check, shared by publication and table file writes. |
 | Repository Cell | Idempotency reservations, modeled on file commands, with explicit preparation. |
 | Canonical GC engine | Table reachability as roots, table storage as a candidate source, and derived reachability metadata. |
 | `packages/ui` | Table changes in pull requests (Milestone 3). |
@@ -1700,4 +1700,4 @@ semantics only. Milestone 1 repeats it against table storage.
   staging, merge conflicts, and Tables Cleanup
 - [iceberg-rust 0.11](https://docs.rs/iceberg/0.11.0/iceberg/)
 - [Multi-tenant S3 access](crab-server-s3.md) and the
-  [server's S3 reference](../../../crates/crab-server/docs/s3.md)
+  [server's S3 reference](../../../server/docs/s3.md)

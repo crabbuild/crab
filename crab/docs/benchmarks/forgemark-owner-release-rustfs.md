@@ -1,6 +1,6 @@
 # Managed push admission on RustFS
 
-[Raw ForgeMark results](forgemark-owner-release-rustfs.json) · [Admission design](../../../crates/crab-server/DESIGN.md#admit-managed-git-pushes) · [Previous comparison](forgemark-group-release-rustfs.md)
+[Raw ForgeMark results](forgemark-owner-release-rustfs.json) · [Admission design](../../../server/DESIGN.md#admit-managed-git-pushes) · [Previous comparison](forgemark-group-release-rustfs.md)
 
 **Four writers used 35.2% fewer requests per receive and completed
 90.1% more pushes in equal time.** Across 240 measured seconds the

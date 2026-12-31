@@ -51,7 +51,7 @@ Only the original tab keeps the inputs for **Retry submission**.
 For a lost rerun reply, check the latest attempt. If it has not advanced,
 retry in the original tab with the same option. **Re-run jobs** and
 **Re-run failed jobs** use separate submission IDs.
-See [manual workflows](../../../crates/crab-server/docs/checks.md#browse-native-runs).
+See [manual workflows](../../../server/docs/checks.md#browse-native-runs).
 
 ## Issues and pull requests
 
@@ -104,7 +104,7 @@ Changing the organization or job URL cannot redirect a saved request.
 | --- | --- |
 | Unknown, timed out or denied | Keep the original. A missing status cannot authorize a different import. |
 | Queued, running, interrupted or failed, with a current ref map | Cancel to abandon the job and clean up server artifacts. |
-| Legacy digest only | Export the request and keep its status link for [offline inspection](../../../crates/crab-server/docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement). A Git upgrade cannot reconstruct the ref map. |
+| Legacy digest only | Export the request and keep its status link for [offline inspection](../../../server/docs/repository-apis.md#legacy-imports-and-offline-unpublished-retirement). A Git upgrade cannot reconstruct the ref map. |
 | Server confirms `abandoned` | **Review a new import** archives the original locally. Submitting the new form allocates a fresh UUID. |
 
 ### Import storage

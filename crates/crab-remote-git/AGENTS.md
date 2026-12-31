@@ -27,7 +27,7 @@ this crate opens no stored manifest or ref journal.
 
 | Task | Start here | Also inspect |
 | --- | --- | --- |
-| Repository consistency | `crates/crab-remote-git/src/repository.rs` | `crates/crab-server/src/server/mod.rs` |
+| Repository consistency | `crates/crab-remote-git/src/repository.rs` | `server/src/server/mod.rs` |
 | Object range/decode | `crates/crab-remote-git/src/reader/mod.rs` | `crates/crab-remote-git/src/pack.rs` |
 | Bounded recursive listing | `crates/crab-remote-git/src/tree_listing.rs` | `crates/crab-s3-gateway/src/gateway.rs` |
 | Operation lifetime | `crates/crab-remote-git/src/operation/mod.rs` | `crates/crab-remote-git/src/runtime/mod.rs` |

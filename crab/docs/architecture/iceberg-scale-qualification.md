@@ -18,7 +18,7 @@ Tested commit `1e2b0b70e1d` through the authenticated
 `POST /api/repos/{owner}/{name}/tables/query` endpoint on one local debug
 server with its real SQL subprocess, test identity and memory-backed storage.
 Used PyIceberg 0.12 and PyArrow 26.0.1 to write v2 Parquet fixtures. Pin each
-request to the committed revision and use a fresh UUIDv7. The [server qualification suite](../../../crates/crab-server/tests/qualify_iceberg.py)
+request to the committed revision and use a fresh UUIDv7. The [server qualification suite](../../../server/tests/qualify_iceberg.py)
 repeats the fragmented table, small dimension and distributed read checks. These are functional observations, with no fleet or cloud
 throughput inference.
 
@@ -30,7 +30,7 @@ throughput inference.
 | Select 8,000 then 10,000 integer IDs. Repeat in background. | 64,328 bytes worked both ways. 80,520 bytes succeeded in foreground but HTTP 202 led to `result_too_large`. Limit 10,001 failed. | Acceptance, successful computation and retrievable output are separate outcomes. |
 | Select repeated 512-byte strings. | 7,000 rows returned 3,612,360 bytes. 9,000 failed with HTTP 400. | The 4 MiB cap can bind before 10,000 rows. |
 | Fetch one saved row after 0, 23 and 24 later successful foreground submissions. | HTTP 200, 200, 404. | A repository-wide 24-entry history also controls result lifetime. Idle results can persist indefinitely. |
-| Three waves of eight simultaneous sums from one account on one replica. | Each wave returned two correct sums and six HTTP 503 responses. | The [local queue](../../../crates/crab-server/src/iceberg/query/admission.rs) includes waiters in its two-per-account limit. Multi-user capacity still needs measurement. |
+| Three waves of eight simultaneous sums from one account on one replica. | Each wave returned two correct sums and six HTTP 503 responses. | The [local queue](../../../server/src/iceberg/query/admission.rs) includes waiters in its two-per-account limit. Multi-user capacity still needs measurement. |
 | Try `AVG(id)`, `ROW_NUMBER() OVER (ORDER BY id)` and a scalar max subquery. | All returned HTTP 400. A filtered derived table succeeded. | SQL support depends on the plan shape. The same generic error can also indicate a size limit. |
 
 ## Results after the first planner changes
@@ -445,7 +445,7 @@ exercise scheduling and result integrity only.
 
 #### Skewed files and background external sorting
 
-The [HTTP tests](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+The [HTTP tests](../../../server/src/iceberg/tests/preview/query.rs)
 ran on one Mac with native worker processes and an in-memory object store.
 Both checks require peer acknowledgements.
 
@@ -454,7 +454,7 @@ Both checks require peer acknowledgements.
 | Three hosts, one 60-group file and one single-group file | Two peers participated. The plan read two manifests. Four data GETs covered the shared file on all three hosts and the other file on one host. All 61 groups contributed once and all 120 rows matched. |
 | Two hosts, each input file containing the same 150,000 distinct keys, eight projected columns | Two sorted runs produced four private chunks. Verification and merge used eight shuffle GETs and zero HEADs. Publication wrote two result objects. Download read both without fetching the shuffle again. Each ID appeared twice in descending order across all 300,000 rows. |
 
-The [coordinator loss test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+The [coordinator loss test](../../../server/src/server/peer_e2e_tests/iceberg.rs)
 passed four successive process kills in 565.70 seconds on local RustFS.
 The fourth interrupted the second result PUT for an ordered export.
 The partial export remained private. After 115 seconds without a client
@@ -475,7 +475,7 @@ for the run and staging limits.
 
 #### Hot joins and bounded merge passes
 
-The [native HTTP checks](../../../crates/crab-server/src/iceberg/tests/preview/query.rs)
+The [native HTTP checks](../../../server/src/iceberg/tests/preview/query.rs)
 used the same local setup. Each query required the expected number of
 peer acknowledgements and zero task replays.
 
@@ -485,7 +485,7 @@ peer acknowledgements and zero task replays.
 | Five hosts, five interleaved sorted runs | One four-way merge, one carried run and a final two-way merge returned all 25,000 IDs in order. Inline checkpoints and local intermediate files needed no shuffle GETs or HEADs. |
 | Two hosts, 150,000 rows per run, 60 projected integers | The download exceeded 128 MiB. All 300,000 IDs matched in ascending order. Aligning batches to 1,000 rows reduced each run from ten chunks to nine. Verification and merge fell from 40 to 36 shuffle GETs, with zero HEADs. |
 
-The [worker checks](../../../crates/crab-server/src/sql_worker/tests.rs)
+The [worker checks](../../../server/src/sql_worker/tests.rs)
 also forced a 160 MiB projected sort through the 128 MiB execution pool.
 DataFusion reported spill writes, all 327,680 rows matched and tracked
 disk usage returned to zero. A 16-run test checked null placement and
@@ -531,7 +531,7 @@ same Python environment with PyArrow installed.
 ```sh
 export CRAB_ICEBERG_PHYSICAL_DIR="$HOME/Workspace/iceberg-physical"
 export RUST_MIN_STACK=8388608
-python3 crates/crab-server/tests/iceberg_physical.py "$CRAB_ICEBERG_PHYSICAL_DIR"
+python3 server/tests/iceberg_physical.py "$CRAB_ICEBERG_PHYSICAL_DIR"
 CRAB_ICEBERG_FILES=400 CRAB_ICEBERG_HOSTS=16 cargo test -p crab-server --locked --lib \
   iceberg::tests::preview::scale::physical_checksum -- --ignored --nocapture
 CRAB_ICEBERG_LOAD_SECONDS=600 cargo test -p crab-server --locked --lib \
@@ -578,7 +578,7 @@ generator leaves its inputs in place for reuse.
 
 **Original baseline.** At 256 MiB per file, 100 GiB needs 400 files and
 1 TiB needs 4,096. Even 512 MiB files exceed the 1,024-entry ceiling at 1 TiB.
-[Manifest selection](../../../crates/crab-server/src/iceberg/dependencies/mod.rs)
+[Manifest selection](../../../server/src/iceberg/dependencies/mod.rs)
 also caps manifest descriptors before pruning and allows 4 MiB per manifest
 and 16 MiB including the list. [Delete planning](iceberg-query.md#range-planning)
 has its own 100,000-row, 32 MiB and 2,048-read limits.
@@ -634,13 +634,13 @@ and stale attempts without partial output.
 
 ## 2. Make long jobs fair, recoverable and pageable
 
-**Current limits.** [Foreground and background jobs](../../../crates/crab-server/src/iceberg/query/mod.rs)
+**Current limits.** [Foreground and background jobs](../../../server/src/iceberg/query/mod.rs)
 have 45 and 720 seconds respectively. Background jobs have 600 seconds of
 Unix worker CPU and 660 seconds per peer RPC. The owner renews a
-[90-second lease within the 15-minute retry window](../../../crates/crab-server/src/cells/repository/iceberg_query.rs). The local queue admits two
+[90-second lease within the 15-minute retry window](../../../server/src/cells/repository/iceberg_query.rs). The local queue admits two
 coordinators per account, three per organization and eight per node.
 The repository admission limit of four active queries is independent of scan width.
-[History](../../../crates/crab-server/src/cells/repository/iceberg_history.rs)
+[History](../../../server/src/cells/repository/iceberg_history.rs)
 streams local and disjoint exchange background results under a shared
 1 GiB repository budget. Foreground output retains the 4 MiB limit. Comparisons retain up to 16 MiB.
 Each account has 24 recent slots per repository, including up to six favorites.
@@ -685,7 +685,7 @@ within 10% of a Git-only run. Track starvation and rejected work explicitly.
 
 ## 3. Qualify analytical SQL and branch-safe changes
 
-**Baseline.** The [SQL worker](../../../crates/crab-server/src/sql_worker/mod.rs)
+**Baseline.** The [SQL worker](../../../server/src/sql_worker/mod.rs)
 accepts a bounded read-only subset. The [catalog commit path](iceberg-tables.md#commit-protocol)
 already supports table mutations. SQL writes need a governed connection to
 that path. A compute grant alone cannot authorize publication.
@@ -726,10 +726,10 @@ It can leave unreferenced files from conflicting attempts in the test store.
 
 ```sh
 CRAB_ICEBERG_SERVER="$SERVER" CRAB_ICEBERG_S3="$S3" PYICEBERG_MAX_WORKERS=3 \
-  python3 crates/crab-server/tests/qualify_iceberg.py writers
+  python3 server/tests/qualify_iceberg.py writers
 ```
 
-The [writer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+The [writer check](../../../server/tests/qualify_iceberg.py)
 loads each writer's table before releasing a barrier. Waves of 1, 8 and 32
 clients append to the same table, then to independent tables on one branch.
 Each wave checks exact values, one snapshot per append, and the original
@@ -772,7 +772,7 @@ lost acknowledgement after publication, a rejected stale parent and an
 unresolved request that must block the next batch.
 
 Use `server-writers` on another fresh server to exercise the
-[server queue](../../../crates/crab-server/src/iceberg/append.rs).
+[server queue](../../../server/src/iceberg/append.rs).
 Each producer opens its own signed REST session and loads its table before
 the barrier. The clients have no shared appender. Each refreshes inside
 its turn and uses the ordinary Iceberg commit with retries disabled.
@@ -840,7 +840,7 @@ cargo test --locked -p crab-server --lib \
   -- --ignored --exact --nocapture
 ```
 
-The [two-replica test](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+The [two-replica test](../../../server/src/server/peer_e2e_tests/iceberg.rs)
 pins the original four rows with a Git tag. Two independent producers
 append while a reader scans that tag and the moving branch. The test kills
 the owner during the compacted Parquet PUT. After the peer takes over and
@@ -892,7 +892,7 @@ build the server and its libtest executable as above. From the repository
 root, set `SERVER_TEST` to that executable and run the following command.
 
 ```sh
-"$CRAB_ICEBERG_PYTHON" -B crates/crab-server/tests/qualify_iceberg_recovery.py \
+"$CRAB_ICEBERG_PYTHON" -B server/tests/qualify_iceberg_recovery.py \
   "$SERVER_TEST" --mixed short --repeats 1
 ```
 
@@ -1011,7 +1011,7 @@ after failback, the scans finished at 46.0 seconds and the first append
 at 50.2 seconds. These results establish recovery for those submissions.
 They do not establish faster failback.
 
-The [producer check](../../../crates/crab-server/tests/qualify_iceberg.py)
+The [producer check](../../../server/tests/qualify_iceberg.py)
 also interrupts submission on both sides of the REST request. Reopening
 must recover identical request bytes and the same key or find the
 original snapshot. A separate local run killed the Python producer

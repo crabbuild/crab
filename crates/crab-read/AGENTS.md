@@ -27,7 +27,7 @@ For object download changes continue into `crates/crab-read/src/store_client/mod
 | --- | --- | --- |
 | Hydration or range integrity | `crates/crab-read/src/hydrator/mod.rs` | `crates/crab-vfs/src/hydration.rs` |
 | Fetch authorization | `crates/crab-read/src/fetch_admission.rs` | `crates/crab-cli/src/git/remote_helper.rs` |
-| What a clone or fetch sends | `crates/crab-read/src/fetch_negotiation.rs` | `crates/crab-read/src/upload_pack.rs`, `crates/crab-server/src/git/mod.rs` |
+| What a clone or fetch sends | `crates/crab-read/src/fetch_negotiation.rs` | `crates/crab-read/src/upload_pack.rs`, `server/src/git/mod.rs` |
 | Deep dependency proof | `crates/crab-read/src/capsule_protocol/dependency.rs` | CLI metadata diagnosis, historical checkpoint verification, recovery and HTTP integrity |
 | Replica readiness | `crates/crab-read/src/selection.rs` | `crates/crab-cli/src/replication/mod.rs` |
 | Term resolution | `crates/crab-read/src/term_resolver.rs` | `crates/crab-metadata/src/file_index_lookup.rs` |

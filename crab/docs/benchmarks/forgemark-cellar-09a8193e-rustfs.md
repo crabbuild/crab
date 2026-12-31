@@ -9,7 +9,7 @@ With RustFS in a VM and two Tokio workers per node, Crab also beat Git on
 
 [Results, counts and failed attempts](forgemark-cellar-09a8193e-rustfs.json)
 · [Cellar revision](https://github.com/crabbuild/cellar/commit/09a8193ea391025498803668b59ab0990dc6d65a)
-· [Git protocol](../../../crates/crab-server/docs/git.md)
+· [Git protocol](../../../server/docs/git.md)
 
 ## Results with native RustFS
 
@@ -77,8 +77,8 @@ server generated a separate pack each time. A full clone can start its
 packfile section right away and send empty data packets while waiting
 for a shared pack. Each client still proves its wants against its visible
 refs. Shallow clients without `sideband-all` still build separate packs.
-[Implementation](../../../crates/crab-server/src/git/mod.rs)
-· [Cache and visibility tests](../../../crates/crab-server/src/git/clones_tests.rs)
+[Implementation](../../../server/src/git/mod.rs)
+· [Cache and visibility tests](../../../server/src/git/clones_tests.rs)
 
 On Cellar `368c00a8`, four pairs compared the builds before and after pack
 reuse, reversing the order every pair. Only pair 3 passed both checks.
@@ -112,7 +112,7 @@ target. Worker counts do not enforce CPU quotas.
 
 ## Push comparison with RustFS in a Linux VM
 
-Both fleets also ran against the [Compose RustFS image](../../../crates/crab-server/deploy/compose.quickstart.yaml)
+Both fleets also ran against the [Compose RustFS image](../../../server/deploy/compose.quickstart.yaml)
 in a local two-CPU, 2 GiB Colima VM. Each trial got a fresh Docker volume.
 Only object storage ran in the VM. The Git servers and clients stayed on
 the Mac. RustFS changed from 1.1.0 to 1.0.0 and host load varied, so this
@@ -222,7 +222,7 @@ private repository and a counting proxy for storage. Enroute and Crab
 used separate disposable RustFS 1.1.0 instances. Git and Enroute did
 not require Crab's sign-in or policy checks.
 
-Build the [embedded UI](../../../crates/crab-server/README.md) first.
+Build the [embedded UI](../../../server/README.md) first.
 Install the above tools, AWS CLI and ForgeMark `e5a1eb0d` on PATH.
 From the repository root, set TMPDIR to a dedicated path on the test
 disk and run the following commands. Keep failed outputs with the
@@ -273,7 +273,7 @@ the socket address before the test isolates HOME. Each run uses a fresh
 anonymous volume and removes it when the harness stops the container.
 
 ```sh
-image=$(awk '/image: ghcr.io\/rustfs\/rustfs:/ {print $2; exit}' crates/crab-server/deploy/compose.quickstart.yaml)
+image=$(awk '/image: ghcr.io\/rustfs\/rustfs:/ {print $2; exit}' server/deploy/compose.quickstart.yaml)
 docker pull "$image"
 tools=$(mktemp -d "$TMPDIR/bench.XXXXXX")
 docker context inspect --format '{{.Endpoints.docker.Host}}' > "$tools/host"

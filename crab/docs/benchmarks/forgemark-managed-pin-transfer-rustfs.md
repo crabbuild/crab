@@ -1,6 +1,6 @@
 # Managed Git push costs with exclusive GC pins
 
-[Measurements](forgemark-managed-pin-transfer-rustfs.json) · [Previous PR benchmark](forgemark-managed-push-handoff-rustfs.md) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Measurements](forgemark-managed-pin-transfer-rustfs.json) · [Previous PR benchmark](forgemark-managed-push-handoff-rustfs.md) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **Four writers reached 13.78 pushes/s, up from 7.92 on the previous
 PR head. Stock Git reached 48.40.** One writer reached 4.10, up from
@@ -117,7 +117,7 @@ exclude other writes such as individual ref leases, heads and leaf uploads.
 | linux | 7b61578 | 4 | 1.01 | 2.00 | 0.51 | 0.51 | 0.77 | 0.60 | 1.00 | 9.8 | 42.4% |
 | linux | Updated | 4 | 0.51 | 2.00 | 0.51 | 0.51 | 0.76 | 0.56 | 1.00 | 6.2 | 44.9% |
 
-The [GC test](../../../crates/crab-server/src/server/peer_e2e_tests/fence_requests.rs)
+The [GC test](../../../server/src/server/peer_e2e_tests/fence_requests.rs)
 requires one pin create and one retirement per domain for a complete
 eligible cohort. Branch creation still needs two pairs. Partial cohorts
 also need separate decision pins. An uncertain command retains its pair

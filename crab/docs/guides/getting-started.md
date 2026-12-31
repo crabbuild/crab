@@ -1,6 +1,6 @@
 # Getting Started with Crab
 
-For team hosting, start with [Crab Server](../../../crates/crab-server/README.md).
+For team hosting, start with [Crab Server](../../../server/README.md).
 This walkthrough uses the independent CLI and your own storage bucket.
 Replace the bucket and repository names with your own.
 

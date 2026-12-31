@@ -13,16 +13,16 @@ changes below. Generated pack reuse remains a proposal.
 
 | Client | Entry point | Work shared with other clients |
 | --- | --- | --- |
-| Repository UI | [Native repository API](../../../crates/crab-server/src/api/mod.rs) | Pinned snapshot, directory, preview, history, comparison and attribution |
-| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../crates/crab-cli/src/cmd/hosted/browse.rs) → [hosted API](../../../crates/crab-server/src/github/discovery.rs) | Re-enters the native tree, blob or stored file route with the expected UUID. Checks the target again after dispatch |
-| Git and hosted Crab clone, fetch, pull and push | [HTTPS Git and LFS](../../../crates/crab-server/src/git/mod.rs) | Credentialed Git transport. [Pull](https://git-scm.com/docs/git-pull) fetches from the server and integrates locally |
+| Repository UI | [Native repository API](../../../server/src/api/mod.rs) | Pinned snapshot, directory, preview, history, comparison and attribution |
+| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../crates/crab-cli/src/cmd/hosted/browse.rs) → [hosted API](../../../server/src/github/discovery.rs) | Re-enters the native tree, blob or stored file route with the expected UUID. Checks the target again after dispatch |
+| Git and hosted Crab clone, fetch, pull and push | [HTTPS Git and LFS](../../../server/src/git/mod.rs) | Credentialed Git transport. [Pull](https://git-scm.com/docs/git-pull) fetches from the server and integrates locally |
 | Direct `crab://` remote | [Remote helper](../../../crates/crab-cli/src/git/remote_helper.rs) | Talks to storage directly. Shared reader and planner improvements can help. Server memory cannot |
 
-The [server manifest](../../../crates/crab-server/Cargo.toml) depends directly
+The [server manifest](../../../server/Cargo.toml) depends directly
 on the Git, read, storage, metadata, remote and write crates. The [Rust SDK
 client](../../../crates/crab-sdk/src/client/mod.rs) uses the same
 `open_git_view_from_root` and `git_repository_from_store` machinery as the
-[server repository](../../../crates/crab-server/src/repository/mod.rs).
+[server repository](../../../server/src/repository/mod.rs).
 Adopting the public client would add no new cache. Its opening path also
 loads optional browse indexes, which native Git deliberately avoids.
 
@@ -42,9 +42,9 @@ Storage → background indexer → browse indexes in storage, refs in Cell
 Direct Crab remote → separate storage prefix
 ```
 
-1. [HTTP admission](../../../crates/crab-server/src/server/http/boundary.rs)
+1. [HTTP admission](../../../server/src/server/http/boundary.rs)
    resolves the repository, credentials and grants. In a fleet, [owner
-   dispatch](../../../crates/crab-server/src/server/http/owner.rs) confirms the
+   dispatch](../../../server/src/server/http/owner.rs) confirms the
    Repository Cell owner by UUID. A remote owner rechecks the epoch, UUID and
    access over private mTLS. The ingress node relays the stream. This already
    concentrates reads of a hot repository on one node. More nodes can serve
@@ -77,11 +77,11 @@ Direct Crab remote → separate storage prefix
 | Operation | Current behavior | Next optimization to measure |
 | --- | --- | --- |
 | Browser refs | Returns generation, pack count, HEAD, unborn state, targets and peeled tags from the opened repository | Reuse the pinned reader. A ref-only replacement must still supply accurate pack count and generation |
-| Directory | [The UI](../../../packages/ui/src/features/repository/browse.tsx) requests 100 entries. [The handler](../../../crates/crab-server/src/api/query.rs) calls `list_directory_content` once and reuses per-OID metadata | Compare cold reads on publications with and without exact locator size proofs |
+| Directory | [The UI](../../../packages/ui/src/features/repository/browse.tsx) requests 100 entries. [The handler](../../../server/src/api/query.rs) calls `list_directory_content` once and reuses per-OID metadata | Compare cold reads on publications with and without exact locator size proofs |
 | Last change per entry | The UI requests attribution after the tree. The handler lists the page again. It uses the path-state index or the verified early root page. Pending work can return 202 | Reuse the directory page. Include ready attribution opportunistically only if first paint stays independent of indexing |
-| Preview and raw blob | [ETags and ranges](../../../crates/crab-server/src/api/revalidation.rs) follow authorized path resolution. Preview omits Git bodies above 1 MiB. Raw Git bytes may be a pointer | Share verified metadata. Preserve separate representation validators. A cold range can require full Git object verification |
+| Preview and raw blob | [ETags and ranges](../../../server/src/api/revalidation.rs) follow authorized path resolution. Preview omits Git bodies above 1 MiB. Raw Git bytes may be a pointer | Share verified metadata. Preserve separate representation validators. A cold range can require full Git object verification |
 | Log, path history, blame, comparison, PRs | Graph and path-state indexes accelerate supported queries. Blame shares producers. Comparisons can require two authorized repositories | Measure history without indexes and repeated base/head comparisons separately. Recheck both grants and tips |
-| Find file, code search | Filename search recursively lists the pinned tree before ranking. [Code search](../../../crates/crab-server/src/repository/code_index/mod.rs) has a separate default-tree index | Test a bounded path index for repeated filename searches. Verify completeness for symlinks, gitlinks and raw paths before reuse |
+| Find file, code search | Filename search recursively lists the pinned tree before ranking. [Code search](../../../server/src/repository/code_index/mod.rs) has a separate default-tree index | Test a bounded path index for repeated filename searches. Verify completeness for symlinks, gitlinks and raw paths before reuse |
 | Archive, LFS and Xet | Archives enumerate requested content. LFS batch, object, lock and Xet transfer routes handle payloads separately from Git pointers | Isolate bandwidth and disk admission. Use verified large-object streaming and the existing optional CDN/LFS cache |
 
 ### Git transport and writes
@@ -102,16 +102,16 @@ Direct Crab remote → separate storage prefix
   objects, with permitted thin bases. Native negotiation stages verified
   source inventory locally. HTTP sends sideband data, flush and EOF. Time to
   first pack byte includes that work even though delivery streams.
-- **Push.** [Receive](../../../crates/crab-server/src/git/receive/mod.rs)
+- **Push.** [Receive](../../../server/src/git/receive/mod.rs)
   stages bounded input on disk. Pushes of branches and tags commit
-  in the [Cell log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
+  in the [Cell log](../../../server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
   and reach storage after the reply. The rest of this item describes every
-  other publication. [Publication](../../../crates/crab-server/src/git/receive/publish.rs)
+  other publication. [Publication](../../../server/src/git/receive/publish.rs)
   acquires ref leases, namespace protection where needed and GC fences. It
   reopens the authoritative view, validates updates and incoming objects,
   proves pointer dependencies, stages immutable data and rechecks policy.
-  The [owner fence](../../../crates/crab-server/src/git/receive/fence.rs)
-  pins recovery in both GC domains. The [Repository Cell](../../../crates/crab-server/src/cells/repository/git_publication.rs)
+  The [owner fence](../../../server/src/git/receive/fence.rs)
+  pins recovery in both GC domains. The [Repository Cell](../../../server/src/cells/repository/git_publication.rs)
   decides the exact update at the admitted epoch. [crab-write](../../../crates/crab-write/src/capsule_protocol/mod.rs)
   then materializes provider visibility. Recovery resolves interrupted
   decisions and receipts. A pending decision cannot be served as a visible ref.
@@ -125,12 +125,12 @@ Direct Crab remote → separate storage prefix
 
 | Location | Existing responsibility | Proposed scope |
 | --- | --- | --- |
-| Repository Cell | Durable publication decisions, recovery and collaboration. Accepted pushes, with leaves up to 1 MiB, until storage has them. Each [browse epoch](../../../crates/crab-server/docs/browse-projection.md) holds the refs of one indexed source | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
-| Owner process | Shared [Git runtime](../../../crates/crab-remote-git/src/runtime/mod.rs) caches verified objects, parsed commits, tags, trees and blob metadata, pack indexes, 4 KiB windows, blame and exact misses. [Storage root](../../../crates/crab-server/src/storage_root.rs) separately retains up to 64 MiB of verified read units | Measure reuse across directory pages. Share concurrent fills. Bound retained bytes globally with fair per-repository admission |
+| Repository Cell | Durable publication decisions, recovery and collaboration. Accepted pushes, with leaves up to 1 MiB, until storage has them. Each [browse epoch](../../../server/docs/browse-projection.md) holds the refs of one indexed source | Keep derived data small and rebuildable. Consider a bounded default-branch directory projection only if measured restart or takeover cost justifies new Cell writes |
+| Owner process | Shared [Git runtime](../../../crates/crab-remote-git/src/runtime/mod.rs) caches verified objects, parsed commits, tags, trees and blob metadata, pack indexes, 4 KiB windows, blame and exact misses. [Storage root](../../../server/src/storage_root.rs) separately retains up to 64 MiB of verified read units | Measure reuse across directory pages. Share concurrent fills. Bound retained bytes globally with fair per-repository admission |
 | Owner disk | Staging and optional LFS cache | Admit repeatedly used verified pack ranges or source packs only after measuring memory misses. Reserve receive space first. Eviction and owner loss must be harmless |
 | Object store and optional CDN | Origin holds Git data and visibility records. The CDN can serve eligible immutable bytes | Reuse existing generated-pack storage for eligible repeated clones. Keep larger packs and all file content outside replicated Cell transactions |
 
-The [server budget](../../../crates/crab-server/src/server/capacity.rs) limits
+The [server budget](../../../server/src/server/capacity.rs) limits
 the Git runtime's cache maps to at most one eighth of effective process memory,
 capped at the runtime defaults. The storage cache, code index, Cellar and
 in-flight transfers have separate costs. Retain hot metadata within an
@@ -142,7 +142,7 @@ for every catalog entry.
 - Check current identity, access, owner and revision visibility before reuse.
   Never cache grants or owner proofs across requests. A credential check may
   serve the same replica for two seconds, and
-  [revocation waits for that](../../../crates/crab-server/DESIGN.md#keep-identity-state-outside-the-pod)
+  [revocation waits for that](../../../server/DESIGN.md#keep-identity-state-outside-the-pod)
   before it reports success. Keep
   source-bound results and misses scoped to the captured state. A locator hit
   alone grants no access.
@@ -165,19 +165,19 @@ for every catalog entry.
 ### When does the owner answer refs without listing storage?
 
 While pushes arrive, the owner keeps one session of the
-[push log](../../../crates/crab-server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+[push log](../../../server/DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 Its live view answers discovery, fetch and push from memory. It relies on the
 documented contract that only server workloads write a managed prefix. The
 worker still checks every head it replaces, so a foreign write stops the
 installation instead of being overwritten.
 
-A session [stays open](../../../crates/crab-server/DESIGN.md#stay-open-after-a-push)
+A session [stays open](../../../server/DESIGN.md#stay-open-after-a-push)
 for five minutes after a push, and for ten seconds after a read. Reads then go to
 storage again. It holds a GC pin, so it polls the gates and gives way to a sweep.
 
-Outside a session, today's [projection](../../../crates/crab-server/src/repository/projection.rs)
+Outside a session, today's [projection](../../../server/src/repository/projection.rs)
 can lag a successful push. A direct bucket writer can also change refs outside
-the [managed decision protocol](../../../crates/crab-server/docs/cellar-architecture.md).
+the [managed decision protocol](../../../server/docs/cellar-architecture.md).
 Serving `git_projection_refs` as live discovery would miss such changes.
 
 Concurrent Git discovery requests on one owner can share a fresh ref capture.
@@ -201,7 +201,7 @@ before changing visibility authority. Keep this outside the first cache work.
 Measure the limiting resource first. A warm cache saves origin work but every
 relayed pack still crosses the owner's network interface. Compare local and
 forwarded requests with identical contents. For browser downloads, measure
-the [existing exact-commit delivery path](../../../crates/crab-server/src/api/artifact_content/delivery.rs)
+the [existing exact-commit delivery path](../../../server/src/api/artifact_content/delivery.rs)
 before changing Git transport. Its viewer ticket is specific to that surface.
 
 If a single repository remains CPU-bound after pack reuse, the next experiment
@@ -217,9 +217,9 @@ separate protocol and authorization design.
 
 ## Implemented changes
 
-1. **Ref discovery.** [Server Git](../../../crates/crab-server/src/git/mod.rs)
+1. **Ref discovery.** [Server Git](../../../server/src/git/mod.rs)
    shares a validated reference map with receive advertisement. Scoped
-   discovery and fetch still check both ref name and target. [Metrics](../../../crates/crab-server/src/metrics/git.rs)
+   discovery and fetch still check both ref name and target. [Metrics](../../../server/src/metrics/git.rs)
    expose cache events by operation, class and outcome.
 2. **Directory metadata.** The [reader](../../../crates/crab-remote-git/src/operation/directory.rs)
    batches unique missing objects in groups of up to 256. Proven blob sizes
@@ -233,10 +233,10 @@ separate protocol and authorization design.
    and current literal catalog determine the final classification.
 3. **Admission.** Local slots bound probes, command parsing and receive
    advertisements. Pack transfers and pushes use two separate sets of
-   [process slots](../../../crates/crab-server/src/transfer_admission.rs), sized
-   by memory. Browser [interactive capacity](../../../crates/crab-server/src/api/read_admission.rs)
+   [process slots](../../../server/src/transfer_admission.rs), sized
+   by memory. Browser [interactive capacity](../../../server/src/api/read_admission.rs)
    remains independent.
-4. **Hosted tree and blob reads.** [Hosted browse](../../../crates/crab-server/src/github/discovery.rs)
+4. **Hosted tree and blob reads.** [Hosted browse](../../../server/src/github/discovery.rs)
    uses the exact repository grant from ingress. It pins the UUID for
    native dispatch and rechecks the name, UUID and current membership
    before responding. This removes two full repository listings per call.
@@ -256,7 +256,7 @@ separate protocol and authorization design.
    The local queue leaves validation, dependency proof and immutable
    upload parallel for disjoint refs. The 30-second waits bound contention
    before the existing provider leases and Cell decision.
-   Measure checkpoint stalls separately. The [maintenance thresholds](../../../crates/crab-server/src/repository/maintenance.rs)
+   Measure checkpoint stalls separately. The [maintenance thresholds](../../../server/src/repository/maintenance.rs)
    are 32 capsules for background work and 56 for foreground intervention.
    The Cell currently accepts only one distinct pending Git decision per
    repository. Measure contention on disjoint refs as well as same-ref
@@ -299,11 +299,11 @@ Both isolate storage work below HTTP. Neither measures fleet throughput.
 | --- | --- |
 | Can a warm ref view miss an activation? | [Ref capture tests](../../../crates/crab-metadata/src/capsule_protocol/store_ref_capture_checkpoint_cache_tests.rs) cover fresh activations, changes of physical target, restore and weak provider identities. [Read tests](../../../crates/crab-read/src/capsule_protocol/tests.rs) distinguish selected and full captures |
 | Does a hot blob still incur pack reads? | [Remote Git fixtures](../../../crates/crab-remote-git/tests/remote_repository.rs) count pack GETs for 16 concurrent readers and a repeat read. They also check cache corruption, exact pack reuse, cancellation and caller budgets |
-| What if a push or an index publication races a cached read? | [Repository tests](../../../crates/crab-server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../crates/crab-server/src/repository/projection_tests.rs) change indexes at the same Git state |
-| Can clones reject pushes? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) push while every transfer slot is taken |
-| Can another replica use all projection slots? | [Admission tests](../../../crates/crab-server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
-| Can a retry publish twice? | [Receive fault tests](../../../crates/crab-server/src/git/receive/tests/faults.rs) replay wire requests and recover confirmed publication from a receipt |
-| Can an acknowledged push get lost, or appear before it commits? | [Push log tests](../../../crates/crab-server/src/server/peer_e2e_tests/push_log.rs) stop the owner before storage has the push and read it from the next owner |
+| What if a push or an index publication races a cached read? | [Repository tests](../../../server/src/repository/tests/mod.rs) change refs with a stable root ETag. [Projection probes](../../../server/src/repository/projection_tests.rs) change indexes at the same Git state |
+| Can clones reject pushes? | [Receive fault tests](../../../server/src/git/receive/tests/faults.rs) push while every transfer slot is taken |
+| Can another replica use all projection slots? | [Admission tests](../../../server/src/transfer_admission_tests.rs) check independent instances against the same slot inventory and release |
+| Can a retry publish twice? | [Receive fault tests](../../../server/src/git/receive/tests/faults.rs) replay wire requests and recover confirmed publication from a receipt |
+| Can an acknowledged push get lost, or appear before it commits? | [Push log tests](../../../server/src/server/peer_e2e_tests/push_log.rs) stop the owner before storage has the push and read it from the next owner |
 
 ### Concurrent Git measurements
 
@@ -331,7 +331,7 @@ All 40 warm requests per row per build succeeded with four concurrent clients.
 The storage proxy counted all traffic during each discovery window, including
 background work. PUTs fell from 10 to 1 on `jwt` and 17 to 1 on `chi`. Git
 metadata GET and LIST counts stayed flat in both pairs. The synchronized
-[four-reader test](../../../crates/crab-server/src/repository/tests/mod.rs)
+[four-reader test](../../../server/src/repository/tests/mod.rs)
 shares two GETs, but these HTTP timings do not show a corresponding reduction.
 
 | Discovery window | GET | Range GET | HEAD | LIST | DELETE | Bytes sent to storage | Bytes received |
@@ -354,7 +354,7 @@ latency, sustained pack throughput and cloud failover still need qualification.
 
 ### Large-file recovery
 
-Run the [storage recovery fixture](../../../crates/crab-server/docs/git.md#recovering-large-files)
+Run the [storage recovery fixture](../../../server/docs/git.md#recovering-large-files)
 with the counting proxy to measure offline copies and downloads after losing
 local server state.
 

@@ -60,22 +60,22 @@ Keep collection disabled for objects whose protection cannot be established.
 ### Trace one append
 
 1. A writer loads `owner/repository/dev` through the
-   [catalog handlers](../../../crates/crab-server/src/iceberg/handlers.rs).
+   [catalog handlers](../../../server/src/iceberg/handlers.rs).
    Resolve one repository UUID, current actor, branch head and table UUID.
 2. The engine uploads immutable data, manifests and a manifest list through
-   [table storage](../../../crates/crab-server/src/s3/tables.rs). Protect
+   [table storage](../../../server/src/s3/tables.rs). Protect
    staged files before they become visible. Upload alone cannot move a Git ref.
-3. The [commit path](../../../crates/crab-server/src/iceberg/commit.rs)
+3. The [commit path](../../../server/src/iceberg/commit.rs)
    checks requirements against current metadata, applies updates, writes
    immutable metadata and constructs the `.iceberg/` pointer edit.
-4. The [receive path](../../../crates/crab-server/src/git/receive/publish.rs)
+4. The [receive path](../../../server/src/git/receive/publish.rs)
    applies repository policy and the table observer. Publish all edits against
    the expected old Git head in one transaction. The native publication
    receipt settles an ambiguous outcome.
 5. Load the new head from a second replica. Verify the exact row change on
    `dev`, unchanged `main` and tag, and one Git commit after a keyed retry.
-   Start with [catalog tests](../../../crates/crab-server/src/iceberg/tests/mod.rs)
-   and the [engine fixture](../../../crates/crab-server/tests/qualify_iceberg.py).
+   Start with [catalog tests](../../../server/src/iceberg/tests/mod.rs)
+   and the [engine fixture](../../../server/tests/qualify_iceberg.py).
 
 For a multi-table read, resolve the branch once and give every load the same
 commit warehouse. Independent loads from a moving branch can observe different
@@ -83,14 +83,14 @@ commits. A multi-table write is atomic only within one repository and branch.
 
 ## A. Catalog and format correctness
 
-**Owners.** [REST routes](../../../crates/crab-server/src/iceberg/mod.rs),
-[metadata builder](../../../crates/crab-server/src/iceberg/metadata/builder.rs),
-[dependency verifier](../../../crates/crab-server/src/iceberg/dependencies/mod.rs)
+**Owners.** [REST routes](../../../server/src/iceberg/mod.rs),
+[metadata builder](../../../server/src/iceberg/metadata/builder.rs),
+[dependency verifier](../../../server/src/iceberg/dependencies/mod.rs)
 and [architecture workflow](../../../.github/workflows/architecture.yml).
 
 **Implementation progress.** The [Iceberg job](../../../.github/workflows/architecture.yml)
 separates qualification from Cell recovery. Its
-[signed catalog test](../../../crates/crab-server/tests/qualify_iceberg.py)
+[signed catalog test](../../../server/tests/qualify_iceberg.py)
 checks the advertised operations, two-table replay, purge refusal, tagged
 history and a PyIceberg append read independently by DuckDB. The Apache
 1.11.0 Java subset runs as a separate case. New metadata checks cover
@@ -143,9 +143,9 @@ the build described in G.
 
 ## B. Publication and large histories
 
-**Baseline.** The [branch turn](../../../crates/crab-server/src/iceberg/mod.rs)
+**Baseline.** The [branch turn](../../../server/src/iceberg/mod.rs)
 serializes catalog changes within one process. Each commit can revisit retained
-snapshots. The [v2 prefix cache](../../../crates/crab-server/src/iceberg/dependencies/prefix.rs)
+snapshots. The [v2 prefix cache](../../../server/src/iceberg/dependencies/prefix.rs)
 still checks provider versions. The v3 verifier needs parent, lineage and delete
 context. The current ceiling of 100,000 distinct file references can exclude
 a 1 TiB table with 131,072 files of 8 MiB apiece.
@@ -156,12 +156,12 @@ publication, so their durations overlap. The server rechecks grants after
 queueing and before delivering keyed results. It prepares every table update
 before starting transaction metadata writes. A failed requirement on the
 last of N changed tables avoids up to N − 1 metadata PUTs and their write
-markers. [Replay tests](../../../crates/crab-server/src/iceberg/replay_tests.rs)
+markers. [Replay tests](../../../server/src/iceberg/replay_tests.rs)
 count zero additional GETs when the Cell chooses the verified local upload
 and one GET for a competing result, bounded at 64 MiB. Receipt recovery
 still reads and authenticates the saved bytes.
 
-The [transaction recovery case](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs)
+The [transaction recovery case](../../../server/src/server/peer_e2e_tests/iceberg.rs)
 interrupts the owner after storage accepts a two-table commit. It checks an
 unreadable replay object, retries the same request through both listeners
 after another branch update and compares both REST locations with one Git
@@ -173,7 +173,7 @@ checksummed SQLite rows. It cannot authorize deletion or replace a shared
 index. Cross-owner preparation, replay reclamation, v3 reuse and larger
 reference limits remain open.
 
-The [history tests](../../../crates/crab-server/src/iceberg/tests/preview/index.rs)
+The [history tests](../../../server/src/iceberg/tests/preview/index.rs)
 retain one manifest, 513 files and a distinct list per snapshot. At 100
 and 10,000 snapshots, cold verification and forced rebuilds require one GET
 per list plus one manifest GET. Warm verification replaces each GET with a
@@ -197,8 +197,8 @@ and rejects 100,001 and 131,072, including when the cache is warm.
    Git head. Reuse preparation only when those dependencies still match.
    Rebuild on an unrelated branch advance within the current retry budget.
    Return a conflict if the caller's preconditions no longer hold.
-3. Preserve [keyed replay](../../../crates/crab-server/src/iceberg/replay.rs)
-   and [REST errors](../../../crates/crab-server/src/iceberg/error.rs).
+3. Preserve [keyed replay](../../../server/src/iceberg/replay.rs)
+   and [REST errors](../../../server/src/iceberg/error.rs).
    Recover the saved attempt before rebuilding. Bind the key to the actor,
    operation and request digest. Recheck access before response delivery.
    Distinguish a proven conflict (409), pre-admission overload (503) and
@@ -213,7 +213,7 @@ and rejects 100,001 and 131,072, including when the cache is warm.
 ### Incremental verification
 
 1. Add a versioned, paged dependency index alongside the
-   [disposable cache](../../../crates/crab-server/src/iceberg/manifest_cache.rs).
+   [disposable cache](../../../server/src/iceberg/manifest_cache.rs).
    Put shared encodings in `crab-metadata` and path construction in
    `crab-storage` when consumed by both publication and GC. Keep policy in
    the server. Avoid one Cell document per file.
@@ -246,17 +246,17 @@ and rejects 100,001 and 131,072, including when the cache is warm.
 **Exit.** Compare cold, warm and rebuilt results at 1, 100 and 10,000
 snapshots. Exercise 100,000 references, one above and the 131,072-file case.
 Require equal decisions after eviction, same-size object replacement, GC,
-restore and failover. Extend the [versioned store tests](../../../crates/crab-server/src/iceberg/tests/preview/index.rs).
+restore and failover. Extend the [versioned store tests](../../../server/src/iceberg/tests/preview/index.rs).
 Enforce the [cost budgets](#request-and-storage-budgets) separately for each
 qualified storage mode.
 
 ## C. Identity, authorization and audit
 
-**Owners.** [HTTP boundary](../../../crates/crab-server/src/server/http/boundary.rs),
-[repository admission](../../../crates/crab-server/src/app.rs),
-[S3 delegation](../../../crates/crab-server/src/s3/delegation.rs),
-[compute access](../../../crates/crab-server/src/iceberg/query/access.rs)
-and [security audit delivery](../../../crates/crab-server/src/server/security_audit.rs).
+**Owners.** [HTTP boundary](../../../server/src/server/http/boundary.rs),
+[repository admission](../../../server/src/app.rs),
+[S3 delegation](../../../server/src/s3/delegation.rs),
+[compute access](../../../server/src/iceberg/query/access.rs)
+and [security audit delivery](../../../server/src/server/security_audit.rs).
 
 1. Keep SigV4 account keys. Support OAuth2 bearer access tokens from a trusted
    issuer for the catalog, including service identities for pipelines. Bind
@@ -319,9 +319,9 @@ and a reconciled audit trail after the sink recovers.
 
 ## D. Scalable data access
 
-**Owners.** [Table S3 operations](../../../crates/crab-server/src/s3/tables.rs),
-[multipart uploads](../../../crates/crab-server/src/s3/multipart.rs),
-[scan planning](../../../crates/crab-server/src/iceberg/dependencies/scan/mod.rs)
+**Owners.** [Table S3 operations](../../../server/src/s3/tables.rs),
+[multipart uploads](../../../server/src/s3/multipart.rs),
+[scan planning](../../../server/src/iceberg/dependencies/scan/mod.rs)
 and [storage contracts](../../../crates/crab-storage/).
 
 ### Gateway release
@@ -333,7 +333,7 @@ request repeats admission. Full unconditional reads use the GET metadata.
 Ranged and conditional reads compare the HEAD and GET responses before
 streaming the body.
 
-[Table object listings](../../../crates/crab-server/src/s3/table_listing.rs)
+[Table object listings](../../../server/src/s3/table_listing.rs)
 can now exceed 10,000 objects. A large V2 continuation can reuse a
 64 MiB sorted window after checking the backing store and writer epochs.
 A stable 100,001-object fixture takes two full scans over 101 client
@@ -395,10 +395,10 @@ All uploads still pass through Crab.
 
 ## E. Native table maintenance
 
-**Owners.** [Scheduler](../../../crates/crab-server/src/iceberg/maintenance/mod.rs),
-[durable jobs](../../../crates/crab-server/src/cells/repository/iceberg_maintenance.rs),
-[compactor](../../../crates/crab-server/src/iceberg/maintenance/compact.rs)
-and [publication](../../../crates/crab-server/src/iceberg/commit.rs).
+**Owners.** [Scheduler](../../../server/src/iceberg/maintenance/mod.rs),
+[durable jobs](../../../server/src/cells/repository/iceberg_maintenance.rs),
+[compactor](../../../server/src/iceberg/maintenance/compact.rs)
+and [publication](../../../server/src/iceberg/commit.rs).
 
 A scheduled run can compact four groups of up to 128 files and 128 MiB
 each in one table. The job processes groups sequentially and publishes a
@@ -456,7 +456,7 @@ before reporting cancellation or scheduling another attempt.
 For each group, revalidate the exact input set, applicable deletes and
 current branch policy at publication. Discard a stale plan and replan.
 Use a maintenance PR when branch rules require review. Never bypass rules.
-The [Spark job](../../../crates/crab-server/deploy/iceberg_jobs.py) supplies
+The [Spark job](../../../server/deploy/iceberg_jobs.py) supplies
 an independent rewrite reference and an explicit operator option for formats
 outside native coverage. Qualify the supported native path without Spark
 running as an operational dependency.
@@ -473,9 +473,9 @@ eligible work, skipped reasons, cost, retry and cancellation in Tables.
 ## F. Retention and garbage collection
 
 **Owners.** [Repository GC](../../../crates/crab-cli/src/cmd/gc/iceberg.rs),
-[repository write markers](../../../crates/crab-server/src/repository/mod.rs),
-[reader pins](../../../crates/crab-server/src/iceberg/snapshot.rs)
-and [managed history retirement](../../../crates/crab-server/docs/billing.md#retire-managed-repository-history).
+[repository write markers](../../../server/src/repository/mod.rs),
+[reader pins](../../../server/src/iceberg/snapshot.rs)
+and [managed history retirement](../../../server/docs/billing.md#retire-managed-repository-history).
 
 Repository GC now reports six pre-sweep byte categories in text and
 structured output. History totals count an eligible object once even
@@ -530,10 +530,10 @@ fresh restore. Run only repository-scoped fixtures in isolated storage.
 
 ## G. Cloud reliability and recovery
 
-**Owners.** [Two-owner fixture](../../../crates/crab-server/src/server/peer_e2e_tests/iceberg.rs),
-[physical scans](../../../crates/crab-server/src/iceberg/tests/preview/scale.rs),
-[Cellar runtime](../../../crates/crab-server/CELLAR.md) and
-[backup fixture](../../../crates/crab-server/tests/project_root_backup.py).
+**Owners.** [Two-owner fixture](../../../server/src/server/peer_e2e_tests/iceberg.rs),
+[physical scans](../../../server/src/iceberg/tests/preview/scale.rs),
+[Cellar runtime](../../../server/CELLAR.md) and
+[backup fixture](../../../server/tests/project_root_backup.py).
 
 A recorded local 102.45 GiB scan used 13,600 ranges. The
 [mixed RustFS trial](iceberg-scale-qualification.md#fleet-durability-on-local-rustfs)
@@ -585,7 +585,7 @@ multi-region failover from local owner replacement.
 
 Count attempts at the provider, including range GETs, pagination, multipart
 parts, copies and retries. Record bytes transferred, staged, retained and
-reclaimed. Use [request fixtures](../../../crates/crab-server/src/tests/requests.rs)
+reclaimed. Use [request fixtures](../../../server/src/tests/requests.rs)
 for regressions and provider counters for reconciliation. The examples below
 isolate table I/O. Report Git, Cell, GC fences, accounting, audit and retry
 overhead separately and include them in total cost.
@@ -620,15 +620,15 @@ report cannot satisfy a release gate.
 
 ## H. Managed billing and capacity
 
-The [billing pilot](../../../crates/crab-server/docs/billing.md) currently
-excludes the [catalog](../../../crates/crab-server/src/server/http/mod.rs),
-[browser APIs](../../../crates/crab-server/src/api/mod.rs) and
-[table buckets](../../../crates/crab-server/src/s3/mod.rs). Preserve all
+The [billing pilot](../../../server/docs/billing.md) currently
+excludes the [catalog](../../../server/src/server/http/mod.rs),
+[browser APIs](../../../server/src/api/mod.rs) and
+[table buckets](../../../server/src/s3/mod.rs). Preserve all
 three exclusions during development. Replay synthetic or isolated deployment
 events into a shadow ledger before admitting customer traffic.
 
-1. Extend [capacity](../../../crates/crab-server/src/billing/capacity.rs)
-   and [upload reservations](../../../crates/crab-server/src/billing/uploads/)
+1. Extend [capacity](../../../server/src/billing/capacity.rs)
+   and [upload reservations](../../../server/src/billing/uploads/)
    to cover table objects and multipart staging. Resolve payer, placement,
    ownership epoch, operation ID and immutable object identity before writes.
    Reserve before promotion. If a commit fails, retain the orphan charge
@@ -638,7 +638,7 @@ events into a shadow ledger before admitting customer traffic.
    Track current, historical, staging, orphan and private job bytes separately.
    A snapshot expiration or pointer drop cannot release capacity. Reconcile
    transfer boundaries against both payers before changing custody.
-3. Extend [delivery coverage](../../../crates/crab-server/src/billing/delivery_coverage.rs)
+3. Extend [delivery coverage](../../../server/src/billing/delivery_coverage.rs)
    to gateway ranges, multipart responses, browser downloads, exports and
    peer forwarding. Attribute user egress once at the delivery boundary.
    Record internal reads separately. Disable direct delivery where provider
@@ -652,7 +652,7 @@ events into a shadow ledger before admitting customer traffic.
    close and ledger restore. Reconcile every opening inventory, ordered
    change and final balance against independent provider evidence.
    Hold collection on missing, ambiguous or duplicated intervals. Exercise
-   the existing [test billing workflow](../../../crates/crab-server/docs/billing.md#verify-against-stripe-test-mode).
+   the existing [test billing workflow](../../../server/docs/billing.md#verify-against-stripe-test-mode).
 6. Once certified, replace the three blanket exclusions with one consistent
    deployment eligibility decision applied at each existing boundary and
    background worker. Include peer dispatch and delegated access. Stop new
@@ -672,7 +672,7 @@ behavior and current pilot exclusions outside the qualified cohort.
    uploads, replay records, grants and protected refs. Rehearse from
    `v2.0.0-alpha.4` and the oldest supported table-bearing tag. Back up
    the entire root and demonstrate restore. Follow the
-   [Cellar preparation model](../../../crates/crab-server/CELLAR.md).
+   [Cellar preparation model](../../../server/CELLAR.md).
    Add explicit, resumable preparation for new Cell records and indexes.
    Keep preparation out of the request path.
 2. **Shadow.** Compare new verification, policy, GC candidates and usage

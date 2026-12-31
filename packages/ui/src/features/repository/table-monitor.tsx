@@ -34,7 +34,7 @@ export function MonitorSetup({
   const path = "queries/" + table + ".checks.json";
   const command =
     schedule.value +
-    ' cd "$CRAB_CONTROL" && python3 crates/crab-server/examples/ci/table_checks.py --server "$CRAB_ORIGIN" --s3 "$CRAB_S3" --repository "$CRAB_REPOSITORY" --branch "$CRAB_BRANCH" --quiet-on-success ' +
+    ' cd "$CRAB_CONTROL" && python3 server/examples/ci/table_checks.py --server "$CRAB_ORIGIN" --s3 "$CRAB_S3" --repository "$CRAB_REPOSITORY" --branch "$CRAB_BRANCH" --quiet-on-success ' +
     path;
   return (
     <Dialog>

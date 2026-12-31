@@ -1,6 +1,6 @@
 # Managed Git pushes and idle Cellar writes
 
-[Raw ForgeMark results](forgemark-managed-idle-rustfs.json) · [Previous comparison](forgemark-cellar-026-rustfs.md) · [Publication design](../../../crates/crab-server/DESIGN.md#group-independent-git-pushes)
+[Raw ForgeMark results](forgemark-managed-idle-rustfs.json) · [Previous comparison](forgemark-cellar-026-rustfs.md) · [Publication design](../../../server/DESIGN.md#group-independent-git-pushes)
 
 **One writer completed 61 timed pushes versus 51 in the same 270 seconds,
 up 19.6%.** Median latency improved in two of three pairs. Active storage
@@ -37,7 +37,7 @@ on a shared Apple M2 Max. They do not isolate storage or protocol overhead.
 
 ## Where requests changed
 
-[Webhook delivery](../../../crates/crab-server/src/server/webhooks.rs)
+[Webhook delivery](../../../server/src/server/webhooks.rs)
 previously issued a durable command even for an empty claim. The Cell
 persists a transport receipt for a rejected command. An idle repository
 visited every ten seconds can avoid six such commands a minute. An existing
@@ -45,7 +45,7 @@ branch move with no active local hooks can also skip two reservations and
 the associated worker wakeups. The subscription query is bounded by the
 repository hook limit. Active queues still claim deliveries in the Cell.
 
-The [projection sweep](../../../crates/crab-server/src/server/background.rs)
+The [projection sweep](../../../server/src/server/background.rs)
 keeps recovering outboxes while maintenance is scheduled. It skips duplicate
 source probes and respects the same 30-second deadline as repeated branch
 moves. A large repository still sends up to 128 refs per projection batch.
@@ -61,7 +61,7 @@ The proxy cannot assign a transaction to an individual command.
 | 60a111a | 4 | 3.66 | 0.90 | 0.45 | 0.08 | 0.00 | 5.08 | 10.51 |
 | Updated | 4 | 1.39 | 1.12 | 0.47 | 0.07 | 0.00 | 3.06 | 5.87 |
 
-[Transfer admission](../../../crates/crab-server/src/transfer_admission.rs)
+[Transfer admission](../../../server/src/transfer_admission.rs)
 skips locally occupied slots before a provider claim. Each available slot
 still needs a storage CAS. A successful [receipt lookup](../../../crates/crab-metadata/src/capsule_protocol/plan.rs)
 skips a redundant create and readback of a verified immutable marker.

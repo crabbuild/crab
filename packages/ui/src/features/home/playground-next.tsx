@@ -52,7 +52,7 @@ git push origin HEAD:refs/heads/main`}
           Stop this Playground in settings first. Use a new directory and the
           default team project with ports 8788 and 18080 free. Open
           127.0.0.1:8788 in separate profiles to compare access in demo/team.{" "}
-          <a href="https://github.com/crabbuild/crab/blob/main/crates/crab-server/deploy/oidc/README.md#start-the-idp">
+          <a href="https://github.com/crabbuild/crab/blob/main/server/deploy/oidc/README.md#start-the-idp">
             Local test accounts
           </a>
         </p>

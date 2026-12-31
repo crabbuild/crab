@@ -1,6 +1,6 @@
 # crab lfs
 
-For standard HTTPS transfers, see [Git LFS on Crab Server](../../../crates/crab-server/docs/git.md#git-lfs-transfers).
+For standard HTTPS transfers, see [Git LFS on Crab Server](../../../server/docs/git.md#git-lfs-transfers).
 For direct storage, choose [a subcommand](#subcommands-overview) below.
 
 ![Git holds a small pointer. The LFS object holds the corresponding payload.](../../../diagram/crab-lfs/pointer.svg)

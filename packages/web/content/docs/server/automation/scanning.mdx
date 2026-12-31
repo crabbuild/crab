@@ -32,4 +32,4 @@ Runs progress from `queued` through `in_progress` to `completed`. Supply a concl
 
 With repository Write access, send `request_id`, `head_sha`, `category` and a SARIF 2.1.0 object named `sarif` to `POST /api/repos/{owner}/{name}/check-runs/sarif`. A category of `lint` creates **Code scanning / lint**. Errors fail by default. Set `fail_on` to `warning` to include warnings.
 
-Inspect the result at that commit before adding the exact name to [required checks](/docs/server/automation/checks). See [SARIF limits](https://github.com/crabbuild/crab/blob/main/crates/crab-server/docs/checks.md#publish-sarif-findings) for accepted findings.
+Inspect the result at that commit before adding the exact name to [required checks](/docs/server/automation/checks). See [SARIF limits](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#publish-sarif-findings) for accepted findings.

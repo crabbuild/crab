@@ -20,7 +20,7 @@ from pyarrow.fs import S3FileSystem
 def inventory(repository, version):
     script = (
         Path(__file__).resolve().parents[3]
-        / "crates/crab-server/examples/lance_inventory.py"
+        / "server/examples/lance_inventory.py"
     )
     report = json.loads(
         subprocess.check_output(
@@ -85,7 +85,7 @@ def verify_attachment(browser, url, repository, commit, basic, report):
     # Missing decoder must leave no attachment, while the catalog stays usable.
     reader = (
         Path(__file__).resolve().parents[3]
-        / "crates/crab-server/lance-reader/target/debug/crab-lance-reader"
+        / "server/lance-reader/target/debug/crab-lance-reader"
     )
     if not reader.is_file():
         assert response.status_code == 422, response.status_code

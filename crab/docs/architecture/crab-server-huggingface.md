@@ -5,7 +5,7 @@ The official Hugging Face clients (`huggingface_hub`, the `hf` CLI,
 to the repositories a `crab-server` hosts, with an account's personal access
 token. This document records the design and the reasons behind each decision.
 The operator and client contract is in
-[the server reference](../../../crates/crab-server/docs/huggingface.md).
+[the server reference](../../../server/docs/huggingface.md).
 
 ```text
 Hub client → optional listener → check repository access
