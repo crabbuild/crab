@@ -14,12 +14,14 @@ provider and exercised browser review, publication and required checks.
 On `3b31dc83d` a separate live DeepSeek Develop run completed all five tools
 on a synthetic issue for $0.009918 metered. Independent checks passed on
 the reviewed and fetched files. That run excluded signed commands and
-predates the multi-provider gateway.
+predates the multi-provider gateway. On `8a2c684cc`, a second successful
+live trial verified [stale edit recovery and streamed Markdown](#streaming-answers-and-checkpoints)
+through draft publication in a disposable repository.
 The [qualification matrix](../../../crates/crab-server/CELLAR.md#crab-agent-qualification-matrix)
 tracks the environment and limits of each result.
 
 The remaining release priorities are to run a complete Crab change in the
-signed Linux sandbox, qualify Develop with an approved live provider,
+signed Linux sandbox, qualify live Develop on a representative repository,
 then verify recovery under load on independent hosts and rehearse a
 signed upgrade. See the [implementation sequence](#9-implementation-sequence)
 for evidence by phase and the [acceptance tests](#10-verification-and-production-acceptance)
@@ -1111,8 +1113,22 @@ three SSE previews. Both narrated calls reached a metered checkpoint and
 the journal replayed neither preamble. All six decisions accounted for
 43,039 input tokens and 1,038 output tokens ($0.014160 at pilot rates).
 The model read one file twice. An edit failed its version check and the
-next request exceeded the five-tool limit. Live final Markdown and
-publication through this streaming path remain unverified.
+next request exceeded the five-tool limit.
+
+On `8a2c684cc`, one live DeepSeek Develop turn used six of seven tool
+slots in the [synthetic form trial](../../../packages/agent-worker/README.md#verify-a-synthetic-develop-change).
+The prompt deliberately supplied an invalid `read-0` reference. Crab
+refused the edit with `stale_file`, then accepted the corrected three-file
+batch at revision one. Chromium rendered 11 answer previews over 1.35
+seconds on one SSE connection. The Rust block, table and numbered checks
+rendered during generation. The answer matched after reload, and the
+22 saved events contained no previews.
+
+Crab metered 38,548 input and 906 output tokens ($0.012655 against a
+$0.03 limit). The independent verifier reproduced the initial failure,
+then passed on the reviewed and published files. The harness approved
+the draft in the disposable repository and verified the fetched Git tree.
+The model had no command tools or publication authority in this trial.
 
 The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
 generated browser types, an author-only list, deletion, issue selection and
