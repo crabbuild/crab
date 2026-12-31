@@ -177,6 +177,11 @@ including optional and test dependencies. SQL and schemas belong to their
 nearest crate. UI inputs select the server. Unknown paths and workspace changes
 select all packages. CI keeps the full workspace checks.
 
+A server-only edit can select zero private tests. The runner reports the skip
+and prints the affected application command. Compare Cargo durations in the
+focused and application job summaries with the full workflow duration. Each
+step measures its own Cargo invocation, excluding runner startup and UI setup.
+
 ## Private libraries
 
 Run `cargo test --locked -p PACKAGE` from the repository root. Substitute a
