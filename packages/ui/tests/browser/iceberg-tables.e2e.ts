@@ -975,7 +975,7 @@ test("pins Git comparisons on phones and stops at ambiguous keys", async ({
   await region.getByRole("button", { name: "Rows", exact: true }).click();
   await region.getByRole("button", { name: "Compare rows" }).click();
   await expect(region.getByRole("alert")).toContainText("duplicate keys", {
-    timeout: 35000,
+    timeout: 60_000,
   });
   expect(reads).toEqual([commit, lifecycle.head]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(

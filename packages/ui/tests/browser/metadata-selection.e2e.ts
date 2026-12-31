@@ -202,10 +202,12 @@ for (const kind of ["issues", "pulls"] as const) {
     await expect(
       page.getByRole("button", { name: "Apply labels", exact: true }),
     ).toHaveCount(0);
-    expect(state.writes).toEqual([
-      { version: 1, label_ids: [1, 3] },
-      { version: 2, label_ids: [1, 3] },
-    ]);
+    await expect
+      .poll(() => state.writes)
+      .toEqual([
+        { version: 1, label_ids: [1, 3] },
+        { version: 2, label_ids: [1, 3] },
+      ]);
     const metadata = page.getByRole("complementary", { name: "Metadata" });
     await expect(metadata).toContainText("release");
     await expect(metadata).not.toContainText("documentation");

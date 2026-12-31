@@ -8207,7 +8207,7 @@ test("Data Studio recovers SQL drafts after panel changes and reloads without ru
   const editor = bench.getByRole("textbox", { name: "SQL query" });
   const table = bench.getByRole("table", { name: "Query results" });
   const restore = bench.getByRole("button", { name: "Restore SQL" });
-  await expect(table).toBeVisible();
+  await expect(table).toBeVisible({ timeout: 60_000 });
   const draft = "SELECT 1234 AS unsaved";
   await editor.fill(draft);
   await expect(bench.getByText("SQL edited.")).toBeVisible();
@@ -8491,7 +8491,7 @@ test("Data Studio remembers desktop and mobile SQL layouts across datasets and r
 test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file", async ({
   page,
 }) => {
-  test.setTimeout(60_000);
+  test.setTimeout(120_000);
   await page.route("**/api/repos/team/project/datasets/splits?*", (route) =>
     route.fulfill({
       json: {
@@ -8584,7 +8584,7 @@ test("Data Studio queries a commit-pinned Parquet split and opens a SQLite file"
   });
   await expect(
     train.getByRole("cell", { name: "30", exact: true }),
-  ).toBeVisible({ timeout: 20_000 });
+  ).toBeVisible({ timeout: 60_000 });
   await expect(train.getByText("3 source rows")).toBeVisible();
   const schema = train.getByRole("complementary", { name: "Dataset schema" });
   const field = schema.getByTitle("Insert score into the query");

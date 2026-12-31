@@ -73,7 +73,7 @@ def verify(fetch, run_id, attempt, directory):
     run = view["run"]
     require(run["key"]["run"] == run_id and run["key"]["attempt"] == attempt
             and run["path"] == ".github/workflows/rust.yml" and view["execution_enabled"]
-            and view["status"] in ("success", "failure") and not view["executor_jobs"]
+            and view["status"] in ("success", "failure", "cancelled") and not view["executor_jobs"]
             and not view["reserved_jobs"], "expected a retired Linux CI attempt")
     jobs = view["jobs"]
     shards = {f"repository-ui[{n-1}]": n for n in range(1, 5)}
@@ -115,13 +115,19 @@ def verify(fetch, run_id, attempt, directory):
         producers[f"linux-ci-tests-browser-{shard}"] = job
         producers[f"repository-browser-failures-{shard}"] = job
     recovered = {}
-    for name, job in producers.items():
-        if name in artifacts:
-            recovered[name] = download(name, job)
-    for job, state in states.items():
-        if state != "skipped":
-            report["steps"][job] = steps(fetch, job, source(job))
-    (directory / "diagnostics.json").write_text(json.dumps(report, indent=2) + "\n")
+    try:
+        for name, job in producers.items():
+            if name in artifacts:
+                recovered[name] = download(name, job)
+        # A lease loss can retire a job before it publishes its first log page.
+        # Recover complete siblings first and still propagate a missing log.
+        for job in sorted(states, key=lambda job: states[job] == "cancelled"):
+            if states[job] != "skipped":
+                report["steps"][job] = steps(fetch, job, source(job))
+    finally:
+        (directory / "diagnostics.json").write_text(json.dumps(report, indent=2) + "\n")
+
+    require(view["status"] != "cancelled", "cancelled run cannot qualify")
 
     def evidence(name):
         require(name in recovered, f"missing artifact {name}")

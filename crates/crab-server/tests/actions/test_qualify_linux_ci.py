@@ -135,6 +135,29 @@ class Evidence(unittest.TestCase):
             self.assertEqual(hashlib.sha256(body).hexdigest(), saved["artifacts"][name]["sha256"])
         self.assertFalse((self.root / "report.json").exists())
 
+    def test_cancelled_run_retains_evidence_without_certification(self):
+        responses = trial(1)
+        view = json.loads(responses["?attempt=1"])
+        view["status"] = "cancelled"
+        responses["?attempt=1"] = json.dumps(view)
+        with self.assertRaisesRegex(ValueError, "cancelled run cannot qualify"):
+            verify(responses.pop, RUN, 1, self.root)
+        saved = json.loads((self.root / "diagnostics.json").read_text())
+        self.assertEqual(saved["status"], "cancelled")
+        self.assertIn("repository-browser-failures-2", saved["artifacts"])
+
+    def test_missing_cancelled_log_keeps_gate_and_trace_diagnostics(self):
+        responses = trial(1)
+        view = json.loads(responses["?attempt=1"])
+        view["jobs"][3]["state"] = "cancelled"
+        responses["?attempt=1"] = json.dumps(view)
+        del responses["/jobs/repository-ui%5B0%5D/logs?attempt=1&cursor=0"]
+        with self.assertRaisesRegex(KeyError, "repository-ui"):
+            verify(responses.pop, RUN, 1, self.root)
+        saved = json.loads((self.root / "diagnostics.json").read_text())
+        self.assertEqual(saved["steps"]["status[0]"][0]["exit"], 1)
+        self.assertIn("repository-browser-failures-2", saved["artifacts"])
+
     def test_wrong_checkpoint_cannot_certify_success(self):
         responses = trial(2)
         view = json.loads(responses["?attempt=2"])
