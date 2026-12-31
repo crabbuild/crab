@@ -6,6 +6,8 @@ codec. Keep operation registration and native startup in the application.
 The focused measurements below establish controls. **Application edit
 times remain open**, so there is no measured end-to-end speedup yet.
 
+See [checkpoint C](checkpoint-c.md) for the two pilots and remaining checks.
+
 ## Where the cycles are
 
 Arrows show selected source dependencies inside `crab-server`.

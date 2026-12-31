@@ -1,0 +1,48 @@
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "check", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-xet-index", "--lib", "-j1"], "edit": ["server/crates/xet-index/src/lib.rs", "CHUNK_BATCH: usize = 2048", "CHUNK_BATCH: usize = 2048_usize"]}
+{"warmup": {"seconds": 0.949, "peak_mib": 190.2, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 0.777, "peak_mib": 188.8, "rebuilt": [["crab_server_xet_index", ["lib"], false]], "blocking": []}
+{"sample": 2, "seconds": 0.413, "peak_mib": 190.8, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.549, "peak_mib": 190.9, "rebuilt": [["crab_server_xet_index", ["lib"], false]], "blocking": []}
+{"sample": 4, "seconds": 0.438, "peak_mib": 191.5, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.55, "peak_mib": 189.6, "rebuilt": [["crab_server_xet_index", ["lib"], false]], "blocking": []}
+{"median_s": 0.549, "range_s": [0.413, 0.777]}
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "test", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-xet-index", "--lib", "-j1"], "edit": ["server/crates/xet-index/src/lib.rs", "CHUNK_BATCH: usize = 2048", "CHUNK_BATCH: usize = 2048_usize"]}
+{"warmup": {"seconds": 0.51, "peak_mib": 191.5, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 2.209, "peak_mib": 297.7, "rebuilt": [["crab_server_xet_index", ["lib"], true]], "blocking": []}
+{"sample": 2, "seconds": 0.477, "peak_mib": 190.5, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.965, "peak_mib": 298.4, "rebuilt": [["crab_server_xet_index", ["lib"], true]], "blocking": []}
+{"sample": 4, "seconds": 0.444, "peak_mib": 191.2, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.93, "peak_mib": 298.1, "rebuilt": [["crab_server_xet_index", ["lib"], true]], "blocking": []}
+{"median_s": 0.93, "range_s": [0.444, 2.209]}
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "check", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-discussion-search", "--lib", "-j1"], "edit": ["server/crates/discussion-search/src/page.rs", "value.len() > 1024", "value.len() > 1024_usize"]}
+{"warmup": {"seconds": 0.424, "peak_mib": 171.1, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 0.707, "peak_mib": 171.7, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"sample": 2, "seconds": 0.254, "peak_mib": 172.0, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.321, "peak_mib": 172.0, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"sample": 4, "seconds": 0.244, "peak_mib": 172.8, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.303, "peak_mib": 172.8, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"median_s": 0.303, "range_s": [0.244, 0.707]}
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "test", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-discussion-search", "--lib", "-j1"], "edit": ["server/crates/discussion-search/src/page.rs", "value.len() > 1024", "value.len() > 1024_usize"]}
+{"warmup": {"seconds": 0.266, "peak_mib": 173.9, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 0.699, "peak_mib": 173.1, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"sample": 2, "seconds": 0.263, "peak_mib": 174.0, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.568, "peak_mib": 173.4, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"sample": 4, "seconds": 0.251, "peak_mib": 174.1, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.538, "peak_mib": 172.2, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"median_s": 0.538, "range_s": [0.251, 0.699]}
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "check", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-discussion-search", "--lib", "-j1"], "edit": ["server/crates/discussion-search/src/lib.rs", "MAX_TERMS: usize = 64", "MAX_TERMS: usize = 64_usize"]}
+{"warmup": {"seconds": 0.248, "peak_mib": 172.7, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 0.321, "peak_mib": 172.6, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"sample": 2, "seconds": 0.245, "peak_mib": 172.8, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.311, "peak_mib": 171.7, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"sample": 4, "seconds": 0.244, "peak_mib": 172.9, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.309, "peak_mib": 172.8, "rebuilt": [["crab_server_discussion_search", ["lib"], false]], "blocking": []}
+{"median_s": 0.309, "range_s": [0.244, 0.321]}
+{"revision": "88b092f3717825612188fb412abb12af711bb912", "host": ["Darwin", "arm64"], "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)", "cargo": "cargo 1.102.0 (50f80389b 2026-12-25) (huacnlee/cargo local memory scheduler on 0.103.0-6, https://huacnlee.github.io/cargo/)", "command": ["cargo", "test", "--locked", "--timings", "--message-format=json-render-diagnostics", "-p", "crab-server-discussion-search", "--lib", "-j1"], "edit": ["server/crates/discussion-search/src/lib.rs", "MAX_TERMS: usize = 64", "MAX_TERMS: usize = 64_usize"]}
+{"warmup": {"seconds": 0.269, "peak_mib": 173.1, "rebuilt": [], "blocking": []}}
+{"sample": 1, "seconds": 0.547, "peak_mib": 172.9, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"sample": 2, "seconds": 0.261, "peak_mib": 173.7, "rebuilt": [], "blocking": []}
+{"sample": 3, "seconds": 0.493, "peak_mib": 172.8, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"sample": 4, "seconds": 0.253, "peak_mib": 172.8, "rebuilt": [], "blocking": []}
+{"sample": 5, "seconds": 0.51, "peak_mib": 173.3, "rebuilt": [["crab_server_discussion_search", ["lib"], true]], "blocking": []}
+{"median_s": 0.493, "range_s": [0.253, 0.547]}
