@@ -3745,6 +3745,7 @@ dependencies = [
  "crab-s3-gateway",
  "crab-server-actions-plan",
  "crab-server-cell-application",
+ "crab-server-cell-client",
  "crab-server-cell-protocol",
  "crab-server-cell-records",
  "crab-server-dataset-conversion",
@@ -3856,6 +3857,18 @@ dependencies = [
  "crab-server-cell-protocol",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "crab-server-cell-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "crab-server-cell-protocol",
+ "http 1.5.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

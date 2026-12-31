@@ -14,7 +14,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use cellule::sdk::{IngressHandle, IngressResponse};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -118,32 +118,12 @@ impl Ingress for IngressHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Receipt {
-    pub target: Address,
-    pub revision: u64,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Committed<T> {
-    pub output: T,
-    pub receipt: Receipt,
-}
-
-pub(crate) struct Observed<T> {
-    pub output: T,
-    pub receipt: Receipt,
-}
+pub(crate) use crab_server_cell_client::{Committed, Observed, Receipt};
+use crab_server_cell_client::{Delivery, EncodeError, Retry, decode};
 
 pub(crate) struct RepositoryCell {
     pub target: Uuid,
     pub client: CellClient,
-}
-
-enum Delivery {
-    Once,
-    Mutation(MutationIdentity),
-    Snapshot,
 }
 
 impl CellClient {
@@ -338,17 +318,8 @@ impl CellClient {
                 REQUEST_BUDGET,
             )
             .await?;
-        let output = serde_json::from_value(reply.output)?;
-        Ok((
-            Committed {
-                output,
-                receipt: Receipt {
-                    target,
-                    revision: reply.revision,
-                },
-            },
-            timing,
-        ))
+        let (output, receipt) = decode(target, reply)?;
+        Ok((Committed { output, receipt }, timing))
     }
 
     pub(crate) async fn query<Q: Read>(
@@ -371,9 +342,10 @@ impl CellClient {
         if target.class() != Q::CLASS {
             return Err(Error::Invalid("query belongs to another Cell authority"));
         }
-        if minimum.is_some_and(|receipt| receipt.target != target) {
-            return Err(Error::Invalid("read receipt belongs to another Cell"));
-        }
+        let minimum = minimum
+            .map(|receipt| receipt.minimum(target))
+            .transpose()
+            .map_err(Error::Invalid)?;
         let (reply, _) = self
             .call(
                 target,
@@ -384,18 +356,12 @@ impl CellClient {
                     Delivery::Once
                 },
                 input,
-                minimum.map(|receipt| receipt.revision),
+                minimum,
                 budget,
             )
             .await?;
-        let output = serde_json::from_value(reply.output)?;
-        Ok(Observed {
-            output,
-            receipt: Receipt {
-                target,
-                revision: reply.revision,
-            },
-        })
+        let (output, receipt) = decode(target, reply)?;
+        Ok(Observed { output, receipt })
     }
 
     #[cfg(test)]
@@ -425,21 +391,14 @@ impl CellClient {
         budget: Duration,
     ) -> Result<(application::Reply, CommandTiming)> {
         let snapshot = matches!(delivery, Delivery::Snapshot);
-        let mutation = match delivery {
-            Delivery::Mutation(identity) => Some(identity),
-            _ => None,
-        };
-        let bytes = bytes::Bytes::from(serde_json::to_vec(&application::Request {
-            target,
-            operation,
-            mutation,
-            input,
-            minimum,
-        })?);
-        if bytes.len() > crab_server_cell_protocol::MAX_REQUEST_BYTES {
-            return Err(Error::Invalid("Cell request exceeds its byte limit"));
-        }
-        let is_mutation = mutation.is_some();
+        let bytes =
+            delivery
+                .encode(target, operation, input, minimum)
+                .map_err(|error| match error {
+                    EncodeError::Json(source) => Error::Json(source),
+                    EncodeError::Limit => Error::Invalid("Cell request exceeds its byte limit"),
+                })?;
+        let is_mutation = matches!(delivery, Delivery::Mutation(_));
         // Every future that awaits a Cell would otherwise embed several copies.
         let deliver = |client: Self, bytes| {
             Box::pin(async move {
@@ -539,10 +498,8 @@ impl CellClient {
                 let timing = CommandTiming::read(start, response.headers()).unwrap_or_default();
                 let status = response.status();
                 let headers = response.headers();
-                let overload = headers.get("x-cellule-overload");
-                let overloaded = overload.is_some();
-                let refused = status == StatusCode::SERVICE_UNAVAILABLE
-                    && overload.is_some_and(|value| value == "cell");
+                let retry = Retry::unavailable(status, headers, is_mutation, snapshot);
+                let overloaded = headers.contains_key("x-cellule-overload");
                 let retry_after = headers.contains_key(axum::http::header::RETRY_AFTER);
                 let bytes = axum::body::to_bytes(
                     Body::new(response.into_body()),
@@ -587,21 +544,15 @@ impl CellClient {
                 }
                 // Cellar refuses a full Cell before dispatch. Respect its one-second
                 // Retry-After. Actions snapshots keep their narrower retry policy.
-                let recovering = snapshot
-                    && matches!(
-                        status,
-                        StatusCode::SERVICE_UNAVAILABLE | StatusCode::INTERNAL_SERVER_ERROR
-                    )
-                    && !overloaded
-                    && !retry_after;
-                if recovering || (refused && !snapshot) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if self.ingress.is_closed() {
-                        return result;
+                match retry {
+                    Retry::AfterDelay => {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if self.ingress.is_closed() {
+                            return result;
+                        }
                     }
-                } else if !is_mutation {
-                    // Only a mutation has a receipt for an ambiguous failure.
-                    return result;
+                    Retry::Stop => return result,
+                    Retry::Immediate => {}
                 }
                 if matches!(
                     target,
