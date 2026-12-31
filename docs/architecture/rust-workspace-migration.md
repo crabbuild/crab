@@ -136,16 +136,17 @@ in the current guide. Review any change to the serialized identifier separately.
 
 ## Focused development
 
-Compare committed changes to the branch point from the repository root.
+Run from the repository root to include staged, unstaged and new non-ignored files.
 The first command tests private libraries without building either product.
 The second checks affected applications. Build the [embedded UI](../../server/README.md#from-source)
 first for a server check.
 
 ```sh
-base=$(git merge-base origin/main HEAD)
-python3 scripts/check_affected.py test --base "$base"
-python3 scripts/check_affected.py check --base "$base"
+python3 scripts/check_affected.py test
+python3 scripts/check_affected.py check
 ```
+
+For committed changes only, append `--base "$(git merge-base origin/main HEAD)"` to either command.
 
 The [selector](../../scripts/check_affected.py) follows reverse Cargo dependencies,
 including optional and test dependencies. SQL and schemas belong to their

@@ -45,19 +45,28 @@ def affected(metadata, paths):
     return selected
 
 
+def changed_paths(base, root=ROOT):
+    if base is not None and not base.strip("0"):
+        # A workflow without a comparison commit must run every check.
+        return [Path("Cargo.toml")]
+
+    revisions = [base, "HEAD"] if base else ["HEAD"]
+    diff = subprocess.check_output(
+        ["git", "diff", "--no-renames", "--name-only", "-z", *revisions, "--"], cwd=root
+    )
+    if base is None:
+        diff += subprocess.check_output(
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root
+        )
+    return [Path(os.fsdecode(p)) for p in diff.split(b"\0") if p]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=["test", "check"])
-    parser.add_argument("--base", required=True, help="Git revision to compare with HEAD")
+    parser.add_argument("--base", help="Compare a revision to HEAD instead of checking local edits")
     args = parser.parse_args()
-    paths = []
-    if args.base and args.base.strip("0"):
-        diff = subprocess.check_output(
-            ["git", "diff", "--no-renames", "--name-only", "-z", args.base, "HEAD", "--"], cwd=ROOT
-        )
-        paths = [Path(os.fsdecode(p)) for p in diff.split(b"\0") if p]
-    else:
-        paths = [Path("Cargo.toml")]
+    paths = changed_paths(args.base)
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT
     ))
@@ -72,8 +81,8 @@ def main():
         for name in sorted(targets):
             command.extend(["-p", name])
         print(*command, flush=True)
-        subprocess.run(command, check=True, cwd=ROOT)
+        return subprocess.call(command, cwd=ROOT)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
