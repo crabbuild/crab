@@ -1,0 +1,24 @@
+name: Cancel PR group
+
+on:
+  workflow_call:
+    inputs:
+      prefix:
+        type: string
+        required: true
+
+permissions: {}
+
+# GitHub evaluates workflow concurrency before assigning a runner. Never
+# fall back to github.ref here: on merge it names the destination branch.
+concurrency:
+  group: ${{ inputs.prefix }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Valid calls finish with a skipped job and consume no runner capacity.
+  invalid-prefix:
+    if: inputs.prefix == ''
+    runs-on: ubuntu-latest
+    steps:
+      - run: exit 1

@@ -1,0 +1,33 @@
+name: Cancel merged PR groups
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    if: github.event.pull_request.merged == true && github.event.pull_request.number > 0
+    strategy:
+      fail-fast: false
+      matrix:
+        # Include every PR group, even if the final diff no longer matches its path filters.
+        prefix:
+          - Architecture Gates
+          - Cache Service Tests
+          - ci-CI
+          - ci-GC qualification
+          - desktop
+          - Git protocol v2 partial-clone qualification
+          - http-server-container
+          - Large repository RustFS qualification
+          - NFS Mount Evidence
+          - Provider contract qualification
+          - Replica Enterprise Gates
+          - s3-gateway-container
+          - sdk
+          - Workflow native execution
+    uses: ./.github/workflows/cancel-pr-group.yml
+    with:
+      prefix: ${{ matrix.prefix }}

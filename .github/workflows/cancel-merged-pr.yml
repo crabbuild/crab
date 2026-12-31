@@ -6,7 +6,8 @@ on:
 
 permissions: {}
 
-# Each run also covers earlier merges, so one pending sweep suffices.
+# Reconcile runs missed by the merge event or still running after native
+# cancellation. Each sweep covers earlier merges, so one pending run suffices.
 concurrency:
   group: cancel-merged-pr-runs
   cancel-in-progress: false
