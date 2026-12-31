@@ -1782,6 +1782,7 @@ DELETED_WORKFLOW_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "pub use yaml::",
 }
 PRIVATE_INTERNAL_PACKAGES = {
+    "crab-server-graphql",
     "crab-server-dataset-schema",
     "crab-xtask",
     "crab-server",
@@ -1886,8 +1887,10 @@ WORKSPACE_DEPENDENCY_POLICY = {
     # The server composes Git and native Cellar. Hub and package adapters
     # also use the Xet wire format and chunker directly.
     "crab-server-dataset-schema": {},
+    "crab-server-graphql": {},
     "crab-server": {
         "normal": {
+            "crab-server-graphql",
             "crab-server-dataset-schema",
             "crab-coordination",
             "crab-git",
@@ -2029,6 +2032,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
     "crab-xtask": {},
 }
 WORKSPACE_DEPENDENCY_PATHS = {
+    "crab-server-graphql": "server/crates/graphql",
     "crab-server-dataset-schema": "server/crates/dataset-schema",
     "crab-write": "crates/crab-write",
     "crab-server": "server",

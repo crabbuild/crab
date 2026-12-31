@@ -1,0 +1,16 @@
+[package]
+name = "crab-server-graphql"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded GraphQL parsing, validation and execution for Crab Server."
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+futures-util = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

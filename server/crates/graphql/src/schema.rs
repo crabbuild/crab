@@ -83,7 +83,7 @@ enum __DirectiveLocation {
 }
 "#;
 
-pub(crate) struct Schema {
+pub struct Schema {
     types: Vec<TypeDefinition>,
     index: HashMap<String, usize>,
     possible: HashMap<String, Vec<String>>,
@@ -92,7 +92,7 @@ pub(crate) struct Schema {
 impl Schema {
     /// Parses `source` together with the built-in scalars and introspection
     /// types, then checks every type reference so execution can rely on it.
-    pub(crate) fn parse(source: &str) -> Result<Self, SyntaxError> {
+    pub fn parse(source: &str) -> Result<Self, SyntaxError> {
         let mut types = parse_schema(BUILTIN)?;
         types.extend(parse_schema(source)?);
         let invalid = |message: String| SyntaxError {
