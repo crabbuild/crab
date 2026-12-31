@@ -191,7 +191,7 @@ async fn approve(server: &Server, repository: Uuid, names: Names) -> Result<bool
 // ask for the same work until a restore. A repository that is merely new to
 // this host has no deletion and keeps its retry.
 async fn pause(server: &Server, id: Uuid) -> Result<()> {
-    let deleted = server.deleted_repository(id).await?;
+    let deleted = server.cleanup_repositories().deleted(id).await?;
     let epoch = deleted.ok_or(Error::NotFound)?.ownership_epoch;
     let cells = server.cells().ok_or(Error::CellUnavailable)?;
     let identity = app::mutation_identity()?;
