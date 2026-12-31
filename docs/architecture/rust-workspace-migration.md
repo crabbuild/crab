@@ -100,6 +100,19 @@ Run `cargo metadata --locked --no-deps --format-version 1`, compare declared
 workspace dependencies by package name, and run layout, formatting and relevant CI checks.
 Revert the affected PR before starting a dependent move if verification fails.
 
+From the repository root, run `python3 scripts/check_product_sources.py` for
+the source check alone, or `make architecture-check` for all architecture gates.
+The [source check](../../scripts/check_product_sources.py) traces Cargo targets
+in both products and the standalone Lance workspace. It checks module files,
+literal includes and manifest-relative embeds, including test and platform
+branches. Register external Lance inputs in
+[`LANCE_SOURCES`](../../scripts/check_affected.py) when adding or removing imports.
+
+The check skips generated `OUT_DIR` inputs and the entry point and host staged
+by the [Cellar adapter driver](../../server/tests/actions/qualify_cellar.py).
+It does not expand macros or prove that a particular feature runs a test.
+Keep the focused Cargo checks for the affected targets.
+
 ### 1. Protect CI coverage
 
 Test the [CI classifier](../../.github/workflows/rust.yml) with the old

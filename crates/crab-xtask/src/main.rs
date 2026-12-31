@@ -1,4 +1,5 @@
 mod format;
+mod inputs;
 mod layout;
 
 use std::error::Error;
@@ -38,9 +39,10 @@ fn main() -> Result<()> {
     std::env::set_current_dir(root)?;
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
+        [cmd, roots @ ..] if cmd == "source-inputs" && !roots.is_empty() => inputs::trace(roots),
         [cmd] if cmd == "layout" => layout::check(&sources()?),
         [cmd] if cmd == "format" => format::run(false),
         [cmd, flag] if cmd == "format" && flag == "--check" => format::run(true),
-        _ => Err("usage: cargo check-layout | cargo format [--check]".into()),
+        _ => Err("usage: cargo check-layout | cargo format [--check] | cargo xtask source-inputs <targets...>".into()),
     }
 }
