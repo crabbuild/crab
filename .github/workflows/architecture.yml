@@ -786,6 +786,9 @@ jobs:
 
       - name: Run final integration checks
         id: final_integration
+        # Use the workspace test stack for the nested receive protocol fixture.
+        env:
+          RUST_MIN_STACK: "8388608"
         continue-on-error: true
         working-directory: crab
         run: make final-integration-check
