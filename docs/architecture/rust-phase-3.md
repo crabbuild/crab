@@ -3,7 +3,7 @@
 Developers can now test discussion search, dataset conversion, viewer
 filters and workflow declarations without compiling Crab Server or building
 its UI. A full server check still compiles the application. We have no
-paired measurement of that path yet.
+paired measurement of that path yet. See the [Phase 4 Cell baseline](phase-4/README.md) for follow-up measurements.
 
 ## What changed
 
