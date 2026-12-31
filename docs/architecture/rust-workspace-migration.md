@@ -227,7 +227,7 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 | [`crab-server-cell-records`](../../server/crates/cell-records/src/lib.rs) | Byte bounds, big-endian fields and optional tags | Repository-specific records and SQL rows |
 | [`crab-server-dataset-filter`](../../server/crates/dataset-filter/src/lib.rs) | Viewer SQL, typed conditions, scalar keys and ordering | Schema lookup, HTTP errors and read budgets |
 | [`crab-server-dataset-schema`](../../server/crates/dataset-schema/src/lib.rs) | YAML, JSON, Arrow features and labels | Data Studio indexing, Hub responses |
-| [`crab-server-discussion-search`](../../server/crates/discussion-search/src/lib.rs) | Tokens, quoting, count and text predicates, issue ordering | Qualifier resolution, Cell transactions and pagination |
+| [`crab-server-discussion-search`](../../server/crates/discussion-search/src/lib.rs) | Tokens, quoting, count and text predicates, list parameters, cursor validation and issue ordering SQL | Qualifier resolution, visibility, cursor scope and Cell transactions |
 | [`crab-server-graphql`](../../server/crates/graphql/src/lib.rs) | Parsing, validation, budgets and execution | Schema, resolvers, authorization |
 | [`crab-server-iceberg-metadata`](../../server/crates/iceberg-metadata/src/lib.rs) | Schema evolution, managed locations, requirements | REST errors, storage and Git commits |
 | [`crab-server-query-placement`](../../server/crates/query-placement/src/lib.rs) | Scan width, slot assignment and join skew | Verified inputs, peer admission, scan mutation and recovery |

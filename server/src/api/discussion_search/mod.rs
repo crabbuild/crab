@@ -232,30 +232,18 @@ async fn labels(
 #[cfg(test)]
 mod tests;
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub(super) struct ListParameters {
-    pub before: Option<String>,
-    pub limit: Option<u8>,
-    pub q: Option<String>,
-    pub sort: Option<crate::cells::repository::search::index::Sort>,
-    pub direction: Option<crate::cells::repository::search::index::Direction>,
-}
-
-impl ListParameters {
-    pub(super) fn input(
-        &self,
-        default_query: &str,
-    ) -> Result<crate::cells::repository::SearchInput> {
-        let input = crate::cells::repository::SearchInput {
-            before: self.before.clone(),
-            limit: self.limit.unwrap_or(30),
-            query: app::search_query(self.q.as_deref().or(Some(default_query)))?,
-            sort: self.sort.unwrap_or_default(),
-            direction: self.direction.unwrap_or_default(),
-            ..Default::default()
-        };
-        input.validate().map_err(app::Error::Invalid)?;
-        Ok(input)
-    }
+pub(super) fn list_input(
+    params: crab_server_discussion_search::page::ListParameters,
+    default_query: &str,
+) -> Result<crate::cells::repository::SearchInput> {
+    let input = crate::cells::repository::SearchInput {
+        before: params.before,
+        limit: params.limit.unwrap_or(30),
+        query: app::search_query(params.q.as_deref().or(Some(default_query)))?,
+        sort: params.sort.unwrap_or_default(),
+        direction: params.direction.unwrap_or_default(),
+        ..Default::default()
+    };
+    input.validate().map_err(app::Error::Invalid)?;
+    Ok(input)
 }

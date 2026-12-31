@@ -76,7 +76,7 @@ impl Mutation for RebuildIndex {
                     )?;
                     return progress(context);
                 }
-                context.install_schema(include_str!("issue_order.sql"))?;
+                context.install_schema(crab_server_discussion_search::order::ISSUE_ORDER_SCHEMA)?;
                 if current
                     .as_ref()
                     .is_some_and(|state| state.format == 19 && state.progress.is_none())

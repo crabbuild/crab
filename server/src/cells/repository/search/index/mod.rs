@@ -121,7 +121,7 @@ pub(super) fn revision(context: &Transaction<'_>) -> crate::cells::Result<u64> {
 
 pub(crate) fn initialize(context: &Transaction<'_>, generation: Uuid) -> crate::cells::Result<()> {
     context.install_schema(include_str!("schema.sql"))?;
-    context.install_schema(include_str!("issue_order.sql"))?;
+    context.install_schema(crab_server_discussion_search::order::ISSUE_ORDER_SCHEMA)?;
     context.install_schema(include_str!("issue_activity.sql"))?;
     locks::install(context)?;
     super::super::issues::issue_type::search::install(context)?;

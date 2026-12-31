@@ -2,6 +2,7 @@
 
 pub mod counts;
 pub mod order;
+pub mod page;
 pub mod text;
 
 const MAX_TERMS: usize = 64;
