@@ -12,7 +12,7 @@ use apache_avro::types::Value;
 use crab_metadata::iceberg_avro::ParseResult;
 use serde_json::Value as Json;
 
-use super::scalar::{Cell, Column};
+use super::scalar::{self, Cell, Column};
 use super::{
     CatalogError, DataFile, invalid,
     lineage::{File, LIMIT, Rows, Verifier},
@@ -239,7 +239,7 @@ impl Plan {
         }
         if self.collecting {
             if !rows.keys.values.contains(tuple) {
-                rows.keys.weight += 96 + tuple.iter().map(Cell::weight).sum::<u64>();
+                rows.keys.weight += 96 + tuple.iter().map(scalar::weight).sum::<u64>();
                 if rows.keys.weight > LIMIT {
                     return Err("Iceberg equality key budget exceeded".into());
                 }
@@ -247,7 +247,7 @@ impl Plan {
                 // Bind cached matches to the typed tuples actually decoded.
                 let hash = rows.keys.digest.get_or_insert_with(Default::default);
                 for value in tuple {
-                    value.digest(hash);
+                    scalar::digest(value, hash);
                 }
                 rows.keys.values.insert(Arc::from(tuple));
             }

@@ -1,12 +1,12 @@
 //! Browser edits reference field IDs. Never round-trip an entire schema
 //! through JavaScript, where large integer defaults can lose precision.
-use super::{CatalogError, TableMetadata, Update};
+use super::{MetadataError, TableMetadata, Update};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub(in crate::iceberg) enum Patch {
+pub enum Patch {
     Add {
         parent: Option<i32>,
         name: String,
@@ -30,11 +30,11 @@ pub(in crate::iceberg) enum Patch {
     },
 }
 
-fn invalid(message: &str) -> CatalogError {
-    CatalogError::BadRequest(message.into())
+fn invalid(message: &str) -> MetadataError {
+    MetadataError::BadRequest(message.into())
 }
 
-fn name(value: &str) -> Result<&str, CatalogError> {
+fn name(value: &str) -> Result<&str, MetadataError> {
     if value.trim().is_empty()
         || value.trim() != value
         || value.len() > 255
@@ -79,10 +79,7 @@ fn members(ty: &mut Value, id: i32, adding: bool) -> Option<&mut Vec<Value>> {
     }
 }
 
-pub(in crate::iceberg) fn updates(
-    base: &TableMetadata,
-    patches: &[Patch],
-) -> Result<Vec<Update>, CatalogError> {
+pub fn updates(base: &TableMetadata, patches: &[Patch]) -> Result<Vec<Update>, MetadataError> {
     if !(1..=64).contains(&patches.len()) {
         return Err(invalid("Review between 1 and 64 changes at a time"));
     }

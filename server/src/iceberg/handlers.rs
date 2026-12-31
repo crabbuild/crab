@@ -511,6 +511,7 @@ async fn stage_create(
     let checked = reader.vacant_name(table).await;
     reader.finish(checked).await?;
     TableMetadata::create(catalog.repository.id, Uuid::now_v7(), request, now_ms()?)
+        .map_err(Into::into)
 }
 
 async fn table_pointer(

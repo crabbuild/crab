@@ -14,26 +14,24 @@ use serde_json::Value as Json;
 pub(super) use crate::iceberg::primitive::Cell;
 use crate::iceberg::primitive::Kind;
 
-impl Cell {
-    pub(super) fn digest(&self, hash: &mut blake3::Hasher) {
-        match self {
-            Cell::Null => hash.update(&[0]),
-            Cell::Boolean(v) => hash.update(&[1, u8::from(*v)]),
-            Cell::Number(n) => hash.update(&[2]).update(&n.to_le_bytes()),
-            Cell::Binary(b) => hash
-                .update(&[3])
-                .update(&(b.len() as u64).to_le_bytes())
-                .update(b),
-        };
-    }
+pub(super) fn digest(cell: &Cell, hash: &mut blake3::Hasher) {
+    match cell {
+        Cell::Null => hash.update(&[0]),
+        Cell::Boolean(v) => hash.update(&[1, u8::from(*v)]),
+        Cell::Number(n) => hash.update(&[2]).update(&n.to_le_bytes()),
+        Cell::Binary(b) => hash
+            .update(&[3])
+            .update(&(b.len() as u64).to_le_bytes())
+            .update(b),
+    };
+}
 
-    pub(super) fn weight(&self) -> u64 {
-        size_of::<Self>() as u64
-            + match self {
-                Self::Binary(b) => b.len() as u64,
-                _ => 0,
-            }
-    }
+pub(super) fn weight(cell: &Cell) -> u64 {
+    size_of::<Cell>() as u64
+        + match cell {
+            Cell::Binary(b) => b.len() as u64,
+            _ => 0,
+        }
 }
 
 #[derive(Clone)]
@@ -270,7 +268,7 @@ impl Column {
         if self.conflicts(cell) || (self.required && cell == &Cell::Null) {
             return Err("Iceberg rewrite value conflicts with identity or required field".into());
         }
-        cell.digest(row);
+        digest(cell, row);
         Ok(())
     }
 
@@ -409,7 +407,7 @@ fn values<T: DataType>(
             convert(values.next().ok_or("Missing Parquet scalar value")?)?
         };
         *budget = budget
-            .checked_sub(cell.weight())
+            .checked_sub(weight(&cell))
             .ok_or("Iceberg scalar batch exceeds memory budget")?;
         output.push(cell);
     }

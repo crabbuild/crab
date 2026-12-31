@@ -10,18 +10,18 @@ use super::{
     RELOCATING_PROPERTIES, RefKind, Snapshot, SnapshotLogEntry, SnapshotRef, TableMetadata, Update,
     invalid, schema,
 };
-use crate::iceberg::{error::CatalogError, tree};
+use crate::{MetadataError, location};
 
 /// Metadata that a commit changed.
-pub(in crate::iceberg) struct Built {
-    pub(in crate::iceberg) metadata: TableMetadata,
+pub struct Built {
+    pub metadata: TableMetadata,
     /// Snapshots the commit added, for its checks and its Git message.
-    pub(in crate::iceberg) added: Vec<Snapshot>,
+    pub added: Vec<Snapshot>,
 }
 
 /// Applies updates to one table's metadata. An ID of `-1` names the schema,
 /// spec, or sort order this commit added last.
-pub(in crate::iceberg) struct Builder {
+pub struct Builder {
     metadata: TableMetadata,
     repository: Uuid,
     now_ms: i64,
@@ -34,7 +34,7 @@ pub(in crate::iceberg) struct Builder {
 }
 
 impl Builder {
-    pub(in crate::iceberg) fn new(base: TableMetadata, repository: Uuid, now_ms: i64) -> Self {
+    pub fn new(base: TableMetadata, repository: Uuid, now_ms: i64) -> Self {
         Self {
             metadata: base,
             repository,
@@ -50,12 +50,7 @@ impl Builder {
 
     /// A table with no schema, spec, or sort order yet, which creation and
     /// staged-create commits fill in.
-    pub(in crate::iceberg) fn empty(
-        repository: Uuid,
-        table: Uuid,
-        location: String,
-        now_ms: i64,
-    ) -> Self {
+    pub fn empty(repository: Uuid, table: Uuid, location: String, now_ms: i64) -> Self {
         let mut builder = Self::new(
             TableMetadata {
                 format_version: FORMAT_VERSION,
@@ -90,7 +85,7 @@ impl Builder {
         builder
     }
 
-    pub(in crate::iceberg) fn apply(&mut self, update: Update) -> Result<(), CatalogError> {
+    pub fn apply(&mut self, update: Update) -> Result<(), MetadataError> {
         match update {
             Update::AssignUuid { uuid } if uuid == self.metadata.table_uuid => Ok(()),
             Update::AssignUuid { .. } => Err(invalid(
@@ -286,7 +281,7 @@ impl Builder {
     }
 
     /// The changed metadata, or `None` when the updates changed nothing.
-    pub(in crate::iceberg) fn finish(mut self) -> Result<Option<Built>, CatalogError> {
+    pub fn finish(mut self) -> Result<Option<Built>, MetadataError> {
         validate_structure(&self.metadata)?;
         if self.metadata.properties.get(GC_ENABLED).map(String::as_str) != Some("false") {
             self.metadata
@@ -331,7 +326,7 @@ impl Builder {
         &mut self,
         schema: Value,
         last_column_id: Option<i32>,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<(), MetadataError> {
         let highest = schema::evolve(&self.metadata, &schema, true)?;
         if last_column_id.is_some_and(|last| last < self.metadata.last_column_id) {
             return Err(invalid("The last column ID cannot decrease"));
@@ -347,7 +342,7 @@ impl Builder {
         Ok(())
     }
 
-    fn add_spec(&mut self, spec: Value) -> Result<(), CatalogError> {
+    fn add_spec(&mut self, spec: Value) -> Result<(), MetadataError> {
         let spec_fields = fields(&spec)?;
         // An unpartitioned spec has nothing to bind, so staged creates can
         // add it before selecting their current schema.
@@ -400,7 +395,7 @@ impl Builder {
         Ok(())
     }
 
-    fn add_sort_order(&mut self, order: Value) -> Result<(), CatalogError> {
+    fn add_sort_order(&mut self, order: Value) -> Result<(), MetadataError> {
         let sort_fields = fields(&order)?;
         // The unsorted order is always ID 0; sorted orders start at 1.
         if sort_fields.is_empty() {
@@ -435,7 +430,7 @@ impl Builder {
         key: &str,
         minimum: i32,
         list: impl Fn(&mut TableMetadata) -> &mut Vec<Value>,
-    ) -> Result<i32, CatalogError> {
+    ) -> Result<i32, MetadataError> {
         let items = list(&mut self.metadata);
         // Compare definitions in place. On a long schema history cloning
         // each candidate can copy the whole metadata file on every update.
@@ -469,7 +464,7 @@ impl Builder {
         Ok(id)
     }
 
-    fn add_snapshot(&mut self, snapshot: Snapshot) -> Result<(), CatalogError> {
+    fn add_snapshot(&mut self, snapshot: Snapshot) -> Result<(), MetadataError> {
         if self
             .metadata
             .snapshots
@@ -493,7 +488,7 @@ impl Builder {
         ) {
             return Err(invalid("A snapshot summary needs a known operation"));
         }
-        if tree::storage_key(self.repository, &snapshot.manifest_list).is_none() {
+        if location::storage_key(self.repository, &snapshot.manifest_list).is_none() {
             return Err(invalid(
                 "A snapshot's manifest list must be in this repository's table storage",
             ));
@@ -521,7 +516,7 @@ impl Builder {
         Ok(())
     }
 
-    fn set_ref(&mut self, name: String, reference: SnapshotRef) -> Result<(), CatalogError> {
+    fn set_ref(&mut self, name: String, reference: SnapshotRef) -> Result<(), MetadataError> {
         if self.metadata.refs.get(&name) == Some(&reference) {
             return Ok(());
         }
@@ -623,7 +618,7 @@ impl Builder {
     }
 
     /// Field IDs of the current schema, which new specs and orders reference.
-    fn current_columns(&self) -> Result<Vec<i32>, CatalogError> {
+    fn current_columns(&self) -> Result<Vec<i32>, MetadataError> {
         let current = find(
             &self.metadata.schemas,
             "schema-id",
@@ -633,12 +628,12 @@ impl Builder {
         schema::columns(current)
     }
 
-    fn check_statistics_path(&self, statistics: &Value) -> Result<(), CatalogError> {
+    fn check_statistics_path(&self, statistics: &Value) -> Result<(), MetadataError> {
         let path = statistics
             .get("statistics-path")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid("Statistics need a statistics-path"))?;
-        if tree::storage_key(self.repository, path).is_none() {
+        if location::storage_key(self.repository, path).is_none() {
             return Err(invalid(
                 "Statistics files must be in this repository's table storage",
             ));
@@ -648,9 +643,7 @@ impl Builder {
 }
 
 impl TableMetadata {
-    pub(in crate::iceberg) fn partition_ids(
-        &self,
-    ) -> Result<BTreeMap<i32, BTreeSet<i32>>, CatalogError> {
+    pub fn partition_ids(&self) -> Result<BTreeMap<i32, BTreeSet<i32>>, MetadataError> {
         let mut specs = BTreeMap::new();
         for spec in &self.partition_specs {
             let spec_id = id_of(spec, "spec-id")
@@ -673,7 +666,7 @@ impl TableMetadata {
     }
 }
 
-pub(super) fn validate_structure(metadata: &TableMetadata) -> Result<(), CatalogError> {
+pub(super) fn validate_structure(metadata: &TableMetadata) -> Result<(), MetadataError> {
     schema::validate(metadata)?;
     metadata.validate_snapshots()?;
     metadata.partition_ids()?;
@@ -703,14 +696,14 @@ pub(super) fn validate_structure(metadata: &TableMetadata) -> Result<(), Catalog
 }
 
 /// Resolves `-1` to the item this commit added last.
-fn last_added(id: i32, added: Option<i32>, kind: &str) -> Result<i32, CatalogError> {
+fn last_added(id: i32, added: Option<i32>, kind: &str) -> Result<i32, MetadataError> {
     if id != -1 {
         return Ok(id);
     }
     added.ok_or_else(|| invalid(format!("No {kind} was added, so -1 names nothing")))
 }
 
-pub(super) fn check_property(key: &str, value: Option<&str>) -> Result<(), CatalogError> {
+pub(super) fn check_property(key: &str, value: Option<&str>) -> Result<(), MetadataError> {
     if key == GC_ENABLED && value != Some("false") {
         return Err(invalid(
             "gc.enabled stays false: other refs and history may still read files that \
@@ -751,7 +744,7 @@ fn find<'a>(items: &'a [Value], key: &str, id: i32) -> Option<&'a Value> {
     items.iter().find(|item| id_of(item, key) == Some(id))
 }
 
-fn require(items: &[Value], key: &str, id: i32, kind: &str) -> Result<(), CatalogError> {
+fn require(items: &[Value], key: &str, id: i32, kind: &str) -> Result<(), MetadataError> {
     find(items, key, id)
         .map(|_| ())
         .ok_or_else(|| invalid(format!("{kind} {id} does not exist")))
@@ -764,7 +757,7 @@ fn remove_ids(items: &mut Vec<Value>, key: &str, ids: &[i32]) -> bool {
     items.len() != before
 }
 
-fn fields(value: &Value) -> Result<&Vec<Value>, CatalogError> {
+fn fields(value: &Value) -> Result<&Vec<Value>, MetadataError> {
     value
         .get("fields")
         .and_then(Value::as_array)
@@ -772,7 +765,7 @@ fn fields(value: &Value) -> Result<&Vec<Value>, CatalogError> {
 }
 
 /// `value` with `key` set to `id`.
-fn with_id(value: &Value, key: &str, id: i32) -> Result<Value, CatalogError> {
+fn with_id(value: &Value, key: &str, id: i32) -> Result<Value, MetadataError> {
     let mut object = value
         .as_object()
         .cloned()
@@ -781,7 +774,7 @@ fn with_id(value: &Value, key: &str, id: i32) -> Result<Value, CatalogError> {
     Ok(Value::Object(object))
 }
 
-fn snapshot_of(statistics: &Value) -> Result<i64, CatalogError> {
+fn snapshot_of(statistics: &Value) -> Result<i64, MetadataError> {
     statistics
         .get("snapshot-id")
         .and_then(Value::as_i64)

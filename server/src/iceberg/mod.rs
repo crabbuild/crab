@@ -22,12 +22,10 @@ mod error;
 mod handlers;
 pub(crate) mod maintenance;
 mod manifest_cache;
-mod metadata;
 mod names;
 mod pagination;
 mod pressure;
 mod preview;
-mod primitive;
 pub(crate) mod query;
 mod replay;
 pub(crate) mod scan_plan;
@@ -54,6 +52,7 @@ use crab_remote_git::{
     EntryKind, Error as ReadError, GitPath, OperationContext, OperationKind, Page, PageCursor,
     RemoteGitRepository, RemoteGitSnapshot, Revision, TreeEntry,
 };
+use crab_server_iceberg_metadata::{self as metadata, primitive};
 use crab_storage::{Store, StoreLayout};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -576,6 +575,12 @@ impl From<ReadError> for Failure {
     }
 }
 
+impl From<metadata::MetadataError> for Failure {
+    fn from(error: metadata::MetadataError) -> Self {
+        Self::Catalog(error.into())
+    }
+}
+
 impl From<CatalogError> for Failure {
     fn from(error: CatalogError) -> Self {
         Self::Catalog(error)
@@ -821,7 +826,7 @@ async fn read_metadata(
                 crab_storage::StorageError::NotFound { .. } => unavailable("it does not exist"),
                 error => storage_failure(error),
             },
-            TableMetadata::parse,
+            |bytes| TableMetadata::parse(bytes).map_err(CatalogError::from),
         )
         .await?;
     if metadata.table_uuid != pointer.table_uuid {
