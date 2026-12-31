@@ -1,19 +1,7 @@
 //! Wire IDs for Cell reads and mutations. Registration and dispatch share the
 //! same list so adding an implementation without claiming its ID fails to build.
 
-pub(crate) trait Registered<const WRITE: bool> {
-    const NAME: &'static str;
-}
-
-// A handler can implement both kinds. Derive the ID in one blanket impl so
-// neither Read nor Mutation can supply a number that bypasses registration.
-pub(crate) trait OperationId<const WRITE: bool> {
-    const ID: u32;
-}
-
-impl<T: Registered<WRITE>, const WRITE: bool> OperationId<WRITE> for T {
-    const ID: u32 = crab_server_cell_protocol::operation_id(T::NAME);
-}
+pub(crate) use crab_server_cell_application::{OperationId, Registered};
 
 // Two implementations claiming the same slot conflict even when their
 // dispatch arms have guards or live in different partition handlers.
@@ -40,6 +28,8 @@ macro_rules! register {
                 use $crate::cells::{application::$kind, operation::{Claim, OperationId, Registered, hash}};
                 const WRITE: bool = $crate::cells::operation::register!(@write $kind);
                 impl Registered<WRITE> for $handler {
+                    type Context<'a> = $crate::cells::application::Transaction<'a>;
+                    type Error = $crate::cells::Error;
                     const NAME: &'static str = $name;
                 }
                 const ID: u32 = <$handler as OperationId<WRITE>>::ID;

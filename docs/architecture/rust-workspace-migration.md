@@ -220,6 +220,7 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 | --- | --- | --- |
 | [`crab-server-actions-plan`](../../server/crates/actions-plan/src/lib.rs) | YAML, event patterns, schedules and matrices | Git ref validation, approval, catalog and run binding |
 | [`crab-server-dataset-conversion`](../../server/crates/dataset-conversion/src/lib.rs) | Source limits, encodings and streaming text, CSV and JSON readers | Arrow, Parquet, SQLite and job lifecycle |
+| [`crab-server-cell-application`](../../server/crates/cell-application/src/lib.rs) | Typed read and mutation contracts, invocation and outcomes | Concrete transactions, collision checks, dispatch and replay |
 | [`crab-server-cell-protocol`](../../server/crates/cell-protocol/src/lib.rs) | Addresses, operation IDs, request and reply envelopes | Handler registration and dispatch |
 | [`crab-server-cell-records`](../../server/crates/cell-records/src/lib.rs) | Byte bounds, big-endian fields and optional tags | Repository-specific records and SQL rows |
 | [`crab-server-dataset-filter`](../../server/crates/dataset-filter/src/lib.rs) | Viewer SQL, typed conditions, scalar keys and ordering | Schema lookup, HTTP errors and read budgets |

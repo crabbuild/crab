@@ -2,7 +2,7 @@ use cellule::sdk::{
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry, Storage,
 };
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -45,33 +45,8 @@ pub(super) use transaction::MAX_DOCUMENT_BYTES;
 pub(super) use transaction::READ_CALLS;
 pub(crate) use transaction::{SqlBatch, SqlResultSet, SqlStatement, SqlValue, Transaction};
 
-pub(crate) trait Mutation: super::operation::Registered<true> {
-    const CLASS: &'static str;
-    type Input: DeserializeOwned + Serialize;
-    type Output: DeserializeOwned + Serialize;
-
-    fn execute(
-        context: &mut Transaction<'_>,
-        input: Self::Input,
-    ) -> Result<MutationResult<Self::Output>>;
-}
-
-pub(crate) trait Read: super::operation::Registered<false> {
-    // Only cheap, side-effect-free snapshots can opt into a second
-    // ingress call. Other reads retain Cellar's native routing policy.
-    const RETRY_UNAVAILABLE: bool = false;
-    const CLASS: &'static str;
-    type Input: DeserializeOwned + Serialize;
-    type Output: DeserializeOwned + Serialize;
-
-    fn execute(context: &mut Transaction<'_>, input: Self::Input) -> Result<Self::Output>;
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum MutationResult<T> {
-    Success(T),
-    Rejected(T),
-}
+pub(crate) use crab_server_cell_application::{Mutation, MutationResult, Read};
+pub(super) use crab_server_cell_application::{invoke_mutation, invoke_read};
 
 pub(super) async fn command_from_alarm<C: Mutation>(
     context: &Context,
@@ -912,25 +887,4 @@ pub(super) fn register(
         .map_err(Error::sdk)?;
     }
     Ok(Arc::new(registry))
-}
-
-pub(in crate::cells) fn invoke_mutation<T: Mutation>(
-    context: &mut Transaction<'_>,
-    input: serde_json::Value,
-) -> crate::cells::Result<MutationResult<serde_json::Value>> {
-    let input = serde_json::from_value(input)?;
-    Ok(match T::execute(context, input)? {
-        MutationResult::Success(value) => MutationResult::Success(serde_json::to_value(value)?),
-        MutationResult::Rejected(value) => MutationResult::Rejected(serde_json::to_value(value)?),
-    })
-}
-
-pub(in crate::cells) fn invoke_read<T: Read>(
-    context: &mut Transaction<'_>,
-    input: serde_json::Value,
-) -> crate::cells::Result<serde_json::Value> {
-    Ok(serde_json::to_value(T::execute(
-        context,
-        serde_json::from_value(input)?,
-    )?)?)
 }

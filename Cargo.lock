@@ -3744,6 +3744,7 @@ dependencies = [
  "crab-remote-git",
  "crab-s3-gateway",
  "crab-server-actions-plan",
+ "crab-server-cell-application",
  "crab-server-cell-protocol",
  "crab-server-cell-records",
  "crab-server-dataset-conversion",
@@ -3846,6 +3847,15 @@ dependencies = [
  "serde_json",
  "time",
  "yaml-rust2",
+]
+
+[[package]]
+name = "crab-server-cell-application"
+version = "0.1.0"
+dependencies = [
+ "crab-server-cell-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
