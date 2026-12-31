@@ -37,7 +37,7 @@ manual resize, resource accounting and failover pass. Keep the initial
 
 | Boundary at #1145 | Consequence for implementation |
 | --- | --- |
-| [Placement](../../server/src/iceberg/scheduler/placement.rs) chooses up to 16 slots including the coordinator. [Scan planning](../../server/src/iceberg/dependencies/scan/mod.rs) can split one dominant file. | A fast peer can take pending work on takeover. A slow running slot still determines stage latency. More peers cannot divide an already assigned bucket. |
+| [Placement](../../server/crates/query-placement/src/lib.rs) chooses up to 16 slots including the coordinator. [Scan planning](../../server/src/iceberg/dependencies/scan/mod.rs) can split one dominant file. | A fast peer can take pending work on takeover. A slow running slot still determines stage latency. More peers cannot divide an already assigned bucket. |
 | [Exchange](../../server/crates/sql-worker/src/exchange.rs) has 32 MiB across a mapper's buckets. Equal keys go to one reducer. | A frequent join key can dominate after perfectly balanced reads. Grouped partial counts and sums already reduce some skew. |
 | [Ordered merge](../../server/crates/sql-worker/src/ordered.rs) reads one disk stream per slot. Each run gets eight 8 MiB chunks. | A two-slot job can fail on one 65 MiB run with most of the total 1 GiB checkpoint envelope unused. |
 | [Query ledger](../../server/src/cells/repository/iceberg_query.rs) stores a bounded slot vector and supports a scan plus optional exchange. | Increasing the slot constant enlarges receipts, retries and shuffle fan-out together. Page task state first. |
@@ -145,7 +145,7 @@ contain no SQL, key values, user identifiers, paths or per-task labels.
 ### P0.2 Split hot join work safely
 
 **Owners.** [Mapper and reducer](../../server/crates/sql-worker/src/exchange.rs),
-[placement](../../server/src/iceberg/scheduler/placement.rs)
+[placement](../../server/crates/query-placement/src/lib.rs)
 and [dispatch](../../server/src/iceberg/scheduler/mod.rs).
 
 1. Start with plain inner equijoins and additive scalar results. Include

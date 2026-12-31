@@ -1783,6 +1783,7 @@ DELETED_WORKFLOW_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
 }
 PRIVATE_INTERNAL_PACKAGES = {
     "crab-server-sql-worker",
+    "crab-server-query-placement",
     "crab-server-sql-protocol",
     "crab-cli-hosted-target",
     "crab-server-iceberg-metadata",
@@ -1893,11 +1894,13 @@ WORKSPACE_DEPENDENCY_POLICY = {
     "crab-server-dataset-schema": {},
     "crab-server-graphql": {},
     "crab-server-iceberg-metadata": {},
+    "crab-server-query-placement": {"normal": {"crab-server-sql-protocol"}},
     "crab-server-sql-protocol": {},
     "crab-server-sql-worker": {"normal": {"crab-server-sql-protocol"}},
     "crab-server": {
         "normal": {
             "crab-server-sql-worker",
+            "crab-server-query-placement",
             "crab-server-sql-protocol",
             "crab-server-iceberg-metadata",
             "crab-server-graphql",
@@ -2045,6 +2048,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
 }
 WORKSPACE_DEPENDENCY_PATHS = {
     "crab-server-sql-worker": "server/crates/sql-worker",
+    "crab-server-query-placement": "server/crates/query-placement",
     "crab-server-sql-protocol": "server/crates/sql-protocol",
     "crab-cli-hosted-target": "cli/crates/hosted-target",
     "crab-server-iceberg-metadata": "server/crates/iceberg-metadata",

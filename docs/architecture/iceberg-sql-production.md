@@ -461,7 +461,7 @@ Repeat the dataset and comparison suites against the shared protocol.
 
 ## SQL-E Distributed execution
 
-**Owners.** [Placement](../../server/src/iceberg/scheduler/placement.rs),
+**Owners.** [Placement](../../server/crates/query-placement/src/lib.rs),
 [scan planning](../../server/src/iceberg/dependencies/scan/mod.rs),
 [shuffle](../../server/src/iceberg/scheduler/shuffle.rs),
 [partial aggregation](../../server/crates/sql-worker/src/partial.rs)

@@ -15,6 +15,7 @@ members = [
     "crates/crab-git",
     "server",
     "server/crates/sql-worker",
+    "server/crates/query-placement",
     "server/crates/sql-protocol",
     "server/crates/iceberg-metadata",
     "server/crates/graphql",
@@ -59,6 +60,7 @@ crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset
 crab-server-graphql = { version = "=0.1.0", path = "server/crates/graphql", default-features = false }
 crab-server-iceberg-metadata = { version = "=0.1.0", path = "server/crates/iceberg-metadata", default-features = false }
 crab-cli-hosted-target = { version = "=0.1.0", path = "cli/crates/hosted-target", default-features = false }
+crab-server-query-placement = { version = "=0.1.0", path = "server/crates/query-placement", default-features = false }
 crab-server-sql-protocol = { version = "=0.1.0", path = "server/crates/sql-protocol", default-features = false }
 crab-server-sql-worker = { version = "=0.1.0", path = "server/crates/sql-worker", default-features = false }
 crab-server = { version = "=0.1.0", path = "server", default-features = false }
