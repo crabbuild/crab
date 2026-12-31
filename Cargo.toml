@@ -13,6 +13,7 @@ members = [
     "crates/crab-diff",
     "crates/crab-git",
     "server",
+    "server/crates/dataset-schema",
     "crates/crab-lfs",
     "crates/crab-metadata",
     "crates/crab-read",
@@ -49,6 +50,7 @@ crab-cache-store = { version = "=0.1.0", path = "crates/crab-cache-store", defau
 crab-coordination = { version = "=0.1.0", path = "crates/crab-coordination", default-features = false }
 crab-diff = { version = "=0.1.0", path = "crates/crab-diff", default-features = false }
 crab-git = { version = "=0.1.0", path = "crates/crab-git", default-features = false }
+crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
 crab-server = { version = "=0.1.0", path = "server", default-features = false }
 crab-lfs = { version = "=0.1.0", path = "crates/crab-lfs", default-features = false }
 crab-metadata = { version = "=0.1.0", path = "crates/crab-metadata", default-features = false }
@@ -126,6 +128,7 @@ azure_storage_blobs = { version = "0.21", default-features = false, features = [
 google-cloud-storage = { version = "0.24", default-features = false, features = ["auth", "rustls-tls"] }
 google-cloud-token = "0.1.2"
 
+arrow-schema = "59.3.1"
 async-trait = "0.1"
 blake3 = "1.8.9"
 md-5 = "0.11"

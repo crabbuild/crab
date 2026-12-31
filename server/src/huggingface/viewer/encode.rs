@@ -17,6 +17,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
+use crab_server_dataset_schema::{Feature, Features};
 use gix_hash::ObjectId;
 use serde_json::{Map, Number, Value, json};
 use uuid::Uuid;
@@ -24,7 +25,7 @@ use uuid::Uuid;
 use super::{Request, error::ViewerError, pairs};
 use crate::{
     api::datasets::{
-        Feature, Features, Problem,
+        Problem,
         hub::{self as datasets, Window},
     },
     auth::Principal,

@@ -33,7 +33,7 @@ mod search;
 pub(crate) use search::scoring_router;
 mod sharded;
 mod spill;
-pub(crate) use index::{Error as IndexError, Feature, Features, IndexService, run};
+pub(crate) use index::{Error as IndexError, IndexService, run};
 // Hub router tests prepare Splits the way the worker does.
 #[cfg(test)]
 pub(crate) use index::prepare_due;

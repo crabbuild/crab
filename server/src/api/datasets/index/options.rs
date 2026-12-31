@@ -1,7 +1,7 @@
 //! Builder_Options a dataset Configuration declares, as `datasets` reads them.
 use serde_yaml::{Mapping, Value};
 
-use super::features::{FeatureError, Features};
+use crab_server_dataset_schema::{FeatureError, Features};
 
 #[derive(Default)]
 pub(in crate::api::datasets) struct Options {

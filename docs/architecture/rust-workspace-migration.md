@@ -143,8 +143,8 @@ in the current guide. Review any change to the serialized identifier separately.
    [architecture checks](../../scripts/check-architecture-gates.py).
    Shared crates cannot depend on product internals. Private crates cannot
    depend on the parent application or the other product.
-2. Pilot the [dataset schema parser](../../server/src/api/datasets/index/features.rs)
-   with its [existing tests](../../server/src/api/datasets/index/features_tests.rs).
+2. Pilot the [dataset schema parser](../../server/crates/dataset-schema/src/lib.rs)
+   with its [existing tests](../../server/crates/dataset-schema/src/tests.rs).
    Keep HTTP, Cell jobs and storage outside it. Verify both Data Studio and
    Hugging Face consumers. Compare the same edit in the leaf and full server.
 3. Add a focused CI job for changed crates and affected consumers. Include

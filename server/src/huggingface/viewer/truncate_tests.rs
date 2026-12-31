@@ -1,10 +1,8 @@
+use crab_server_dataset_schema::Features;
 use serde_json::{Map, Value, json};
 
 use super::{Limits, first_rows, items};
-use crate::{
-    api::datasets::Features,
-    huggingface::viewer::wire::{FirstRowsResponse, RowItem},
-};
+use crate::huggingface::viewer::wire::{FirstRowsResponse, RowItem};
 
 const TEXT: &[(&str, bool)] = &[("text", true)];
 
