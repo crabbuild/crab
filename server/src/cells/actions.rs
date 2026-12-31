@@ -761,7 +761,7 @@ fn in_turn(
         let opened = ctx.document::<String>(&opening_key(job))?.is_some();
         jobs.insert(job, opened);
     }
-    Ok(&host.turns.ask(run.key, &jobs, Instant::now()) & held)
+    Ok(&host.turns().ask(run.key, &jobs, Instant::now()) & held)
 }
 
 // All outcomes retain their retry until the Repository releases the slot.

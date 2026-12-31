@@ -1,4 +1,5 @@
 use super::*;
+use crate::cells::enrollment::ExecutionPolicy;
 use crate::cells::repository::actions as queue;
 use crate::cells::{loaded, unix_now_ms};
 
@@ -12,7 +13,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
         && let Some(event) = storage
             .transaction_sync(|s| {
                 let mut ctx = Transaction::alarm(s, now);
-                ctx.executor = host.executor.as_deref();
+                ctx.executor = host.execution_policy();
                 for due in [
                     queue::push::due,
                     queue::pull::due,
@@ -53,7 +54,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
     let work = storage
         .transaction_sync(|s| {
             let mut ctx = Transaction::alarm(s, now);
-            ctx.executor = host.and_then(|h| h.executor.as_deref());
+            ctx.executor = host.and_then(RepositoryHost::execution_policy);
             Ok(queue::due(&ctx)?)
         })
         .map_err(Error::sdk)?;
@@ -110,7 +111,7 @@ pub(super) async fn repository(context: &Context, host: Option<&RepositoryHost>)
     storage
         .transaction_sync(|s| {
             let mut ctx = Transaction::alarm(s, now);
-            ctx.executor = host.and_then(|h| h.executor.as_deref());
+            ctx.executor = host.and_then(RepositoryHost::execution_policy);
             Ok(queue::acknowledged(&mut ctx, demand, retry, delivered)?)
         })
         .map_err(Error::sdk)
@@ -145,7 +146,7 @@ pub(super) async fn run(context: &Context, cell: &ApplicationCell) -> Result<()>
     let work = storage
         .transaction_sync(|s| {
             let mut ctx = Transaction::alarm(s, now);
-            ctx.executor = executor;
+            ctx.executor = host.and_then(RepositoryHost::execution_policy);
             Ok(actions::due(&ctx)?)
         })
         .map_err(Error::sdk)?;

@@ -1,6 +1,7 @@
 //! Drive a single already-granted job from the owning ActionRun alarm.
 use super::*;
 use crate::actions::plan::{Observation, Outcome};
+use crate::cells::enrollment::ExecutionPolicy;
 use crate::cells::{
     action_logs::{self, Record},
     checkout::{Delivery, Source},

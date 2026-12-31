@@ -64,12 +64,15 @@ thread_local! {
     pub(super) static READ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+mod transaction_tests;
+
 pub(crate) struct Transaction<'a> {
     storage: &'a Storage,
     now_ms: i64,
     owner_epoch: Option<u64>,
     pub(super) result_bytes: usize,
-    pub(super) executor: Option<&'a super::enrollment::Enrollment>,
+    pub(super) executor: Option<&'a dyn super::enrollment::ExecutionPolicy>,
 }
 
 impl<'a> Transaction<'a> {
@@ -109,13 +112,9 @@ impl<'a> Transaction<'a> {
         // still commit a terminal decision alongside the transport receipt.
         self.storage
             .transaction_sync(|storage| {
-                let mut application = Transaction {
-                    storage,
-                    now_ms: self.now_ms,
-                    owner_epoch: self.owner_epoch,
-                    result_bytes: self.result_bytes,
-                    executor: self.executor,
-                };
+                // A savepoint changes only storage. Keep the request's clock,
+                // fencing epoch, reply budget and executor policy.
+                let mut application = Transaction { storage, ..*self };
                 let result = operation(&mut application)?;
                 if matches!(result, MutationResult::Rejected(_)) {
                     storage.rollback()?;
@@ -524,6 +523,12 @@ pub(crate) struct RepositoryHost {
     pub source_work: tokio::sync::mpsc::Sender<crate::cells::repository::actions::push::Work>,
 }
 
+impl RepositoryHost {
+    fn execution_policy(&self) -> Option<&dyn super::enrollment::ExecutionPolicy> {
+        self.executor.as_deref().map(|host| host as _)
+    }
+}
+
 #[derive(Default)]
 struct ApplicationCell {
     // Retirement must exclude an in-flight open for the same job, even
@@ -790,7 +795,10 @@ impl Cell for ApplicationCell {
                     } else {
                         MAX_RESULT_BYTES
                     },
-                    executor: self.owner.as_ref().and_then(|h| h.executor.as_deref()),
+                    executor: self
+                        .owner
+                        .as_deref()
+                        .and_then(RepositoryHost::execution_policy),
                 };
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {

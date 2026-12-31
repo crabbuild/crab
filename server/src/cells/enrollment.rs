@@ -3,7 +3,7 @@ use super::{
     Error, Result,
     action_logs::Visible,
     actions::Run,
-    approvals::{Directory, Terms, hex},
+    approvals::{Approvals, Directory, Terms, hex},
 };
 use crate::{ActionsExecutorConfig, actions::plan::Plan};
 use cellule::sdk::{Application, DeploymentGraph, ExternalNodeServices};
@@ -151,6 +151,71 @@ pub(crate) struct Enrollment {
     pub closing: tokio_util::sync::CancellationToken,
 }
 
+// Synchronous commands may consult live policy and share turns. They must
+// not be able to install executors, stop the node or sign job reports.
+pub(crate) trait ExecutionPolicy: Sync {
+    fn approvals(&self) -> Arc<Approvals>;
+
+    fn turns(&self) -> &super::turns::Turns;
+
+    fn slots(&self) -> u8;
+
+    fn executor(&self) -> &str;
+
+    fn revoked(&self, run: &Run, now: i64) -> bool;
+
+    #[cfg(test)]
+    fn sign_report(&self, message: &[u8]) -> Vec<u8>;
+
+    /// The approval that covers this run of a plan for the longest time, and
+    /// its end.
+    fn approve(&self, run: &Run, plan: &Plan, now: i64) -> Option<(String, i64)> {
+        let approvals = self.approvals();
+        approvals.approve(run, &plan.labels(), now)
+    }
+
+    /// When the approval of this run ends, if it still covers the run.
+    fn authorized_until(&self, run: &Run, now: i64) -> Option<i64> {
+        self.approvals().authorized_until(run, now)
+    }
+
+    fn authorizes(&self, run: &Run, now: i64) -> bool {
+        self.authorized_until(run, now).is_some()
+    }
+}
+
+impl ExecutionPolicy for Enrollment {
+    fn approvals(&self) -> Arc<Approvals> {
+        self.approvals.current()
+    }
+
+    fn turns(&self) -> &super::turns::Turns {
+        &self.turns
+    }
+
+    #[cfg(test)]
+    fn sign_report(&self, message: &[u8]) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        self.key.sign(message).to_bytes().to_vec()
+    }
+
+    /// Whether this run must end, because its approval has expired or is gone or
+    /// its repository has a newer owner. A deleted repository has none yet.
+    fn revoked(&self, run: &Run, now: i64) -> bool {
+        let server = self.server.get().and_then(std::sync::Weak::upgrade);
+        let repo = server.and_then(|server| server.repositories.by_id(run.key.repository));
+        !self.authorizes(run, now) || repo.is_some_and(|r| r.ownership_epoch > run.owner_epoch)
+    }
+
+    fn slots(&self) -> u8 {
+        self.slots
+    }
+
+    fn executor(&self) -> &str {
+        &self.executor
+    }
+}
+
 impl Enrollment {
     pub async fn load(config: &ActionsExecutorConfig) -> Result<Self> {
         let signer = public(&config.release_key)?;
@@ -221,22 +286,6 @@ impl Enrollment {
         })
     }
 
-    /// The approval that covers this run of a plan for the longest time, and
-    /// its end.
-    pub fn approve(&self, run: &Run, plan: &Plan, now: i64) -> Option<(String, i64)> {
-        let approvals = self.approvals.current();
-        approvals.approve(run, &plan.labels(), now)
-    }
-
-    /// When the approval of this run ends, if it still covers the run.
-    pub fn authorized_until(&self, run: &Run, now: i64) -> Option<i64> {
-        self.approvals.current().authorized_until(run, now)
-    }
-
-    pub fn authorizes(&self, run: &Run, now: i64) -> bool {
-        self.authorized_until(run, now).is_some()
-    }
-
     // The catalog records a deletion or transfer before the Repository Cell
     // hears of it. A job that nobody drives loses its lease. Before the server
     // is attached, the steps that need it refuse on their own.
@@ -246,22 +295,6 @@ impl Enrollment {
         };
         let repo = server.repositories.by_id(run.key.repository);
         repo.is_some_and(|repo| repo.ownership_epoch == run.owner_epoch)
-    }
-
-    /// Whether this run must end, because its approval has expired or is gone or
-    /// its repository has a newer owner. A deleted repository has none yet.
-    pub fn revoked(&self, run: &Run, now: i64) -> bool {
-        let server = self.server.get().and_then(std::sync::Weak::upgrade);
-        let repo = server.and_then(|server| server.repositories.by_id(run.key.repository));
-        !self.authorizes(run, now) || repo.is_some_and(|r| r.ownership_epoch > run.owner_epoch)
-    }
-
-    pub fn slots(&self) -> u8 {
-        self.slots
-    }
-
-    pub fn executor(&self) -> &str {
-        &self.executor
     }
 
     pub(super) fn visible(&self, run: &Run) -> Visible {
