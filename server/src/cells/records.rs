@@ -199,3 +199,7 @@ impl StoredRecord for super::repository::ReleasePublication {
         decode_json(decoder)
     }
 }
+
+#[cfg(test)]
+#[path = "records_tests.rs"]
+mod tests;
