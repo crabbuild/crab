@@ -47,7 +47,7 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 
 | Owner path | Owns |
 | --- | --- |
-| `src/cli/mod.rs` | Command parsing and dispatch. ECS discovery and CLI tests sit beside it. |
+| `src/cli/mod.rs` | Command parsing and dispatch. ECS discovery and parser tests sit beside it. [Peer option tests](tests/peer.rs) run the binary with ECS discovery offline. |
 | `src/cli/setup.rs` | Private single-container configuration and stable peer identity. |
 | `deploy/entrypoint.sh` | Supervises the single-container server/proxy lifecycle. |
 | `src/server/http/mod.rs` | Route composition. `server/http/mod.rs` applies the common security boundary after merging the `api/`, `git/`, and `auth/` routers. |
