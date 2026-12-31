@@ -173,7 +173,7 @@ pub(super) struct Watchdog {
     image: String,
     fence: String,
     platform: &'static str,
-    slots: u8,
+    capacity: super::ActionCapacity,
     server: Arc<OnceLock<Weak<Server>>>,
     sources: std::sync::Mutex<Sources>,
     timers: Mutex<BTreeMap<String, Timer>>,
@@ -182,23 +182,18 @@ pub(super) struct Watchdog {
     closing: CancellationToken,
 }
 
-/// The label that binds a sandbox to the approval of its run.
-pub(super) fn approved(digest: &str) -> Value {
-    json!([["approval", digest]])
-}
-
-fn check_host(info: &Value, slots: u8) -> Result<()> {
+fn check_host(info: &Value, capacity: super::ActionCapacity, free: u64) -> Result<()> {
     if info["NCPU"]
         .as_u64()
-        .is_none_or(|count| count < 2 * u64::from(slots))
+        .is_none_or(|count| count < capacity.cpus)
     {
         return Err(Error::Invalid(
-            "Actions compute-2 requires two Docker CPUs per slot",
+            "Actions requires four Docker CPUs per memory-4 slot",
         ));
     }
     if info["MemTotal"]
         .as_u64()
-        .is_none_or(|bytes| !super::enrollment::has_executor_memory(bytes, slots))
+        .is_none_or(|bytes| !capacity.fits_memory(bytes))
     {
         return Err(Error::Invalid(
             "Insufficient Docker memory for Actions slots",
@@ -216,9 +211,15 @@ fn check_host(info: &Value, slots: u8) -> Result<()> {
         .next()
         .and_then(|arg| arg.strip_prefix("--overlay2=root:self,size="))
         .and_then(|size| size.parse::<u64>().ok());
-    if size.is_none_or(|bytes| bytes < 128 << 20) || overlays.next().is_some() {
+    let required = size
+        .filter(|bytes| *bytes >= capacity.overlay_bytes_per_slot && overlays.next().is_none())
+        .and_then(|bytes| bytes.checked_mul(u64::from(capacity.slots)))
+        .ok_or(Error::Invalid(
+            "Actions requires one runsc root overlay of at least 64 GiB per slot",
+        ))?;
+    if free < required {
         return Err(Error::Invalid(
-            "Actions requires runsc with a root overlay of at least 128 MiB",
+            "Insufficient free Docker disk for Actions slots",
         ));
     }
     Ok(())
@@ -243,7 +244,7 @@ impl Watchdog {
         image: &str,
         fence: &str,
         platform: &'static str,
-        slots: u8,
+        capacity: super::ActionCapacity,
         server: Arc<OnceLock<Weak<Server>>>,
         closing: CancellationToken,
     ) -> Result<Arc<Self>> {
@@ -258,7 +259,7 @@ impl Watchdog {
             image: image.to_owned(),
             fence: fence.to_owned(),
             platform,
-            slots,
+            capacity,
             server,
             sources: Default::default(),
             timers: Default::default(),
@@ -273,7 +274,10 @@ impl Watchdog {
     // approval that another one has used already.
     async fn check_start(&self, labels: &Value) -> Result<()> {
         let approvals = self.approvals.current();
-        if !approvals.ids().any(|id| *labels == approved(id)) {
+        let earliest = unix_now_ms()?.saturating_add(1);
+        if !approvals.ids().any(|id| {
+            *labels == super::executor::approved(id) && approvals.covers_ticket(id, earliest)
+        }) {
             return Err(Error::Invalid(
                 "This server does not have the approval of the run",
             ));
@@ -291,7 +295,18 @@ impl Watchdog {
             inspect(image(&self.image)),
             inspect(image(&self.fence)),
         )?;
-        check_host(&host, self.slots)?;
+        // Job writes charge the daemon's filesystem, which can differ from
+        // the server's capped data directory. Recheck before every start.
+        let root = host["DockerRootDir"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .filter(|root| root.is_absolute())
+            .ok_or(Error::Invalid("Missing Docker data root"))?;
+        let free = tokio::task::spawn_blocking(move || fs4::available_space(root))
+            .await
+            .map_err(Error::sdk)?
+            .map_err(Error::sdk)?;
+        check_host(&host, self.capacity, free)?;
         check_image(&runner)?;
         for (info, id) in [(runner, &self.image), (fence, &self.fence)] {
             if info["Id"] != *id || info["Os"] != "linux" || info["Architecture"] != self.platform {
@@ -385,7 +400,7 @@ impl Watchdog {
             .map_err(Error::sdk)?;
         let now = Instant::now();
         let remaining = until.saturating_sub(unix_now_ms()?);
-        if !(1..=60_000).contains(&remaining) {
+        if !(1..=super::repository::actions::reports::LEASE_MS).contains(&remaining) {
             return Err(Error::Expired);
         }
         let deadline = now + Duration::from_millis(remaining as u64);
@@ -393,7 +408,10 @@ impl Watchdog {
         let id = target(&rows, scope, &self.image)?;
         let approval = rows[0]["Labels"]["cellule.user.approval"].as_str();
         let approvals = self.approvals.current();
-        let endpoints = approval.and_then(|approval| approvals.network(approval));
+        // A delayed ticket may reach a runner whose approval has expired.
+        let endpoints = approval
+            .filter(|id| approvals.covers_ticket(id, until))
+            .and_then(|id| approvals.network(id));
         let endpoints: Arc<[Endpoint]> = endpoints.ok_or(Error::RequestConflict)?.into();
         let mut timers = self.timers.lock().await;
         if Instant::now() >= deadline {

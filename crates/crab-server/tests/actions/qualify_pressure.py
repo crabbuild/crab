@@ -124,14 +124,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("--trials", type=int, default=1)
-    parser.add_argument("--profile", choices=["basic", "compute-2", *OPT_IN_PROBES], default="basic")
+    parser.add_argument("--profile", choices=["basic", "memory-4", *OPT_IN_PROBES], default="basic")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
     # A stale binary also exits successfully when --exact matches zero tests.
     case = {
         "basic": "host::api_routes_to_runner_and_retires_at_capacity",
-        "compute-2": "host::compute_runner_retires_at_capacity_with_server_deadlines",
+        "memory-4": "host::compute_runner_retires_at_capacity_with_server_deadlines",
         **OPT_IN_PROBES,
     }[args.profile]
     listing = [args.binary, "--list", "--exact", case]

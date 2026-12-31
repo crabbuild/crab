@@ -18,6 +18,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  RUSTUP_TOOLCHAIN: '1.101.0'
+  RUSTUP_AUTO_INSTALL: '0'
 
 jobs:
   changes:
@@ -28,6 +30,8 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       web: ${{ steps.filter.outputs.web }}
       docs: ${{ steps.filter.outputs.docs }}
+      repo_docs: ${{ steps.filter.outputs.repo_docs }}
+      baseline: ${{ steps.inputs.outputs.baseline }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -106,27 +110,52 @@ jobs:
           printf 'rust=%s\nweb=%s\ndocs=%s\nrepo_docs=%s\n' \
             "${rust}" "${web}" "${docs}" "${repo_docs}" >> "${GITHUB_OUTPUT}"
 
+      - name: Record tested revision and comparison
+        id: inputs
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          RUST_SELECTED: ${{ steps.filter.outputs.rust }}
+          WEB_SELECTED: ${{ steps.filter.outputs.web }}
+          DOCS_SELECTED: ${{ steps.filter.outputs.docs }}
+          REPO_DOCS_SELECTED: ${{ steps.filter.outputs.repo_docs }}
+        run: python3 crab/scripts/ci-inputs.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-inputs
+          path: ${{ runner.temp }}/inputs.json
+          if-no-files-found: error
+
       - name: Lint GitHub Actions workflows
-        run: GOTOOLCHAIN=local go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.11
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=1.7.11
+          if [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]; then
+            GOTOOLCHAIN=local go run "github.com/rhysd/actionlint/cmd/actionlint@v$version"
+          else
+            installed="$(actionlint -version | head -n 1)"
+            if [[ "${installed#v}" != "$version" ]]; then
+              echo "Expected actionlint $version in the runner image, found $installed" >&2
+              exit 1
+            fi
+            actionlint
+          fi
 
       - name: Check repository documentation
         if: steps.filter.outputs.repo_docs == 'true'
         shell: bash
         env:
-          EVENT_BEFORE: ${{ github.event.before }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.sha }}
+          DIFF_BASE: ${{ steps.inputs.outputs.diff_base }}
         run: |
           set -euo pipefail
-          base="${BASE_SHA:-${EVENT_BEFORE:-}}"
-          if [[ -z "${base}" || "${base}" =~ ^0+$ ]]; then
-            base="$(git rev-parse "${HEAD_SHA}^" 2>/dev/null || true)"
-          fi
-          if [[ -z "${base}" ]]; then
+          if [[ -z "${DIFF_BASE}" ]]; then
             echo "Unable to determine documentation diff base" >&2
             exit 1
           fi
-          git diff --check "${base}" "${HEAD_SHA}" -- crab/docs/
+          git diff --check "${DIFF_BASE}" "${GITHUB_SHA}" -- crab/docs/
           while IFS= read -r -d '' file; do
             python3 -m json.tool "${file}" >/dev/null
           done < <(find crab/docs -type f -name '*.json' -print0)
@@ -135,7 +164,7 @@ jobs:
     name: Rust quality and tests
     runs-on: ubuntu-latest
     # Cold workspace compilation and the serialized reconstruction corpus need
-    # time for the complete suite and cache upload; retain every test.
+    # time for the complete suite. Retain every test.
     timeout-minutes: 150
     needs: changes
     if: needs.changes.outputs.rust == 'true'
@@ -145,7 +174,11 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
-      # Publication fixtures use the same explicit root as the build cache.
+      # The signed memory-4 slot has 20 GiB. Avoid overlapping server
+      # builds, test harnesses and the bundled DuckDB C++ compilation.
+      CARGO_BUILD_JOBS: '1'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+      # Publication fixtures and CRAB_BIN use the same explicit target root.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - name: Checkout
@@ -154,20 +187,12 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: bash crab/scripts/ci-rust.sh
 
       - name: Check Rust module layout and formatting
         run: |
           cargo check-layout
           cargo format --check
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-          cache-on-failure: true
-          # PR-scoped build caches evict the base caches other PRs can restore.
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
       - name: Set up repository frontend toolchain
         uses: actions/setup-node@v4
@@ -182,25 +207,34 @@ jobs:
         run: |
           npm ci --prefix packages/ui
           npm run format:check --prefix packages/ui
-          npm test --prefix packages/ui
+          python3 crab/scripts/ci-test.py ui npm test --prefix packages/ui
           npm run build --prefix packages/ui
 
       - name: Verify offline Actions catalog and runner probes
         run: |
-          python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
+          python3 crab/scripts/ci-test.py catalog python3 -B -m unittest crab.scripts.tests.test_verify_actions_catalog
           cd crates/crab-server/tests/actions
-          python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog
-          node --test workspace.test.cjs
+          python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" probes python3 -B -m unittest test_qualify_process test_qualify_pressure test_verify_catalog test_qualify_linux_ci
+          python3 "$GITHUB_WORKSPACE/crab/scripts/ci-test.py" collector node --test workspace.test.cjs
+
+      # A hard sandbox stop cannot run even an always() step. Seal the
+      # completed suites before entering the memory-intensive server build.
+      - name: Retain preflight counts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-rust-preflight
+          path: ${{ runner.temp }}/tests.jsonl
+          if-no-files-found: error
 
       - name: Check HTTP server
         run: |
           cargo clippy -p crab-server --all-targets --locked -- -D warnings
-          cargo test -p crab-server --example qualify_http_load --locked
+          python3 crab/scripts/ci-test.py http cargo test -p crab-server --example qualify_http_load --locked
 
       - name: Compare native planning with GitHub Actions language services
         run: |
           npm ci --prefix crates/crab-server/tests/actions/language --ignore-scripts
-          cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
+          python3 crab/scripts/ci-test.py language cargo test -j 1 -p crab-server --lib --locked compare_with_github_actions_language_services -- --ignored
 
       - name: Run Clippy
         run: >-
@@ -219,9 +253,6 @@ jobs:
       - name: Run tests
         env:
           CRAB_BIN: ${{ github.workspace }}/target/debug/crab
-          # Workspace compilation can build the bundled DuckDB C++ code while
-          # linking Rust test binaries. Bound build concurrency independently.
-          CARGO_BUILD_JOBS: "2"
           # The Linux test runner's default worker stack is too small for
           # the largest async protocol fixtures; keep the test harness from
           # converting valid coverage into a stack-overflow false negative.
@@ -231,31 +262,39 @@ jobs:
           # Desktop worktree integration tests invoke the real CLI. Cargo's
           # binary test harness is not the executable required by that contract.
           cargo build -p crab-cli --locked
-          /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
+          python3 crab/scripts/ci-test.py workspace /usr/bin/time -v cargo test --workspace --exclude crab-vfs --locked --no-fail-fast -- --test-threads=2
 
       - name: Check managed OpenAPI contract
         run: cargo run -p crab-auth --example generate_managed_openapi --locked -- --check
 
       - name: Reject breaking managed OpenAPI changes
         shell: bash
+        env:
+          BASELINE_SHA: ${{ needs.changes.outputs.baseline }}
         run: |
           set -euo pipefail
-          baseline="$(mktemp)"
-          trap 'rm -f "${baseline}"' EXIT
-          base_ref="${GITHUB_BASE_REF:-main}"
-          if git show "origin/${base_ref}:crates/crab-auth/openapi/managed-v1.json" > "${baseline}"; then
-            cargo run -p crab-auth --example check_managed_openapi_compatibility --locked -- \
-              "${baseline}" crates/crab-auth/openapi/managed-v1.json
-          else
-            echo "No managed OpenAPI baseline exists on ${base_ref}; accepting the initial contract."
-          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --is-shallow-repository)" = false
+          test "$(git rev-parse --verify "${BASELINE_SHA}^{commit}")" = "$BASELINE_SHA"
+          contract=crates/crab-auth/openapi/managed-v1.json
+          git show "${BASELINE_SHA}:${contract}" > "$RUNNER_TEMP/managed-base.json"
+          cargo run -p crab-auth --example check_managed_openapi_compatibility --locked -- \
+            "$RUNNER_TEMP/managed-base.json" "$contract"
+
+      - name: Retain test counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-tests-rust
+          path: ${{ runner.temp }}/tests.jsonl
+          if-no-files-found: error
 
   vfs:
     name: VFS tests (FUSE and NFS)
     runs-on: ubuntu-latest
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    timeout-minutes: 75
+    timeout-minutes: 35
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
@@ -263,22 +302,27 @@ jobs:
       RUST_MIN_STACK: '8388608'
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: ". -> target"
-          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
+      - name: Set up Rust
+        run: bash crab/scripts/ci-rust.sh
       - name: Run VFS tests with live diagnostics
         # Each fixture can start concurrent workers. Isolate them from the
         # workspace run and stream panic output before a runner can shut down.
-        run: /usr/bin/time -v cargo test -p crab-vfs --locked --features fuse,nfs --no-fail-fast -- --test-threads=1 --nocapture
+        run: python3 crab/scripts/ci-test.py vfs /usr/bin/time -v cargo test -p crab-vfs --locked --features fuse,nfs --no-fail-fast -- --test-threads=1 --nocapture
+
+      - name: Retain test counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-tests-vfs
+          path: ${{ runner.temp }}/tests.jsonl
+          if-no-files-found: error
 
   repository-ui:
     name: Repository browser interactions (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    # Balance individual tests across runners so the large repository spec
-    # does not put a single shard near the job deadline.
-    timeout-minutes: 20
+    # Playwright stops at 26 minutes so its reporters and uploads can finish
+    # before the sandbox deadline, including setup and the preview build.
+    timeout-minutes: 32
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     strategy:
@@ -296,9 +340,19 @@ jobs:
           cache: npm
           cache-dependency-path: packages/ui/package-lock.json
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - name: Install Chromium on GitHub
+        if: runner.environment == 'github-hosted'
+        run: npx playwright install --with-deps chromium
+      - name: Verify the locked Playwright browser
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from '@playwright/test';
+          const browser = await chromium.launch();
+          console.log('Chromium', browser.version());
+          await browser.close();
+          JS
       # The required embedded frontend build typechecks the browser specs too.
-      - run: npm run test:browser -- --fully-parallel --shard=${{ matrix.shard }}/4
+      - run: python3 ../../crab/scripts/ci-test.py browser-${{ matrix.shard }} npm run test:browser -- --fully-parallel --global-timeout=1560000
       - name: Retain failed browser traces
         if: failure()
         uses: actions/upload-artifact@v4
@@ -306,6 +360,15 @@ jobs:
           name: repository-browser-failures-${{ matrix.shard }}
           path: packages/ui/node_modules/.cache/browser-tests
           include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Retain test counts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-tests-browser-${{ matrix.shard }}
+          path: ${{ runner.temp }}/tests.jsonl
+          if-no-files-found: error
 
   web:
     name: Web and documentation
@@ -340,13 +403,21 @@ jobs:
 
       - name: Test
         if: needs.changes.outputs.web == 'true'
-        run: npm run test
+        run: python3 ../../crab/scripts/ci-test.py web npm run test
 
       - name: Build
         run: npm run build
 
       - name: Check documentation links
         run: npm run check:links
+
+      - name: Retain test counts
+        if: always() && needs.changes.outputs.web == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-ci-tests-web
+          path: ${{ runner.temp }}/tests.jsonl
+          if-no-files-found: error
 
   status:
     name: Required CI status
@@ -357,11 +428,14 @@ jobs:
     steps:
       - name: Fail when a selected gate failed
         if: >-
-          needs.changes.result != 'success' ||
-          (needs.rust.result != 'success' && needs.rust.result != 'skipped') ||
-          (needs.vfs.result != 'success' && needs.vfs.result != 'skipped') ||
-          (needs.repository-ui.result != 'success' && needs.repository-ui.result != 'skipped') ||
-          (needs.web.result != 'success' && needs.web.result != 'skipped')
+          always() && (
+            needs.changes.result != 'success' ||
+            (needs.changes.outputs.rust == 'true' &&
+              (needs.rust.result != 'success' || needs.vfs.result != 'success' || needs.repository-ui.result != 'success')) ||
+            (needs.changes.outputs.rust != 'true' &&
+              (needs.rust.result != 'skipped' || needs.vfs.result != 'skipped' || needs.repository-ui.result != 'skipped')) ||
+            ((needs.changes.outputs.web == 'true' || needs.changes.outputs.docs == 'true') && needs.web.result != 'success') ||
+            (needs.changes.outputs.web != 'true' && needs.changes.outputs.docs != 'true' && needs.web.result != 'skipped'))
         run: exit 1
 
       - name: Report selected gates

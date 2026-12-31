@@ -8,12 +8,15 @@ and cleanup under load still require qualification.
 ## Before rollout
 
 1. Follow the [team deployment](README.md) with chart-managed configuration.
-   Use a trusted ARM64 API image pinned by digest. Verify its full source
+   Use a trusted AMD64 or ARM64 API image pinned by digest. Verify its full source
    revision against the signed runner build, and verify the offline media
    with the independent installer and catalog public keys.
 2. Provision the private runner with matching architecture, release, storage
    root, durability, peer mTLS trust, slot count, issuer, executor key and
-   signed approvals. Allow private routes in both directions between the
+   signed `crab-steps-v8` approvals. Drain earlier fleets before upgrading.
+   Reserve four Docker CPUs, 20 GiB RAM and 64 GiB writable disk per slot
+   plus [runner headroom](../../../CELLAR.md#concurrent-jobs).
+   Allow private routes in both directions between the
    runner and each advertised pod IP. The chart exposes no management Service.
    Use only individual runner source IPs visible to the CNI, each with
    `/32` or `/128`. Do not allow a shared NAT address.

@@ -892,6 +892,7 @@ are in `crab/scripts/check-crate-interface-builds.py` and
 
 Dedicated and explicitly ignored qualifications:
 
+- Replay [Crab's Linux CI baseline](../../crab/docs/architecture/crab-actions-implementation.md#1a-replay-the-linux-ci-baseline) with `cargo test -p crab-server --locked --lib linux_ci_tests -- --nocapture`. The planner tests use recorded GitHub evidence offline.
 - Native Actions engine and Cellar qualification live in `tests/actions/`. Follow the [runner plan](../../crab/docs/architecture/crab-actions-runner.md#phase-0-results-and-remaining-gates). The Linux test needs a disposable daemon and must run serially.
 - Image/service proof: `.github/workflows/http-server-container.yml`. Native fetch proof: `.github/workflows/git-protocol-v2-partial-clone.yml`.
 - Browser UI changes require their own frontend checks.

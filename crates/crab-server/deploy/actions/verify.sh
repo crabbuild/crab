@@ -11,4 +11,4 @@ jq -e --slurp 'length == 2 and (.[0] | del(.["media.tar"], .["crab-actions.pyz"]
 server=(runuser -u crab-runner -- /opt/crab-runner/crab-server --config /etc/crab-runner/runner.toml)
 "${server[@]}" healthcheck
 "${server[@]}" cells capacity --json |
-    jq -e '.admission | select(.actions_slots > 0) | {actions_slots, max_active_cells}'
+    jq -e '.admission | select(.actions_slots > 0 and .actions.instance == "memory-4") | {actions_slots, actions, max_active_cells}'

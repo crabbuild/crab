@@ -29,6 +29,8 @@ to see what stays fixed during a read. Then compare
 | [Organizations and teams](../../../crates/crab-server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
 | [Client compatibility](../../../crates/crab-server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |
 | [Immutable releases](crab-immutable-releases.md) | Proposed publication policy, permanent tag and asset protection, recovery and rollout |
+| [Crab Actions parity audit](crab-actions-parity.md) | Cellule job execution, GitHub Actions compatibility, workflow inventory and CI/CD release gates |
+| [Crab Actions implementation plan](crab-actions-implementation.md) | Run Crab's Linux CI on Cellule 0.5.0, qualify required checks, scale runner pools and control deployments |
 | [Crab Server and serverless CLI commands](crab-server-cli.md) | Proposed command ownership, conflicts, namespace migration and API coverage |
 | [Crab CLI implementation plan](crab-server-cli-implementation.md) | Hosted and direct Git routing, credentials, end-to-end tests and rollout |
 | [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |
@@ -89,6 +91,7 @@ used by Cargo. Static auth-helper and release-archive packaging checks share
 the architecture guardrail job. Cache mappings use paths relative to the workspace,
 as required by `Swatinem/rust-cache`.
 
-These jobs and the main Rust job restore caches on PRs
-but save them only on `main` and `crab-v2`, so per-PR entries do not evict the
-base-branch artifacts that other PRs can reuse. Cold builds still run every check.
+These jobs restore caches on PRs and save them only on `main` and `crab-v2`
+to avoid evicting shared entries. The [Linux CI rehearsal](crab-actions-implementation.md#1b-one-workflow-on-both-systems)
+runs Rust and VFS without restoring or saving compiler caches. Measure both
+cold builds before promotion.

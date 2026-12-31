@@ -42,6 +42,28 @@ fn artifact_archive_is_repeatable_and_ranges_reconstruct_every_file() {
 }
 
 #[test]
+fn browser_trace_archive_preserves_hidden_source_and_enforces_both_limits() {
+    let base = "packages/ui/node_modules/.cache/browser-tests";
+    let name = format!("{base}/failed/trace.zip");
+    let payload = vec![1; MAX_CONTENT];
+    let mut files = vec![file(&name, &payload)];
+    assert!(selection(&files, base, false).is_err());
+    assert_eq!(selection(&files, base, true).unwrap(), MAX_CONTENT);
+    files.push(file(&format!("{base}/extra"), b"x"));
+    assert!(selection(&files, base, true).is_err());
+    files.pop();
+    let body = archive(files, base, payload).unwrap();
+    assert!(body.len() as u64 <= action_artifacts::MAX_ARCHIVE);
+    assert_eq!(offsets(body).unwrap()[0][0], "failed/trace.zip");
+    let mut files: Vec<_> = (0..MAX_FILES)
+        .map(|n| file(&format!("out/{n}"), b"x"))
+        .collect();
+    assert_eq!(selection(&files, "out", true).unwrap(), MAX_FILES);
+    files.push(file("out/extra", b"x"));
+    assert!(selection(&files, "out", true).is_err());
+}
+
+#[test]
 fn full_cache_offsets_fit_the_verified_side_file_and_archive_budget() {
     let mut files = (0..MAX_FILES)
         .map(|i| file(&format!(".npm/{i:011}"), b"x"))

@@ -101,7 +101,7 @@ fn checks(source: &str, event: &str) -> Result<Plan, Diagnostic> {
 }
 
 // The stored form of a run for this event.
-fn admitted(event: &str, head: &str) -> crate::cells::actions::Run {
+pub(super) fn admitted(event: &str, head: &str) -> crate::cells::actions::Run {
     let id = uuid::Uuid::now_v7();
     let oid = "c".repeat(40);
     let activity = match event {
@@ -641,15 +641,20 @@ fn only_to_json_takes_a_whole_context() {
 }
 
 #[test]
-fn a_time_limit_counts_no_more_than_the_longest_job() {
-    let source = "on: workflow_dispatch\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 360\n    steps: [{run: x, timeout-minutes: 90}]";
+fn job_and_step_timeouts_are_preserved_or_rejected_at_their_source() {
+    let source = "on: workflow_dispatch\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 150\n    steps:\n      - run: x\n        timeout-minutes: 90";
     let plan = fixture(source).unwrap();
-    assert_eq!(plan.jobs[0].timeout_minutes, MAX_MINUTES);
+    assert_eq!(plan.jobs[0].timeout_minutes, 150);
     let step = plan.prepare_step(&BTreeMap::new(), 0, 0, &Observation::default());
-    assert_eq!(step.unwrap().step.unwrap()["timeout-minutes"], MAX_MINUTES);
-    for bad in ["0", "-1", "soon", "1.5"] {
-        assert!(fixture(&source.replace("360", bad)).is_err(), "{bad}");
-        assert!(fixture(&source.replace("90", bad)).is_err(), "{bad}");
+    assert_eq!(step.unwrap().step.unwrap()["timeout-minutes"], 90);
+    let default = fixture(&source.replace("    timeout-minutes: 150\n", "")).unwrap();
+    assert_eq!(default.jobs[0].timeout_minutes, 30);
+    for bad in ["0", "-1", "soon", "1.5", "151"] {
+        for (minutes, line) in [("150", 5), ("90", 8)] {
+            let error = fixture(&source.replace(minutes, bad)).err().unwrap();
+            assert_eq!(error.line, Some(line), "{bad}");
+            assert!(error.remediation.contains("150"));
+        }
     }
 }
 
@@ -941,6 +946,7 @@ fn compare_with_github_actions_language_services() {
         DISPATCH,
         rerun,
         cache,
+        linux_ci_tests::CI,
     ];
     let mut child = Command::new("node")
         .current_dir("tests/actions/language")
@@ -1024,16 +1030,34 @@ fn compare_with_github_actions_language_services() {
                 .iter()
                 .filter(|j| j.id.starts_with(&format!("{id}[")))
                 .collect::<Vec<_>>();
-            let axis = &row["matrix"]["os"];
-            assert_eq!(legs.len(), axis.as_array().map_or(1, Vec::len));
+            let matrix = row["matrix"].as_object().unwrap();
+            assert!(matrix.len() <= 1, "reference fixtures use one axis at most");
+            let axis = matrix.iter().next();
+            assert_eq!(
+                legs.len(),
+                axis.map_or(1, |(_, values)| values.as_array().unwrap().len())
+            );
+            // GitHub lists logical jobs in source order. The frozen plan sorts
+            // the concrete edges, including every shard of each prerequisite.
+            let mut dependencies = Vec::new();
+            for name in row["needs"].as_array().unwrap() {
+                let prefix = format!("{}[", name.as_str().unwrap());
+                let before = dependencies.len();
+                dependencies.extend(
+                    plan.jobs
+                        .iter()
+                        .filter(|j| j.id.starts_with(&prefix))
+                        .map(|j| j.id.as_str()),
+                );
+                assert!(dependencies.len() > before, "missing prerequisite {name}");
+            }
+            dependencies.sort_unstable();
             for (ix, leg) in legs.iter().enumerate() {
-                assert_eq!(leg.matrix.get("os"), axis.get(ix));
-                let needs: BTreeSet<_> = leg
-                    .needs
-                    .iter()
-                    .map(|dep| dep.split('[').next().unwrap())
-                    .collect();
-                assert_eq!(json!(needs), row["needs"]);
+                assert_eq!(leg.matrix.len(), matrix.len());
+                if let Some((key, values)) = axis {
+                    assert_eq!(leg.matrix[key], values[ix]);
+                }
+                assert_eq!(leg.needs, dependencies);
             }
             uses.extend(
                 row["uses"]
@@ -1446,8 +1470,8 @@ fn executor_requires_initial_checkout_and_supported_directories() {
     let many = |count| format!("[{}]", vec!["{run: echo ok}"; count].join(", "));
     for (steps, supported) in [
         ("[{run: echo ok}]", true),
-        (many(runtime::MAX_STEPS).as_str(), true),
-        (many(runtime::MAX_STEPS + 1).as_str(), false),
+        (many(MAX_STEPS).as_str(), true),
+        (many(MAX_STEPS + 1).as_str(), false),
         ("[{uses: actions/checkout@v4}]", true),
         ("[{run: echo first}, {uses: actions/checkout@v4}]", false),
         ("[{uses: actions/checkout@v4, with: {path: nested}}]", true),

@@ -616,6 +616,57 @@ test("an expired lease ends the job without a report", () => {
     assert.equal(result.stdout, "");
 });
 
+for (const [mode, renewals] of [["implicit step limit", 144], ["explicit step limit", 294], ["lost lease", 144]]) {
+    test("signed renewals past one hour with " + mode, () => {
+        const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+        const key = publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("hex");
+        const guard = { scope: "child:1", key };
+        const step = { run: 'until test -f "$TMPDIR/finished"; do sleep 0.05; done' };
+        if (mode === "explicit step limit") step["timeout-minutes"] = 150;
+        const first = { step, id: "wait", count: 1, guard };
+        const until = Date.now() + 60000;
+        const tickets = Array.from({ length: renewals }, (_, i) => {
+            const expiry = until + (i + 1) * 30000;
+            const message = Buffer.from("crab/actions/lease/v1/" + guard.scope + "/" + expiry);
+            return [expiry, [...sign(null, message, privateKey)]];
+        });
+        const dir = fs.mkdtempSync(join(tmpdir(), "actions-"));
+        const inbox = join(dir, "in-");
+        const image = inbox + "image";
+        const lost = mode === "lost lease";
+        // Advance one half-lease per poll. End the command only after the last
+        // signed ticket, or keep ticking without a host until the guest stops.
+        const clock = `
+            const root = process.env.TMPDIR;
+            const fs = require("node:fs");
+            const tickets = JSON.parse(fs.readFileSync(root + "/tickets"));
+            const interval = global.setInterval;
+            let elapsed = 0;
+            performance.now = () => elapsed;
+            global.setInterval = poll => interval(() => {
+                if (!tickets.length && !${lost}) return;
+                elapsed += 30000;
+                if (tickets.length) fs.writeFileSync(root + "/in-lease", JSON.stringify(tickets.shift()));
+                poll();
+                if (!tickets.length && !${lost}) fs.writeFileSync(root + "/finished", "");
+            }, 8);
+        `;
+        try {
+            fs.writeFileSync(image, imageVariables);
+            fs.writeFileSync(join(dir, "tickets"), JSON.stringify(tickets));
+            const input = JSON.stringify({ first, until, runner: {}, inbox, image });
+            const result = spawnSync(process.execPath, ["-e", clock + collector, input], {
+                env: { PATH: "/usr/bin:/bin", HOME: dir, TMPDIR: dir }, encoding: "utf8", timeout: 30000,
+            });
+            assert.equal(result.status, lost ? 2 : 0, result.stderr);
+            if (lost) assert.equal(result.stdout, "");
+            else assert.equal(last(result).log.exit, 0);
+        } finally {
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    });
+}
+
 test("a step over its time limit fails and lets cleanup run", () => {
     const result = collect({ id: "slow", "timeout-minutes": 1, run: "sleep 8; touch late" }, 600000, [
         { id: "cleanup", step: { run: "test ! -e late" } },
@@ -1074,7 +1125,8 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
                 commit + " refs/remotes/origin/topic", base + " refs/tags/v1", ""].join("\n"),
             config: '[remote "origin"]\n\turl = https://crab.test/git/a/b.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n',
         };
-        const history = collect(checkout, 60000, [{ id: "verify", step: { run: [
+        const complete = { ...checkout, with: { "fetch-depth": 0 } };
+        const history = collect(complete, 60000, [{ id: "verify", step: { run: [
             'test "$(git branch --show-current)" = topic && test -z "$(git status --porcelain)"',
             'test "$(git rev-list --count HEAD)" = 2 && test "$(git rev-parse --is-shallow-repository)" = false',
             'test "$(git diff --name-only origin/main...HEAD)" = message',
@@ -1082,6 +1134,12 @@ test("checkout is shallow, detached and bound to the supplied commit", () => {
             'test "$(git remote get-url origin)" = https://crab.test/git/a/b.git',
         ].join("\n") } }], { commit, pack, files }, []);
         assert.equal(last(history).steps.verify.conclusion, "success", history.stderr);
+        const missingTag = files["packed-refs"].replace(base + " refs/tags/v1", "a".repeat(40) + " refs/tags/v1");
+        for (const invalid of [{ ...files, shallow: commit + "\n" }, { ...files, "packed-refs": missingTag }]) {
+            const refused = last(collect(complete, 60000, [], { commit, pack, files: invalid }));
+            assert.equal(refused.log.notice, "checkout");
+            assert.equal(refused.steps.source.outcome, "failure");
+        }
         const damaged = Buffer.from(pack);
         damaged[pack.length >> 1] ^= 1;
         const full = "const fs = require('node:fs'); fs.statfsSync = () => ({ bavail: 0 });";

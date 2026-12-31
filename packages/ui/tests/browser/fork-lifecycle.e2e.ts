@@ -29,7 +29,9 @@ for (const kind of ["mutation", "fork"] as const)
             kind,
             scope,
             status,
-            path: "/tests/browser/fork-lifecycle-harness.tsx",
+            path: process.env.CI
+              ? "/fork-lifecycle-harness.js"
+              : "/tests/browser/fork-lifecycle-harness.tsx",
           },
         );
         const read = () =>

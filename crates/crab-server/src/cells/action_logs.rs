@@ -5,6 +5,7 @@ use super::{
     action_output::Target,
     actions::{self, Key, Run},
     application::{Read, Transaction},
+    executor::LOG_PAGE_BYTES as PAGE_BYTES,
 };
 use crate::{actions::plan::MAX_STEPS, repository::Repository, server::Server};
 use bytes::Bytes;
@@ -15,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const EXPIRY: &str = "actions/v1/log-expiry";
 const OPEN: &str = "actions/v1/log-open/";
-pub(super) const PAGE_BYTES: usize = 32 * 1024;
 // The runner shares these among the steps of a job.
 const JOB_PAGES: usize = 64;
 const JOB_BYTES: u64 = 16 * 1024 * 1024;

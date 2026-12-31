@@ -214,13 +214,15 @@ def install(socket, stages, catalog):
     fields = "{{.NCPU}} {{.MemTotal}} {{json .Runtimes}}"
     cpus, memory, runtimes = subprocess.check_output([*docker, "info", "--format", fields],
                                                     text=True).split(maxsplit=2)
-    # Cellar 0.2.4 adds the compute-2 reservation when comparing the
+    # Cellule adds the memory-4 reservation when comparing the
     # working set with its high watermark. Match server admission here.
-    require(int(cpus) >= 2 and int(memory) // 5 * 4 >= 5 * 1024**3,
-            "insufficient Docker capacity for compute-2 plus server headroom")
+    require(int(cpus) >= 4 and int(memory) // 5 * 4 >= 21 * 1024**3,
+            "insufficient Docker capacity for memory-4 plus server headroom")
     args = json.loads(runtimes).get("runsc", {}).get("runtimeArgs") or []
-    require([arg for arg in args if arg.startswith("--overlay")] == ["--overlay2=root:self,size=134217728"],
-            "expected runsc with the 128 MiB root overlay")
+    overlays = [arg for arg in args if arg.startswith("--overlay")]
+    size = re.fullmatch(r"--overlay2=root:self,size=([0-9]+)", overlays[0]) if len(overlays) == 1 else None
+    require(size and 64 << 30 <= int(size[1]) < 1 << 64,
+            "expected runsc with a root overlay of at least 64 GiB")
     # Importing is not enrollment. Leave any partial installation for a
     # retry, since another runner may already refer to the same immutable ID.
     for filename, field in (("fence.tar", "fence_image"), ("runner.tar", "image")):

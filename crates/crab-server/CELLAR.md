@@ -2,8 +2,8 @@
 
 Cellar is the Cell runtime embedded in `crab-server`. Upstream renamed
 the project to Cellule in 0.5.0. Crab uses the `cellule` SDK at revision
-[`f104f9385`](https://github.com/crabbuild/cellar/commit/f104f93858d2877ca4ff40c5dee4701af2e67c56)
-of Cellar's main branch. This revision includes the replication and SQLite
+[`95b8b82e7`](https://github.com/crabbuild/cellar/commit/95b8b82e7283dbf3a7becde918b23ac7f24891fb)
+with the memory-4 container class. This revision includes the replication and SQLite
 checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
 See the [three-node Git comparison](../../crab/docs/benchmarks/forgemark-cellule-f104f938-rustfs.md)
 for throughput, latency and restart checks against Git and replicated Enroute.
@@ -13,7 +13,7 @@ The matching `cellule-container` adapter supports
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
-lockfile, for example `0.5.0+f104f9385`. The runtime identifier remains
+lockfile, for example `0.5.0+95b8b82e7`. The runtime identifier remains
 `cellar`, as do the `crab_cellar_*` metrics and `.crab/cellar/` storage prefix.
 
 Cellar owns Cell execution. It routes requests to the node that owns a Cell. It
@@ -39,8 +39,8 @@ transfer, see [How Crab Server models repositories in Cellar](docs/cellar-archit
 ### Dependency pins
 
 **Use a fresh fleet for 0.5.0 qualification.** The SDK changed its
-[peer stream protocol](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/mod.rs#L3173)
-and [follower state checksum](https://github.com/crabbuild/cellar/blob/f104f93858d2877ca4ff40c5dee4701af2e67c56/crates/cellule/durability/log/follower_state.rs#L52).
+[peer stream protocol](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule/durability/log/mod.rs#L3173)
+and [follower state checksum](https://github.com/crabbuild/cellar/blob/95b8b82e7283dbf3a7becde918b23ac7f24891fb/crates/cellule/durability/log/follower_state.rs#L52).
 An existing follower can reject its previous state. Keep the old fleet
 and its journals intact until a migration has verified recovery of
 acknowledged pushes. A same-version restart tests only the new format.
@@ -127,7 +127,7 @@ The reply identifies the attempt and the queued job indexes. Only the
 current delivery can reconcile those indexes with Repository reservations.
 The ledger rotates waiting attempts after each grant. With an enrolled
 executor, permits go only to runs that its approval covers, up to the
-signed `compute-2` slot limit. Without one, up to two planning permits
+signed `memory-4` slot limit. Without one, up to two planning permits
 show which jobs would run next. When all slots are occupied, the next job
 waits until retirement releases capacity. Building ahead in the merge
 queue does not add sandbox slots. A reservation arms the same
@@ -203,6 +203,9 @@ milliseconds and optional result. A renewal cannot outlive the signed
 expiry, the 60-second window or the original deadlines.
 Sequence numbers start at one and advance by one. A stale sequence,
 changed assignment, expired lease or cancelled job cannot renew it.
+The driver renews a running job in the last 30 seconds of each lease.
+Cancellation removes its lease and alarm entry immediately. The host
+watchdog still stops an unresponsive sandbox at the last signed deadline.
 One ordered deadline key per leased job shares the Repository alarm.
 Expiry queues cancellation and retirement while keeping the executor charge.
 The durable job result is limited to 2 KiB.
@@ -313,7 +316,7 @@ profile. Never give a job the Docker socket or host keys.
 
    | Field | Required value |
    | --- | --- |
-   | `profile` | `crab-steps-v6` |
+   | `profile` | `crab-steps-v8` |
    | `slots` | Optional integer, 1 or 2. Defaults to 1. Match [the configured capacity](#concurrent-jobs) on every peer. |
    | `catalog_sha256` | Lowercase SHA-256 of the exact signed catalog bytes |
    | `log_lines` | Optional list of up to 16 public, nonempty lines of at most 128 UTF-8 bytes each, without control characters. Logs redact all others. Defaults to empty. |
@@ -456,10 +459,10 @@ excludes an in-flight open for the same job. A confirmed reservation can
 proceed to open and submission in the same alarm. Each launch rechecks
 the Repository grant, owner, signed policy, allocation and lease after
 open and before submission.
-The `crab-steps-v6` profile runs up to 48 steps in a shared workspace.
-Use fresh development Cells. Drain peers and sign a new approval before
-enabling v6. It increases checkout limits and allows bounded renewal
-during staging. Earlier approvals cannot enable these changes.
+The `crab-steps-v8` profile runs up to 48 steps in one workspace. It allows
+jobs of up to 150 minutes on a [memory-4 sandbox](#concurrent-jobs).
+Drain the previous fleet, provision fresh development Cells, preview the
+workflow again and sign new approvals. The server refuses v7 signatures.
 
 #### Change approvals
 
@@ -515,8 +518,12 @@ runs the version of its base branch, not its own.
 
 #### Tools for jobs
 
-The released runner image has Git, Node, Python and common shell tools, but no
-compiler. To give jobs more tools, build an own image from it:
+The [AMD64 staging image](../../RELEASING.md#crab-actions-staging-media)
+includes Rust, C/C++, Node, Python, Git, Chromium and dependencies for Crab CI.
+Each sandbox starts with its own writable view of the image's Cargo and npm
+stores. Rebuild and reapprove the image when those inputs change.
+
+The Debian smoke image has Git and Node. To add a compiler to it:
 
 ```dockerfile
 ARG RUNNER
@@ -549,9 +556,9 @@ user. Rebuild the image for each release.
 
 #### Runner labels
 
-A server has one runner image. Jobs for `ubuntu-latest` and `ubuntu-24.04` run
-in it, because the released image is an Ubuntu 24.04. To run jobs with other
-labels there too, name up to 16 labels in the approval of the workflow:
+A server has one runner image. Both `ubuntu-latest` and `ubuntu-24.04` select
+that image. Only the AMD64 CI candidate here uses Ubuntu 24.04. To run jobs
+with other labels, name up to 16 labels in the workflow approval:
 
 ```json
 "runner_labels": ["ubuntu-22.04", "self-hosted"]
@@ -611,19 +618,19 @@ move the tag or branch behind an action also decides what the jobs run.
 
 The disk of a job holds its checkout, dependencies, build output and temporary
 files. Its size is part of the `runsc` registration on each peer that provides
-capacity. Choose at least 128 MiB. For example, this gives each job 16 GiB:
+capacity. Register at least 64 GiB per job on a dedicated host.
 
 ```sh
-sudo runsc install -- --overlay2=root:self,size=17179869184
+sudo runsc install -- --overlay2=root:self,size=68719476736
 sudo systemctl reload docker
 docker info --format '{{json .Runtimes.runsc.Args}}'
 ```
 
-The last command must print this one `--overlay2` argument. The server checks it
-before each sandbox starts and refuses any other overlay. A job takes space on
-the disk with Docker's data as it writes, up to the full size, and releases it at
-its end. Keep that much free for each slot. If the disk of the host is full,
-all of its jobs and containers fail.
+Expect exactly one root overlay argument. Startup and each new sandbox
+require free bytes at Docker's data root for the registered quota times all
+local slots. Keep Docker and its containerd snapshot store on the same
+filesystem. Provision extra space for active writes, images and server data.
+The free-space check cannot reserve blocks against other writers.
 
 #### Concurrent jobs
 
@@ -631,12 +638,12 @@ One slot is the default. To allow two independent jobs to overlap,
 drain the deployment, include `"slots":2` in every approval before signing
 and set `slots = 2` in `[cells.actions_executor]` on every peer.
 A server ignores an approval with another number. Each slot reserves one
-`compute-2` sandbox.
+`memory-4` sandbox.
 
 | Slots | Docker CPUs | Reserved memory | Minimum effective memory | Minimum resident Cells |
 | --- | --- | --- | --- | --- |
-| 1 | 2 | 4 GiB | 6,400 MiB | 25 |
-| 2 | 4 | 8 GiB | 11,520 MiB | 27 |
+| 1 | 4 | 20 GiB | 26,880 MiB | 25 |
+| 2 | 8 | 40 GiB | 52,480 MiB | 27 |
 
 All repositories of a server share its slots. A job that finds none free
 waits, and its time limit starts only when it gets one. The next free slot
@@ -651,9 +658,10 @@ A run and its job each take one resident Cell and keep it until the job
 ends. Repositories that receive a push keep up to a quarter of all Cells
 until it is complete. At the minimum only a few remain for other work, so the
 server loads those Cells again and again. Give a server with several active
-repositories more memory. With 10 GiB and one slot it keeps 72 Cells.
+repositories more memory. With 28 GiB and one slot the memory budget allows 96 Cells.
 
-Run `cells capacity --json` and check `admission.actions_slots` and
+Run `cells capacity --json` and check `admission.actions_slots`, the CPU,
+memory and overlay reservations in `admission.actions` and
 `admission.max_active_cells` after descriptor limits. Remote API peers
 reserve zero local slots. The Docker host and local server must each
 leave 1 GiB below Cellar's 80% memory watermark after reservations.
@@ -713,8 +721,11 @@ it ends, and a long one costs one look every three seconds.
   the approved commit. The server that runs the sandbox builds a pack from
   the retained commit and its tree and writes it to the disk of the job. Git
   verifies each object there. `fetch-depth` adds history, and `0` also adds
-  all branches and tags. Private refs and credentials never enter the job. A
-  commit can have 100,000 files and folders, 64 MiB per file and a 256 MiB
+  all branches and tags. Full checkout includes the previous branch tip,
+  PR base or queue prefix from the event, even after a ref moves. An
+  unavailable comparison, shallow boundary or missing reachable object
+  fails checkout. Private ref names and credentials stay outside the job.
+  A commit can have 100,000 files and folders, 64 MiB per file and a 256 MiB
   pack. A longer history can have 400,000 objects. Symbolic links stay links
   and submodules are left out. Checkout leaves LFS and Xet pointers intact.
 - `actions/setup-node` with `node-version: 22` runs the installed
@@ -736,8 +747,8 @@ Cellar 0.3.0 limits `container.exec_output` to 64 KiB. Uploads use
 arguments. The parent assembles and verifies a complete stored ZIP under
 transfer admission. Budget 16 MiB of file data plus up to 128 KiB of ZIP
 overhead per archive, with additional memory for copies during assembly.
-The collector visits at most 1,024 paths. Its JSON inventory must fit in
-64 KiB. The parent selects names under one root before requesting hashes
+The collector visits at most 2,048 paths and selects up to 1,024 files.
+Its JSON inventory must fit in 64 KiB. The parent selects names under one root before requesting hashes
 and file bytes. Selected names total at most 16 KiB. A nonempty selection
 requires two sandbox calls for inventory and hashes, then one per 64 KiB
 of content. Files in the job temporary directory live separately from

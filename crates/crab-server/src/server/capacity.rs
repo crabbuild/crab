@@ -18,6 +18,8 @@ const TRANSFER_MEMORY_BYTES: u64 = 256 * MIB;
 pub(crate) struct CellRuntimeBudget {
     pub(crate) max_active_cells: usize,
     actions_slots: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    actions: Option<crate::cells::ActionCapacity>,
     memory_limit_bytes: u64,
     local_disk_bytes: u64,
     pub(super) disk_reserve_bytes: u64,
@@ -67,6 +69,7 @@ impl CellRuntimeBudget {
         Ok(Self {
             max_active_cells,
             actions_slots: 0,
+            actions: None,
             memory_limit_bytes: resources.memory_bytes,
             local_disk_bytes,
             disk_reserve_bytes,
@@ -125,7 +128,7 @@ impl CellCapacityReport {
 
     /// Git, LFS, archive and release transfers that run at a time.
     pub(super) fn transfer_slots(&self) -> usize {
-        let by_memory = self.resources.memory_bytes / 2 / TRANSFER_MEMORY_BYTES;
+        let by_memory = self.server_memory_bytes / 2 / TRANSFER_MEMORY_BYTES;
         usize::try_from(by_memory)
             .unwrap_or(usize::MAX)
             .clamp(4, 64)
@@ -133,17 +136,17 @@ impl CellCapacityReport {
 
     /// Memory for pushes that the owner accepted and keeps for its readers.
     pub(super) fn leaf_memory_bytes(&self) -> u64 {
-        self.resources.memory_bytes / 8
+        self.server_memory_bytes / 8
     }
 
     /// Memory for the last view of repositories that no push log session keeps open.
     pub(super) fn view_memory_bytes(&self) -> u64 {
-        self.resources.memory_bytes / 32
+        self.server_memory_bytes / 32
     }
 
     /// Memory for replies with a small pack, also between the clients that get them.
     pub(super) fn reply_memory_bytes(&self) -> u64 {
-        self.resources.memory_bytes / 64
+        self.server_memory_bytes / 64
     }
 
     pub(super) fn dataset_projection_slots(&self) -> usize {
@@ -193,16 +196,22 @@ impl CellCapacityReport {
         actions_slots: u8,
     ) -> Result<Self> {
         let mut server = resources;
-        if actions_slots != 0 {
-            if !crate::cells::has_executor_memory(resources.memory_bytes, actions_slots) {
+        let actions = if actions_slots == 0 {
+            None
+        } else {
+            let capacity = crate::cells::ActionCapacity::new(actions_slots)
+                .ok_or(crate::Error::Config("Invalid Actions capacity"))?;
+            if !capacity.fits_memory(resources.memory_bytes) {
                 return Err(crate::Error::Config(
-                    "Actions requires 4 GiB per compute-2 slot plus 1 GiB below the Cellar memory watermark",
+                    "Actions requires 20 GiB per memory-4 slot plus 1 GiB below the Cellule memory watermark",
                 ));
             }
-            server.memory_bytes -= crate::cells::executor_memory_bytes(actions_slots);
-        }
+            server.memory_bytes -= capacity.memory_bytes;
+            Some(capacity)
+        };
         let mut admission = CellRuntimeBudget::from_resources(server)?;
         admission.actions_slots = actions_slots;
+        admission.actions = actions;
         // A catalog read touches rows 0..=ROW_SHARDS. Leave room for the
         // three indexes, Directory, package catalog, Repository and a run and
         // sandbox per slot. A running sandbox keeps its Cell and cannot make room.

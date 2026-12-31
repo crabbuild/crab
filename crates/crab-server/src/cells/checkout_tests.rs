@@ -12,6 +12,7 @@ fn a_ticket_admits_its_commits_to_one_sandbox() {
         commit: "a".repeat(40),
         reference: Some("refs/heads/main".into()),
         depth: 1,
+        comparison: None,
     };
     let action = Source {
         owner_epoch: None,
@@ -39,7 +40,7 @@ fn a_ticket_admits_its_commits_to_one_sandbox() {
 #[test]
 fn a_checkout_selects_the_branch_unless_it_asks_for_the_commit() {
     let (id, commit) = (Uuid::now_v7(), "c".repeat(40));
-    let run: Run = serde_json::from_value(json!({
+    let mut run: Run = serde_json::from_value(json!({
         "key": {"repository": id, "run": id, "attempt": 1},
         "workflow": id, "event": id, "source_transaction": "t",
         "full_name": "team/private", "path": ".github/workflows/ci.yml",
@@ -59,6 +60,22 @@ fn a_checkout_selects_the_branch_unless_it_asks_for_the_commit() {
         let sources = Source::all(&run, &first).unwrap();
         assert_eq!(sources[0].reference.as_deref(), Some(selected));
         assert_eq!(sources[0].commit, commit);
+    }
+    let previous = "b".repeat(40);
+    run.push = Some(crate::cells::repository::actions::push::Origin {
+        plan: "p".into(),
+        previous: Some(previous.clone()),
+        comparison: None,
+    });
+    for depth in [0, 1, 2] {
+        let step = json!({"uses":"actions/checkout@v4", "with":{"fetch-depth":depth}});
+        let mut first = Instruction::default();
+        first.step = step.as_object().cloned();
+        let sources = Source::all(&run, &first).unwrap();
+        assert_eq!(
+            sources[0].comparison.as_ref(),
+            (depth == 0).then_some(&previous)
+        );
     }
 }
 
@@ -129,6 +146,7 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
         commit,
         reference: Some("refs/pull/1/merge".into()),
         depth: 1,
+        comparison: None,
     };
     let cancel = CancellationToken::new();
     let requests = || std::mem::take(&mut *origin.requests.lock().unwrap());
@@ -192,6 +210,7 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
             commit: commit.clone(),
             reference: Some("refs/heads/main".into()),
             depth,
+            comparison: None,
         };
         let cancel = CancellationToken::new();
         let checkout = source.prepare(&h.server, &[], &cancel).await.unwrap();
@@ -238,6 +257,7 @@ async fn the_repository_of_a_shared_action_must_let_the_job_read_it() {
         commit: git::success(path, &["rev-parse", "HEAD"]).await,
         reference: None,
         depth: 1,
+        comparison: None,
     };
     let cancel = CancellationToken::new();
     let prepare = async |source: &Source, private: &[Uuid]| {
@@ -300,6 +320,7 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
         commit: git::success(path, &["rev-parse", "HEAD"]).await,
         reference: Some("refs/heads/main".into()),
         depth: 1,
+        comparison: None,
     };
     let action = Source {
         reference: None,

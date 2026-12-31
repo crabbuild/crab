@@ -2,10 +2,15 @@
 # Install on a fresh runner. Activation is separate so peers can enroll together.
 set -euo pipefail
 umask 077
-if [[ $EUID != 0 || $# != 3 || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ || $(uname -m) != aarch64 ]]; then
+if [[ $EUID != 0 || $# != 3 || ! $2 =~ ^[0-9a-f]{40}$ || ! $3 =~ ^[0-9a-f]{64}$ ]]; then
     echo "Usage: sudo $0 TRANSFER_DIRECTORY SOURCE_SHA SERVER_SHA256" >&2
     exit 2
 fi
+case $(uname -m) in
+    aarch64) platform=linux/arm64 ;;
+    x86_64) platform=linux/amd64 ;;
+    *) echo "Unsupported runner architecture" >&2; exit 1 ;;
+esac
 exec 9>/run/crab-runner-install.lock
 flock -n 9
 dest=/opt/crab-runner
@@ -26,7 +31,7 @@ install -m 600 "$1/crab-actions.pyz" "$stage/installer.pyz"
 openssl pkeyutl -verify -pubin -inkey "$trust/installer.pub" -rawin \
     -in "$stage/installer.pyz" -sigfile "$1/installer.sig"
 python3 -I "$stage/installer.pyz" "$1/media.tar" --key "$trust/release.pub" \
-    --source "$2" --platform linux/arm64 --unpack-to "$stage/media" \
+    --source "$2" --platform "$platform" --unpack-to "$stage/media" \
     --install-socket /var/run/docker.sock > "$stage/receipt.json"
 install -m 644 "$stage/media/catalog.json" "$stage/media/catalog.sig" "$stage/"
 rm -rf "${stage:?}/media" "$stage/installer.pyz"

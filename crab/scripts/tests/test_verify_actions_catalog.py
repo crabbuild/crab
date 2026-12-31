@@ -364,15 +364,15 @@ class ReleaseCatalog(unittest.TestCase):
 
     def test_install_checks_daemon_platform_and_each_loaded_identity(self):
         stages = {"runner.tar": io.BytesIO(), "fence.tar": io.BytesIO()}
-        runsc = '{"runsc":{"runtimeArgs":["--overlay2=root:self,size=134217728"]}}'
-        minimum = 6400 << 20
-        ready = f"2 {minimum} {runsc}"
+        runsc = '{"runsc":{"runtimeArgs":["--overlay2=root:self,size=68719476736"]}}'
+        minimum = 26880 << 20
+        ready = f"4 {minimum} {runsc}"
         for results, loads in [
             (["linux/amd64"], 0),
-            (["linux/arm64", f"1 {minimum} {runsc}"], 0),
-            (["linux/arm64", f"2 {4 << 30} {runsc}"], 0),
-            (["linux/arm64", f"2 {minimum - 1} {runsc}"], 0),
-            (["linux/arm64", f"2 {minimum} {{}}"], 0),
+            (["linux/arm64", f"3 {minimum} {runsc}"], 0),
+            (["linux/arm64", f"4 {4 << 30} {runsc}"], 0),
+            (["linux/arm64", f"4 {minimum - 1} {runsc}"], 0),
+            (["linux/arm64", f"4 {minimum} {{}}"], 0),
             (["linux/arm64", ready, "wrong"], 1),
             (["linux/arm64", ready, self.fence, "wrong"], 2),
         ]:
@@ -385,6 +385,28 @@ class ReleaseCatalog(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verifier.install(Path("/requested"), stages, self.record)
                 self.assertEqual(load.call_count, loads)
+
+    def test_install_accepts_one_bounded_root_overlay_at_or_above_server_minimum(self):
+        stages = {"runner.tar": io.BytesIO(), "fence.tar": io.BytesIO()}
+        for sizes, accepted in [
+            ([128 << 30], True), ([64 << 30], True), ([(64 << 30) - 1], False),
+            ([1 << 64], False), (["64GiB"], False), ([128 << 30, 64 << 30], False),
+        ]:
+            args = [f"--overlay2=root:self,size={size}" for size in sizes]
+            runtime = json.dumps({"runsc": {"runtimeArgs": args}})
+            results = ["linux/arm64", f"4 {26880 << 20} {runtime}", self.fence, self.config]
+            with (
+                self.subTest(sizes=sizes),
+                patch.object(Path, "is_socket", return_value=True),
+                patch.object(subprocess, "check_output", side_effect=results),
+                patch.object(subprocess, "run") as load,
+            ):
+                if accepted:
+                    verifier.install(Path("/requested"), stages, self.record)
+                else:
+                    with self.assertRaisesRegex(ValueError, "root overlay"):
+                        verifier.install(Path("/requested"), stages, self.record)
+                self.assertEqual(load.call_count, 2 if accepted else 0)
 
     def test_signed_catalog_mismatch_cannot_start_import(self):
         self.sign(fence_image="sha256:" + "1" * 64)

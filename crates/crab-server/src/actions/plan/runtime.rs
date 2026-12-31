@@ -16,8 +16,6 @@ pub(super) const WORKSPACE: &str = "/tmp/job/workspace";
 pub(super) const RUNNER_TEMP: &str = "/tmp/job/temp";
 /// Holds the repositories of shared actions, each commit in its own folder.
 pub(crate) const ACTIONS: &str = "/tmp/job/actions";
-/// The most steps of a job. The runner checks the same number.
-pub(crate) const MAX_STEPS: usize = 48;
 
 // Match a whole directory component before resolving a sandbox path.
 pub(super) fn relative_to<'a>(path: &'a str, root: &str) -> Option<&'a str> {
@@ -359,7 +357,7 @@ impl Plan {
 
 fn supported_job(layout: &composite::Layout, read: bool) -> bool {
     let steps = &layout.steps;
-    (1..=MAX_STEPS).contains(&steps.len())
+    (1..=super::MAX_STEPS).contains(&steps.len())
         && steps.iter().enumerate().all(|(index, entry)| {
             let uses = entry.step.get("uses").and_then(Value::as_str);
             match uses {
@@ -526,9 +524,8 @@ impl<'a> Definition<'a> {
                 *v = context.template(v)?.ok_or("unresolved step value")?;
             }
         }
-        if let Some(v) = step.get_mut("timeout-minutes") {
-            let minutes = v.as_u64().ok_or("invalid step timeout")?;
-            *v = minutes.min(super::MAX_MINUTES).into();
+        if let Some(value) = step.get("timeout-minutes") {
+            super::timeout(value, "invalid step timeout")?;
         }
         if let Some(program) = &entry.program {
             program.load(entry, step, &context, observed)?;

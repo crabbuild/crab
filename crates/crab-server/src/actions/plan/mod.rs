@@ -13,11 +13,15 @@ mod inputs;
 pub(crate) use inputs::{DispatchForm, dispatch_forms};
 #[cfg(test)]
 mod language_tests;
+mod limits;
+#[cfg(test)]
+mod linux_ci_tests;
 mod matrix;
 mod runtime;
 mod schedule;
 mod script;
-pub(crate) use runtime::{Instruction, MAX_STEPS, Observation};
+pub(crate) use limits::{MAX_MINUTES, MAX_STEPS};
+pub(crate) use runtime::{Instruction, Observation};
 pub(crate) use schedule::{Change, Outcome};
 mod source;
 pub(crate) use event::{Event, MAX_CHANGED_PATHS, TagPattern};
@@ -36,9 +40,14 @@ type Fields = Map<String, Value>;
 type Check<T> = Result<T, &'static str>;
 
 const SHARED_GROUP: &str = "a job cannot share its own workflow group";
-/// The longest time that a workflow can give a job or step. As on GitHub, it
-/// can ask for more, but it gets no more.
-pub(crate) const MAX_MINUTES: u64 = 60;
+
+fn timeout(value: &Value, error: &'static str) -> Check<u64> {
+    value
+        .as_u64()
+        .filter(|n| (1..=MAX_MINUTES).contains(n))
+        .ok_or(error)
+}
+
 /// The labels that a release promises for its runner image.
 const LABELS: [&str; 2] = ["ubuntu-latest", "ubuntu-24.04"];
 
@@ -854,6 +863,9 @@ fn build(
                 "missing shell" => {
                     "Set shell to bash or sh for each run step of a composite action."
                 }
+                "invalid job timeout" | "invalid step timeout" => {
+                    "Set timeout-minutes to a whole number from 1 through 150."
+                }
                 "unsupported timeout for a composite action" => {
                     "Set timeout-minutes on the job or on other steps."
                 }
@@ -1008,15 +1020,11 @@ impl<'a> Builder<'a> {
             }
             self.line = Some(loc.at("if").line);
             scope.condition(step.get("if"))?;
-            self.line = Some(loc.line);
-            if let Some(v) = step.get("timeout-minutes")
-                && scope
-                    .resolve(v)?
-                    .as_u64()
-                    .is_none_or(|minutes| minutes == 0)
-            {
-                return Err("invalid step timeout");
+            if let Some(v) = step.get("timeout-minutes") {
+                self.line = Some(loc.at("timeout-minutes").line);
+                timeout(&scope.resolve(v)?, "invalid step timeout")?;
             }
+            self.line = Some(loc.line);
             if let Some(v) = step.get("continue-on-error")
                 && !scope.resolve(v)?.is_boolean()
             {
@@ -1380,12 +1388,7 @@ impl<'a> Builder<'a> {
                     let runner = runner(&labels).ok_or("unsupported runner label")?;
                     self.line = Some(location.at("timeout-minutes").line);
                     let timeout_minutes = match job.get("timeout-minutes") {
-                        Some(v) => scope
-                            .resolve(v)?
-                            .as_u64()
-                            .filter(|minutes| *minutes > 0)
-                            .ok_or("invalid job timeout")?
-                            .min(MAX_MINUTES),
+                        Some(v) => timeout(&scope.resolve(v)?, "invalid job timeout")?,
                         None => 30,
                     };
                     self.edges += dependencies.len();
