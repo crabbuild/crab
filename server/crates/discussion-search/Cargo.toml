@@ -1,0 +1,11 @@
+[package]
+name = "crab-server-discussion-search"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Discussion query syntax, indexed filters and ordering for Crab Server."
+publish = false
+
+[dependencies]
+serde = { workspace = true }

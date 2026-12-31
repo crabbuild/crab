@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Sort {
+pub enum Sort {
     #[default]
     Created,
     Updated,
@@ -20,7 +20,7 @@ pub(crate) enum Sort {
 }
 
 impl Sort {
-    pub(crate) fn is_workspace_sort(self) -> bool {
+    pub fn is_workspace_sort(self) -> bool {
         matches!(
             self,
             Self::Created | Self::Updated | Self::Comments | Self::Reactions
@@ -30,21 +30,21 @@ impl Sort {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Direction {
+pub enum Direction {
     Asc,
     #[default]
     Desc,
 }
 
 impl Direction {
-    pub(super) fn sql(self) -> &'static str {
+    pub fn sql(self) -> &'static str {
         match self {
             Self::Asc => "ASC",
             Self::Desc => "DESC",
         }
     }
 
-    pub(super) fn seek(self, inclusive: bool) -> &'static str {
+    pub fn seek(self, inclusive: bool) -> &'static str {
         match (self, inclusive) {
             (Self::Asc, false) => ">",
             (Self::Asc, true) => ">=",
@@ -53,7 +53,7 @@ impl Direction {
         }
     }
 
-    pub(crate) fn compare<T: Ord>(self, left: T, right: T) -> std::cmp::Ordering {
+    pub fn compare<T: Ord>(self, left: T, right: T) -> std::cmp::Ordering {
         match self {
             Self::Asc => left.cmp(&right),
             Self::Desc => right.cmp(&left),
@@ -61,11 +61,7 @@ impl Direction {
     }
 }
 
-pub(super) fn issue_order_sql(
-    sort: Sort,
-    direction: Direction,
-    continuation: bool,
-) -> Option<String> {
+pub fn issue_order_sql(sort: Sort, direction: Direction, continuation: bool) -> Option<String> {
     let column = match sort {
         Sort::Created => "created_at_ms",
         Sort::Updated => "updated_at_ms",

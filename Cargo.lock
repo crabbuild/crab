@@ -3744,6 +3744,7 @@ dependencies = [
  "crab-remote-git",
  "crab-s3-gateway",
  "crab-server-dataset-schema",
+ "crab-server-discussion-search",
  "crab-server-graphql",
  "crab-server-iceberg-metadata",
  "crab-server-query-placement",
@@ -3840,6 +3841,13 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "crab-server-discussion-search"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]

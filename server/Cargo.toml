@@ -16,6 +16,7 @@ crab-server-sql-worker = { workspace = true }
 crab-server-query-placement = { workspace = true }
 crab-server-sql-protocol = { workspace = true }
 crab-server-iceberg-metadata = { workspace = true }
+crab-server-discussion-search = { workspace = true }
 crab-server-graphql = { workspace = true }
 crab-server-dataset-schema = { workspace = true }
 datafusion = { workspace = true }
