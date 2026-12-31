@@ -1,11 +1,9 @@
 //! A worker can pull only the next projected group of the pinned split.
 use super::*;
 use crate::cells::repository::dataset_sql::{Batch, LANES, Position, Row, Task};
-use crate::iceberg::scan_plan::{Operation, Reduction};
-use crate::iceberg::{
-    CatalogError,
-    query::Worker,
-    scan_plan::{Comparison, InputKind, Literal, Predicate, ScanPlan},
+use crate::iceberg::{CatalogError, query::Worker};
+use crab_server_sql_protocol::{
+    Comparison, InputKind, Literal, Operation, Predicate, Reduction, ScanPlan,
 };
 use serde_json::Value;
 
@@ -337,7 +335,7 @@ async fn scan(
             reader
                 .server
                 .local_staging
-                .create(crate::iceberg::scan_plan::SPILL_BYTES, reader.cancel)
+                .create(crab_server_sql_protocol::SPILL_BYTES, reader.cancel)
                 .await
                 .map_err(|_| Problem::Busy)?,
         )

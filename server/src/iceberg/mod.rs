@@ -28,7 +28,6 @@ mod pressure;
 mod preview;
 pub(crate) mod query;
 mod replay;
-pub(crate) mod scan_plan;
 pub(crate) mod scheduler;
 mod search;
 mod snapshot;

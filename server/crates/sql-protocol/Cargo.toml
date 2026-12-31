@@ -1,0 +1,12 @@
+[package]
+name = "crab-server-sql-protocol"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared scan plans and frame limits for Crab Server and its SQL worker."
+publish = false
+
+[dependencies]
+serde = { workspace = true }
+thiserror = { workspace = true }

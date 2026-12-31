@@ -11,7 +11,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 
-use crate::iceberg::scan_plan::{MAX_PAGES, PAGE_ROWS};
+use crab_server_sql_protocol::{MAX_PAGES, PAGE_ROWS};
 
 // Encode every page at publication or just one page for a result without
 // an index. A new IPC writer carries schema, lineage and dictionary state.
@@ -45,7 +45,7 @@ fn encode(bytes: Vec<u8>, selected: Option<usize>) -> Result<(Vec<Vec<u8>>, bool
         ));
     }
     let mut pages = Vec::new();
-    let mut remaining = super::super::scan_plan::DIFF_BYTES;
+    let mut remaining = crab_server_sql_protocol::DIFF_BYTES;
     for i in 0..count {
         if selected.is_some_and(|n| n != i) {
             continue;

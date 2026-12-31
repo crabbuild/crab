@@ -409,7 +409,7 @@ than 10% regression in Git push and fetch p95 against a Git-only baseline.
 ## SQL-D Independent compute workers
 
 **Owners.** [Worker launch](../../server/src/iceberg/query/mod.rs),
-[scan protocol](../../server/src/iceberg/scan_plan.rs),
+[scan protocol](../../server/crates/sql-protocol/src/lib.rs),
 [peer execution](../../server/src/iceberg/scheduler/mod.rs)
 and [dataset consumer](../../server/src/api/datasets/sharded/sql.rs).
 

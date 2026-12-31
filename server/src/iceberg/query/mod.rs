@@ -15,6 +15,7 @@ pub(super) mod retention;
 pub(super) mod streaming;
 pub(super) mod timing;
 
+use crab_server_sql_protocol::{BOUNDS, DONE, Operation, ScanPlan, WORKER_HELLO, WorkerFailure};
 use std::{process::Stdio, sync::Arc, time::Duration};
 
 use axum::{
@@ -33,9 +34,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
-    Catalog, CatalogError, Failure, Namespace, TableName,
-    scan_plan::{BOUNDS, DONE, Operation, ScanPlan, WORKER_HELLO, WorkerFailure},
-    scheduler,
+    Catalog, CatalogError, Failure, Namespace, TableName, scheduler,
     snapshot::{Bound, InputScan, Pinned},
 };
 use crate::{
@@ -88,7 +87,7 @@ impl Request {
     fn deadline(&self) -> tokio::time::Instant {
         tokio::time::Instant::now()
             + Duration::from_secs(if self.background {
-                super::scan_plan::BACKGROUND_SECONDS
+                crab_server_sql_protocol::BACKGROUND_SECONDS
             } else {
                 45
             })
@@ -937,7 +936,7 @@ impl Logical {
         authorize_inputs(catalog, &bindings).await?;
         Phase::Authorize.end();
         let aliases = request.inputs.iter().map(|s| &s.alias).collect::<Vec<_>>();
-        use super::scan_plan::InputKind;
+        use crab_server_sql_protocol::InputKind;
         let kind = if request.background {
             InputKind::BackgroundIceberg
         } else {
@@ -1041,7 +1040,7 @@ impl Worker {
     pub(super) async fn iceberg(server: &Server) -> Result<Self, CatalogError> {
         let scratch = server
             .local_staging
-            .create(super::scan_plan::SPILL_BYTES, &server.cancellation)
+            .create(crab_server_sql_protocol::SPILL_BYTES, &server.cancellation)
             .await
             .map_err(|_| busy())?;
         Self::spawn(Some(scratch)).await
@@ -1180,7 +1179,7 @@ impl Worker {
     ) -> Result<streaming::Partition, CatalogError> {
         // Reserve worst-case skew through worker exit, including blocked
         // checkpoint writes while the reducer still owns its IPC files.
-        let bytes = (maps.len() * super::scan_plan::MAP_BYTES) as u64;
+        let bytes = (maps.len() * crab_server_sql_protocol::MAP_BYTES) as u64;
         let _reservation = catalog
             .server
             .local_staging
@@ -1261,9 +1260,9 @@ impl Worker {
         }
         let limit = match operation {
             Operation::Map { partitions, .. } => {
-                (super::scan_plan::MAP_BYTES + 16 * partitions) as u64
+                (crab_server_sql_protocol::MAP_BYTES + 16 * partitions) as u64
             }
-            _ if comparison.is_some() => super::scan_plan::DIFF_BYTES as u64,
+            _ if comparison.is_some() => crab_server_sql_protocol::DIFF_BYTES as u64,
             _ => MAX_RESULT,
         };
         self.output_limited(limit).await

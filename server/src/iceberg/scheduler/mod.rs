@@ -7,7 +7,6 @@ use super::{
     Catalog, CatalogError, Failure,
     dependencies::scan::{Metrics, PAGE_BYTES, Page},
     query::{self, Logical, Prepared, Worker, busy, streaming::Partition},
-    scan_plan::{JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, ScanPlan, WorkerFailure},
     snapshot::Pinned,
 };
 use crate::{
@@ -32,6 +31,9 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use cellule::fleet::management::{FleetClient, NodeView, PageRequest};
+use crab_server_sql_protocol::{
+    JoinSplit, MAP_BYTES, MAX_SLOTS, Operation, ScanPlan, WorkerFailure,
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -51,7 +53,7 @@ const REMOTE_TIME: Duration = Duration::from_secs(10);
 
 fn remote_time(page: Option<&Page>, background: bool) -> Duration {
     if background {
-        return Duration::from_secs(super::scan_plan::BACKGROUND_SECONDS - 60);
+        return Duration::from_secs(crab_server_sql_protocol::BACKGROUND_SECONDS - 60);
     }
     if page.is_some_and(Page::exceeds_read_window) {
         Duration::from_secs(35)

@@ -22,7 +22,7 @@ pub(crate) enum CatalogError {
     #[error("This result expired. Run the query or comparison again.")]
     ResultExpired,
     #[error("{0}")]
-    Worker(super::scan_plan::WorkerFailure),
+    Worker(crab_server_sql_protocol::WorkerFailure),
     #[error("{0}")]
     BadRequest(String),
     #[error("{0}")]
@@ -76,7 +76,7 @@ impl CatalogError {
             Self::ResultExpired => (StatusCode::GONE, "ResultExpiredException"),
             Self::InputExpired => (StatusCode::GONE, "InputExpiredException"),
             Self::QuotaExceeded => (StatusCode::TOO_MANY_REQUESTS, "TooManyRequestsException"),
-            Self::Worker(super::scan_plan::WorkerFailure::ExecutionFailed) => {
+            Self::Worker(crab_server_sql_protocol::WorkerFailure::ExecutionFailed) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "ServiceFailureException")
             }
             Self::Worker(_) | Self::BadRequest(_) => {

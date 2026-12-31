@@ -2,7 +2,7 @@
 //! failed deletes until the provider confirms removal.
 use super::{Transaction, iceberg_results::Stream, schedule};
 use crate::cells::{Error, Result};
-use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE_ROWS};
+use crab_server_sql_protocol::{FRAME_BYTES, MAX_PAGES, PAGE_ROWS};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

@@ -8,8 +8,8 @@ use super::{
 use crate::{
     auth::Identity,
     cells::{Error, Result},
-    iceberg::scan_plan::Reduction,
 };
+use crab_server_sql_protocol::Reduction;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

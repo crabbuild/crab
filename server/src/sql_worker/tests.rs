@@ -1043,18 +1043,6 @@ async fn ordered_scan_spills_and_reclaims_disk_after_streaming_all_rows() {
     assert_eq!(runtime.disk_manager.used_disk_space(), 0);
 }
 
-#[test]
-fn ordered_merge_carries_large_runs_without_rewriting_them() {
-    use scan_plan::{MAX_SLOTS, MERGE_FAN_IN, intermediate_runs};
-    for width in 2..=MAX_SLOTS {
-        let rewrite = intermediate_runs(width);
-        let final_width = |n: usize| width - n + n.div_ceil(MERGE_FAN_IN);
-        assert!(final_width(rewrite) <= MERGE_FAN_IN);
-        assert!(rewrite == 0 || final_width(rewrite - 1) > MERGE_FAN_IN);
-        assert_ne!(rewrite % MERGE_FAN_IN, 1);
-    }
-}
-
 #[tokio::test]
 async fn five_runs_fit_scratch_for_only_two_small_inputs() {
     let dir = tempfile::tempdir().unwrap();

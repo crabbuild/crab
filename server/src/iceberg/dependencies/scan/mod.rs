@@ -1,5 +1,6 @@
 //! Per-input scan of a retained snapshot. Only Crab opens storage objects.
 mod predicates;
+use crab_server_sql_protocol::{MAX_SUM_ROWS, MAX_TRANSFER, ScanPlan};
 use predicates::Filter;
 
 use std::{
@@ -26,7 +27,6 @@ use super::{
     super::{
         metadata::Snapshot,
         preview::{MAX_ROWS, unsupported},
-        scan_plan::{MAX_SUM_ROWS, MAX_TRANSFER, ScanPlan},
     },
     CatalogError, TableMetadata, check_snapshot, deletes, key, lineage,
     manifest_cache::Index,

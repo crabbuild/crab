@@ -3,9 +3,9 @@
 use super::*;
 use crate::cells::repository::iceberg_outputs::{Chunk, Index, Manifest, OVERHEAD, PART_BYTES};
 use crate::cells::repository::iceberg_query::{Block, REDUCE_BYTES};
-use crate::iceberg::scan_plan::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS, intermediate_runs};
 use axum::body::Body;
 use bytes::Bytes;
+use crab_server_sql_protocol::{FRAME_BYTES, MAX_PAGES, PAGE, PAGE_ROWS, intermediate_runs};
 use futures_util::TryStreamExt;
 
 // StreamWriter emits V5 continuation framing. Each page includes the schema,
@@ -374,7 +374,7 @@ pub(in crate::iceberg) async fn merge_runs(
     statement: &[u8],
     schemas: &[Vec<u8>],
 ) -> Result<Payload, CatalogError> {
-    use crate::iceberg::scan_plan::run_name;
+    use crab_server_sql_protocol::run_name;
     let partitions = parts.len();
     let bytes = parts.iter().map(|part| part.bytes).sum::<usize>();
     // Keep the original verified files through child exit. An intermediate
@@ -396,7 +396,7 @@ pub(in crate::iceberg) async fn merge_runs(
     };
     let reservation = (bytes + intermediate_bytes) as u64
         + if grouped {
-            super::super::scan_plan::SPILL_BYTES
+            crab_server_sql_protocol::SPILL_BYTES
         } else {
             0
         };
@@ -486,7 +486,7 @@ impl Worker {
     // Only an unexpected process exit before MERGE_READY is replayable.
     // Typed errors, bad frames and all failures after that boundary escape.
     async fn intermediates(&mut self, catalog: &Catalog) -> Result<bool, CatalogError> {
-        use crate::iceberg::scan_plan::{MERGE_PROGRESS, MERGE_READY};
+        use crab_server_sql_protocol::{MERGE_PROGRESS, MERGE_READY};
         loop {
             match self.stdout.read_u8().await {
                 Ok(MERGE_READY) => return Ok(true),

@@ -4,7 +4,7 @@ use super::*;
 fn peer_deadline_counts_all_files_in_a_scan_assignment() {
     let file = serde_json::json!({
         "path": "data",
-        "size": crate::iceberg::scan_plan::MAX_TRANSFER,
+        "size": crab_server_sql_protocol::MAX_TRANSFER,
         "rows": 1
     });
     let small = serde_json::from_value(serde_json::json!([file])).unwrap();
