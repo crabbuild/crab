@@ -844,8 +844,8 @@ release-list:
 
 release-metadata-check:
 	@set -eu; \
-	version=$$(grep -m1 '^version' ../crates/crab-cli/Cargo.toml | cut -d '"' -f2); \
-	for manifest in ../crates/crab-cli/Cargo.toml ../crates/crab-auth-server/Cargo.toml ../crates/crab-cache-server/Cargo.toml ../packages/desktop/agent/Cargo.toml; do \
+	version=$$(grep -m1 '^version' ../cli/Cargo.toml | cut -d '"' -f2); \
+	for manifest in ../cli/Cargo.toml ../crates/crab-auth-server/Cargo.toml ../crates/crab-cache-server/Cargo.toml ../packages/desktop/agent/Cargo.toml; do \
 		manifest_version=$$(grep -m1 '^version' "$$manifest" | cut -d '"' -f2); \
 		if [ "$$manifest_version" != "$$version" ]; then \
 			echo "$$manifest has $$manifest_version, expected $$version" >&2; \
@@ -886,7 +886,7 @@ release-ci: release-metadata-check
 		echo "Run the NFS Mount Evidence workflow on the exact release commit, then pass its GitHub run ID."; \
 		exit 2; \
 	fi
-	@TAG=v$$(grep -m1 '^version' ../crates/crab-cli/Cargo.toml | cut -d '"' -f2); \
+	@TAG=v$$(grep -m1 '^version' ../cli/Cargo.toml | cut -d '"' -f2); \
 	echo "dispatching GitHub release workflow for $$TAG"; \
 	require_enterprise_evidence=false; \
 	require_nfs_evidence=false; \

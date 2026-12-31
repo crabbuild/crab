@@ -148,7 +148,7 @@ run_slice() {
     if [[ "$kind" == "test" ]]; then
         "$CARGO" test \
             ${cargo_args[@]+"${cargo_args[@]}"} \
-            --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+            --manifest-path "$WORKSPACE_DIR/cli/Cargo.toml" \
             --no-default-features \
             --lib evidence_verify
         return
@@ -156,7 +156,7 @@ run_slice() {
 
     "$CARGO" check \
         ${cargo_args[@]+"${cargo_args[@]}"} \
-        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        --manifest-path "$WORKSPACE_DIR/cli/Cargo.toml" \
         --no-default-features \
         --features "$features" \
         --lib

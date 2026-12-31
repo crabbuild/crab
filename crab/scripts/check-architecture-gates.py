@@ -96,12 +96,12 @@ XET_MODULE_FORBIDDEN_PATTERNS = {
 }
 XET_MODULE_SCAN_PATHS = ("crates/crab-xet/src",)
 STORAGE_PROVIDER_HELPER_SCAN_PATHS = (
-    "crates/crab-cli/src/auth/mod.rs",
-    "crates/crab-cli/src/cmd/auth_status.rs",
-    "crates/crab-cli/src/cmd/config.rs",
-    "crates/crab-cli/src/cmd/init.rs",
-    "crates/crab-cli/src/storage/resolver.rs",
-    "crates/crab-cli/src/tier/runtime.rs",
+    "cli/src/auth/mod.rs",
+    "cli/src/cmd/auth_status.rs",
+    "cli/src/cmd/config.rs",
+    "cli/src/cmd/init.rs",
+    "cli/src/storage/resolver.rs",
+    "cli/src/tier/runtime.rs",
 )
 STORAGE_PROVIDER_DIRECT_VARIANT_PATTERNS = (
     "StorageProvider::S3",
@@ -735,16 +735,16 @@ AUTH_MODULE_SCAN_PATHS = (
     "crates/crab-auth/src",
 )
 DELETED_AUTH_PROVIDER_REEXPORT_ADAPTER_PATHS = (
-    "crates/crab-cli/src/auth/aws_oidc.rs",
-    "crates/crab-cli/src/auth/azure_entra.rs",
-    "crates/crab-cli/src/auth/crab_auth.rs",
-    "crates/crab-cli/src/auth/gcp_federation.rs",
+    "cli/src/auth/aws_oidc.rs",
+    "cli/src/auth/azure_entra.rs",
+    "cli/src/auth/crab_auth.rs",
+    "cli/src/auth/gcp_federation.rs",
 )
 DELETED_AUTH_PROVIDER_REEXPORT_ADAPTER_SCAN_PATHS = (
-    "crates/crab-cli/src/auth",
-    "crates/crab-cli/src/git",
-    "crates/crab-cli/src/cmd",
-    "crates/crab-cli/tests",
+    "cli/src/auth",
+    "cli/src/git",
+    "cli/src/cmd",
+    "cli/tests",
 )
 DELETED_AUTH_PROVIDER_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "crate::auth::aws_oidc::",
@@ -780,7 +780,7 @@ AUTH_PROVIDER_DISPATCH_OWNER_REQUIRED_PATTERNS = {
     ),
 }
 AUTH_PROVIDER_DISPATCH_CALLER_REQUIRED_PATTERNS = {
-    "crates/crab-cli/src/auth/mod.rs": (
+    "cli/src/auth/mod.rs": (
         "::crab_auth::create_credential_provider",
         "fn credential_provider_config",
         "CredentialProviderConfig::AwsOidc",
@@ -790,7 +790,7 @@ AUTH_PROVIDER_DISPATCH_CALLER_REQUIRED_PATTERNS = {
         "CredentialProviderConfig::Static",
         "CredentialProviderConfig::None",
     ),
-    "crates/crab-cli/src/git/protected_push.rs": (
+    "cli/src/git/protected_push.rs": (
         "crab_auth::create_crab_auth_provider",
         "crate::auth::crab_auth_client_config",
     ),
@@ -1003,7 +1003,7 @@ READ_MODULE_SCAN_PATHS = (
     "crates/crab-read/src",
 )
 READ_REPLICA_CANDIDATE_SCAN_PATHS = (
-    "crates/crab-cli/src/replication/mod.rs",
+    "cli/src/replication/mod.rs",
 )
 READ_REPLICA_CANDIDATE_FORBIDDEN_PATTERNS = (
     re.compile(
@@ -1012,7 +1012,7 @@ READ_REPLICA_CANDIDATE_FORBIDDEN_PATTERNS = (
     ),
 )
 READ_PROBE_RESULT_SCAN_PATHS = (
-    "crates/crab-cli/src/replication/mod.rs",
+    "cli/src/replication/mod.rs",
 )
 READ_PROBE_RESULT_FORBIDDEN_PATTERNS = (
     "ReadReplicaProbeResult::Ready(",
@@ -1020,7 +1020,7 @@ READ_PROBE_RESULT_FORBIDDEN_PATTERNS = (
     "ReadyReadReplica {",
 )
 READ_FETCH_ADMISSION_SCAN_PATHS = (
-    "crates/crab-cli/src/git/remote_helper.rs",
+    "cli/src/git/remote_helper.rs",
 )
 READ_FETCH_ADMISSION_FORBIDDEN_PATTERNS = (
     "manifest_reachable_objects",
@@ -1029,7 +1029,7 @@ READ_FETCH_ADMISSION_FORBIDDEN_PATTERNS = (
     "std::collections::HashSet<&str>",
 )
 READ_REF_ADVERTISEMENT_SCAN_PATHS = (
-    "crates/crab-cli/src/git/remote_helper.rs",
+    "cli/src/git/remote_helper.rs",
 )
 READ_REF_ADVERTISEMENT_FORBIDDEN_PATTERNS = (
     "globset::GlobSet",
@@ -1118,27 +1118,27 @@ GIT_MODULE_SCAN_PATHS = (
     "crates/crab-git/src",
 )
 GIT_DELETED_CLI_OWNER_PATHS = (
-    "crates/crab-cli/src/git/facade.rs",
-    "crates/crab-cli/src/git/filter_attr_cache.rs",
-    "crates/crab-cli/src/git/odb_adapter.rs",
-    "crates/crab-cli/src/git/push_state.rs",
-    "crates/crab-cli/src/git/refname.rs",
-    "crates/crab-cli/src/git/reject_reason.rs",
-    "crates/crab-cli/src/git/walk.rs",
+    "cli/src/git/facade.rs",
+    "cli/src/git/filter_attr_cache.rs",
+    "cli/src/git/odb_adapter.rs",
+    "cli/src/git/push_state.rs",
+    "cli/src/git/refname.rs",
+    "cli/src/git/reject_reason.rs",
+    "cli/src/git/walk.rs",
 )
 GIT_PUSH_HEAD_SCAN_PATHS = (
-    "crates/crab-cli/src/git/push.rs",
-    "crates/crab-cli/src/git/capsule_push/mod.rs",
+    "cli/src/git/push.rs",
+    "cli/src/git/capsule_push/mod.rs",
 )
 GIT_PUSH_HEAD_FORBIDDEN_PATTERNS = (
     "try_find(\"HEAD\")",
     "resolve_local_head_at(",
     "resolve_head_symref",
 )
-GIT_TAG_PEEL_SCAN_PATHS = (*GIT_PUSH_HEAD_SCAN_PATHS, "crates/crab-cli/src/cmd/push.rs")
+GIT_TAG_PEEL_SCAN_PATHS = (*GIT_PUSH_HEAD_SCAN_PATHS, "cli/src/cmd/push.rs")
 GIT_TAG_PEEL_REQUIRED_DELEGATIONS = {
-    "crates/crab-cli/src/git/capsule_push/mod.rs": "crab_git::tag::peeled_revision_targets_at",
-    "crates/crab-cli/src/cmd/push.rs": "crab_git::tag::annotated_tag_refs_strict_at",
+    "cli/src/git/capsule_push/mod.rs": "crab_git::tag::peeled_revision_targets_at",
+    "cli/src/cmd/push.rs": "crab_git::tag::annotated_tag_refs_strict_at",
 }
 GIT_TAG_PEEL_FORBIDDEN_PATTERNS = (
     "peel_to_commit",
@@ -1148,24 +1148,24 @@ GIT_TAG_PEEL_FORBIDDEN_PATTERNS = (
 )
 STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS = {
     # Push policy no longer materializes remote packs; keep scanning its source.
-    "crates/crab-cli/src/git/push.rs": (),
-    "crates/crab-cli/src/git/remote_helper.rs": ("pack_path(", "pack_index_path("),
+    "cli/src/git/push.rs": (),
+    "cli/src/git/remote_helper.rs": ("pack_path(", "pack_index_path("),
     # Snapshot readers use the range-backed v2 installer; pack naming and
     # selection remain owned by crab-read.
-    "crates/crab-cli/src/read/mod.rs": ("crab_read::capsule_protocol::install_git_packs_from_store(",),
-    "crates/crab-cli/src/cmd/gc/mod.rs": ("pack_path(", "pack_metadata_path("),
-    "crates/crab-cli/src/cmd/fsck_store/mod.rs": ("repo_pack_path(",),
-    "crates/crab-cli/src/cmd/fsck_store/tests.rs": (
+    "cli/src/read/mod.rs": ("crab_read::capsule_protocol::install_git_packs_from_store(",),
+    "cli/src/cmd/gc/mod.rs": ("pack_path(", "pack_metadata_path("),
+    "cli/src/cmd/fsck_store/mod.rs": ("repo_pack_path(",),
+    "cli/src/cmd/fsck_store/tests.rs": (
         "pack_path(",
         "pack_metadata_path(",
     ),
-    "crates/crab-cli/src/cmd/repack.rs": (
+    "cli/src/cmd/repack.rs": (
         "root: crab_metadata::capsule_protocol::RootSnapshot,",
         "crab_storage::StoreLayout::with_global_prefix(",
         "crab_read::capsule_protocol::open_git_view_from_root(",
         "crab_remote::checkpoint::repack_capsule_repository_from_view(",
     ),
-    "crates/crab-cli/src/replication/mod.rs": ("check_capsule_read_replica_readiness(",),
+    "cli/src/replication/mod.rs": ("check_capsule_read_replica_readiness(",),
     "crates/crab-auth-server/src/receive/mod.rs": (
         "canonical_global_content_path(",
         "content_hash_from_path(",
@@ -1179,7 +1179,7 @@ STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS = {
     ),
 }
 STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS = {
-    "crates/crab-cli/src/git/push.rs": (
+    "cli/src/git/push.rs": (
         "read_manifest(",
         "write_manifest_cas(",
         "materialize_remote_git_packs(",
@@ -1187,7 +1187,7 @@ STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS = {
         "rebuild_split_commit_graph_from_remote_packs_if_current(",
         "rebuild_shallow_closure_index_from_remote_packs_if_current(",
     ),
-    "crates/crab-cli/src/cmd/repack.rs": (
+    "cli/src/cmd/repack.rs": (
         "read_manifest(",
         "write_manifest_cas(",
         "upload_segmented_bulk(",
@@ -1605,11 +1605,10 @@ METADATA_MODULE_SCAN_PATHS = (
     "crates/crab-metadata/src",
 )
 DELETED_METADATA_REEXPORT_ADAPTER_PATHS = (
-    "crates/crab-cli/src/metadata/file_index_lookup.rs",
+    "cli/src/metadata/file_index_lookup.rs",
 )
 DELETED_METADATA_REEXPORT_ADAPTER_SCAN_PATHS = (
-    "crates/crab-cli/src",
-    "crates/crab-cli/tests",
+    "cli",
     "crates",
     "server",
 )
@@ -1723,20 +1722,20 @@ WORKFLOW_MODULE_SCAN_PATHS = (
     "crates/crab-workflow/src",
 )
 DELETED_WORKFLOW_REEXPORT_ADAPTER_PATHS = (
-    "crates/crab-cli/src/workflow/template/mod.rs",
-    "crates/crab-cli/src/workflow/graph.rs",
-    "crates/crab-cli/src/workflow/lockfile.rs",
-    "crates/crab-cli/src/workflow/retry.rs",
-    "crates/crab-cli/src/workflow/run_state.rs",
-    "crates/crab-cli/src/workflow/state.rs",
-    "crates/crab-cli/src/workflow/status.rs",
-    "crates/crab-cli/src/workflow/yaml.rs",
-    "crates/crab-cli/src/workflow/migrate_dvc.rs",
+    "cli/src/workflow/template/mod.rs",
+    "cli/src/workflow/graph.rs",
+    "cli/src/workflow/lockfile.rs",
+    "cli/src/workflow/retry.rs",
+    "cli/src/workflow/run_state.rs",
+    "cli/src/workflow/state.rs",
+    "cli/src/workflow/status.rs",
+    "cli/src/workflow/yaml.rs",
+    "cli/src/workflow/migrate_dvc.rs",
 )
 DELETED_WORKFLOW_REEXPORT_ADAPTER_SCAN_PATHS = (
-    "crates/crab-cli/src/workflow",
-    "crates/crab-cli/src/cmd",
-    "crates/crab-cli/tests",
+    "cli/src/workflow",
+    "cli/src/cmd",
+    "cli/tests",
 )
 DELETED_WORKFLOW_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "crate::workflow::template",
@@ -4021,12 +4020,12 @@ def check_xet_owner_imports(metadata: dict) -> bool:
 
 def check_storage_provider_identity_helpers(root: Path) -> bool:
     violations: list[str] = []
-    config_path = root / "crates/crab-cli/src/core/config.rs"
+    config_path = root / "cli/src/core/config.rs"
     config_text = config_path.read_text(encoding="utf-8")
 
     for helper in STORAGE_PROVIDER_REQUIRED_HELPERS:
         if helper not in config_text:
-            violations.append(f"crates/crab-cli/src/core/config.rs: missing StorageProvider helper {helper}")
+            violations.append(f"cli/src/core/config.rs: missing StorageProvider helper {helper}")
 
     for scan_path in STORAGE_PROVIDER_HELPER_SCAN_PATHS:
         path = root / scan_path
@@ -4613,7 +4612,7 @@ def check_git_push_head_authority(root: Path) -> bool:
             violations.append(f"{scan_path}: push owner source is missing")
             continue
         text = path.read_text(encoding="utf-8")
-        if scan_path == "crates/crab-cli/src/git/capsule_push/mod.rs" and (
+        if scan_path == "cli/src/git/capsule_push/mod.rs" and (
             "current_branch_is_denied(config, root.head(), &spec.dst)" not in text
         ):
             violations.append(
@@ -4966,11 +4965,11 @@ def check_deleted_metadata_reexport_adapters_removed(root: Path) -> bool:
         if (root / adapter_path).exists():
             violations.append(f"{adapter_path}: remove CLI metadata re-export Adapter")
 
-    metadata_mod_path = root / "crates/crab-cli/src/metadata/mod.rs"
+    metadata_mod_path = root / "cli/src/metadata/mod.rs"
     if metadata_mod_path.is_file():
         metadata_mod_text = metadata_mod_path.read_text(encoding="utf-8")
         if "pub mod file_index_lookup;" in metadata_mod_text:
-            violations.append("crates/crab-cli/src/metadata/mod.rs: pub mod file_index_lookup;")
+            violations.append("cli/src/metadata/mod.rs: pub mod file_index_lookup;")
 
     for scan_path in DELETED_METADATA_REEXPORT_ADAPTER_SCAN_PATHS:
         path = root / scan_path
@@ -5063,7 +5062,7 @@ def check_deleted_workflow_reexport_adapters_removed(root: Path) -> bool:
         if (root / adapter_path).exists():
             violations.append(f"{adapter_path}: remove CLI workflow re-export Adapter")
 
-    workflow_mod_path = root / "crates/crab-cli/src/workflow/mod.rs"
+    workflow_mod_path = root / "cli/src/workflow/mod.rs"
     if workflow_mod_path.is_file():
         workflow_mod_text = workflow_mod_path.read_text(encoding="utf-8")
         for module_name in (
@@ -5079,7 +5078,7 @@ def check_deleted_workflow_reexport_adapters_removed(root: Path) -> bool:
         ):
             module_decl = f"pub mod {module_name};"
             if module_decl in workflow_mod_text:
-                violations.append(f"crates/crab-cli/src/workflow/mod.rs: {module_decl}")
+                violations.append(f"cli/src/workflow/mod.rs: {module_decl}")
 
     for scan_path in DELETED_WORKFLOW_REEXPORT_ADAPTER_SCAN_PATHS:
         path = root / scan_path

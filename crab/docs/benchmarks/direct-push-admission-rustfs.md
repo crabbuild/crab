@@ -118,7 +118,7 @@ No active pins remained. Versioned buckets can retain noncurrent versions
 and delete markers. Apply the provider's request and retention prices for
 a monetary estimate.
 
-The [request regression test](../../../crates/crab-cli/src/git/capsule_push/tests/mod.rs)
+The [request regression test](../../../cli/src/git/capsule_push/tests/mod.rs)
 counts at the backend boundary. A non-compacting push on a larger repository
 still reads one ref and one root. Body sizes depend on the ref frontier and
 pack. The first writer after a destructive sweep adds a control CAS. Writers
@@ -188,7 +188,7 @@ Compare the previous release build from `11d0c636c15` (the code merged in
 lint cleanup and rebase. The changed source files matched `14778787df9`
 byte for byte. Both builds used the no-FUSE release features above and
 the same local RustFS version. The stream is
-[opt-in](../../../crates/crab-cli/docs/storage.md#stream-consecutive-git-updates).
+[opt-in](../../../cli/docs/storage.md#stream-consecutive-git-updates).
 Ordinary one-shot pushes still acquire and release their own pin.
 
 1. Use separate prefixes in one disposable bucket. For each variant seed
@@ -371,7 +371,7 @@ No timed push finished under 100 ms.** This section compares main
 binary was built before committing, so it prints its parent `26ea0aad536`.
 
 Use the [release build](#what-to-reproduce) and a fresh local RustFS.
-Enable [branch grants](../../../crates/crab-cli/docs/storage.md#reduce-requests-for-repeated-branch-pushes)
+Enable [branch grants](../../../cli/docs/storage.md#reduce-requests-for-repeated-branch-pushes)
 only in candidate writer checkouts after upgrading every participant.
 
 1. Seed both repository prefixes with the candidate using default settings.
@@ -505,7 +505,7 @@ No storage settings, publication fences or acknowledgement order changed.
 A simple named direct remote now needs one effective Git config read.
 Ambiguous targets, push URLs and rewrite rules retain Git resolution.
 On the grant path, the checked single-parent walk can supply a
-[small pack](../../../crates/crab-cli/src/git/capsule_push/small_pack.rs)
+[small pack](../../../cli/src/git/capsule_push/small_pack.rs)
 of at most 64 full objects and 64 KiB, both before and after encoding.
 The CLI verifies reconstructed IDs, types and bytes. Pointers, shallow
 history, merges and larger changes retain the general path.

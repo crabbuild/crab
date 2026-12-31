@@ -2,7 +2,7 @@
 
 ## Overview
 
-Compare two revisions of a tracked file. The [CLI](../../../crates/crab-cli/src/diff/)
+Compare two revisions of a tracked file. The [CLI](../../../cli/src/diff/)
 resolves pointers and shard metadata. [crab-diff](../../../crates/crab-diff/README.md)
 compares the chunk sequences without downloading full payloads.
 
@@ -197,4 +197,4 @@ canonical chunk-sequence comparator was used. Existing consumers can continue
 reading `added_segments`, `removed_segments`, `delta_bytes`, and
 `changed_byte_ranges`; new consumers should prefer `chunk_metrics`.
 
-Source: `crates/crab-cli/src/cmd/diff_driver.rs`
+Source: `cli/src/cmd/diff_driver.rs`

@@ -47,10 +47,10 @@ or stop with `docker compose -p crab-demo down` to keep your work.
 With the [Hugging Face Hub listener](docs/huggingface.md) enabled, teams can
 upload and download models and datasets with `hf`.
 
-For the CLI in this checkout, see [hosted sign-in](../crates/crab-cli/README.md#sign-in-to-crab-server)
+For the CLI in this checkout, see [hosted sign-in](../cli/README.md#sign-in-to-crab-server)
 and [server API coverage](docs/github-api.md#crab-cli-extensions). The CLI
 uses Git over HTTPS for managed repositories and can also
-[access object storage directly](../crates/crab-cli/docs/storage.md).
+[access object storage directly](../cli/docs/storage.md).
 
 ## How it works
 

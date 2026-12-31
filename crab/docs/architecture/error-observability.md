@@ -16,7 +16,7 @@ Performance counters       → crab stat perf
 ```
 
 See [the error catalog guide](../guides/errors.md) and
-[CLI core](../../../crates/crab-cli/src/core/).
+[CLI core](../../../cli/src/core/).
 
 ## Error Type: CrabError
 
@@ -109,7 +109,7 @@ Each error variant maps to a specific exit code for scripting:
 | 8 | Internal error | Internal |
 | 9 | Cancelled | Cancelled |
 
-Source: `crates/crab-cli/src/core/error/mod.rs`
+Source: `cli/src/core/error/mod.rs`
 
 ## Error Catalog
 
@@ -122,7 +122,7 @@ codes (e.g., `CRAB-E0017`). Each entry includes:
 
 Users look up codes with `crab errors CRAB-E0017`.
 
-Source: `crates/crab-cli/src/core/error_catalog.rs`
+Source: `cli/src/core/error_catalog.rs`
 
 ## Cancellation
 
@@ -174,7 +174,7 @@ The tracing subscriber is installed before the tokio runtime starts, ensuring
 runtime-internal spans are captured. Log output goes to files in
 `~/.crab/logs/` (or `$CRAB_LOG_DIR`).
 
-Source: `crates/crab-cli/src/core/tracing_init.rs`
+Source: `cli/src/core/tracing_init.rs`
 
 ## Metrics
 
@@ -206,7 +206,7 @@ struct MetricsSummary {
 Counters are persisted to `.crab/perf-state.json` and viewable via
 `crab stat perf`.
 
-Source: `crates/crab-cli/src/core/metrics.rs`
+Source: `cli/src/core/metrics.rs`
 
 ## AppContext
 
@@ -220,4 +220,4 @@ struct AppContext {
 }
 ```
 
-Source: `crates/crab-cli/src/core/context.rs`
+Source: `cli/src/core/context.rs`

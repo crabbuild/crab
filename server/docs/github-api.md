@@ -112,7 +112,7 @@ A receipt alone does not establish publication. Check the PR identity,
 reviewed head, merged state and merge commit. Recover a lost response with
 a read of that PR. Do not repeat the mutation automatically.
 
-The [Crab CLI](../../crates/crab-cli/README.md#collaborate-on-crab-server) selects
+The [Crab CLI](../../cli/README.md#collaborate-on-crab-server) selects
 `StatusCheckRollup.crabComplete` to verify that the server read every
 native check-run page. A commit supports up to 100 runs. Older peers that
 omit this field cannot confirm complete results.
@@ -150,11 +150,11 @@ or load branch settings to resolve an address.
 
 Keep all filters unchanged when continuing from `next`. A scope or
 permission change can invalidate a continuation. See the
-[CLI examples](../../crates/crab-cli/README.md#search-and-check-personal-work).
+[CLI examples](../../cli/README.md#search-and-check-personal-work).
 
 ### Repository administration
 
-The [hosted commands](../../crates/crab-cli/README.md#administer-hosted-repositories)
+The [hosted commands](../../cli/README.md#administer-hosted-repositories)
 use these Crab Server extensions. REST creation accepts `auto_init`,
 `gitignore_template` and `license_template`. GraphQL accepts `crabAddReadme`,
 `crabGitignoreTemplate` and `crabLicenseTemplate`. The native creation handler
@@ -198,11 +198,11 @@ current permissions. Each path selects a fixed native operation.
 
 Inspect state after a lost response before issuing another write. A queued
 request or accepted transfer can outlive the client. See the
-[CLI examples](../../crates/crab-cli/README.md#manage-issue-discussions).
+[CLI examples](../../cli/README.md#manage-issue-discussions).
 
 ### Projects and effective rulesets
 
-The [planning commands](../../crates/crab-cli/README.md#plan-work-with-projects) use
+The [planning commands](../../cli/README.md#plan-work-with-projects) use
 `/api/v3/crab/repos/{owner}/{repo}` with `repo` scope or
 `/api/v3/crab/orgs/{organization_uuid}` with both `repo` and `read:org`.
 The native [project APIs](projects.md) enforce current board permissions,
@@ -230,7 +230,7 @@ protection. A check never grants permission or reserves a ref.
 
 ### Hosted Git releases
 
-The [Crab release commands](../../crates/crab-cli/README.md#publish-a-git-release)
+The [Crab release commands](../../cli/README.md#publish-a-git-release)
 use a Crab extension under `/api/v3/crab/repos/{owner}/{repo}/releases`.
 A personal token needs `repo` scope. Repository grants and the
 [native release API](repository-apis.md#create-and-manage-releases) govern

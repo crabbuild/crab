@@ -43,7 +43,7 @@ migration or resets data.
 The `CRBROOT2` envelope distinguishes linked format 2 from unpublished
 development layouts. The tagged `CRBROOT1` envelope is valid only for format 1.
 
-[Root format 2](../../crab-cli/docs/storage.md#linked-history-in-root-format-2)
+[Root format 2](../../../cli/docs/storage.md#linked-history-in-root-format-2)
 keeps the newest run pointers in each committed or prepared state. Once a state
 lists three, the next run stores that full page under the ref name in its
 authenticated footer. The head records how many older publications precede its

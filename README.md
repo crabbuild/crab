@@ -15,7 +15,7 @@
   <a href="server/README.md">Crab Server</a> ·
   <a href="server/deploy/README.md">Deployment</a> ·
   <a href="server/docs/README.md">Server reference</a> ·
-  <a href="crates/crab-cli/README.md">Crab CLI</a> ·
+  <a href="cli/README.md">Crab CLI</a> ·
   <a href="https://crab.build">Website</a>
 </p>
 
@@ -54,7 +54,7 @@ awaits [native Cellar verification](server/CELLAR.md).
 | [Web browser](server/docs/browser.md) | Browse files and history, review changes, and query datasets in Data Studio. |
 | [Hugging Face CLI (`hf`)](server/docs/huggingface.md) | Download and upload models and datasets through the optional Hugging Face Hub endpoint. |
 
-For hosted commands in this checkout, see [Crab CLI sign-in](crates/crab-cli/README.md#sign-in-to-crab-server).
+For hosted commands in this checkout, see [Crab CLI sign-in](cli/README.md#sign-in-to-crab-server).
 
 ## How Crab Server works
 
@@ -73,7 +73,7 @@ the configured object store.
 
 <a href="https://github.com/crabbuild/crab/releases/latest"><img src="https://img.shields.io/github/v/release/crabbuild/crab?display_name=tag&amp;label=CLI" alt="Latest CLI release"></a>
 
-For a serverless Git remote, use the [Crab CLI](crates/crab-cli/README.md).
+For a serverless Git remote, use the [Crab CLI](cli/README.md).
 The `crab` executable also runs as `git-remote-crab` for `crab://` remotes.
 This workflow uses your storage credentials and runs independently of
 Crab Server.
@@ -111,7 +111,7 @@ Open crab/hello in the browser
 | Sign-in, APIs or Git hosting | [Server build](server/README.md#from-source) and [request routing](server/docs/architecture.md) |
 | Browser behavior | [UI ownership](packages/ui/README.md#ownership) |
 | Desktop app | [Electron and the Rust sidecar](packages/desktop/README.md) |
-| CLI commands | [Development and local tests](crates/crab-cli/README.md#development) |
+| CLI commands | [Development and local tests](cli/README.md#development) |
 | File storage and reads | [Metadata](crates/crab-metadata/README.md), [reconstruction](crates/crab-read/README.md) and [crate map](crab/docs/architecture/README.md) |
 | Website or published docs | [Web project](packages/web/README.md) |
 

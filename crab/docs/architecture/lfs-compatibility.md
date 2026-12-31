@@ -19,7 +19,7 @@ repository-scoped Crab configuration and direct cloud authorization. The
 support contract below is the release boundary; tests and qualification
 evidence must name the profile they prove.
 
-Source: `crates/crab-cli/src/lfs/`
+Source: `cli/src/lfs/`
 
 ## Support matrix
 
@@ -93,7 +93,7 @@ size 10737418240
 shard-hint a1b2c3d4...  (optional)
 ```
 
-Source: `crates/crab-cli/src/lfs/detect.rs`, `crates/crab-git/src/lfs_pointer.rs`
+Source: `cli/src/lfs/detect.rs`, `crates/crab-git/src/lfs_pointer.rs`
 
 ## LFS Object Storage
 
@@ -143,7 +143,7 @@ multipart part concurrency for its current object. A per-process logical-byte
 budget and configured transfer bandwidth cap are enforced by the same
 coordinator.
 
-Source: `crates/crab-cli/src/lfs/transfer_agent.rs`
+Source: `cli/src/lfs/transfer_agent.rs`
 
 ## Batch Resolver
 
@@ -163,7 +163,7 @@ The `BatchResolver` determines which LFS objects need transfer:
 3. Check local `.git/lfs/objects/` → filter to missing OIDs
 4. Concurrent downloads from remote
 
-Source: `crates/crab-cli/src/lfs/batch.rs`
+Source: `cli/src/lfs/batch.rs`
 
 ## Advisory File Locking
 
@@ -184,7 +184,7 @@ Content: {"path":"models/large.bin","owner":"user@example.com","id":"...","locke
 | Force-unlock | CAS tombstone without owner check |
 | List | List objects under `lfs/locks/` prefix |
 
-Source: `crates/crab-lfs/src/lock.rs`, `crates/crab-cli/src/cmd/lfs/locks.rs`
+Source: `crates/crab-lfs/src/lock.rs`, `cli/src/cmd/lfs/locks.rs`
 
 Direct repositories use `crab lfs` commands. The standalone custom-transfer
 protocol covers uploads and downloads. Hosted repositories expose the Git LFS
@@ -203,7 +203,7 @@ The migration engine rewrites git history to convert between formats:
 | `migrate import --from-crab` | Crab pointers → LFS pointers |
 | `migrate export --to-crab` | LFS pointers → crab pointers |
 
-Source: `crates/crab-cli/src/lfs/migrate.rs`
+Source: `cli/src/lfs/migrate.rs`
 
 ## Configuration
 
@@ -220,7 +220,7 @@ Git LFS's lower-priority tracked `.lfsconfig` behavior:
 Key settings: `lfs.concurrenttransfers`, `lfs.fetchinclude`,
 `lfs.fetchexclude`, `lfs.transfer.maxretries`.
 
-Source: `crates/crab-cli/src/lfs/config.rs`
+Source: `cli/src/lfs/config.rs`
 
 ## Comparison with Official git-lfs
 

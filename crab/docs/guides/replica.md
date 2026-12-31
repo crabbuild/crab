@@ -1147,7 +1147,7 @@ coordinator variables. This keeps DynamoDB, Spanner, and Cosmos DB smoke runs
 isolated instead of certifying three coordinators against one shared repo
 prefix.
 
-The ignored live test harness in `crates/crab-cli/tests/replica_live_control_plane.rs`
+The ignored live test harness in `cli/tests/replica_live_control_plane.rs`
 compiles in normal test runs and only talks to cloud providers when explicitly
 enabled. Run it first without mutation to prove live status paths:
 
@@ -1366,8 +1366,8 @@ cloud mutation.
 
 The retained control-plane and cross-region smoke
 evidence formats are published as
-`crates/crab-cli/schemas/replica.live-control-plane.evidence.json` and
-`crates/crab-cli/schemas/replica.live-smoke.evidence.json`, and are advertised by
+`cli/schemas/replica.live-control-plane.evidence.json` and
+`cli/schemas/replica.live-smoke.evidence.json`, and are advertised by
 `crab version --json`. Live harnesses write artifacts under
 `<evidence-dir>/<run-id>/<harness>/<provider>/` so all-provider enterprise runs
 can execute without filename collisions; the verifier scans recursively.

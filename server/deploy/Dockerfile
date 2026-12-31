@@ -19,6 +19,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY vendor/nfs3_server/ vendor/nfs3_server/
 COPY crab/ crab/
 COPY crates/ crates/
+COPY cli/ cli/
 COPY server/ server/
 COPY packages/desktop/agent/ packages/desktop/agent/
 COPY packages/ui/.npmrc packages/ui/package.json packages/ui/package-lock.json packages/ui/index.html packages/ui/tsconfig.json packages/ui/vite.config.ts packages/ui/build-manifest.ts packages/ui/

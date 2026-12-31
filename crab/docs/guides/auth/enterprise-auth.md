@@ -1,6 +1,6 @@
 # Enterprise Authentication
 
-Choose how the [direct-storage CLI](../../../../crates/crab-cli/README.md)
+Choose how the [direct-storage CLI](../../../../cli/README.md)
 gets credentials. For a hosted team, start with [Crab Server sign-in](../../../../server/docs/sign-in.md).
 
 ```text

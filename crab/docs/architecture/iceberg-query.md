@@ -2597,7 +2597,7 @@ claiming the first can select a different commit.
 
 [Repository GC](../../../crates/crab-remote/src/repository_gc.rs) clears all
 additional deletion candidates while any live reader claim exists. This
-protects [table candidates](../../../crates/crab-cli/src/cmd/gc/iceberg.rs) conservatively.
+protects [table candidates](../../../cli/src/cmd/gc/iceberg.rs) conservatively.
 Keep waiting time short, bound concurrent claims and observe deferred cleanup.
 A query job document by itself is invisible to GC.
 

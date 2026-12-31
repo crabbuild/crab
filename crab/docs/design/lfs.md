@@ -147,7 +147,7 @@ classify(blob: &[u8]) → PointerKind
      anything else                                  → NotAPointer
 ```
 
-**Source:** `crates/crab-cli/src/lfs/detect.rs`, `crates/crab-git/src/lfs_pointer.rs`
+**Source:** `cli/src/lfs/detect.rs`, `crates/crab-git/src/lfs_pointer.rs`
 
 -----
 
@@ -245,7 +245,7 @@ Pointer Blob from Git ODB
         Existing hydration path (fetch xorb chunks, reconstruct)
 ```
 
-**Source:** `crates/crab-cli/src/git/filter_process.rs`, `crates/crab-cli/src/git/clean.rs`
+**Source:** `cli/src/git/filter_process.rs`, `cli/src/git/clean.rs`
 
 -----
 
@@ -326,7 +326,7 @@ multipart upload IDs or download offsets across process restarts. This keeps
 the direct profile provider-neutral and bounded, while cross-process resume
 remains a production follow-up rather than an implied compatibility guarantee.
 
-**Source:** `crates/crab-cli/src/lfs/transfer_agent.rs`
+**Source:** `cli/src/lfs/transfer_agent.rs`
 
 -----
 
@@ -381,7 +381,7 @@ crab lfs fetch [--include *.bin] [--exclude docs/*]
 in the working tree with actual file content (equivalent to
 `crab lfs checkout` after fetch).
 
-**Source:** `crates/crab-cli/src/lfs/batch.rs`
+**Source:** `cli/src/lfs/batch.rs`
 
 -----
 
@@ -436,7 +436,7 @@ During `git push`, the pre-push hook checks whether any files being
 pushed are locked by another user. If conflicts are found, the push
 warns the user and requires `--force` to proceed.
 
-**Source:** `crates/crab-cli/src/cmd/lfs/locks.rs`
+**Source:** `cli/src/cmd/lfs/locks.rs`
 
 Direct repositories use `crab lfs` commands. The standalone custom-transfer
 protocol covers uploads and downloads. Hosted repositories expose the Git LFS
@@ -519,7 +519,7 @@ crab lfs migrate export --to-crab --include "*.bin"
 - Interrupted migration leaves original refs intact
 - Missing LFS objects abort the export with a list of missing OIDs
 
-**Source:** `crates/crab-cli/src/lfs/migrate.rs`
+**Source:** `cli/src/lfs/migrate.rs`
 
 -----
 

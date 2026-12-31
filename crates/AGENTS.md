@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Scoped rules for `crates/`. Root `AGENTS.md` also applies.
+Scoped rules for `crates/`, `cli/` and `server/`. Root `AGENTS.md` also applies.
 
 ## Purpose
 
@@ -113,7 +113,7 @@ status. Release evidence must exercise the native implementation.
 - Hydration, fetch, and VFS reads share canonical selection and reconstruction behavior. One-sided fixes require sibling-surface proof.
 - Mount teardown releases leases, IPC resources, background tasks, and filesystem handles on every exit path.
 - Credentials and tokens never enter logs, errors, cache keys, fixtures, or persisted config unless the format explicitly encrypts them.
-- Public contract changes require consumer proof across `crates/crab-cli/` and sibling crates as applicable.
+- Public contract changes require consumer proof across `cli/` and sibling crates as applicable.
 
 ## Validation
 

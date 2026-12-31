@@ -2,7 +2,7 @@
 
 ## Overview
 
-For the CLI, follow [the configuration loader](../../../crates/crab-cli/src/core/config.rs)
+For the CLI, follow [the configuration loader](../../../cli/src/core/config.rs)
 to see where a value came from. Inspect the result in a configured worktree.
 
 ```sh
@@ -230,7 +230,7 @@ crab config set checkout.lazy true  # Write a value
 
 For array keys (`include`, `exclude`), `set` appends rather than replaces.
 
-Source: `crates/crab-cli/src/cmd/config.rs`
+Source: `cli/src/cmd/config.rs`
 
 ## Environment Variables
 

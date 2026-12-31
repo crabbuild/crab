@@ -178,7 +178,7 @@ strict readers reject the optional control and head fields while present.
 
 ## In-place publication handoff
 
-[Live migration](../../crab-cli/docs/storage.md#hand-off-a-live-repository)
+[Live migration](../../../cli/docs/storage.md#hand-off-a-live-repository)
 keeps Git at one physical prefix. Paired writers supply the shared prefix
 first and repository second. Plain Git uses `acquire_git_writer` or a
 direct pin. Both check the active shared prefix after claiming admission. Shared retention protects

@@ -17,7 +17,7 @@ and [acceptance tests](#end-to-end-acceptance-tests) for proof.
 
 **Implementation status.** Phase A has moved the storage and data commands
 and removed the obsolete administration client and desktop picker. See the
-[upgrade guide](../../../crates/crab-cli/README.md#upgrade-serverless-commands)
+[upgrade guide](../../../cli/README.md#upgrade-serverless-commands)
 for the new spellings.
 
 The [RustFS smoke test](../../scripts/e2e/run_serverless_git_rustfs.py)
@@ -39,7 +39,7 @@ identities for the selected host.
 ### Browser sign-in
 
 Phase E also adds [browser approval](../../../server/docs/sign-in.md#crab-cli-browser-approval).
-Interactive login defaults to `--web`. The [CLI](../../../crates/crab-cli/src/cmd/hosted/device.rs)
+Interactive login defaults to `--web`. The [CLI](../../../cli/src/cmd/hosted/device.rs)
 prints a code and a same-origin URL on stderr. Use `--headless` to skip browser
 launch. The [consent page](../../../packages/ui/src/app/device-login.tsx) asks
 for explicit approval. The [server](../../../server/src/auth/device.rs)
@@ -47,8 +47,8 @@ issues a one-day `repo read:org` token through the same authority as Settings.
 Manual login with `--with-token` remains available.
 See the [CLI reference](https://crab.build/docs/cli/reference/crab-auth).
 
-Phases C and D now include [Git credentials](../../../crates/crab-cli/src/cmd/hosted/git.rs)
-and [repository commands](../../../crates/crab-cli/src/cmd/hosted/repo.rs).
+Phases C and D now include [Git credentials](../../../cli/src/cmd/hosted/git.rs)
+and [repository commands](../../../cli/src/cmd/hosted/repo.rs).
 The CLI supports explicit Git setup, personal and organization creation,
 `--clone`, owner lists, detail and HTTPS cloning. The
 [hosted scenario](../../scripts/e2e/hosted_git.py) runs a standalone
@@ -72,7 +72,7 @@ public organization repository and a contributor's personal fork. It covers
 search, a draft PR, checkout and diff, head-bound reviews, checks, merge,
 guarded cleanup and independent verification of the resulting Git history.
 
-See [the CLI guide](../../../crates/crab-cli/README.md#collaborate-on-crab-server).
+See [the CLI guide](../../../cli/README.md#collaborate-on-crab-server).
 The check fixture publishes 100 runs and a status, crossing native and GraphQL page
 boundaries. `pr checks` requires `StatusCheckRollup.crabComplete`. Older
 servers could report a successful partial total after the first 30 runs.
@@ -89,7 +89,7 @@ After merge the CLI refreshes the preview and posts the source UUID, version,
 saved head and request ID to the same path. A cleanup retry cannot merge a
 second time. PR cleanup refuses to delete a fork or retarget stacked branches.
 
-Phase I adds [hosted repository administration](../../../crates/crab-cli/README.md#administer-hosted-repositories)
+Phase I adds [hosted repository administration](../../../cli/README.md#administer-hosted-repositories)
 and [guarded API operations](../../../server/docs/github-api.md#repository-administration).
 The [administration scenario](../../scripts/e2e/hosted_admin.py) uses two
 accounts, Git and Chromium. It checks initial files, versioned edits,
@@ -135,7 +135,7 @@ and initial publication share a tracked task so a disconnected caller cannot
 interrupt the handoff between them.
 
 Phase I-B begins with remote selection, hosted Git push and ship,
-[`repo create --source DIR [--remote NAME] [--push]`](../../../crates/crab-cli/src/cmd/hosted/source.rs) and
+[`repo create --source DIR [--remote NAME] [--push]`](../../../cli/src/cmd/hosted/source.rs) and
 [Git LFS qualification](../../scripts/e2e/hosted_publication.py). Use
 `--publication` with Git LFS installed. The client receives no bucket
 credentials.
@@ -157,7 +157,7 @@ a 4 KiB edit, rejection of invalid batches and session recovery. Recovery
 covers object data within a live server process. Ref and expected-tip
 receipts and reconciliation of uncertain Git publication remain open.
 
-Phase J adds [issue and PR operations](../../../crates/crab-cli/README.md#manage-issue-discussions)
+Phase J adds [issue and PR operations](../../../cli/README.md#manage-issue-discussions)
 through [guarded discussion endpoints](../../../server/docs/github-api.md#issue-and-pull-request-operations).
 The [two-account scenario](../../scripts/e2e/hosted_discussions.py) checks
 lock enforcement, pin order, transfers, linked branches, retargeting,
@@ -171,8 +171,8 @@ adds no per-file storage operations. Diff evaluation, ref writes and
 background jobs use native paths. Checking transfer or merge progress
 requires an explicit read from the CLI.
 
-Phase K adds [snapshot reads](../../../crates/crab-cli/README.md#browse-hosted-files),
-[workspace search and personal work](../../../crates/crab-cli/README.md#search-and-check-personal-work)
+Phase K adds [snapshot reads](../../../cli/README.md#browse-hosted-files),
+[workspace search and personal work](../../../cli/README.md#search-and-check-personal-work)
 using the [native read routes](../../../server/docs/github-api.md#browsing-search-and-personal-work).
 The [discovery scenario](../../scripts/e2e/hosted_discovery.py) compares Git
 object IDs and binary bytes across a branch update, searches a historical
@@ -190,7 +190,7 @@ visible repositories on the server. Workspace code search scans at most
 four repositories and 32 paths per repository on the unindexed path.
 There is no idle polling or client-side repository traversal.
 
-Phase L adds [project operations](../../../crates/crab-cli/README.md#plan-work-with-projects)
+Phase L adds [project operations](../../../cli/README.md#plan-work-with-projects)
 and [effective rulesets](../../../server/docs/github-api.md#projects-and-effective-rulesets).
 The [planning scenario](../../scripts/e2e/hosted_planning.py) reads a CLI-created
 board in Chromium, races item updates, revokes access to linked work and compares
@@ -206,7 +206,7 @@ The adapter adds no object-store scans, per-file requests or idle polling.
 
 ### Release commands
 
-Phase M adds [hosted Git releases](../../../crates/crab-cli/README.md#publish-a-git-release)
+Phase M adds [hosted Git releases](../../../cli/README.md#publish-a-git-release)
 through the [Crab token routes](../../../server/docs/github-api.md#hosted-git-releases).
 The [release scenario](../../scripts/e2e/hosted_releases.py) uses a writer,
 a reader, native browser requests and a fresh Git clone. It tests a moving
@@ -543,9 +543,9 @@ Installed executable
 
 | Owner | Implementation |
 | --- | --- |
-| [CLI entry](../../../crates/crab-cli/src/main.rs), [help](../../../crates/crab-cli/src/cmd/help.rs) and [parser tests](../../../crates/crab-cli/src/tests.rs) | Parse the effective command once, accounting for symlink invocation and global options. Keep output mode and schema selection beside dispatch. Isolate hosted startup before project environment loading, logging and first-run output. Preserve the special Git forwarding, helper, coordinator and mount startup contracts. |
-| [Hosted commands](../../../crates/crab-cli/src/cmd/hosted/mod.rs) | Keep clap definitions, prompts, validation, request sequencing and rendering per family. Add modules as each family lands. The command owns partial outcomes and decides whether a second side effect is safe. |
-| [HTTP client](../../../crates/crab-cli/src/cmd/hosted/client.rs), [repository selection](../../../crates/crab-cli/src/cmd/hosted/repo.rs) and [Git](../../../crates/crab-cli/src/cmd/hosted/git.rs) | Share origin/remote selection, authenticated HTTP, pagination and Git execution. Use the existing Tokio cancellation path and [CLI dependencies](../../../crates/crab-cli/Cargo.toml). Deserialize narrow response types. Keep GraphQL documents beside the operation and send variables separately. |
+| [CLI entry](../../../cli/src/main.rs), [help](../../../cli/src/cmd/help.rs) and [parser tests](../../../cli/src/tests.rs) | Parse the effective command once, accounting for symlink invocation and global options. Keep output mode and schema selection beside dispatch. Isolate hosted startup before project environment loading, logging and first-run output. Preserve the special Git forwarding, helper, coordinator and mount startup contracts. |
+| [Hosted commands](../../../cli/src/cmd/hosted/mod.rs) | Keep clap definitions, prompts, validation, request sequencing and rendering per family. Add modules as each family lands. The command owns partial outcomes and decides whether a second side effect is safe. |
+| [HTTP client](../../../cli/src/cmd/hosted/client.rs), [repository selection](../../../cli/src/cmd/hosted/repo.rs) and [Git](../../../cli/src/cmd/hosted/git.rs) | Share origin/remote selection, authenticated HTTP, pagination and Git execution. Use the existing Tokio cancellation path and [CLI dependencies](../../../cli/Cargo.toml). Deserialize narrow response types. Keep GraphQL documents beside the operation and send variables separately. |
 | [crab-auth token storage](../../../crates/crab-auth/src/token_cache.rs) | Share locking, encryption and atomic persistence mechanics with a distinct typed opaque-credential store. No HTTP command or server policy in this crate. |
 | [Server router](../../../server/src/server/http/mod.rs), [GitHub API](../../../server/src/github/mod.rs) and [native dispatch](../../../server/src/github/native.rs) | Keep one path per operation. Add missing GitHub-compatible translations here. Re-enter the native HTTP boundary with the delegated principal and resolved UUID. Native owners retain grants, revisions, lifecycle, audit and publication. |
 | [Account credentials](../../../server/src/auth/account_credentials/authority.rs) and [profile UI](../../../packages/ui/src/features/profile/personal-access-tokens.tsx) | Own credential issuance and revocation. Add consent in the embedded UI and use the existing session and security audit authorities. |
@@ -564,11 +564,11 @@ mode, network probe to select a protocol or retry via a different service.
 | Invocation | Resolution and owner |
 | --- | --- |
 | `crab repo clone team/models` | Resolve a hosted origin and account, validate the server's HTTPS clone URL, then run Git. Do not pass the shorthand through the direct clone wrapper. |
-| `crab clone team/models` | A relative path stays local. Use `crab repo clone` for hosted shorthand. [Clone](../../../crates/crab-cli/src/cmd/clone.rs) uses a scoped helper for HTTPS clone URLs on signed-in hosts. Other Git sources keep ordinary Git credentials. Only `crab://` invokes storage setup. |
-| `crab configure s3://bucket/models` | [Configure](../../../crates/crab-cli/src/cmd/configure.rs) initializes Git and the remote repository, installs drivers and sets tracking. [Init](../../../crates/crab-cli/src/cmd/init.rs) selects `origin` if absent, otherwise `crab`. Hosted setup must never call this path or repoint an existing storage remote. |
-| Git clone, fetch or push | Git uses its selected transport. HTTPS uses Git credentials. For `crab://`, Git invokes [the remote helper](../../../crates/crab-cli/src/main.rs). Keep protocol streams free of prompts and banners. Preserve configured hooks and Git LFS. |
-| `crab push [REMOTE]`, `crab ship --remote NAME` | [Resolve the Git destination](../../../crates/crab-cli/src/cmd/hosted/publication.rs) before reading project configuration. Use scoped HTTPS credentials for Crab Server or the [native pipeline](../../../crates/crab-cli/src/cmd/push.rs) for `crab://`. [Ship](../../../crates/crab-cli/src/cmd/ship.rs) checks the destination before staging. Preserve `--no-push`. |
-| `crab pull --remote NAME` | [Pull](../../../crates/crab-cli/src/cmd/pull/mod.rs) selects an explicit fetch remote, the current branch remote or `origin`. Ignore push-only settings. Check the effective fetch URL and use the selected host login or the direct storage URL. Apply native hydration only to changed storage pointers. |
+| `crab clone team/models` | A relative path stays local. Use `crab repo clone` for hosted shorthand. [Clone](../../../cli/src/cmd/clone.rs) uses a scoped helper for HTTPS clone URLs on signed-in hosts. Other Git sources keep ordinary Git credentials. Only `crab://` invokes storage setup. |
+| `crab configure s3://bucket/models` | [Configure](../../../cli/src/cmd/configure.rs) initializes Git and the remote repository, installs drivers and sets tracking. [Init](../../../cli/src/cmd/init.rs) selects `origin` if absent, otherwise `crab`. Hosted setup must never call this path or repoint an existing storage remote. |
+| Git clone, fetch or push | Git uses its selected transport. HTTPS uses Git credentials. For `crab://`, Git invokes [the remote helper](../../../cli/src/main.rs). Keep protocol streams free of prompts and banners. Preserve configured hooks and Git LFS. |
+| `crab push [REMOTE]`, `crab ship --remote NAME` | [Resolve the Git destination](../../../cli/src/cmd/hosted/publication.rs) before reading project configuration. Use scoped HTTPS credentials for Crab Server or the [native pipeline](../../../cli/src/cmd/push.rs) for `crab://`. [Ship](../../../cli/src/cmd/ship.rs) checks the destination before staging. Preserve `--no-push`. |
+| `crab pull --remote NAME` | [Pull](../../../cli/src/cmd/pull/mod.rs) selects an explicit fetch remote, the current branch remote or `origin`. Ignore push-only settings. Check the effective fetch URL and use the selected host login or the direct storage URL. Apply native hydration only to changed storage pointers. |
 
 Preserve the [locator](../../../crates/crab-git/src/url.rs) distinction
 between direct buckets and retired service URLs. Reject the reserved
@@ -589,7 +589,7 @@ different repository before submitting. Never rewrite user Git config to
 force the match.
 
 Merely adding two remotes must not enable replication. Preserve explicitly
-configured [mirror hooks](../../../crates/crab-cli/src/cmd/mirror/pre_push.rs)
+configured [mirror hooks](../../../cli/src/cmd/mirror/pre_push.rs)
 as a separate workflow. A hook can publish to storage before a collaboration
 push. A rejected collaboration push can therefore leave a completed storage
 write.
@@ -630,7 +630,7 @@ direct prefixes separate, with distinct access grants.
    the lock and compare generations before committing a change. Refuse
    corrupt or inaccessible storage. Never fall back to plaintext.
 
-The [entry point](../../../crates/crab-cli/src/main.rs) selects the command
+The [entry point](../../../cli/src/main.rs) selects the command
 before loading layered `.env` files for storage commands. Hosted login and the helper must ignore project
 environment files, repository credential paths and project-selected CAs.
 The current `TokenCache::store` parses ID-token claims and `delete_all`
@@ -661,8 +661,8 @@ GraphQL failures nonzero, including partial data with errors. Raw bytes,
 diffs and the helper protocol have exclusive stdout. Do not mix them with
 progress or envelopes.
 
-For typed `--json` commands, reuse [Envelope](../../../crates/crab-cli/src/core/output/envelope.rs)
-and [ErrorInfo](../../../crates/crab-cli/src/core/output/error_info.rs).
+For typed `--json` commands, reuse [Envelope](../../../cli/src/core/output/envelope.rs)
+and [ErrorInfo](../../../cli/src/core/output/error_info.rs).
 Use `server.<family>.<verb>` at version `1.0`. Keep moved commands' old schemas.
 The proposed `crab repo create team/models --private --json` result looks like this.
 
@@ -688,7 +688,7 @@ Default human output prints the resource URL or a table. Keep diagnostics
 on stderr. Reject interactive input in machine mode. Retain clap's own usage
 errors before dispatch.
 
-Extend [CrabError](../../../crates/crab-cli/src/core/error/mod.rs) with typed,
+Extend [CrabError](../../../cli/src/core/error/mod.rs) with typed,
 redacted hosted errors and preserve their sources. Review the full rendered
 source chain and tracing output. Do not echo arbitrary request bodies,
 sensitive headers, credential URLs or untrusted error text.
@@ -764,8 +764,8 @@ for argument arrays, symlinks and subprocess calls as well as command strings.
 1. Delete `managed_admin.rs`,
    its module registration, the old `repo`, `organization`, `member` and
    `service-account` variants, dispatch and output selection. Remove the
-   service branches of [login](../../../crates/crab-cli/src/cmd/login.rs)
-   and [logout](../../../crates/crab-cli/src/cmd/logout.rs), service-only
+   service branches of [login](../../../cli/src/cmd/login.rs)
+   and [logout](../../../cli/src/cmd/logout.rs), service-only
    flags and active-profile expansion during clone. Leave the hosted names
    unregistered until their new implementations land.
 2. Remove the [desktop entry points](#desktop-migration), obsolete CLI-only
@@ -776,8 +776,8 @@ for argument arrays, symlinks and subprocess calls as well as command strings.
    alias, wrapper, background migration or service deployment requirement.
 3. Audit [shared auth](../../../crates/crab-auth/src/managed/mod.rs),
    [store resolution](../../../crates/crab-auth-store/src/managed_repository/mod.rs),
-   [Git helper](../../../crates/crab-cli/src/git/remote_helper.rs),
-   [protected push](../../../crates/crab-cli/src/git/protected_push.rs),
+   [Git helper](../../../cli/src/git/remote_helper.rs),
+   [protected push](../../../cli/src/git/protected_push.rs),
    LFS, mounts, replication and [SDK](../../../crates/crab-sdk/src/managed.rs)
    before deleting dependencies. Remove administration-only code once its
    last caller is gone. Keep separately consumed contracts and direct
@@ -795,12 +795,12 @@ for argument arrays, symlinks and subprocess calls as well as command strings.
    the [ownership table](crab-server-cli.md#command-ownership-after-migration).
    Run clap validation and test representative invocations on both sides
    of each collision. Ensure recursive `-R` cannot become a hosted target.
-2. Reuse [workflow status](../../../crates/crab-cli/src/cmd/status_workflow.rs)
+2. Reuse [workflow status](../../../cli/src/cmd/status_workflow.rs)
    for both old spellings. Drop the selector `--workflow` and use
    `--recursive` for its former short flag. Preserve the `workflow.status`
-   schema. Keep [data status](../../../crates/crab-cli/src/cmd/data.rs) and
-   [storage status](../../../crates/crab-cli/src/cmd/status.rs) distinct.
-3. Replace the [shared logout sweep](../../../crates/crab-cli/src/cmd/logout.rs)
+   schema. Keep [data status](../../../cli/src/cmd/data.rs) and
+   [storage status](../../../cli/src/cmd/status.rs) distinct.
+3. Replace the [shared logout sweep](../../../cli/src/cmd/logout.rs)
    with deletion by owner. Enumerate exact provider token keys. Preserve
    unrelated entries and externally supplied cloud credentials. Fail visibly
    on incomplete enumeration. Hosted logout uses its own encrypted store.
@@ -811,8 +811,8 @@ for argument arrays, symlinks and subprocess calls as well as command strings.
 
 Before cutting over, capture the tagged input, exit status and sanitized JSON
 shape for each moved command. Compare with the new path on equivalent fixtures.
-Run [workflow experiments](../../../crates/crab-cli/tests/workflow_exp.rs) and
-[workflow status](../../../crates/crab-cli/tests/workflow_status.rs), a desktop
+Run [workflow experiments](../../../cli/tests/workflow_exp.rs) and
+[workflow status](../../../cli/tests/workflow_status.rs), a desktop
 hydration and provider-status scenario, and a direct-storage clone and push.
 For deleted commands test absence and rejection. No service fixture is
 needed for the retired client.
@@ -1383,8 +1383,8 @@ qualifies only the tested S3-compatible setup.
 
 Extend the [RustFS scenario](../../scripts/docker/run-mount-large-rustfs-smoke.sh)
 using its seed and fresh-clone pattern without requiring mounts. Retain
-[helper transcripts](../../../crates/crab-cli/tests/remote_helper_transcript.rs)
-and [staging coverage](../../../crates/crab-cli/tests/e2e_add_commit_push.rs)
+[helper transcripts](../../../cli/tests/remote_helper_transcript.rs)
+and [staging coverage](../../../cli/tests/e2e_add_commit_push.rs)
 as focused checks. Inject a denied write, interrupted chunk upload and a
 competing ref update.
 
@@ -1409,17 +1409,17 @@ wrong service. Use one home for coexistence and separate homes for witnesses.
 | Log into a server and a provider in both orders. Run each logout separately, including `storage auth logout --all`. Revoke each credential at its issuer. | Independently check private Git/API access and an uncached bucket read. Only targeted credentials lose access. Ambient cloud credentials stay external. No credential appears in URLs, logs or the other store. |
 | Give a server the same host string as a direct bucket. Test a local `team/models` path with a stale profile for another authority. Try reserved and previously configured service locators. | `repo clone` reaches HTTPS, direct clone reaches storage and local paths stay local. Retired locators fail before any network or store access. Provider and hosted records remain unchanged. |
 | Configure HTTPS `origin` plus direct `crab` without mirror hooks. Push distinct small text commits to separate test branches with Git and native Crab. Pull each explicitly. Run `repo view` and `storage status`. | Independent remote ref listings show only the intended branch on each destination. The hosted view resolves HTTPS. Storage status stays local. Repeat with the remote names exchanged and explicit targets. |
-| Test [push selection](../../../crates/crab-cli/src/cmd/push_tests.rs) with two unrelated storage remotes, two hosted remotes, a changed default URL and a conflicting push URL. Try `crab ship --remote origin` with both valid and revoked HTTPS logins. | Ambiguous selections fail without prompting in scripts. An explicit valid selection works. Invalid ship leaves index and HEAD untouched. A hosted write never follows a changed or additional destination. |
+| Test [push selection](../../../cli/src/cmd/push_tests.rs) with two unrelated storage remotes, two hosted remotes, a changed default URL and a conflicting push URL. Try `crab ship --remote origin` with both valid and revoked HTTPS logins. | Ambiguous selections fail without prompting in scripts. An explicit valid selection works. Invalid ship leaves index and HEAD untouched. A hosted write never follows a changed or additional destination. |
 | Enable mirror mode deliberately on an isolated pair. Push via the collaboration remote, then deny direct publication and retry with another commit. Also deny the hosted push after a successful storage write. | Check the hook's exact ref batch. Storage failure blocks collaboration publication. Hosted rejection leaves the published storage ref observable. No recursive invocation or implicit rollback. |
 | Disconnect the server, then restore it and deny only client access to direct storage. Add conflicting project environment settings. | The serverless round trip succeeds offline from the server. A hosted-only clone, push and API read still succeed without client storage access. A failed path never retries with the other credentials. |
 
 ## Qualification and release
 
 - **Every change.** Run format, targeted Rust tests, strict Clippy and the
-  command parser suite. Exercise [error codes](../../../crates/crab-cli/tests/error_codes.rs),
-  [schema generation](../../../crates/crab-cli/tests/generate_schemas.rs),
-  [drift](../../../crates/crab-cli/tests/schema_drift.rs) and
-  [validation](../../../crates/crab-cli/tests/schema_validate.rs). Preserve
+  command parser suite. Exercise [error codes](../../../cli/tests/error_codes.rs),
+  [schema generation](../../../cli/tests/generate_schemas.rs),
+  [drift](../../../cli/tests/schema_drift.rs) and
+  [validation](../../../cli/tests/schema_validate.rs). Preserve
   existing schema fixtures. Register new types as part of the API change.
   Run the affected [server contract tests](../../../server/src/github/tests/mod.rs).
 - **Dedicated integration gate.** Build the embedded UI from its lockfile

@@ -64,14 +64,14 @@ fn cache_service_workflow_gates_client_cache_integration_surfaces() {
     for path in [
         "crates/crab-cache-server/**",
         "crates/crab-cache/**",
-        "crates/crab-cli/src/cache/**",
-        "crates/crab-cli/src/git/**",
-        "crates/crab-cli/src/metadata/**",
-        "crates/crab-cli/src/storage/**",
-        "crates/crab-cli/src/cmd/add.rs",
-        "crates/crab-cli/src/cmd/clone.rs",
-        "crates/crab-cli/src/cmd/doctor/mod.rs",
-        "crates/crab-cli/src/cmd/hydrate/mod.rs",
+        "cli/src/cache/**",
+        "cli/src/git/**",
+        "cli/src/metadata/**",
+        "cli/src/storage/**",
+        "cli/src/cmd/add.rs",
+        "cli/src/cmd/clone.rs",
+        "cli/src/cmd/doctor/mod.rs",
+        "cli/src/cmd/hydrate/mod.rs",
     ] {
         assert!(body.contains(path), "{path}");
     }

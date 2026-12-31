@@ -430,7 +430,7 @@ class PushOwnershipTests(unittest.TestCase):
                 with self.subTest(path=path, pattern=pattern):
                     changed = dict(sources, **{path: valid + "\n" + pattern})
                     self.assertFalse(self.check_sources(changed, GATES.check_git_push_head_authority))
-        sources["crates/crab-cli/src/git/capsule_push/mod.rs"] = ""
+        sources["cli/src/git/capsule_push/mod.rs"] = ""
         self.assertFalse(self.check_sources(sources, GATES.check_git_push_head_authority))
 
     def test_tag_delegation_is_required_and_raw_peeling_rejected_on_all_push_owners(self):
@@ -466,10 +466,10 @@ class PackLayoutOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.fixture(root)
-            path = root / "crates/crab-cli/src/cmd/repack.rs"
+            path = root / "cli/src/cmd/repack.rs"
             original = path.read_text(encoding="utf-8")
             self.assertTrue(self.check(root))
-            for required in GATES.STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS["crates/crab-cli/src/cmd/repack.rs"]:
+            for required in GATES.STORAGE_PACK_LAYOUT_REQUIRED_DELEGATIONS["cli/src/cmd/repack.rs"]:
                 with self.subTest(required=required):
                     path.write_text(original.replace(required, ""), encoding="utf-8")
                     self.assertFalse(self.check(root))
@@ -478,9 +478,9 @@ class PackLayoutOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.fixture(root)
-            path = root / "crates/crab-cli/src/cmd/repack.rs"
+            path = root / "cli/src/cmd/repack.rs"
             original = path.read_text(encoding="utf-8")
-            forbidden = (*GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_PATTERNS, *GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS["crates/crab-cli/src/cmd/repack.rs"])
+            forbidden = (*GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_PATTERNS, *GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS["cli/src/cmd/repack.rs"])
             for pattern in forbidden:
                 with self.subTest(pattern=pattern):
                     path.write_text(original + "\n" + pattern, encoding="utf-8")
@@ -490,11 +490,11 @@ class PackLayoutOwnershipTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.fixture(root)
-            path = root / "crates/crab-cli/src/git/push.rs"
+            path = root / "cli/src/git/push.rs"
             self.assertTrue(self.check(root))
             forbidden = (
                 *GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_PATTERNS,
-                *GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS["crates/crab-cli/src/git/push.rs"],
+                *GATES.STORAGE_PACK_LAYOUT_FORBIDDEN_DELEGATIONS["cli/src/git/push.rs"],
             )
             for pattern in forbidden:
                 with self.subTest(pattern=pattern):

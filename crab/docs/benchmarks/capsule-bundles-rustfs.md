@@ -76,7 +76,7 @@ versions had the same two delays:
   When the pack was not cached, each disk read waited for the one before it.
 - 917 of the 4,000 updates started `git rev-list` to find the new commits.
 
-[Push](../../../crates/crab-cli/src/git/capsule_push/mod.rs) now warms each
+[Push](../../../cli/src/git/capsule_push/mod.rs) now warms each
 tree depth with up to eight parallel lookups before the verified reads. It
 finds the new commits in process when that takes at most 1,024 commit reads.
 All 4,000 updates selected the same commits and objects as before, and none
@@ -192,5 +192,5 @@ This exercise covers a single Git writer with a branch grant. Multiple writers,
 a missing local cache, larger runs or reads late in a group can increase request
 counts. For example, 60 individual pushes can follow a bundle before the next
 one. No checkpoint or background worker ran inside a measured window.
-The [storage guide](../../../crates/crab-cli/docs/storage.md#fetch-pending-updates-before-a-checkpoint)
+The [storage guide](../../../cli/docs/storage.md#fetch-pending-updates-before-a-checkpoint)
 describes cache limits and reader compatibility.

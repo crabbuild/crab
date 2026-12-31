@@ -48,6 +48,7 @@ def dockerfile_checks(root: Path) -> list[TextCheck]:
     common_contains = (
         "FROM rust:1-slim-bookworm AS receive-helper",
         "COPY crates/ crates/",
+        "COPY cli/ cli/",
         "COPY server/ server/",
         "-p crab-auth-server",
         "--bin crab-auth-receive",
@@ -122,7 +123,7 @@ def checks() -> list[TextCheck]:
                 'resource "terraform_data" "lambda_build"',
                 "receive_hash = local.receive_helper_source_hash",
                 "Cargo.lock",
-                "crates/crab-cli/Cargo.toml",
+                "cli/Cargo.toml",
                 "./scripts/build-receive-helper.sh ${local.receive_helper_build_arg}",
                 "requirements-lambda.txt",
                 "cp -R src config bin '${local.lambda_build_dir}/'",

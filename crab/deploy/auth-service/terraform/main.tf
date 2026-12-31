@@ -20,7 +20,7 @@ provider "aws" {
 locals {
   auth_root         = abspath("${path.module}/..")
   workspace_root    = abspath("${path.module}/../../../..")
-  crab_root         = "${local.workspace_root}/crates/crab-cli"
+  crab_root         = "${local.workspace_root}/cli"
   lambda_build_dir  = "${path.module}/.terraform-build/lambda"
   lambda_pip_platform = {
     x86_64 = "manylinux2014_x86_64"
@@ -42,12 +42,12 @@ locals {
   ]))
 
   receive_helper_source_files = concat(
-    [for file in fileset("${local.crab_root}/src", "**/*.rs") : "crates/crab-cli/src/${file}"],
+    [for file in fileset("${local.crab_root}/src", "**/*.rs") : "cli/src/${file}"],
     [
       "Cargo.lock",
       "Cargo.toml",
-      "crates/crab-cli/Cargo.toml",
-      "crates/crab-cli/build.rs",
+      "cli/Cargo.toml",
+      "cli/build.rs",
     ],
   )
   receive_helper_source_hash = sha256(join("\n", [

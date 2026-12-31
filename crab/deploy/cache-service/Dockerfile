@@ -27,6 +27,7 @@ COPY vendor/nfs3_server/ vendor/nfs3_server/
 
 # Copy the crates the workspace needs.
 COPY crates/ crates/
+COPY cli/ cli/
 COPY server/ server/
 COPY crab/ crab/
 COPY packages/desktop/agent/ packages/desktop/agent/

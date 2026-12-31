@@ -14,9 +14,9 @@ changes below. Generated pack reuse remains a proposal.
 | Client | Entry point | Work shared with other clients |
 | --- | --- | --- |
 | Repository UI | [Native repository API](../../../server/src/api/mod.rs) | Pinned snapshot, directory, preview, history, comparison and attribution |
-| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../crates/crab-cli/src/cmd/hosted/browse.rs) → [hosted API](../../../server/src/github/discovery.rs) | Re-enters the native tree, blob or stored file route with the expected UUID. Checks the target again after dispatch |
+| `crab repo read-dir` and `read-file` | [Hosted CLI](../../../cli/src/cmd/hosted/browse.rs) → [hosted API](../../../server/src/github/discovery.rs) | Re-enters the native tree, blob or stored file route with the expected UUID. Checks the target again after dispatch |
 | Git and hosted Crab clone, fetch, pull and push | [HTTPS Git and LFS](../../../server/src/git/mod.rs) | Credentialed Git transport. [Pull](https://git-scm.com/docs/git-pull) fetches from the server and integrates locally |
-| Direct `crab://` remote | [Remote helper](../../../crates/crab-cli/src/git/remote_helper.rs) | Talks to storage directly. Shared reader and planner improvements can help. Server memory cannot |
+| Direct `crab://` remote | [Remote helper](../../../cli/src/git/remote_helper.rs) | Talks to storage directly. Shared reader and planner improvements can help. Server memory cannot |
 
 The [server manifest](../../../server/Cargo.toml) depends directly
 on the Git, read, storage, metadata, remote and write crates. The [Rust SDK
@@ -382,7 +382,7 @@ depend on the selected compressed chunks and catalog pages. Neither path
 retains another payload or adds idle polling. Deep adoption separately
 reads all referenced content, so plan for the entire reachable history.
 
-The original single-branch fixture counted [offline content transfers](../../../crates/crab-cli/docs/storage.md#move-large-files-between-storage-roots)
+The original single-branch fixture counted [offline content transfers](../../../cli/docs/storage.md#move-large-files-between-storage-roots)
 after restoring the Git snapshot. These local RustFS windows include the
 snapshot checks, pack reads, catalog inspection and payload verification.
 They exclude the initial Git backup, adoption and client checkout.
@@ -406,7 +406,7 @@ The command has no background worker.
 
 ### Live handoff cost
 
-The [live procedure](../../../crates/crab-cli/docs/storage.md#hand-off-a-live-repository)
+The [live procedure](../../../cli/docs/storage.md#hand-off-a-live-repository)
 keeps Git and LFS in place. Preparation and activation each verify reachable
 Git, Xet and LFS history. Only missing native dependencies are copied.
 At 1 TiB of distinct reachable payloads, budget about 1 TiB of reads per

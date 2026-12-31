@@ -176,7 +176,7 @@ Spark 4.0.3 has limitations on defaulted SQL writes.
    test completes a staged multipart upload and replays a lost completion
    reply on both survivors. A separate RustFS test races two compaction
    claims and checks one history entry plus tagged rows.
-   The [repository sweep](../../../crates/crab-cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs)
+   The [repository sweep](../../../cli/src/cmd/gc/captured_index_tests/iceberg_tables.rs)
    overlaps a range read, upload and GC using live leases and simulated
    object ages. Add loss during multipart assembly and GC during a long
    distributed SQL scan. Require exactly one commit

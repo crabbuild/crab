@@ -50,7 +50,7 @@ if not parsed.get("panels"):
 PY
 
 cargo test \
-    --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+    --manifest-path "$WORKSPACE_DIR/cli/Cargo.toml" \
     -p crab-cli \
     --lib cache_service::metrics \
     -- --nocapture

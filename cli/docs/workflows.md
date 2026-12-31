@@ -96,7 +96,7 @@ the proof-gated protocol-v2 profile described in Current limitations.
 | Diagnose local setup | `crab doctor` |
 
 Crab also supports standard Git remotes alongside a Crab remote. For a
-GitHub/GitLab code-review workflow, use [mirror mode](../../../crab/docs/guides/mirror-mode.md)
+GitHub/GitLab code-review workflow, use [mirror mode](../../crab/docs/guides/mirror-mode.md)
 so code and pointer blobs go to the normal Git remote while large-file content
 is uploaded to Crab storage first.
 
@@ -124,7 +124,7 @@ crab ship -m "Adopt large files into Crab"
 `crab migrate export` can convert pointers back to full blobs. History
 rewriting changes every affected commit and requires coordination, a backup,
 and a force push. Use `--dry-run` first and read
-[the migration guide](../../../crab/docs/guides/migrate.md) before proceeding.
+[the migration guide](../../crab/docs/guides/migrate.md) before proceeding.
 
 ## Project configuration
 
@@ -174,7 +174,7 @@ paths = ["README.md", "*.toml", "src/**/*.rs"]
 paths = ["tests/fixtures/**", "scripts/**"]
 ~~~
 
-See [Project Configuration](../../../crab/docs/guides/project-config.md) for the full
+See [Project Configuration](../../crab/docs/guides/project-config.md) for the full
 schema and precedence rules.
 
 ## Advanced capabilities
@@ -281,5 +281,5 @@ designing integrations:
 - Advanced replication, cache-service, and lifecycle commands
   require additional service or cloud infrastructure beyond a direct bucket.
 
-The [Git integration architecture guide](../../../crab/docs/architecture/git-integration.md)
+The [Git integration architecture guide](../../crab/docs/architecture/git-integration.md)
 contains the detailed capability matrix and evidence boundaries.

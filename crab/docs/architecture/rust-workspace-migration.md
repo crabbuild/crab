@@ -130,7 +130,7 @@ depends on the old directory.
 CLI tag `v2.0.0-alpha.4` emits and validates the literal
 `crab/docs/design/replica-active-active-failover.md` in
 `data.automation_policy.adr`. Keep that value stable in the
-[replica command](../../../crates/crab-cli/src/cmd/replica.rs) and test a
+[replica command](../../../cli/src/cmd/replica.rs) and test a
 report from the tagged version. Link readers to the moved decision document
 in the current guide. Review any change to the serialized identifier separately.
 

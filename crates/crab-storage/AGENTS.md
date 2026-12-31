@@ -48,7 +48,7 @@ dependency source before asserting provider behavior.
 - Preserve throttling's optional provider source through product conversions;
   local admission errors use no source. Retry classification uses the hint,
   while read diagnostics retain the original chain rather than cloning errors.
-  Sources: `crates/crab-storage/src/error_map.rs`, `crates/crab-cli/src/core/error/mod.rs`.
+  Sources: `crates/crab-storage/src/error_map.rs`, `cli/src/core/error/mod.rs`.
 - `Store::with_pending_objects` serves accepted objects that the origin lacks to
   body reads only. HEAD, LIST, signed reads and every write still describe the
   origin, so no caller can mistake a pending object for a stored one. A ranged read
@@ -95,7 +95,7 @@ dependency source before asserting provider behavior.
   prove both edge reads against a bounded, verified native object before
   checking mutable-root denial with the same viewer. Only the diagnostic
   path sends a mutable GET to the edge and it inspects status.
-  Sources: `crates/crab-storage/src/store/cdn_read.rs`, `crates/crab-cli/src/cmd/doctor/cdn.rs`.
+  Sources: `crates/crab-storage/src/store/cdn_read.rs`, `cli/src/cmd/doctor/cdn.rs`.
 
 - HTTPS public CDN routes pin the operator-approved publication receipt before
   use. Check the selected physical origin, viewer and repository binding, then

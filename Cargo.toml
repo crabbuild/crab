@@ -8,7 +8,7 @@ members = [
     "crates/crab-cache",
     "crates/crab-cache-store",
     "crates/crab-cache-server",
-    "crates/crab-cli",
+    "cli",
     "crates/crab-coordination",
     "crates/crab-diff",
     "crates/crab-git",

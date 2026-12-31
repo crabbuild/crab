@@ -83,14 +83,14 @@ value_or_one_of() {
 
 run_smoke() {
     "$CARGO" test \
-        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        --manifest-path "$WORKSPACE_DIR/cli/Cargo.toml" \
         --test replica_live_cross_region \
         -- --ignored live_active_active_cross_region_push_fetch_hydrate_smoke
 }
 
 run_load() {
     "$CARGO" test \
-        --manifest-path "$WORKSPACE_DIR/crates/crab-cli/Cargo.toml" \
+        --manifest-path "$WORKSPACE_DIR/cli/Cargo.toml" \
         --test replica_live_cross_region \
         -- --ignored live_active_active_production_load_evidence
 }

@@ -26,9 +26,9 @@ GCS, and Azure are unqualified.
 
 | If you are tracing | Start here | Check next |
 | --- | --- | --- |
-| A command or helper invocation | [Binary dispatch](../../../crates/crab-cli/src/main.rs) | [Git protocols](git-integration.md) |
+| A command or helper invocation | [Binary dispatch](../../../cli/src/main.rs) | [Git protocols](git-integration.md) |
 | A file entering the index | [Add](../design/add.md) | [Staging](../../../crates/crab-staging/README.md) |
-| A push | [Capsule push](../../../crates/crab-cli/src/git/capsule_push/) | [Conditional publication](../../../crates/crab-write/docs/publication.md) |
+| A push | [Capsule push](../../../cli/src/git/capsule_push/) | [Conditional publication](../../../crates/crab-write/docs/publication.md) |
 | A missing file after cloning | [Lazy checkout](../guides/clone.md) | [Hydration](../../../crates/crab-read/docs/hydration.md) |
 | A mounted read | [Virtual filesystem](virtual-filesystem.md) | [Range reads](../../../crates/crab-vfs/docs/reads.md) |
 | A storage error | [Storage facade](../../../crates/crab-storage/README.md) | [Provider errors](storage-layer.md#retry-and-error-mapping) |

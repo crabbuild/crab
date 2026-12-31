@@ -1,10 +1,10 @@
 # Pricing Tables Reference
 
 Crab ships an embedded pricing table generated at build time from
-`crates/crab-cli/pricing/data/<version>.yaml`. The `price_table_version` field
+`cli/pricing/data/<version>.yaml`. The `price_table_version` field
 appears in every cost report so results are reproducible.
 
-Snapshot in this checkout — [2026-03-01](../../../crates/crab-cli/pricing/data/2026-03-01.yaml).
+Snapshot in this checkout — [2026-03-01](../../../cli/pricing/data/2026-03-01.yaml).
 
 ```text
 Embedded rates + optional overrides → estimate → price_table_version
@@ -65,7 +65,7 @@ Egress: $0.087/GB (all classes).
 
 ## Refreshing pricing data
 
-Review the versioned YAML in [the pricing directory](../../../crates/crab-cli/pricing/data/).
+Review the versioned YAML in [the pricing directory](../../../cli/pricing/data/).
 After rebuilding, compare the report’s `price_table_version` with the
 intended data version.
 
