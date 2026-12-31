@@ -14,6 +14,7 @@ from uuid import UUID
 import zipfile
 
 from qualify_linux_ci import archive, traces, verify
+from shadow_linux_ci import JOBS, compare
 
 
 SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -33,7 +34,7 @@ def trial(attempt, trace=None, *, event="push", docs_only=False):
     failing = attempt == 1
     jobs = ["changes[0]", "rust[0]", "vfs[0]", *(f"repository-ui[{n}]" for n in range(4)), "web[0]", "status[0]"]
     retried = ["repository-ui[1]", "status[0]"]
-    run = dict(key=dict(run=RUN, attempt=attempt), commit=SHA, plan_digest="d"*64,
+    run = dict(queued_ms=1000, key=dict(run=RUN, attempt=attempt), commit=SHA, plan_digest="d"*64,
                reference="refs/heads/main", push=dict(previous="b"*40), path=".github/workflows/rust.yml")
     full = event in ("merge_group", "workflow_dispatch")
     parents = ["b"*40]
@@ -48,7 +49,8 @@ def trial(attempt, trace=None, *, event="push", docs_only=False):
         else:
             parents.append("e"*40)
         run["pull"] = dict(base_ref="refs/heads/main", base_oid=baseline, head_oid="e"*40, activity=activity)
-    view = dict(run=run, status="failure" if failing else "success", jobs=[], artifacts=[],
+    timings = {str(i): dict(started_ms=2000+i*1000, finished_ms=3000+i*1000) for i in range(len(jobs))}
+    view = dict(run=run, timings=timings, finished_ms=11000, status="failure" if failing else "success", jobs=[], artifacts=[],
                 execution_enabled=True, reserved_jobs=[], executor_jobs=[], reused_jobs={})
     responses = {}
 
@@ -304,3 +306,80 @@ class Evidence(unittest.TestCase):
             self.assertEqual((size, rows), (len(rows), tests[shard - 1::4]))
         with self.assertRaisesRegex(ValueError, "discovery"):
             select([sys.executable, "-c", "print('Total: 1 test in 1 file')"], 1, self.root)
+
+
+class ShadowComparison(unittest.TestCase):
+    def setUp(self):
+        responses = trial(1, event="pull_request")
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.crab = verify(responses.pop, RUN, 1, root)
+        self.github = dict(run=1, attempt=1, event="pull_request", head="e"*40, base="b"*40,
+                           tree="a"*40, tested="f"*40, elapsed_seconds=8, conclusion="failure",
+                           replayed_filter=self.crab["inputs"]["outputs"],
+                           jobs={name: self.crab["states"][job] for job, name in JOBS.items()})
+
+    def test_distinct_merge_commits_match_only_on_ordered_parents_and_tree(self):
+        result = compare(dict(runs=[self.github]), [self.crab])
+        self.assertEqual(result["pairs"][0]["differences"], [])
+        self.assertEqual(result["groups"]["filtered"], dict(
+            count=1, p95_first_start_ms=1000, p95_github_ms=8000, p95_crab_ms=10000))
+        for field in ("head", "base", "tree"):
+            with self.subTest(field=field):
+                run = dict(self.github, **{field: "0"*40})
+                result = compare(dict(runs=[run]), [self.crab])
+                self.assertEqual((result["pairs"], result["missing"], result["unmatched"]), ([], [1], [RUN]))
+
+    def test_push_must_match_the_tested_commit_even_when_the_tree_matches(self):
+        responses = trial(1)
+        with tempfile.TemporaryDirectory() as path:
+            crab = verify(responses.pop, RUN, 1, Path(path))
+        run = dict(self.github, event="push", head=SHA, tested=SHA)
+        self.assertEqual(len(compare(dict(runs=[run]), [crab])["pairs"]), 1)
+        other = dict(run, head="d"*40, tested="d"*40)
+        self.assertEqual(compare(dict(runs=[other]), [crab])["missing"], [1])
+
+    def test_release_before_start_cannot_supply_duration_evidence(self):
+        responses = trial(1)
+        view = json.loads(responses["?attempt=1"])
+        view["timings"]["0"]["finished_ms"] = 1999
+        responses["?attempt=1"] = json.dumps(view)
+        with tempfile.TemporaryDirectory() as path, self.assertRaisesRegex(ValueError, "job timing"):
+            verify(responses.pop, RUN, 1, Path(path))
+
+    def test_failure_cannot_be_replaced_by_a_retry_or_duplicate(self):
+        capture = dict(runs=[self.github])
+        with self.assertRaisesRegex(ValueError, "first attempts"):
+            compare(capture, [dict(self.crab, attempt=2)])
+        duplicate = dict(self.crab, run=str(UUID(int=43)))
+        result = compare(capture, [self.crab, duplicate])
+        self.assertFalse(result["pairs"])
+        self.assertEqual(result["duplicates"][0]["crab"], [RUN, duplicate["run"]])
+
+    def test_green_against_a_failed_reference_identifies_the_differing_jobs(self):
+        states = {job: "success" if state == "failure" else state for job, state in self.crab["states"].items()}
+        result = compare(dict(runs=[self.github]), [dict(self.crab, status="success", states=states)])
+        self.assertEqual(result["false_greens"], [RUN])
+        self.assertCountEqual(result["pairs"][0]["differences"], ["repository-ui[1]", "status[0]"])
+
+    def test_historical_capture_without_crab_reports_counts_every_missing_run(self):
+        capture = json.loads(Path(__file__).with_name("linux-ci.json").read_bytes())
+        self.assertEqual(compare(capture, [])["missing"], [r["run"] for r in capture["runs"]])
+
+    def test_population_and_nearest_rank_thresholds_include_first_attempts_only(self):
+        runs, reports = [], []
+        for index in range(100):
+            head = f"{index:040x}"
+            flags = dict(self.github["replayed_filter"], web="true" if index < 20 else "false")
+            inputs = dict(self.crab["inputs"], parents=[self.github["base"], head], outputs=flags)
+            states = dict(self.crab["states"])
+            if index < 20:
+                states["web[0]"] = "success"
+            runs.append(dict(self.github, run=index+1, head=head, replayed_filter=flags,
+                             jobs={name: states[job] for job, name in JOBS.items()}))
+            reports.append(dict(self.crab, run=str(UUID(int=index+1)), inputs=inputs, states=states,
+                                timing=dict(self.crab["timing"], queued_ms=index*86400000)))
+        self.assertEqual(compare(dict(runs=runs), reports)["blockers"], [])
+        for report in reports[:6]:
+            report["timing"].update(first_start_ms=300000, elapsed_ms=310000)
+        self.assertEqual(compare(dict(runs=runs), reports)["blockers"],
+                         ["first start p95", "full duration p95"])

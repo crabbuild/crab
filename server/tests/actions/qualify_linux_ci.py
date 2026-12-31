@@ -225,6 +225,23 @@ def verify(fetch, run_id, attempt, directory):
     require(len(gate) == 2 and [s["exit"] for s in gate] == ([1, None] if failed else [None, 0]),
             "unexpected final gate execution")
     require(states["status[0]"] == view["status"] == conclusion, "final status disagrees with dependencies")
+    if attempt == 1:
+        # A selective retry reuses jobs from earlier attempts. Its time cannot
+        # represent a cold first attempt in the shadow comparison.
+        queued = run["queued_ms"]
+        finished = view["finished_ms"]
+        durations = {}
+        first = finished
+        for index, job in enumerate(jobs):
+            if job["state"] == "skipped":
+                continue
+            timing = view["timings"][str(index)]
+            start, end = timing["started_ms"], timing["finished_ms"]
+            require(queued <= start <= end <= finished, "inconsistent job timing")
+            first = min(first, start)
+            durations[job["id"]] = end - start
+        report["timing"] = dict(queued_ms=queued, elapsed_ms=finished - queued,
+                                first_start_ms=first - queued, jobs_ms=durations)
     return report
 
 

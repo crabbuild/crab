@@ -401,6 +401,43 @@ versioned rules with concurrency checks, verify a fresh blocking and
 passing result, then withdraw the affected approval and reconcile pending
 jobs. Keep merges blocked if the external check cannot be verified.
 
+### Compare shadow traffic before a canary
+
+The [shadow comparison](../../server/tests/actions/shadow_linux_ci.py)
+reads local JSON only. It measures first attempts for pushes and pull
+requests. It has no credentials or branch policy controls.
+
+1. From a trusted checkout, record eligible GitHub run IDs independently
+   of Crab. Use the [capture procedure](#1a-replay-the-linux-ci-baseline)
+   without `--replay` for a single reviewed workflow version. Save its JSON
+   as `github.json`. Track events without a completed GitHub reference
+   separately. Capture cannot infer missing GitHub events.
+2. Verify each corresponding [Crab attempt](#1e-prove-inputs-and-results)
+   into its own private directory. Include failed first attempts. Leave
+   missing, cancelled or incomplete evidence out of the report list so
+   the corresponding GitHub event counts as missing. Keep retries separate.
+3. From the repository root, pass the capture and each first-attempt
+   `report.json` to the comparison. Replace the example report paths.
+
+   ```sh
+   python3 -B server/tests/actions/shadow_linux_ci.py github.json \
+     evidence-a/report.json evidence-b/report.json > shadow.json
+   ```
+
+4. Check `missing`, `duplicates`, `unmatched`, `false_greens` and the
+   per-pair job and classifier differences. Pushes match by tested commit,
+   diff base and tree. PRs match by ordered parents and merged tree.
+   Both tested commits remain visible. GitHub can skip the matrix before
+   expansion, which counts as four skips only when Rust was unselected.
+
+Exit 2 means invalid input. Exit 1 lists blockers for coverage, outcome,
+sample size, observation span or latency. Exit 0 covers only those checks.
+Nearest-rank p95 uses queue-to-first-start and total elapsed time. Full
+comparisons run all jobs with the complete web suite. Report filtered
+comparisons separately. Review infrastructure failures, the original event
+inventory, test counts, live capacity, cleanup and rollback evidence before
+any policy change. Keep GitHub authoritative until all gates pass.
+
 ## 3. Scale across teams
 
 **Dependency** — measured milestone 1 job costs and the recovery tests
