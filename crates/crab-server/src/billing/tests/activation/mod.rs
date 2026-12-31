@@ -59,16 +59,7 @@ async fn forwarded(
                 listener.try_wait().unwrap().is_none(),
                 "Stripe listener exited"
             );
-            let received: bool = query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM crab_billing_webhooks
-                 WHERE kind=$2 AND stripe_object=$1 AND NOT processed)",
-            )
-            .bind(object)
-            .bind(kind)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-            if received {
+            if receipts(billing, "", kind, object).await.contains(&false) {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -97,7 +88,7 @@ async fn owner_read(harness: &Harness, path: &str, owner: &str) -> Value {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
+#[ignore = "requires Stripe test credentials, Stripe CLI and agent-browser"]
 async fn stripe_checkout_activates_after_native_qualification() {
     let (harness, mut listener, secret) = forwarding("checkout.session.completed").await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -136,10 +127,20 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .await;
     let email = format!("crab-billing-{organization}@example.com");
     enter_test_payment_method(&browser, Some(&email)).await;
-    let account = billing.account(organization).await.unwrap().unwrap();
-    let checkout = account.checkout_session.as_deref().unwrap();
-    submit_test_checkout(&browser, billing, checkout).await;
-    assert_eq!(account.authorizing_actor, actor);
+    let account = billing
+        .cells
+        .query::<crate::cells::billing::checkout::ByPayer>(
+            crate::cells::Address::Billing,
+            None,
+            organization,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let checkout = account.session.as_deref().unwrap();
+    submit_test_checkout(&browser, &billing.stripe, checkout).await;
+    assert_eq!(account.actor, actor);
     forwarded(
         &harness,
         &mut listener,
@@ -242,13 +243,13 @@ async fn stripe_checkout_activates_after_native_qualification() {
         .capture_retained_payloads(&harness.server, &repo, &harness.server.cancellation)
         .await
         .unwrap();
-    let projected: bool = query_scalar(
-        "SELECT projected_step IS NOT NULL FROM crab_billing_payload_baselines WHERE repository=$1",
-    )
-    .bind(repository)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let projected = billing
+        .fixture_header(Inventory::Live(repository))
+        .await
+        .git
+        .unwrap()
+        .projected
+        .is_some();
     assert!(projected);
     let shadow = billing
         .observe(
@@ -258,11 +259,26 @@ async fn stripe_checkout_activates_after_native_qualification() {
         )
         .await;
     assert_eq!(shadow.status(), StatusCode::OK);
-    let reset_schedule = || async {
-        query("UPDATE crab_billing_accounts SET activation_retry_after=clock_timestamp() WHERE organization=$1")
-            .bind(organization).execute(&billing.pool).await.unwrap();
+    // The first unqualified attempt owns the retry window. Wait for Cellar
+    // to offer it again without replacing real Stripe consent with fixture data.
+    let due = || async {
+        tokio::time::timeout(std::time::Duration::from_secs(25), async {
+            loop {
+                if let Some(payer) = billing
+                    .read::<crate::cells::billing::service::Next>(())
+                    .await
+                    .unwrap()
+                {
+                    assert_eq!(payer, organization);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+        })
+        .await
+        .unwrap();
     };
-    reset_schedule().await;
+    due().await;
     billing.activate_next(&harness.server).await.unwrap();
     assert!(
         billing
@@ -277,8 +293,9 @@ async fn stripe_checkout_activates_after_native_qualification() {
         shadow.into_body().collect().await.unwrap().to_bytes(),
         "pre-activation bytes"
     );
-    tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
-    reset_schedule().await;
+    due().await;
+    let settled = billing.deliveries(organization).await;
+    assert!(!settled.is_empty() && settled.iter().all(|d| d.terminal));
     let (first, second) = tokio::join!(
         billing.activate_next(&harness.server),
         billing.activate_next(&harness.server)
@@ -288,31 +305,24 @@ async fn stripe_checkout_activates_after_native_qualification() {
     let active = overview().await;
     assert_eq!(active["status"], "active");
     let activated_at = active["activated_at"].as_i64().unwrap();
-    let evidence: String = query_scalar(
-        "SELECT r.scopes::text FROM crab_billing_activations r
-         JOIN crab_billing_accounts a USING(organization)
-         JOIN crab_billing_deployments d ON d.fingerprint=r.deployment
-         WHERE r.organization=$1 AND r.activated_at=$2 AND r.authorizing_actor=$3
-           AND GREATEST(a.payment_ready_at,d.approved_at)<=to_timestamp(r.activated_at)",
-    )
-    .bind(organization)
-    .bind(activated_at)
-    .bind(actor)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let evidence = billing
+        .cells
+        .query::<crate::cells::billing::service::Inspect>(
+            crate::cells::Address::Billing,
+            None,
+            (organization, actor, activated_at),
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
     let scopes: Value = serde_json::from_str(&evidence).unwrap();
     assert_eq!(scopes[0]["repository"], json!(repository));
-    let shadow_before_cutoff: bool = query_scalar(
-        "SELECT BOOL_AND(admitted_at<$2 AND terminal AND checkpointed_at<=to_timestamp($2))
-         FROM crab_billing_deliveries WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(activated_at)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(shadow_before_cutoff);
+    let shadow = billing.deliveries(organization).await;
+    assert!(!shadow.is_empty());
+    assert!(shadow.iter().all(|d| d.admitted_at < activated_at
+        && d.terminal
+        && d.checkpoint_us <= activated_at * 1_000_000));
     browser.run(&["open", &billing_page]).await;
     browser
         .run(&["wait", "--text", "Schedule cancellation"])
@@ -366,11 +376,15 @@ async fn hosted_control(browser: &Browser, labels: &[&str]) -> String {
     .unwrap_or_else(|_| panic!("Stripe did not render {labels:?}"))
 }
 
-async fn submit_test_checkout(browser: &Browser, billing: &super::super::Billing, checkout: &str) {
+async fn submit_test_checkout(
+    browser: &Browser,
+    stripe: &super::super::stripe::Stripe,
+    checkout: &str,
+) {
     let path = format!("checkout/sessions/{checkout}");
     tokio::time::timeout(std::time::Duration::from_secs(45), async {
         loop {
-            let state: super::super::stripe::Session = billing.stripe.get(&path).await.unwrap();
+            let state: super::super::stripe::Session = stripe.get(&path).await.unwrap();
             assert!(!state.livemode);
             match state.status.as_str() {
                 "complete" => break,
@@ -400,7 +414,7 @@ fn checkout_reference(snapshot: &str, labels: &[&str]) -> Option<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -455,15 +469,14 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
         }),
     )
     .await;
-    query("INSERT INTO crab_billing_accounts
-        (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,payment_ready_at)
-        VALUES ($1,$2,$3,$4,1,true,clock_timestamp())")
-        .bind(organization).bind(actor).bind(Uuid::now_v7()).bind(now())
-        .execute(&billing.pool).await.unwrap();
+    billing
+        .fixture_service(organization, actor, None, None, None)
+        .await;
     tokio::time::sleep(std::time::Duration::from_millis(1050)).await;
     let activate = || async {
-        query("UPDATE crab_billing_accounts SET activation_retry_after=clock_timestamp() WHERE organization=$1")
-            .bind(organization).execute(&billing.pool).await.unwrap();
+        billing
+            .fixture_service(organization, actor, None, None, None)
+            .await;
         billing.activate_next(&harness.server).await.unwrap();
         billing
             .account(organization)
@@ -511,3 +524,165 @@ async fn activation_waits_for_a_current_owner_and_an_enabled_tenant() {
 }
 
 mod payment;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires authorized Stripe test credentials and agent-browser"]
+async fn cellar_checkout_confirms_consent_without_postgres() {
+    use crate::{
+        billing::{checkout::Checkout, secret, stripe::Stripe, write},
+        cells::{
+            Address,
+            billing::{checkout::ByPayer, payments::BindMerchant},
+        },
+    };
+    let harness = Harness::new(false).await;
+    assert!(harness.server.billing.is_none());
+    let (organization, actor, _) = organizations::bootstrap(&harness).await;
+    let config = restoration::billing_config();
+    let stripe = Stripe::new(
+        secret(&config.stripe_key_file).await.unwrap(),
+        secret(&config.stripe_webhook_secret_file).await.unwrap(),
+        config.stripe_account.clone(),
+    )
+    .unwrap();
+    stripe.verify_account().await.unwrap();
+    let cells = harness.server.cells().unwrap();
+    cells.initialize(Address::Billing).await.unwrap();
+    write::<BindMerchant>(&cells, config.stripe_account)
+        .await
+        .unwrap();
+    let checkout = Checkout {
+        cells: &cells,
+        stripe: &stripe,
+    };
+    let account = checkout.begin(organization, actor).await.unwrap();
+    let (session, url) = checkout
+        .session(account, config.public_url.as_str())
+        .await
+        .unwrap();
+    let browser = Browser::new("cellar-consent");
+    browser.run(&["open", &url]).await;
+    let email = format!("crab-billing-{organization}@example.com");
+    enter_test_payment_method(&browser, Some(&email)).await;
+    submit_test_checkout(&browser, &stripe, &session).await;
+    for _ in 0..2 {
+        assert_eq!(
+            checkout.complete(&harness.server, &session).await.unwrap(),
+            Some(organization)
+        );
+    }
+    let saved = cells
+        .query::<ByPayer>(Address::Billing, None, organization)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    assert!(saved.ready);
+    assert_eq!(saved.session.as_deref(), Some(session.as_str()));
+    let customer: Value = stripe
+        .get(&format!("customers/{}", saved.customer.as_ref().unwrap()))
+        .await
+        .unwrap();
+    assert!(
+        customer["invoice_settings"]["default_payment_method"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("pm_"))
+    );
+
+    // Move the service fixture back one month. Certify and seal through
+    // the production Cellar paths before dropping the first draft reply.
+    use crate::billing::{
+        Error, close,
+        collection::Issuer,
+        delivery_coverage,
+        invoicing::intent,
+        stripe::{Invoice, Page},
+    };
+    use crate::cells::billing::{
+        delivery_review,
+        retention::{Change, Project},
+        review, service,
+        sources::Certificate,
+    };
+    let current = Period::at(OffsetDateTime::now_utc()).unwrap();
+    let prior =
+        Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
+    let issuer = Issuer {
+        cells: &cells,
+        stripe: &stripe,
+    };
+    let legacy = service::Legacy {
+        payer: organization,
+        paid_ms: Some(prior.start * 1000),
+        retry_ms: 0,
+        activated: Some(prior.start),
+        cancel: None,
+        end: None,
+    };
+    write::<service::Fixture>(&cells, (saved, legacy))
+        .await
+        .unwrap();
+    assert!(
+        write::<delivery_review::Approve>(&cells, (organization, prior.start, "b".repeat(64)))
+            .await
+            .unwrap()
+            .output
+    );
+    delivery_coverage::certify(&cells).await.unwrap();
+    assert!(close::seal(&cells).await.unwrap().is_none());
+    let audit = "c".repeat(64);
+    let manifest = serde_json::json!({"period_start":prior.start,"audit_digest":audit,"scopes":[]});
+    write::<review::Submit>(&cells, (organization, prior.start, audit, manifest, None))
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let writer = write::<review::Claim>(&cells, Uuid::now_v7())
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let storage = Certificate {
+        organization,
+        period_start: prior.start,
+        measured_through: prior.end,
+        active_start: prior.start,
+        active_end: prior.end,
+        quantity: "0".into(),
+        evidence_digest: "c".repeat(64),
+    };
+    assert!(
+        write::<Project>(
+            &cells,
+            (writer, Change::Certify(storage, vec![], "{}".into()))
+        )
+        .await
+        .unwrap()
+        .output
+    );
+    let mut close = close::seal(&cells).await.unwrap().unwrap();
+    let attempts = close.load_seal(&cells).await.unwrap();
+    stripe.lose_reply_for(format!("{}-draft", intent(organization, prior.start)));
+    assert!(matches!(
+        issuer.collect(&close, attempts).await,
+        Err(Error::LostStripeReply)
+    ));
+    let attempts = close.load_seal(&cells).await.unwrap();
+    let issued = issuer.collect(&close, attempts).await.unwrap();
+    assert_eq!(issued.total, crate::billing::rating::TEAM.team_cents);
+    let paid: Invoice = stripe
+        .post(&format!("invoices/{}/pay", issued.id), None, &[])
+        .await
+        .unwrap();
+    assert_eq!(paid.status, "paid");
+    let attempts = close.load_seal(&cells).await.unwrap();
+    let replay = issuer.collect(&close, attempts).await.unwrap();
+    assert_eq!(replay.id, paid.id);
+    assert_eq!(replay.status, "paid");
+    let invoices: Page<Invoice> = stripe
+        .get(&format!("invoices?customer={}", close.stripe_customer))
+        .await
+        .unwrap();
+    assert_eq!(invoices.data.len(), 1);
+    assert!(!invoices.has_more);
+}

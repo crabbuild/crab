@@ -151,6 +151,29 @@ pub(crate) struct BaselinePage {
     pub(crate) next: Option<Cursor>,
 }
 
+pub(crate) struct VerifyEmpty;
+
+impl Read for VerifyEmpty {
+    const CLASS: &'static str = super::CLASS;
+    const ID: u32 = 599;
+    type Input = ();
+    type Output = Option<i64>;
+
+    fn execute(context: &mut Transaction<'_>, (): ()) -> Result<Self::Output> {
+        // Check both sources at one snapshot. Even an empty repository with
+        // prior retention events must replay those events instead.
+        if context.document::<Head>(HEAD)?.is_some() {
+            return Ok(None);
+        }
+        let (releases, _) = release_page(context, 0, Uuid::nil())?;
+        let (attachments, next) = attachments::retained_page(context, None)?;
+        Ok(
+            (releases.is_empty() && attachments.is_empty() && next.is_none())
+                .then(|| context.now_ms()),
+        )
+    }
+}
+
 pub(crate) struct Baseline;
 
 impl Read for Baseline {

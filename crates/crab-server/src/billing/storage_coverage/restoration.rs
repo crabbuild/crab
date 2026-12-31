@@ -1,6 +1,5 @@
+use crate::cells::billing::inventory::{Find, Header, Lookup, Origin};
 use serde::{Deserialize, Serialize};
-use sqlx_core::query_scalar::query_scalar;
-use sqlx_postgres::PgConnection;
 use uuid::Uuid;
 
 use super::{Error, Scope, Window};
@@ -10,7 +9,7 @@ use super::{Error, Scope, Window};
 pub(super) struct Restoration {
     pub(super) event: Uuid,
     previous_epoch: i64,
-    committed_at_ms: i64,
+    pub(super) committed_at_ms: i64,
 }
 
 impl Restoration {
@@ -41,45 +40,85 @@ impl Restoration {
 
     pub(super) async fn verify(
         &self,
-        tx: &mut PgConnection,
+
         window: &Window,
         scope: &Scope,
         previous: &Scope,
     ) -> Result<i64, Error> {
         let terminal = previous.retirement.as_ref().ok_or(Error::Reconcile)?;
-        let recorded: bool = query_scalar(
-            "SELECT EXISTS (
-                SELECT 1 FROM crab_billing_repository_lifecycle deleted
-                JOIN crab_billing_repository_lifecycle restored USING (organization,repository)
-                WHERE deleted.organization=$1 AND deleted.repository=$2
-                  AND deleted.ownership_epoch=$3 AND deleted.action='deleted' AND deleted.event=$4
-                  AND restored.ownership_epoch=$5 AND restored.action='restored' AND restored.event=$6
-                  AND restored.recorded_at_ms <= $7 AND deleted.catalog_revision < restored.catalog_revision
-                  AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle other
-                    WHERE other.organization=$1 AND other.repository=$2
-                      AND other.catalog_revision > deleted.catalog_revision
-                      AND other.catalog_revision < restored.catalog_revision))",
-        ).bind(window.payer).bind(scope.repository).bind(previous.ownership_epoch).bind(terminal.event)
-            .bind(scope.ownership_epoch).bind(self.event).bind(self.committed_at_ms)
-            .fetch_one(&mut *tx).await?;
-        if !recorded {
+        let (deleted, restored) = window
+            .history
+            .predecessor(scope.repository, scope.ownership_epoch, terminal.event)
+            .ok_or(Error::Reconcile)?;
+        if deleted.ownership_epoch != previous.ownership_epoch
+            || restored.event != self.event
+            || restored.recorded_at_ms > self.committed_at_ms
+        {
             return Err(Error::Reconcile);
         }
 
         // The incoming inventory must be the outgoing terminal inventory. Its
         // original capture, including each ref head, stays distinct from the
         // projection that follows subsequent writes in the restored epoch.
-        let identical: bool = query_scalar(include_str!("restored_inventory.sql"))
-            .bind(previous.payload_baseline)
-            .bind(previous.asset_baseline)
-            .bind(scope.payload_baseline)
-            .bind(scope.asset_baseline)
-            .bind(previous.payload_step)
-            .bind(previous.asset_sequence)
-            .bind(self.committed_at_ms)
-            .bind(terminal.event)
-            .fetch_one(tx)
-            .await?;
+        let load = async |id| -> Result<Header, Error> {
+            window
+                .cells
+                .query::<Lookup>(crate::cells::Address::Billing, None, Find::Payload(id))
+                .await?
+                .output
+                .ok_or(Error::Reconcile)
+        };
+        let old = load(previous.payload_baseline).await?;
+        let new = load(scope.payload_baseline).await?;
+        let (g, a) = old.complete().ok_or(Error::Reconcile)?;
+        let (next, b) = new.complete().ok_or(Error::Reconcile)?;
+        let pos = g.projected.as_ref().ok_or(Error::Reconcile)?;
+        let identical = pos.step == previous.payload_step
+            && a.id == previous.asset_baseline
+            && b.id == scope.asset_baseline
+            && old.prefix == new.prefix
+            && old.provider == new.provider
+            && pos.digest == next.root
+            && pos.sequence == next.sequence
+            && b.head == (previous.asset_sequence, previous.asset_digest.clone())
+            && (new.origin == Origin::Restored(terminal.event)
+                || next.completed.min(b.completed) >= Some(self.committed_at_ms));
+        let assets = (
+            previous.asset_baseline,
+            scope.asset_baseline,
+            (previous.asset_sequence, previous.asset_digest.clone()),
+        );
+        if !window
+            .cells
+            .query::<crate::cells::billing::assets::Equivalent>(
+                crate::cells::Address::Billing,
+                None,
+                assets,
+            )
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        let source = next.sequence;
+        let input = (
+            previous.payload_baseline,
+            previous.payload_step,
+            scope.payload_baseline,
+            source,
+        );
+        if !window
+            .cells
+            .query::<crate::cells::billing::payload::Equivalent>(
+                crate::cells::Address::Billing,
+                None,
+                input,
+            )
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         if !identical {
             return Err(Error::Reconcile);
         }

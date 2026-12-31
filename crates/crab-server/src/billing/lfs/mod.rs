@@ -1,15 +1,13 @@
+use crate::cells::billing::physical::Change;
 use crab_git::lfs_pointer::{LFS_VERSION_URL, LfsPointer};
 use crab_lfs::LfsObjectStore;
 use object_store::path::Path;
-use sqlx_core::query::query;
 
 use crate::repository::Repository;
 
-use super::{Billing, Error, root_transitions::placement};
+use super::{Billing, Error, capacity::target};
 
 mod expiry;
-
-pub(super) const UPLOAD_GRACE_SECONDS: i64 = 24 * 60 * 60;
 
 pub(super) fn object_path(repository: &Repository, key: &str) -> Result<Path, Error> {
     let oid = key.rsplit('/').next().ok_or(Error::Reconcile)?;
@@ -34,29 +32,18 @@ impl Billing {
         if objects.is_empty() {
             return Ok(());
         }
+        let scope = target(repository)?;
         let paths = objects
             .iter()
             .map(|(oid, size)| {
-                (
-                    LfsObjectStore::object_path_for_prefix(repository.layout.repo_prefix(), oid),
-                    *size,
-                )
+                let path =
+                    LfsObjectStore::object_path_for_prefix(repository.layout.repo_prefix(), oid);
+                Ok((
+                    path.to_string(),
+                    i64::try_from(*size).map_err(|_| Error::Reconcile)?,
+                ))
             })
-            .collect::<Vec<_>>();
-        let keys = paths
-            .iter()
-            .map(|(path, _)| path.to_string())
-            .collect::<Vec<_>>();
-        let mut tx = self.pool.begin().await?;
-        super::capacity::reserve(&mut tx, repository, paths).await?;
-        query("INSERT INTO crab_billing_lfs_upload_protection AS saved
-                   (repository,placement_generation,object_key,protected_at)
-               SELECT $1,$2,key,statement_timestamp() FROM (SELECT DISTINCT unnest($3::text[]) AS key) objects
-               ON CONFLICT (repository,placement_generation,object_key) DO UPDATE
-               SET protected_at=GREATEST(saved.protected_at,EXCLUDED.protected_at), expiry_retry_at='-infinity'")
-            .bind(repository.id).bind(placement(repository)?).bind(&keys)
-            .execute(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(())
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.change_claims(scope, Change::Protect(paths)).await
     }
 }

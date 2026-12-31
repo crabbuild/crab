@@ -14,7 +14,7 @@ pub(super) const TEAM: BillingPlan = BillingPlan {
 };
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Period {
+pub(crate) struct Period {
     pub start: i64,
     pub end: i64,
 }

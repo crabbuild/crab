@@ -9,19 +9,20 @@ use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
 use sha2::Sha256;
-use sqlx_core::{query::query, query_scalar::query_scalar};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 use super::{
     BillingConfig,
-    delivery::{Delivery, METER_REVISION, Surface},
+    delivery::{Delivery, Surface},
     delivery_coverage::Approval,
     now,
     rating::{GIB, Period},
     stripe::Id,
 };
 
+mod fixtures;
+use crate::cells::billing::inventory::{Find as Inventory, Origin};
 mod activation;
 mod capacity;
 mod delivery_waiver;
@@ -29,18 +30,62 @@ mod egress;
 mod import_cutover;
 mod inception;
 mod ledger_restore;
+mod migration;
 mod monitoring;
 mod restoration;
 mod s3_clock;
 mod transfer;
 mod uploads;
 
+async fn attempts(
+    billing: &super::Billing,
+    payer: Uuid,
+    period: i64,
+) -> Vec<crate::cells::billing::payments::Operation> {
+    billing
+        .cells
+        .query::<crate::cells::billing::payments::Attempts>(
+            crate::cells::Address::Billing,
+            None,
+            (payer, period),
+        )
+        .await
+        .unwrap()
+        .output
+}
+
+async fn age_attempt(billing: &super::Billing, payer: Uuid, period: i64, step: &str, started: i64) {
+    let mut attempt = attempts(billing, payer, period)
+        .await
+        .into_iter()
+        .find(|a| a.step == step)
+        .unwrap();
+    attempt.started = started;
+    let allowed = super::write::<crate::cells::billing::payments::Journal>(&billing.cells, attempt)
+        .await
+        .unwrap()
+        .output;
+    assert_eq!(allowed, Some(false));
+}
+
+async fn receipts(billing: &super::Billing, id: &str, kind: &str, object: &str) -> Vec<bool> {
+    billing
+        .cells
+        .query::<crate::cells::billing::webhooks::Receipts>(
+            crate::cells::Address::Billing,
+            None,
+            (id.into(), kind.into(), object.into()),
+        )
+        .await
+        .unwrap()
+        .output
+}
+
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn stripe_test_clock_collects_crab_invoice() {
     let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let harness = crate::tests::http::Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -127,7 +172,7 @@ async fn stripe_test_clock_collects_crab_invoice() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -143,14 +188,7 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let period =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(period.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    billing.fixture_active(organization, period.start).await;
     certify_empty_storage(&harness, organization, period).await;
     billing
         .approve_delivery_coverage(
@@ -175,27 +213,27 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
         Err(super::Error::LostStripeReply)
     ));
     let started = now() - 2 * 86_400;
-    query(
-        "UPDATE crab_billing_invoice_operations SET started_at=to_timestamp($3::bigint)
-           WHERE organization=$1 AND period_start=$2 AND step='draft'",
-    )
-    .bind(organization)
-    .bind(period.start)
-    .bind(started)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    query("UPDATE crab_billing_periods SET collection_retry_after=now() WHERE organization=$1 AND period_start=$2")
-        .bind(organization).bind(period.start).execute(&billing.pool).await.unwrap();
-
-    let mut owner = billing.pool.begin().await.unwrap();
-    query("SELECT 1 FROM crab_billing_periods WHERE organization=$1 AND period_start=$2 FOR NO KEY UPDATE")
-        .bind(organization).bind(period.start).fetch_one(&mut *owner).await.unwrap();
+    age_attempt(billing, organization, period.start, "draft", started).await;
+    schedule(billing, organization, period.start, 0).await;
+    use crate::cells::billing::collection::{Action, Claim, Job, Update};
+    let token = Uuid::now_v7();
+    let job = Job::Collect((organization, period.start));
+    assert!(
+        super::write::<Claim>(&billing.cells, (job, token))
+            .await
+            .unwrap()
+            .output
+    );
     tokio::time::timeout(std::time::Duration::from_secs(2), billing.collect_next())
         .await
         .unwrap()
         .unwrap();
-    owner.rollback().await.unwrap();
+    assert!(
+        super::write::<Update>(&billing.cells, (token, Action::Release))
+            .await
+            .unwrap()
+            .output
+    );
     assert!(matches!(
         billing.collect_next().await,
         Err(super::Error::Reconcile)
@@ -206,32 +244,25 @@ async fn expired_draft_attempt_without_a_stripe_match_stays_on_hold() {
         .await
         .unwrap();
     assert!(invoices.data.is_empty());
-    let reserved: (i64, Option<String>) = sqlx_core::query_as::query_as(
-        "SELECT EXTRACT(epoch FROM started_at)::bigint,stripe_draft
-         FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2 AND step='draft'",
-    ).bind(organization).bind(period.start).fetch_one(&billing.pool).await.unwrap();
-    assert_eq!(reserved, (started, None));
+    let reserved = attempts(billing, organization, period.start)
+        .await
+        .into_iter()
+        .find(|a| a.step == "draft")
+        .unwrap();
+    assert_eq!((reserved.started, reserved.receipt), (started, None));
     // Other fixtures share this disposable ledger and run the same collector.
-    query(
-        "UPDATE crab_billing_periods SET collection_retry_after='infinity'
-         WHERE organization=$1 AND period_start=$2",
-    )
-    .bind(organization)
-    .bind(period.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    schedule(billing, organization, period.start, i64::MAX).await;
     harness.close().await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn retained_payload_baseline_keeps_a_historical_lfs_object_once() {
     exercise_retired_payloads(restoration::billing_harness().await, false, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn retiring_xet_claim_preserves_sibling_capacity_and_download() {
     exercise_retired_payloads(restoration::billing_harness().await, false, true).await;
 }
@@ -414,13 +445,13 @@ async fn exercise_retired_payloads(
     );
     assert!(history.len() >= 2);
 
-    let baseline = || {
-        sqlx_core::query_as::query_as::<_, (Uuid, i32, bool)>(
-            "SELECT id, next_source, completed_at IS NOT NULL
-           FROM crab_billing_payload_baselines WHERE repository = $1",
-        )
-        .bind(id)
-        .fetch_one(&billing.pool)
+    let baseline = async || {
+        let g = billing
+            .fixture_header(Inventory::Live(id))
+            .await
+            .git
+            .unwrap();
+        (g.id, g.next, g.completed.is_some())
     };
     lfs.delete(&oid).await.unwrap();
     assert!(matches!(
@@ -431,7 +462,7 @@ async fn exercise_retired_payloads(
             crab_lfs::LfsError::ObjectMissing { .. }
         )))
     ));
-    let (capture, cursor, done) = baseline().await.unwrap();
+    let (capture, cursor, done) = baseline().await;
     assert_eq!((cursor, done), (2, false));
     lfs.put(&oid, body.clone()).await.unwrap();
     billing
@@ -439,17 +470,26 @@ async fn exercise_retired_payloads(
         .await
         .unwrap();
     assert_eq!(
-        baseline().await.unwrap(),
+        baseline().await,
         (capture, (history.len() + 1) as i32, true)
     );
-    let usage: Vec<(String, i64, i64)> = sqlx_core::query_as::query_as(
-        "SELECT family, count(*), sum(payload_bytes)::bigint
-           FROM crab_billing_payload_objects WHERE baseline = $1 GROUP BY family ORDER BY family",
-    )
-    .bind(capture)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::payload::View;
+    let inventory = billing
+        .payload_objects(capture, View::Captured)
+        .await
+        .unwrap();
+    let mut summary = std::collections::BTreeMap::new();
+    for row in &inventory {
+        let entry = summary
+            .entry(row.metadata.family.clone())
+            .or_insert((0_i64, 0_i64));
+        entry.0 += 1;
+        entry.1 += row.metadata.payload;
+    }
+    let usage: Vec<_> = summary
+        .into_iter()
+        .map(|(name, (count, size))| (name, count, size))
+        .collect();
     let [git, lfs, xet] = usage.as_slice() else {
         panic!("expected Git, Xet, and LFS physical payloads: {usage:?}");
     };
@@ -457,9 +497,12 @@ async fn exercise_retired_payloads(
     assert!(git.1 > 0 && git.2 > 0);
     assert_eq!(lfs, &("lfs".into(), 2, (body.len() + live.len()) as i64));
     assert_eq!(xet, &("xet".into(), expected_xet_count, expected_xet_bytes));
-    let key: String = query_scalar(
-        "SELECT object_key FROM crab_billing_payload_objects WHERE baseline = $1 AND family = 'lfs' AND payload_bytes=$2",
-    ).bind(capture).bind(body.len() as i64).fetch_one(&billing.pool).await.unwrap();
+    let key = inventory
+        .iter()
+        .find(|r| r.metadata.family == "lfs" && r.metadata.payload == body.len() as i64)
+        .unwrap()
+        .object_key
+        .clone();
     assert_eq!(
         key,
         crab_lfs::LfsObjectStore::object_path_for_prefix(layout.repo_prefix(), &oid).to_string()
@@ -476,20 +519,22 @@ async fn exercise_retired_payloads(
         )
         .await
         .unwrap();
-    query("UPDATE crab_billing_lfs_upload_protection SET protected_at=statement_timestamp()-interval '2 days'
-           WHERE repository=$1")
-        .bind(id).execute(&billing.pool).await.unwrap();
+    use crate::cells::billing::lfs::{Age, Status};
+    let scope = super::capacity::target(&repository).unwrap();
+    super::write::<Age>(&billing.cells, (scope, None))
+        .await
+        .unwrap();
     billing
         .expire_aged_lfs_fixture(&h.server, &repository, &cancel)
         .await
         .unwrap();
-    let claim_count: i64 =
-        query_scalar("SELECT count(*) FROM crab_billing_lfs_upload_protection WHERE repository=$1")
-            .bind(id)
-            .fetch_one(&billing.pool)
+    assert!(
+        billing
+            .read::<Status>((scope, None))
             .await
-            .unwrap();
-    assert_eq!(claim_count, 0);
+            .unwrap()
+            .is_none()
+    );
     let retained = crab_lfs::LfsObjectStore::new(layout.store().clone(), layout.repo_prefix());
     assert_eq!(retained.get(&oid).await.unwrap(), body);
     assert_eq!(retained.get(&live_oid).await.unwrap(), live);
@@ -523,20 +568,20 @@ async fn exercise_retired_payloads(
         StatusCode::NOT_FOUND
     );
 
-    let (fence_id, expires, fenced_digest, retired_digest, released_digest): (
-        String,
-        i64,
-        String,
-        String,
-        String,
-    ) = sqlx_core::query_as::query_as(
-        "SELECT fence_id, expires_at, entered_digest, retired_digest, released_digest
-         FROM crab_billing_history_retirements WHERE repository = $1",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::history::{self, Find, Lookup};
+    let history::Job {
+        fence: fence_id,
+        expires_at: expires,
+        entered: fenced_digest,
+        retired: retired_digest,
+        released: released_digest,
+        ..
+    } = billing
+        .read::<Lookup>((id, Find::Queued))
+        .await
+        .unwrap()
+        .unwrap()
+        .job;
     let observer = super::root_transitions::observer(&h.server, &repository)
         .unwrap()
         .unwrap();
@@ -560,29 +605,27 @@ async fn exercise_retired_payloads(
     .await
     .unwrap();
 
-    let interval = || {
-        sqlx_core::query_as::query_as::<_, (i64, Option<i64>)>(
-            "SELECT opened_sequence, closed_sequence FROM crab_billing_payload_intervals
-             WHERE baseline = $1 AND object_key = $2",
-        )
-        .bind(capture)
-        .bind(&key)
-        .fetch_one(&billing.pool)
+    let interval = async || {
+        let rows = billing
+            .payload_objects(capture, View::Cut(i64::MAX))
+            .await
+            .unwrap();
+        let row = rows.iter().find(|o| o.object_key == key).unwrap();
+        (row.opened, row.closed)
     };
-    assert_eq!(interval().await.unwrap(), (0, None));
+    assert_eq!(interval().await, (0, None));
     for _ in 0..2 {
         billing
             .capture_retained_payloads(&h.server, &repository, &cancel)
             .await
             .unwrap();
-        let steps: Vec<(i64, String, bool)> = sqlx_core::query_as::query_as(
-            "SELECT step, after_digest, applied FROM crab_billing_payload_steps
-             WHERE baseline = $1 AND source = 'root' ORDER BY step",
-        )
-        .bind(capture)
-        .fetch_all(&billing.pool)
-        .await
-        .unwrap();
+        let steps = billing
+            .payload_steps(capture)
+            .await
+            .into_iter()
+            .filter(|(s, _)| s.source == "root")
+            .map(|(s, ok)| (s.step, s.after_digest, ok))
+            .collect::<Vec<_>>();
         assert_eq!(
             steps,
             [
@@ -591,7 +634,7 @@ async fn exercise_retired_payloads(
                 (3, released_digest.clone(), true),
             ]
         );
-        assert_eq!(interval().await.unwrap(), (0, Some(2)));
+        assert_eq!(interval().await, (0, Some(2)));
     }
     let retained_sources = || async {
         crab_metadata::capsule_protocol::load_retained_capsule_sources(
@@ -635,29 +678,17 @@ async fn exercise_retired_payloads(
     // Move only the observation date in this historical fixture. The custody
     // and interval evidence still comes from the real native captures above.
     billing.capture_assets(&h.server).await.unwrap();
-    let asset: Uuid =
-        query_scalar("SELECT id FROM crab_billing_asset_baselines WHERE repository=$1")
-            .bind(id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let asset = billing
+        .fixture_header(Inventory::Live(id))
+        .await
+        .asset
+        .unwrap()
+        .id;
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let prior =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready=true, activated_at=$2 WHERE organization=$1")
-        .bind(organization).bind(prior.start).execute(&billing.pool).await.unwrap();
-    query("UPDATE crab_billing_payload_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(capture)
-        .bind(prior.start)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
-    query("UPDATE crab_billing_asset_baselines SET completed_at=to_timestamp($2) WHERE id=$1")
-        .bind(asset)
-        .bind(prior.start)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    billing.fixture_active(organization, prior.start).await;
+    billing.date_inventory(capture, prior.start).await;
     let audit = serde_json::json!({
         "period_start":prior.start, "audit_digest":"a".repeat(64),
         "scopes":[{
@@ -692,10 +723,14 @@ async fn exercise_retired_payloads(
             .unwrap()
             .certified
     );
-    let encoded: i64 = query_scalar("SELECT SUM(encoded_bytes)::bigint FROM crab_billing_payload_objects WHERE baseline=$1 AND capture_sequence=0")
-        .bind(capture).fetch_one(&billing.pool).await.unwrap();
-    let retained: String = query_scalar("SELECT quantity::text FROM crab_billing_period_sources WHERE organization=$1 AND period_start=$2 AND source='retention'")
-        .bind(organization).bind(prior.start).fetch_one(&billing.pool).await.unwrap();
+    let encoded: i64 = inventory
+        .iter()
+        .filter(|o| o.opened == 0)
+        .map(|r| r.metadata.encoded)
+        .sum();
+    let retained = certificate(billing, organization, prior.start, "retention")
+        .await
+        .0;
     assert_eq!(
         retained,
         (i128::from(encoded) * i128::from(prior.end - prior.start)).to_string()
@@ -707,12 +742,12 @@ async fn exercise_retired_payloads(
         .iter()
         .map(|(path, _)| path.to_string())
         .collect::<Vec<_>>();
-    let claims = |repo: Uuid| {
-        query_scalar::<_, i64>(
-        "SELECT count(*) FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=ANY($2)"
-    ).bind(repo).bind(&xet_keys).fetch_one(&billing.pool)
-    };
-    assert_eq!(claims(id).await.unwrap(), expected_xet_count);
+    use crate::cells::billing::physical::{BlockRelease, Held};
+    let claims = |scope| billing.read::<Held>((scope, xet_keys.clone()));
+    assert_eq!(
+        claims(scope).await.unwrap().len() as i64,
+        expected_xet_count
+    );
     let sibling = if replace_catalog {
         let created: serde_json::Value = h.write(
             reqwest::Method::POST,
@@ -755,11 +790,8 @@ async fn exercise_retired_payloads(
         None
     };
     let legacy = retained_lfs.head(&oid).await.unwrap();
-    let reserved = || {
-        query_scalar::<_,bool>("SELECT EXISTS (SELECT 1 FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=$2)")
-        .bind(id).bind(&key).fetch_one(&billing.pool)
-    };
-    assert!(reserved().await.unwrap());
+    let reserved = || billing.read::<Held>((scope, vec![key.clone()]));
+    assert_eq!(reserved().await.unwrap().len(), 1);
     let negotiated: serde_json::Value = h.http.post(format!("{}/git/{}/{}.git/info/lfs/objects/batch",
         h.origin, repository.config.owner, repository.config.name,
     )).basic_auth("crab", token["token"].as_str()).json(&serde_json::json!({
@@ -767,9 +799,12 @@ async fn exercise_retired_payloads(
     })).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
     assert!(negotiated["objects"][0].get("actions").is_none());
     assert!(negotiated["objects"][0].get("error").is_none());
-    query("UPDATE crab_billing_history_retirements SET captures_pruned_at=clock_timestamp()-interval '2 days'
-           WHERE repository=$1 AND state='applied'")
-        .bind(id).execute(&billing.pool).await.unwrap();
+    assert!(
+        super::write::<history::Update>(&billing.cells, (id, history::Change::Age))
+            .await
+            .unwrap()
+            .output
+    );
     assert!(
         billing
             .queue_history_sweep(&h.server, &repository, &cancel)
@@ -782,8 +817,14 @@ async fn exercise_retired_payloads(
         .unwrap();
     assert_eq!(retained_lfs.get(&oid).await.unwrap(), body);
     if let Some((other, commit, balance)) = sibling {
-        assert_eq!(claims(id).await.unwrap(), 0);
-        assert_eq!(claims(other.id).await.unwrap(), expected_xet_count);
+        assert_eq!(claims(scope).await.unwrap().len() as i64, 0);
+        assert_eq!(
+            claims(super::capacity::target(&other).unwrap())
+                .await
+                .unwrap()
+                .len() as i64,
+            expected_xet_count
+        );
         assert_eq!(
             billing
                 .storage_limit(organization)
@@ -812,19 +853,29 @@ async fn exercise_retired_payloads(
             .unwrap();
         assert_eq!(bytes.as_ref(), std::fs::read(&input).unwrap().as_slice());
     } else {
-        assert_eq!(claims(id).await.unwrap(), expected_xet_count);
+        assert_eq!(
+            claims(scope).await.unwrap().len() as i64,
+            expected_xet_count
+        );
     }
     billing
         .capture_retained_payloads(&h.server, &repository, &cancel)
         .await
         .unwrap();
 
-    let unprotected = query("UPDATE crab_billing_lfs_upload_protection SET protected_at=clock_timestamp()-interval '2 days'
-                             WHERE repository=$1 AND object_key=$2")
-        .bind(id).bind(&key).execute(&billing.pool).await.unwrap();
-    assert_eq!(unprotected.rows_affected(), 1);
-    query("UPDATE crab_billing_history_retirements SET reclaim_retry_at='-infinity' WHERE repository=$1")
-        .bind(id).execute(&billing.pool).await.unwrap();
+    assert_eq!(
+        super::write::<Age>(&billing.cells, (scope, Some(key.clone())))
+            .await
+            .unwrap()
+            .output,
+        1
+    );
+    assert!(
+        super::write::<history::Update>(&billing.cells, (id, history::Change::Retry))
+            .await
+            .unwrap()
+            .output
+    );
     assert!(
         billing
             .queue_history_sweep(&h.server, &repository, &cancel)
@@ -833,26 +884,9 @@ async fn exercise_retired_payloads(
     );
     // A real foreign-key refusal rolls back the capacity transaction after
     // provider deletion. The next worker cannot see the key by listing.
-    query(
-        "CREATE TABLE block_capacity_release (
-               organization uuid, object_key text, repository uuid, placement_generation bigint,
-               FOREIGN KEY (organization,object_key,repository,placement_generation)
-               REFERENCES crab_billing_storage_claims)",
-    )
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    let blocked = query(
-        "INSERT INTO block_capacity_release
-                         SELECT organization,object_key,repository,placement_generation
-                         FROM crab_billing_storage_claims WHERE repository=$1 AND object_key=$2",
-    )
-    .bind(id)
-    .bind(&key)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    assert_eq!(blocked.rows_affected(), 1);
+    let block =
+        |enabled| super::write::<BlockRelease>(&billing.cells, (scope, key.clone(), enabled));
+    assert!(block(true).await.unwrap().output);
     let before_release = billing
         .storage_limit(organization)
         .await
@@ -861,12 +895,9 @@ async fn exercise_retired_payloads(
     let interrupted = billing
         .resume_aged_history_sweep_fixture(&h.server, &repository, &cancel)
         .await;
-    query("DROP TABLE block_capacity_release")
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    assert!(block(false).await.unwrap().output);
     assert!(interrupted.is_err());
-    assert!(reserved().await.unwrap());
+    assert_eq!(reserved().await.unwrap().len(), 1);
     assert_eq!(
         billing
             .storage_limit(organization)
@@ -885,7 +916,7 @@ async fn exercise_retired_payloads(
         super::history_retirement::require_idle(&h.server, id).await,
         Err(crate::app::Error::Conflict)
     ));
-    let replacement = super::Billing::open(&restoration::billing_config())
+    let replacement = super::Billing::open(&restoration::billing_config(), billing.cells.clone())
         .await
         .unwrap();
     for _ in 0..2 {
@@ -902,11 +933,10 @@ async fn exercise_retired_payloads(
             before_release - body.len() as i64
         );
     }
-    replacement.pool.close().await;
     super::history_retirement::require_idle(&h.server, id)
         .await
         .unwrap();
-    assert!(!reserved().await.unwrap());
+    assert!(reserved().await.unwrap().is_empty());
     if versioned {
         let recovery = s3_clock::versioned_get(
             layout.store(),
@@ -920,8 +950,9 @@ async fn exercise_retired_payloads(
         .capture_retained_payloads(&h.server, &repository, &cancel)
         .await
         .unwrap();
-    let after: String = query_scalar("SELECT quantity::text FROM crab_billing_period_sources WHERE organization=$1 AND period_start=$2 AND source='retention'")
-        .bind(organization).bind(prior.start).fetch_one(&billing.pool).await.unwrap();
+    let after = certificate(billing, organization, prior.start, "retention")
+        .await
+        .0;
     assert_eq!(retained, after);
     drop(repository);
     h.close().await;
@@ -981,19 +1012,15 @@ async fn issue_team_invoice(
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt,
-           created_at, plan_revision, stripe_customer, payment_ready, activated_at)
-         VALUES ($1, $2, $3, $4, 1, $5, true, $4)",
-    )
-    .bind(organization)
-    .bind(actor)
-    .bind(Uuid::now_v7())
-    .bind(previous.start)
-    .bind(customer)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    billing
+        .fixture_service(
+            organization,
+            actor,
+            Some(customer.into()),
+            Some(previous.start),
+            None,
+        )
+        .await;
     certify_empty_storage(harness, organization, previous).await;
     billing
         .approve_delivery_coverage(
@@ -1008,12 +1035,10 @@ async fn issue_team_invoice(
     billing.certify_delivery_period().await.unwrap();
     billing.seal_ready_period().await.unwrap();
     billing.collect_next().await.unwrap();
-    let invoice: String =
-        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
-            .bind(organization)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let invoice = sealed(billing, organization, previous.start)
+        .await
+        .invoice
+        .unwrap();
     (previous, invoice)
 }
 
@@ -1055,51 +1080,96 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
         let digest = "b".repeat(64);
         let asset_receipt = "c".repeat(64);
         let asset_tip = if payload { 0_i64 } else { 1 };
-        query("INSERT INTO crab_billing_payload_baselines
-                  (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,
-                   root_digest,view_digest,completed_at,source_sequence,root_record,frontier_digest,projected_sequence,projected_step,projected_root_digest)
-               VALUES ($1,$2,$3,1,1,$4,'fixture',$5,$5,to_timestamp($6),0,decode('aa','hex'),$5,0,0,$5)")
-            .bind(p).bind(repo).bind(payer).bind(namespace).bind(&digest).bind(period.start)
-            .execute(&billing.pool).await.unwrap();
-        query("INSERT INTO crab_billing_asset_baselines
-                  (id,repository,organization,ownership_epoch,placement_generation,provider_namespace,prefix,head_sequence,completed_at)
-               VALUES ($1,$2,$3,1,1,$4,'fixture',0,to_timestamp($5))")
-            .bind(a).bind(repo).bind(payer).bind(namespace).bind(period.start).execute(&billing.pool).await.unwrap();
-        query("INSERT INTO crab_billing_asset_projections (baseline,sequence,digest) VALUES ($1,$2,$3)")
-            .bind(a).bind(asset_tip).bind((!payload).then_some(asset_receipt.as_str())).execute(&billing.pool).await.unwrap();
+        use crate::cells::billing::{
+            inventory::{Git, Header},
+            physical::Target,
+        };
+        let scope = Target {
+            repository: repo,
+            organization: payer,
+            epoch: 1,
+            generation: 1,
+        };
+        let mut header = Header::new(scope, namespace, "fixture", Origin::Scan);
+        let mut git = Git {
+            id: p,
+            sequence: 0,
+            root: digest.clone(),
+            size: 1,
+            view: digest.clone(),
+            frontier: digest.clone(),
+            etag: None,
+            version: None,
+            next: 1,
+            completed: Some(period.start * 1000),
+            projected: None,
+        };
+        git.projected = Some(git.initial());
+        header.git = Some(git);
+        header.pin_asset(a, (0, None), None);
+        header.asset.as_mut().unwrap().completed = Some(period.start * 1000);
+        billing.fixture_save(header).await;
+        let mut intervals = Vec::new();
         let encoded = (1250 * GIB) as i64;
         if payload {
-            query("INSERT INTO crab_billing_payload_objects
-                      (baseline,capture_sequence,object_key,family,payload_bytes,encoded_bytes,provider_etag,provider_last_modified_ms)
-                   VALUES ($1,0,'fixture/object','xet',$2,$2,'immutable',17)")
-                .bind(p).bind(encoded).execute(&billing.pool).await.unwrap();
-            query(
-                "INSERT INTO crab_billing_payload_intervals (baseline,object_key,opened_sequence)
-                   VALUES ($1,'fixture/object',0)",
-            )
-            .bind(p)
-            .execute(&billing.pool)
-            .await
-            .unwrap();
+            use crate::cells::billing::payload::{Metadata, Stage};
+            let object = Metadata {
+                family: "xet".into(),
+                payload: encoded,
+                encoded,
+                etag: Some("immutable".into()),
+                version: None,
+                modified_ms: 17,
+            };
+            let page = (p, 0, vec![("fixture/object".into(), object)]);
+            assert!(
+                crate::billing::write::<Stage>(&billing.cells, page)
+                    .await
+                    .unwrap()
+                    .output
+            );
         } else {
-            query("INSERT INTO crab_billing_asset_projected_objects
-                      (baseline,object_key,sha256,encoded_bytes,provider_etag,provider_last_modified_ms)
-                   VALUES ($1,'fixture/object',repeat('d',64),$2,'immutable',17)")
-                .bind(a).bind(encoded).execute(&billing.pool).await.unwrap();
-            query(
-                "INSERT INTO crab_billing_asset_receipts (repository,sequence,digest,receipt)
-                   VALUES ($1,1,$2,jsonb_build_object('recorded_at_ms',$3::bigint))",
+            use crate::cells::billing::assets::{Capture, Evidence};
+            let receipt = serde_json::json!({"sequence":1,"recorded_at_ms":period.start*1000+1000});
+            let e = Evidence {
+                sequence: 1,
+                digest: asset_receipt.clone(),
+                receipt,
+                observed_ms: None,
+            };
+            assert!(
+                crate::billing::write::<Capture>(&billing.cells, (repo, None, vec![e]))
+                    .await
+                    .unwrap()
+                    .output
+            );
+            use crate::cells::billing::assets::{Interval, Metadata};
+            let metadata = Metadata {
+                sha256: "d".repeat(64),
+                encoded_bytes: encoded,
+                provider_etag: Some("immutable".into()),
+                provider_version: None,
+                provider_last_modified_ms: 17,
+            };
+            for (reference, opened_sequence) in [("first", 0), ("second", 1)] {
+                intervals.push(Interval {
+                    reference: reference.into(),
+                    object_key: "fixture/object".into(),
+                    metadata: metadata.clone(),
+                    opened_sequence,
+                    closed_sequence: None,
+                });
+            }
+        }
+        billing.publish_payload(p, None, 0).await.unwrap();
+        billing
+            .save_assets(
+                a,
+                intervals,
+                Some((asset_tip, (!payload).then(|| asset_receipt.clone()))),
             )
-            .bind(repo)
-            .bind(&asset_receipt)
-            .bind(period.start * 1000 + 1000)
-            .execute(&billing.pool)
             .await
             .unwrap();
-            query("INSERT INTO crab_billing_asset_intervals (baseline,reference,object_key,opened_sequence)
-                   VALUES ($1,'first','fixture/object',0), ($1,'second','fixture/object',1)")
-                .bind(a).execute(&billing.pool).await.unwrap();
-        }
         let clocks = if payload {
             vec![]
         } else {
@@ -1118,12 +1188,13 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
     let manifest =
         serde_json::json!({"period_start":period.start,"audit_digest":audit,"scopes":scopes});
     billing
-        .save_storage_approval(payer, period, &audit, &manifest.to_string())
+        .save_storage_approval(payer, period, &audit, manifest, None)
         .await
         .unwrap();
     billing.certify_storage_period().await.unwrap();
-    let result: String = query_scalar("SELECT quantity::text FROM crab_billing_period_sources WHERE organization=$1 AND period_start=$2 AND source='retention'")
-        .bind(payer).bind(period.start).fetch_one(&billing.pool).await.unwrap();
+    let result = certificate(billing, payer, period.start, "retention")
+        .await
+        .0;
     assert_eq!(
         result,
         (2500 * GIB * i128::from(period.end - period.start)).to_string()
@@ -1131,11 +1202,10 @@ async fn certify_storage_fixture(billing: &super::Billing, payer: Uuid, period: 
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let root = PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let harness = crate::tests::http::Harness::with_billing(BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -1151,9 +1221,19 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         Some("checkout.stripe.com")
     );
     assert_eq!(billing.setup(organization, actor).await.unwrap(), checkout);
-    let account = billing.account(organization).await.unwrap().unwrap();
-    let customer = account.stripe_customer.unwrap();
-    let session = account.checkout_session.unwrap();
+    let account = billing
+        .cells
+        .query::<crate::cells::billing::checkout::ByPayer>(
+            crate::cells::Address::Billing,
+            None,
+            organization,
+        )
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let customer = account.customer.unwrap();
+    let session = account.session.unwrap();
     let second_organization = Uuid::now_v7();
     let second_checkout = billing.setup(second_organization, actor).await.unwrap();
     assert_ne!(checkout, second_checkout);
@@ -1197,8 +1277,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         OffsetDateTime::from_unix_timestamp(current.start).unwrap() - Duration::seconds(1),
     )
     .unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
-        .bind(organization).bind(previous.start).execute(&billing.pool).await.unwrap();
+    billing.fixture_active(organization, previous.start).await;
     let target = Delivery {
         organization,
         repository: Uuid::now_v7(),
@@ -1257,26 +1336,31 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         tokio::spawn(async move { response.into_body().collect().await.unwrap().to_bytes() });
     tokio::time::timeout(std::time::Duration::from_secs(12), async {
         loop {
-            let checkpoint: i64 = query_scalar(
-                "SELECT confirmed_bytes FROM crab_billing_deliveries WHERE organization = $1 AND NOT terminal",
-            ).bind(organization).fetch_one(&billing.pool).await.unwrap();
+            let checkpoint = billing
+                .deliveries(organization)
+                .await
+                .into_iter()
+                .find(|a| !a.terminal)
+                .unwrap()
+                .confirmed_bytes;
             if checkpoint == 4096 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-    }).await.unwrap();
-    gate.notify_one();
-    assert_eq!(drain.await.unwrap().len(), 4096);
-    let counted: (i64, i64) = sqlx_core::query_as::query_as(
-        "SELECT count(*), SUM(confirmed_bytes)::bigint FROM crab_billing_deliveries
-         WHERE organization = $1 AND terminal",
-    )
-    .bind(organization)
-    .fetch_one(&billing.pool)
+    })
     .await
     .unwrap();
-    assert_eq!(counted, (1, 4096));
+    gate.notify_one();
+    assert_eq!(drain.await.unwrap().len(), 4096);
+    let counted: Vec<_> = billing
+        .deliveries(organization)
+        .await
+        .into_iter()
+        .filter(|a| a.terminal)
+        .map(|a| a.confirmed_bytes)
+        .collect();
+    assert_eq!(counted, [4096]);
     let breakdown = billing
         .repository_usage(organization, current, None)
         .await
@@ -1322,23 +1406,23 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     );
     certify_storage_fixture(billing, organization, previous).await;
     let prior_attempt = Uuid::now_v7();
-    query(
-        "INSERT INTO crab_billing_deliveries
-            (attempt, organization, repository, ownership_epoch, period_start, confirmed_bytes, terminal, admitted_at,
-             placement_generation, meter_revision, surface, export)
-         VALUES ($1, $2, $3, 1, $4, $5, false, $4, 1, $6, 'browser', false),
-                ($7, $2, $3, 1, $4, $5, true, $4, 1, $6, 'catalog_s3', true)",
-    )
-    .bind(prior_attempt)
-    .bind(organization)
-    .bind(repository_id)
-    .bind(previous.start)
-    .bind(3000 * GIB as i64)
-    .bind(METER_REVISION)
-    .bind(Uuid::now_v7())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    let mut pending = fixtures::delivery(
+        organization,
+        repository_id,
+        previous.start,
+        3000 * GIB as i64,
+    );
+    pending.attempt = prior_attempt;
+    pending.terminal = false;
+    let mut export = fixtures::delivery(
+        organization,
+        repository_id,
+        previous.start,
+        3000 * GIB as i64,
+    );
+    export.export = true;
+    export.surface = Some("catalog_s3".into());
+    billing.fixture_attempts(vec![pending, export]).await;
 
     billing.seal_ready_period().await.unwrap();
     assert!(
@@ -1374,11 +1458,13 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let status = || billing.delivery_coverage(organization, previous.start);
     billing.certify_delivery_period().await.unwrap();
     assert!(!status().await.unwrap().unwrap().certified);
-    query("UPDATE crab_billing_deliveries SET terminal = true WHERE attempt = $1")
-        .bind(prior_attempt)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    use crate::cells::billing::{meter, usage};
+    assert!(
+        super::write::<meter::Checkpoint>(&billing.cells, (prior_attempt, 3000 * GIB as i64, true))
+            .await
+            .unwrap()
+            .output
+    );
     billing.certify_delivery_period().await.unwrap();
     assert!(status().await.unwrap().unwrap().certified);
     let status_path = format!("{path}/{}", previous.start);
@@ -1407,40 +1493,30 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             .status()
             .is_success()
     );
-    let evidence = || {
-        sqlx_core::query_as::query_as::<_, (String, String)>(
-            "SELECT quantity::text, evidence_digest FROM crab_billing_period_sources
-         WHERE organization = $1 AND period_start = $2 AND source = 'delivery'",
-        )
-        .bind(organization)
-        .bind(previous.start)
-        .fetch_one(&billing.pool)
-    };
-    let recorded = evidence().await.unwrap();
+    let evidence = || certificate(billing, organization, previous.start, "delivery");
+    let recorded = evidence().await;
     assert_eq!(recorded.0, (3000 * GIB).to_string());
     assert_ne!(recorded.1, "b".repeat(64));
     billing.certify_delivery_period().await.unwrap();
-    assert_eq!(evidence().await.unwrap(), recorded);
+    assert_eq!(evidence().await, recorded);
     assert!(
-        query("UPDATE crab_billing_deliveries SET confirmed_bytes = 0 WHERE attempt = $1")
-            .bind(prior_attempt)
-            .execute(&billing.pool)
+        !super::write::<meter::Checkpoint>(&billing.cells, (prior_attempt, 0, true))
+            .await
+            .unwrap()
+            .output
+    );
+    let mut late = billing
+        .read::<usage::Attempts>((organization, previous.start, None))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|a| !a.export)
+        .unwrap();
+    late.attempt = Uuid::now_v7();
+    assert!(
+        super::write::<meter::Import>(&billing.cells, meter::Page::Fixture(vec![late]))
             .await
             .is_err()
-    );
-    assert!(
-        query(
-            "INSERT INTO crab_billing_deliveries
-        (attempt, organization, repository, ownership_epoch, period_start, admitted_at, terminal)
-        VALUES ($1,$2,$3,1,$4,$4,true)"
-        )
-        .bind(Uuid::now_v7())
-        .bind(organization)
-        .bind(repository_id)
-        .bind(previous.start)
-        .execute(&billing.pool)
-        .await
-        .is_err()
     );
     billing.seal_ready_period().await.unwrap();
     let collection = "/internal/billing/collection";
@@ -1498,12 +1574,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             .collection_paused
     );
     billing.collect_next().await.unwrap();
-    let held: Option<String> =
-        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
-            .bind(organization)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let held = sealed(billing, organization, previous.start).await.invoice;
     assert!(held.is_none());
     assert_eq!(
         change_collection(false).await.unwrap().status(),
@@ -1519,7 +1590,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         "line-downloads",
         "finalize",
     ] {
-        let worker = super::Billing::open(&restoration::billing_config())
+        let worker = super::Billing::open(&restoration::billing_config(), billing.cells.clone())
             .await
             .unwrap();
         worker.stripe.lose_reply_for(format!("{intent}-{step}"));
@@ -1530,9 +1601,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             ),
             "{step}"
         );
-        let pending: Option<String> = query_scalar(
-            "SELECT stripe_invoice FROM crab_billing_periods WHERE organization=$1 AND period_start=$2",
-        ).bind(organization).bind(previous.start).fetch_one(&worker.pool).await.unwrap();
+        let pending = sealed(&worker, organization, previous.start).await.invoice;
         assert!(pending.is_none());
         assert_eq!(
             owner_billing().await["pending_period"]["status"],
@@ -1554,35 +1623,33 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
             invoice.id.as_str()
         );
         if step != "draft" {
-            let latched: String = query_scalar(
-                "SELECT stripe_draft FROM crab_billing_invoice_operations WHERE organization=$1 AND period_start=$2 AND step='draft'",
-            ).bind(organization).bind(previous.start).fetch_one(&worker.pool).await.unwrap();
+            let latched = attempts(&worker, organization, previous.start)
+                .await
+                .into_iter()
+                .find(|a| a.step == "draft")
+                .unwrap()
+                .receipt
+                .unwrap();
             assert_eq!(latched, invoice.id);
         }
         // Advance only the interrupted operation's replay window. A provider
         // object that proves its outcome can still be adopted after expiry.
-        let aged = query(
-            "UPDATE crab_billing_invoice_operations SET started_at=NOW()-interval '2 days'
-            WHERE organization=$1 AND period_start=$2 AND step=$3",
+        age_attempt(
+            &worker,
+            organization,
+            previous.start,
+            step,
+            now() - 2 * 86_400,
         )
-        .bind(organization)
-        .bind(previous.start)
-        .bind(step)
-        .execute(&worker.pool)
-        .await
-        .unwrap();
-        assert_eq!(aged.rows_affected(), 1);
-        query("UPDATE crab_billing_periods SET collection_retry_after=NOW() WHERE organization=$1 AND period_start=$2")
-            .bind(organization).bind(previous.start).execute(&worker.pool).await.unwrap();
+        .await;
+        schedule(&worker, organization, previous.start, 0).await;
     }
     billing.collect_next().await.unwrap();
     billing.collect_next().await.unwrap();
-    let invoice: String =
-        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
-            .bind(organization)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let invoice = sealed(billing, organization, previous.start)
+        .await
+        .invoice
+        .unwrap();
     assert!(invoice.starts_with("in_"));
     assert_eq!(Some(&invoice), external_invoice.as_ref());
     assert!(owner_billing().await["pending_period"].is_null());
@@ -1713,22 +1780,25 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
         (current.end, current.end + 30 * 86_400)
     );
     billing.require_writable(organization).await.unwrap();
-    query("UPDATE crab_billing_accounts SET cancellation_at = $2, export_ends_at = $2 + 2592000 WHERE organization = $1")
-        .bind(organization)
-        .bind(now() - 1)
-        .execute(&billing.pool)
-        .await
-        .unwrap();
+    let cancel = now() - 1;
+    billing
+        .fixture_deadlines(organization, cancel, cancel + 2592000)
+        .await;
     assert!(matches!(
         billing.require_writable(organization).await,
         Err(super::Error::ReadOnly)
     ));
+    let mut saved = sealed(billing, organization, previous.start).await;
+    saved.usage.downloaded_bytes = 0;
     assert!(
-        query("UPDATE crab_billing_periods SET downloaded_bytes = 0 WHERE organization = $1")
-            .bind(organization)
-            .execute(&billing.pool)
-            .await
-            .is_err()
+        super::write::<crate::cells::billing::payments::Seal>(
+            &billing.cells,
+            (organization, saved.customer, saved.evidence, saved.usage)
+        )
+        .await
+        .unwrap()
+        .output
+        .is_none()
     );
     let portal = billing.portal(organization).await.unwrap();
     assert_eq!(
@@ -1756,13 +1826,7 @@ async fn stripe_test_checkout_shadow_delivery_and_settled_invoice() {
     let signature = format!("t={timestamp},v1={:x}", mac.finalize().into_bytes());
     billing.enqueue(&signature, &body).await.unwrap();
     billing.enqueue(&signature, &body).await.unwrap();
-    let persisted: i64 =
-        query_scalar("SELECT count(*) FROM crab_billing_webhooks WHERE event = $1")
-            .bind(event_id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-    assert_eq!(persisted, 1);
+    assert_eq!(receipts(billing, event_id, "", "").await.len(), 1);
 
     let refund_credit: super::credit_notes::CreditNote = billing
         .stripe
@@ -1866,9 +1930,9 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
     let boundary = now() + 4;
     let expiry = boundary + 4;
     let repository = Uuid::now_v7();
-    query("UPDATE crab_billing_accounts SET cancellation_at = $2, export_ends_at = $3 WHERE organization = $1")
-        .bind(organization).bind(boundary).bind(expiry)
-        .execute(&billing.pool).await.unwrap();
+    billing
+        .fixture_deadlines(organization, boundary, expiry)
+        .await;
 
     let source = stream::iter([
         Ok::<_, std::io::Error>(Bytes::from_static(b"active")),
@@ -1897,12 +1961,6 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
             std::time::Duration::try_from(deadline - OffsetDateTime::now_utc()).unwrap_or_default();
         tokio::time::sleep(delay + std::time::Duration::from_millis(100)).await;
     };
-    let mut close = billing.pool.begin().await.unwrap();
-    query("SELECT organization FROM crab_billing_accounts WHERE organization = $1 FOR UPDATE")
-        .bind(organization)
-        .fetch_one(&mut *close)
-        .await
-        .unwrap();
     let waiting_repository = Uuid::now_v7();
     let waiting = billing.observe(
         Delivery {
@@ -1915,34 +1973,30 @@ async fn verify_export_rollover(billing: &Arc<super::Billing>, organization: Uui
         Surface::Browser,
         Response::new(Body::from("export after period close")),
     );
-    tokio::pin!(waiting);
-    tokio::select! {
-        _ = &mut waiting => panic!("delivery entered while the payer was fenced"),
-        () = wait(boundary) => {}
-    }
-    close.commit().await.unwrap();
-    let waiting = waiting.await;
-    let admitted: (bool, bool) = sqlx_core::query_as::query_as(
-        "SELECT export, admitted_at >= $2 FROM crab_billing_deliveries WHERE repository = $1",
-    )
-    .bind(waiting_repository)
-    .bind(boundary)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert_eq!(admitted, (true, true));
+    // Poll only after the service boundary. Admission uses the Cell clock.
+    wait(boundary).await;
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(3), waiting)
+        .await
+        .unwrap();
+    let admitted = billing
+        .deliveries(organization)
+        .await
+        .into_iter()
+        .find(|a| a.source.repository == waiting_repository)
+        .unwrap();
+    assert!(admitted.export && admitted.admitted_at >= boundary);
+
     drop(waiting);
     assert_eq!(response.next().await.unwrap().unwrap(), "export");
     wait(expiry).await;
     assert!(response.next().await.unwrap().is_err());
-    let segments: Vec<(bool, i64, bool)> = sqlx_core::query_as::query_as(
-        "SELECT export, confirmed_bytes, terminal FROM crab_billing_deliveries
-         WHERE repository = $1 ORDER BY admitted_at",
-    )
-    .bind(repository)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    let segments: Vec<_> = billing
+        .deliveries(organization)
+        .await
+        .into_iter()
+        .filter(|a| a.source.repository == repository)
+        .map(|a| (a.export, a.confirmed_bytes, a.terminal))
+        .collect();
     assert_eq!(segments, vec![(false, 6, true), (true, 6, true)]);
 }
 
@@ -1992,8 +2046,9 @@ async fn verify_payment_adjustments(
         )
         .await
         .unwrap();
-    query("UPDATE crab_billing_accounts SET payment_ready = true, activated_at = $2 WHERE organization = $1")
-        .bind(second_organization).bind(previous.start).execute(&billing.pool).await.unwrap();
+    billing
+        .fixture_active(second_organization, previous.start)
+        .await;
     certify_empty_storage(harness, second_organization, previous).await;
     billing
         .approve_delivery_coverage(
@@ -2008,12 +2063,10 @@ async fn verify_payment_adjustments(
     billing.certify_delivery_period().await.unwrap();
     billing.seal_ready_period().await.unwrap();
     billing.collect_next().await.unwrap();
-    let disputed_invoice: String =
-        query_scalar("SELECT stripe_invoice FROM crab_billing_periods WHERE organization = $1")
-            .bind(second_organization)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+    let disputed_invoice = sealed(billing, second_organization, previous.start)
+        .await
+        .invoice
+        .unwrap();
     let status: super::stripe::Invoice = billing
         .stripe
         .get(&format!("invoices/{disputed_invoice}"))
@@ -2059,14 +2112,10 @@ async fn verify_payment_adjustments(
     assert!(invoices[0].dispute_status.is_some());
     tokio::time::timeout(std::time::Duration::from_secs(20), async {
         loop {
-            let recorded: bool = query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM crab_billing_dispute_balance_transactions
-                 WHERE stripe_dispute = $1)",
-            )
-            .bind(&dispute.id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
+            let recorded = billing
+                .read::<crate::cells::billing::settlement::HasBalance>(dispute.id.clone())
+                .await
+                .unwrap();
             if recorded {
                 break;
             }
@@ -2150,13 +2199,7 @@ async fn replay_stripe_event(
             .unwrap();
     }
     billing.consume_event(&harness.server).await.unwrap();
-    let processed: bool =
-        query_scalar("SELECT processed FROM crab_billing_webhooks WHERE event = $1")
-            .bind(event_id)
-            .fetch_one(&billing.pool)
-            .await
-            .unwrap();
-    assert!(processed);
+    assert_eq!(receipts(billing, event_id, "", "").await, [true]);
 }
 
 async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target: &Delivery) {
@@ -2173,7 +2216,6 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         prepare_coordinated_publication,
     };
     use object_store::memory::InMemory;
-    use sqlx_core::query_as::query_as;
 
     let repository = target.repository;
     let layout = StoreLayout::new(
@@ -2248,15 +2290,21 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         .await
         .unwrap();
 
-    let stored: (String, Option<String>, Option<String>, i64, i64) = query_as(
-        "SELECT activation, provider_version, provider_etag, provider_last_modified_ms,
-            marker_last_modified_ms FROM crab_billing_git_activations
-         WHERE repository = $1 AND sequence = 1",
-    )
-    .bind(repository)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let (_, Some(observed)) = billing
+        .read::<crate::cells::billing::publication::Lookup>((repository, 1))
+        .await
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing activation")
+    };
+    let stored = (
+        observed.activation,
+        observed.version,
+        observed.etag,
+        observed.modified_ms,
+        observed.marker_ms,
+    );
     assert_eq!(
         stored,
         (
@@ -2268,21 +2316,14 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
         )
     );
 
-    let (root, ref_count, head): (Vec<u8>, i32, Vec<u8>) = query_as(
-        "SELECT frontier.root_record, frontier.ref_count, head.head_record
-         FROM crab_billing_git_frontiers frontier
-         JOIN crab_billing_git_frontier_heads head USING (repository, activation)
-         WHERE frontier.repository = $1 AND frontier.activation = $2
-             AND head.ref_name = 'refs/heads/main'",
-    )
-    .bind(repository)
-    .bind(activation)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    let frontier = billing.publication(repository, 1).await.unwrap().unwrap();
+    let root = frontier.root_record;
+    let ref_count = frontier.heads.len();
+    let (name, head) = &frontier.heads[0];
+    assert_eq!(name, "refs/heads/main");
     assert_eq!(root.as_slice(), base.record().bytes().as_ref());
     assert_eq!(ref_count, 1);
-    let head = CapsuleRefHead::decode(&head).unwrap();
+    let head = CapsuleRefHead::decode(head).unwrap();
     assert_eq!(head.prepared_activation_id(), Some(activation));
     assert_eq!(head.visible(&BTreeSet::new()).oid(), None);
     let committed = BTreeSet::from([activation.to_owned()]);
@@ -2318,4 +2359,37 @@ async fn assert_git_activation_is_captured(billing: &Arc<super::Billing>, target
             .await,
         Err(super::Error::Reconcile)
     ));
+}
+
+async fn certificate(
+    billing: &super::Billing,
+    payer: Uuid,
+    period: i64,
+    kind: &str,
+) -> (String, String) {
+    let (quantity, digest, held) = billing
+        .read::<crate::cells::billing::sources::Lookup>((payer, period, kind.into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!held);
+    (quantity, digest)
+}
+
+async fn sealed(
+    billing: &super::Billing,
+    payer: Uuid,
+    start: i64,
+) -> crate::cells::billing::collection::Sealed {
+    billing
+        .read::<crate::cells::billing::collection::Lookup>((payer, start))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn schedule(billing: &super::Billing, payer: Uuid, start: i64, ms: i64) {
+    super::write::<crate::cells::billing::collection::Schedule>(&billing.cells, (payer, start, ms))
+        .await
+        .unwrap();
 }

@@ -24,12 +24,11 @@ mod review_workload;
 mod team_hierarchy;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and Stripe test credentials"]
+#[ignore = "requires Stripe test credentials"]
 async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_downloads() {
     crate::tests::server::init_test_tracing();
     let root = std::path::PathBuf::from(std::env::var_os("CRAB_BILLING_TEST_SECRETS").unwrap());
     let h = Harness::with_billing(crate::BillingConfig {
-        database_url_file: root.join("database-url"),
         stripe_key_file: root.join("stripe-key"),
         stripe_webhook_secret_file: root.join("webhook-secret"),
         stripe_account: std::env::var("CRAB_BILLING_TEST_ACCOUNT").unwrap(),
@@ -187,26 +186,17 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     assert_eq!(&archive.headers()[header::CONTENT_TYPE], "application/zip");
     let body = archive.bytes().await.unwrap();
     assert!(body.starts_with(b"PK"));
-    let database_url = std::fs::read_to_string(root.join("database-url")).unwrap();
-    let pool = sqlx_postgres::PgPoolOptions::new()
-        .max_connections(1)
-        .connect(database_url.trim())
-        .await
-        .unwrap();
     let wait_for_delivery = |expected, export| {
-        let pool = &pool;
+        let billing = h.server.billing.as_ref().unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async move {
             loop {
-                let bytes: i64 = sqlx_core::query_scalar::query_scalar(
-                    "SELECT COALESCE(SUM(confirmed_bytes), 0)::bigint FROM crab_billing_deliveries
-                  WHERE organization = $1 AND repository = $2 AND terminal AND export = $3",
-                )
-                .bind(organization)
-                .bind(id)
-                .bind(export)
-                .fetch_one(pool)
-                .await
-                .unwrap();
+                let bytes = billing
+                    .deliveries(organization)
+                    .await
+                    .into_iter()
+                    .filter(|a| a.source.repository == id && a.terminal && a.export == export)
+                    .map(|a| a.confirmed_bytes)
+                    .sum::<i64>();
                 if bytes >= expected {
                     break bytes;
                 }
@@ -333,7 +323,8 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     backend.capture_payloads(&h.server).await.unwrap();
-    asset_intervals::verify_payload_intervals(&repository, &original_oid, replacement, &pool).await;
+    asset_intervals::verify_payload_intervals(backend, &repository, &original_oid, replacement)
+        .await;
 
     let asset = b"retained attachment fixture";
     let attachment = Uuid::now_v7();
@@ -366,10 +357,18 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     let link = uploaded["url"].as_str().unwrap();
-    let receipts = || {
-        sqlx_core::query_scalar::query_scalar::<_, String>(
-            "SELECT receipt::text FROM crab_billing_asset_receipts WHERE repository = $1 ORDER BY sequence",
-        ).bind(id).fetch_all(&pool)
+    let receipts = async || {
+        h.server
+            .cells()
+            .unwrap()
+            .query::<crate::cells::billing::assets::Receipts>(
+                crate::cells::Address::Billing,
+                None,
+                (id, 0, None),
+            )
+            .await
+            .unwrap()
+            .output
     };
     let routed = h.server.cells().unwrap().repository(id).unwrap();
     let before = routed
@@ -395,14 +394,15 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     let object = crate::api::discussion_attachments::object_path(&repository, attachment);
     repository.store.delete(&object).await.unwrap();
     backend.capture_assets(&h.server).await.unwrap();
-    let baseline_state =
-        || {
-            sqlx_core::query_as::query_as::<_, (Uuid, i64, bool)>(
-            "SELECT id, head_sequence, completed_at IS NOT NULL FROM crab_billing_asset_baselines
-             WHERE repository = $1 AND organization = $2",
-        ).bind(id).bind(organization).fetch_one(&pool)
-        };
-    let (baseline, sequence, complete) = baseline_state().await.unwrap();
+    let baseline_state = async || {
+        let h = backend
+            .fixture_header(crate::cells::billing::inventory::Find::Live(id))
+            .await;
+        assert_eq!(h.scope.organization, organization);
+        let a = h.asset.unwrap();
+        (a.id, a.head.0, a.completed.is_some())
+    };
+    let (baseline, sequence, complete) = baseline_state().await;
     assert_eq!((sequence, complete), (1, false));
     repository
         .store
@@ -410,12 +410,29 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         .await
         .unwrap();
     backend.capture_assets(&h.server).await.unwrap();
-    assert_eq!(baseline_state().await.unwrap(), (baseline, 1, true));
-    let captured: Vec<(String, String, String, i64)> = sqlx_core::query_as::query_as(
-        "SELECT reference, object_key, sha256, encoded_bytes FROM crab_billing_asset_baseline_references
-         JOIN crab_billing_asset_baseline_objects USING (baseline, object_key)
-         WHERE baseline = $1",
-    ).bind(baseline).fetch_all(&pool).await.unwrap();
+    assert_eq!(baseline_state().await, (baseline, 1, true));
+    let captured = h
+        .server
+        .cells()
+        .unwrap()
+        .query::<crate::cells::billing::assets::Intervals>(
+            crate::cells::Address::Billing,
+            None,
+            (baseline, sequence, None, false),
+        )
+        .await
+        .unwrap()
+        .output
+        .into_iter()
+        .map(|r| {
+            (
+                r.reference,
+                r.object_key,
+                r.metadata.sha256,
+                r.metadata.encoded_bytes,
+            )
+        })
+        .collect::<Vec<_>>();
     assert_eq!(
         captured,
         vec![(
@@ -425,11 +442,11 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
             asset.len() as i64
         )]
     );
-    let first = receipts().await.unwrap();
+    let first = receipts().await;
     let [receipt] = first.as_slice() else {
         panic!("The published attachment must have one mirrored receipt");
     };
-    let record: serde_json::Value = serde_json::from_str(receipt).unwrap();
+    let record = &receipt.receipt;
     assert_eq!(
         record["asset"],
         json!({"kind":"discussion", "id": attachment})
@@ -437,12 +454,12 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     assert_eq!(record["sha256"], asset_digest);
     assert_eq!(record["size"], asset.len() as u64);
     backend.capture_assets(&h.server).await.unwrap();
-    assert_eq!(receipts().await.unwrap(), first);
-    assert_eq!(baseline_state().await.unwrap(), (baseline, 1, true));
-    asset_intervals::verify(&h, &repository, &owner, &commit, baseline, &pool).await;
-    asset_intervals::verify_restoration(&h, &repository, &owner, baseline, &pool).await;
+    assert_eq!(receipts().await, first);
+    assert_eq!(baseline_state().await, (baseline, 1, true));
+    asset_intervals::verify(&h, &repository, &owner, &commit, baseline).await;
+    asset_intervals::verify_restoration(&h, &repository, &owner, baseline).await;
     let restored = h.server.repositories.by_id(id).unwrap();
-    asset_intervals::verify_checkpoint_receipt(&h, &restored, &pool, None).await;
+    asset_intervals::verify_checkpoint_receipt(&h, &restored, None).await;
     let later = format!(
         "{}/{namespace}/billing-meter/main/after-checkpoint",
         s3.endpoint
@@ -459,12 +476,11 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     asset_intervals::verify_checkpoint_receipt(
         &h,
         &restored,
-        &pool,
         Some(asset_intervals::CheckpointFault::AfterWrite),
     )
     .await;
     backend.capture_payloads(&h.server).await.unwrap();
-    asset_intervals::verify_checkpoint_replay(&restored, &pool).await;
+    asset_intervals::verify_checkpoint_replay(backend, &restored).await;
     let (status, response) = text(signed(
         &h,
         Method::PUT,
@@ -477,20 +493,16 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
     asset_intervals::verify_checkpoint_receipt(
         &h,
         &restored,
-        &pool,
         Some(asset_intervals::CheckpointFault::BeforeWrite),
     )
     .await;
 
-    sqlx_core::query::query(
-        "UPDATE crab_billing_accounts SET payment_ready = true,
-                activated_at = floor(EXTRACT(epoch FROM statement_timestamp()))::bigint - 60
-         WHERE organization = $1",
-    )
-    .bind(organization)
-    .execute(&pool)
-    .await
-    .unwrap();
+    backend
+        .fixture_active(
+            organization,
+            time::OffsetDateTime::now_utc().unix_timestamp() - 60,
+        )
+        .await;
     let dates: serde_json::Value = h
         .write(
             Method::POST,
@@ -508,17 +520,11 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         dates["export_ends_at"].as_i64().unwrap() - dates["cancellation_at"].as_i64().unwrap(),
         30 * 86_400
     );
-    let deadlines = |ended: bool| {
-        let pool = &pool;
-        async move {
-            sqlx_core::query::query(
-                "UPDATE crab_billing_accounts SET
-                    cancellation_at = floor(EXTRACT(epoch FROM statement_timestamp()))::bigint - 120,
-                    export_ends_at = floor(EXTRACT(epoch FROM statement_timestamp()))::bigint + $2
-                 WHERE organization = $1",
-            ).bind(organization).bind(if ended { -60i64 } else { 600 })
-                .execute(pool).await.unwrap();
-        }
+    let deadlines = async |ended: bool| {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        backend
+            .fixture_deadlines(organization, now - 120, now + if ended { -60 } else { 600 })
+            .await;
     };
     deadlines(false).await;
     let overview = read_billing("").await;
@@ -552,11 +558,24 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
         export_bytes
     );
     assert_eq!(read_billing("").await["export_download_gib"], "0.000");
-    let attributed: Vec<(String, i64, i64, i32)> = sqlx_core::query_as::query_as(
-        "SELECT surface, SUM(confirmed_bytes)::bigint, placement_generation, meter_revision
-         FROM crab_billing_deliveries WHERE organization = $1 AND repository = $2 AND terminal AND export
-         GROUP BY surface, placement_generation, meter_revision ORDER BY surface",
-    ).bind(organization).bind(id).fetch_all(&pool).await.unwrap();
+    let mut totals = std::collections::BTreeMap::new();
+    for a in backend
+        .deliveries(organization)
+        .await
+        .into_iter()
+        .filter(|a| a.source.repository == id && a.terminal && a.export)
+    {
+        let group = (
+            a.surface.unwrap(),
+            a.source.placement_generation.unwrap(),
+            a.meter_revision.unwrap(),
+        );
+        *totals.entry(group).or_insert(0_i64) += a.confirmed_bytes;
+    }
+    let attributed: Vec<_> = totals
+        .into_iter()
+        .map(|((surface, placement, revision), bytes)| (surface, bytes, placement, revision))
+        .collect();
     let placement = i64::try_from(restored.identity.placement_generation()).unwrap();
     assert_eq!(
         attributed,
@@ -592,7 +611,6 @@ async fn stripe_checkout_uses_the_native_owner_session_and_meters_repository_dow
             .is_ok()
     );
 
-    pool.close().await;
     h.close().await;
 }
 

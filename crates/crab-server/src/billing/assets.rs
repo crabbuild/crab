@@ -1,14 +1,15 @@
+use crate::cells::billing::inventory::{Change, Header, Origin};
 use std::{collections::HashSet, time::Duration};
 
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectMeta, path::Path};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar, row::Row};
 use uuid::Uuid;
 
 use crate::{
     catalog::{CatalogRecord, CatalogStore, RepositoryApplicationState},
     cells::{
         CellClient,
+        billing::assets as native,
         repository::asset_retention::{Asset, Baseline, Continuation, Head, List, PAGE_SIZE, Page},
     },
     metrics::CaptureSource,
@@ -41,11 +42,7 @@ impl Billing {
 
     pub(crate) async fn capture_assets(&self, server: &Server) -> Result<(), Error> {
         let cells = server.cells().ok_or(crate::cells::Error::Unavailable)?;
-        let accounts = query_scalar::<_, Uuid>("SELECT organization FROM crab_billing_accounts")
-            .fetch_all(&self.pool)
-            .await?
-            .into_iter()
-            .collect::<HashSet<_>>();
+        let accounts = self.payers().await?;
         if accounts.is_empty() {
             return Ok(());
         }
@@ -121,14 +118,7 @@ impl Billing {
         repository: Uuid,
     ) -> Result<(), Error> {
         let routed = cells.repository(repository)?;
-        let (mut sequence, mut digest) = query_as::<_, (i64, String)>(
-            "SELECT sequence, digest FROM crab_billing_asset_receipts
-             WHERE repository = $1 ORDER BY sequence DESC LIMIT 1",
-        )
-        .bind(repository)
-        .fetch_optional(&self.pool)
-        .await?
-        .map_or((0, None), |(sequence, digest)| (sequence, Some(digest)));
+        let (mut sequence, mut digest) = self.read::<native::Tail>(repository).await?;
 
         // Bound work per repository and resume from the persisted tail.
         for _ in 0..16 {
@@ -163,32 +153,28 @@ impl Billing {
         if page.receipts.is_empty() {
             return Ok((sequence, digest));
         }
-        let mut tx = self.pool.begin().await?;
+        let anchor = digest.clone();
+        let mut receipts = Vec::with_capacity(page.receipts.len());
         for receipt in page.receipts {
             sequence = sequence.checked_add(1).ok_or(Error::Reconcile)?;
             if receipt.sequence != sequence || receipt.previous != digest {
                 return Err(Error::Reconcile);
             }
             let next_digest = receipt.digest()?;
-            let body = serde_json::to_string(&receipt).map_err(Error::AssetReceiptEncoding)?;
-            let saved = query(
-                "INSERT INTO crab_billing_asset_receipts AS stored (repository, sequence, digest, receipt)
-                 VALUES ($1, $2, $3, $4::text::jsonb)
-                 ON CONFLICT (repository, sequence) DO UPDATE SET digest = EXCLUDED.digest
-                 WHERE stored.digest = EXCLUDED.digest AND stored.receipt = EXCLUDED.receipt",
-            )
-            .bind(repository)
-            .bind(sequence)
-            .bind(&next_digest)
-            .bind(body)
-            .execute(&mut *tx)
-            .await?;
-            if saved.rows_affected() != 1 {
-                return Err(Error::Reconcile);
-            }
+            receipts.push(native::Evidence {
+                sequence,
+                digest: next_digest.clone(),
+                receipt: serde_json::to_value(receipt).map_err(Error::AssetReceiptEncoding)?,
+                observed_ms: None,
+            });
             digest = Some(next_digest);
         }
-        tx.commit().await?;
+        if !super::write::<native::Capture>(&self.cells, (repository, anchor, receipts))
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
         Ok((sequence, digest))
     }
 
@@ -208,47 +194,44 @@ impl Billing {
         // The cursor advances only with a committed page. Each sweep limits
         // provider requests even when a repository has a large asset catalog.
         for _ in 0..4 {
-            let stored = query(
-                "SELECT id, head_sequence, head_digest, cursor,
-                    (completed_at IS NOT NULL OR EXISTS (
-                        SELECT 1 FROM crab_billing_restoration_captures c WHERE c.asset_baseline=b.id
-                    )) AS captured,
-                    (organization, ownership_epoch, placement_generation, provider_namespace, prefix)
-                        = ($2, $3, $4, $5, $6) AS matching
-                 FROM crab_billing_asset_baselines b WHERE repository = $1 AND retirement_event IS NULL",
-            )
-            .bind(repository.id).bind(organization).bind(epoch).bind(generation).bind(provider).bind(prefix)
-            .fetch_optional(&self.pool).await?;
-            let (id, previous, resume) = if let Some(stored) = stored {
-                if !stored.try_get::<bool, _>("matching")? {
-                    return Err(Error::Reconcile);
-                }
-                if stored.try_get::<bool, _>("captured")? {
+            let scope = crate::cells::billing::physical::Target {
+                repository: repository.id,
+                organization,
+                epoch,
+                generation,
+            };
+            let stored = self.header(scope, provider, prefix).await?;
+            if stored
+                .as_ref()
+                .is_some_and(|h| h.retired.is_some() || h.origin != Origin::Scan)
+            {
+                return Ok(());
+            }
+            let (id, previous, resume) = if let Some(stored) = stored.and_then(|h| h.asset) {
+                if stored.completed.is_some() {
                     return Ok(());
                 }
-                let cursor: String = stored.try_get("cursor")?;
-                let head = stored
-                    .try_get::<Option<String>, _>("head_digest")?
-                    .map(|digest| {
-                        Ok::<_, sqlx_core::error::Error>(Head {
-                            sequence: stored.try_get("head_sequence")?,
-                            digest,
-                        })
-                    })
-                    .transpose()?;
+                let cursor = stored.cursor.ok_or(Error::Reconcile)?;
+                let head = stored.head.1.map(|digest| Head {
+                    sequence: stored.head.0,
+                    digest,
+                });
                 let resume = Continuation {
                     head,
                     cursor: serde_json::from_str(&cursor).map_err(Error::AssetReceiptEncoding)?,
                 };
-                (stored.try_get::<Uuid, _>("id")?, Some(cursor), Some(resume))
+                (stored.id, Some(cursor), Some(resume))
             } else {
                 // The receiver must start from its pinned handoff even when
                 // writes have already advanced both native positions.
-                let transfer: bool = query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle
-                       WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND action='transferred_in')",
-                ).bind(repository.id).bind(organization).bind(epoch).fetch_one(&self.pool).await?;
-                if transfer {
+                let scope = super::lifecycle::Scope::Epoch(organization, repository.id, epoch);
+                if self
+                    .lifecycle(scope)
+                    .await?
+                    .rows
+                    .iter()
+                    .any(|r| r.action == "transferred_in")
+                {
                     return Ok(());
                 }
                 (Uuid::now_v7(), None, None)
@@ -261,14 +244,9 @@ impl Billing {
             let Some(page) = page else {
                 // Another publication moved the head between pages. Discard
                 // the provisional snapshot without touching mirrored receipts.
-                query(
-                    "DELETE FROM crab_billing_asset_baselines
-                        WHERE id = $1 AND cursor = $2 AND completed_at IS NULL AND retirement_event IS NULL",
-                )
-                .bind(id)
-                .bind(previous.as_deref())
-                .execute(&self.pool)
-                .await?;
+                if let Some(previous) = previous {
+                    self.inventory(Change::ResetAsset(id, previous)).await?;
+                }
                 continue;
             };
             let references =
@@ -291,9 +269,15 @@ impl Billing {
                 .map_err(Error::AssetReceiptEncoding)?;
             if next.is_none() {
                 if let Some(head) = &page.head {
-                    let captured: Option<String> = query_scalar(
-                        "SELECT digest FROM crab_billing_asset_receipts WHERE repository = $1 AND sequence = $2",
-                    ).bind(repository.id).bind(head.sequence).fetch_optional(&self.pool).await?;
+                    let captured = self
+                        .read::<native::Receipts>((
+                            repository.id,
+                            head.sequence - 1,
+                            Some(head.sequence),
+                        ))
+                        .await?
+                        .pop()
+                        .map(|e| e.digest);
                     if captured.as_deref() != Some(head.digest.as_str()) {
                         return Err(Error::Reconcile);
                     }
@@ -306,65 +290,34 @@ impl Billing {
                     return Err(Error::Reconcile);
                 }
             }
-            let mut tx = self.pool.begin().await?;
-            if previous.is_none() {
-                super::lifecycle::lock_lifecycle(organization, &mut tx).await?;
+            let head = page
+                .head
+                .map_or((0, None), |h| (h.sequence, Some(h.digest)));
+            let mut intervals = Vec::with_capacity(references.len());
+            for (reference, key, sha256, meta) in references {
+                let metadata = native::Metadata {
+                    sha256,
+                    encoded_bytes: i64::try_from(meta.size).map_err(|_| Error::Reconcile)?,
+                    provider_etag: meta.e_tag,
+                    provider_version: meta.version,
+                    provider_last_modified_ms: meta.last_modified.timestamp_millis(),
+                };
+                intervals.push(native::Interval {
+                    reference,
+                    object_key: key.to_string(),
+                    opened_sequence: head.0,
+                    closed_sequence: None,
+                    metadata,
+                });
             }
-            let changed = if let Some(previous) = previous {
-                query(
-                    "UPDATE crab_billing_asset_baselines
-                     SET cursor = $3, completed_at = CASE WHEN $3::text IS NULL THEN statement_timestamp() END
-                     WHERE id = $1 AND cursor = $2 AND completed_at IS NULL AND retirement_event IS NULL",
-                ).bind(id).bind(previous).bind(next.as_deref()).execute(&mut *tx).await?
-            } else {
-                let sequence = page.head.as_ref().map_or(0, |head| head.sequence);
-                let digest = page.head.as_ref().map(|head| head.digest.as_str());
-                query(
-                    "INSERT INTO crab_billing_asset_baselines
-                     (id, repository, organization, ownership_epoch, placement_generation, provider_namespace,
-                      prefix, head_sequence, head_digest, cursor, completed_at)
-                     SELECT $1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::bigint,
-                         $6::text, $7::text, $8::bigint, $9::text, $10::text,
-                         CASE WHEN $10::text IS NULL THEN statement_timestamp() END
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM crab_billing_repository_lifecycle
-                         WHERE organization = $3 AND repository = $2 AND ownership_epoch = $4
-                           AND action IN ('deleted','transferred_out','transferred_in')
-                     ) ON CONFLICT DO NOTHING",
-                )
-                .bind(id).bind(repository.id).bind(organization).bind(epoch).bind(generation).bind(provider)
-                .bind(prefix).bind(sequence).bind(digest).bind(next.as_deref())
-                .execute(&mut *tx).await?
-            };
-            if changed.rows_affected() == 0 {
+            let mut h = Header::new(scope, provider, prefix, Origin::Scan);
+            h.pin_asset(id, head, next.clone());
+            if !self
+                .inventory(Change::Open(Box::new(h), previous, intervals))
+                .await?
+            {
                 continue;
             }
-            for (reference, key, sha, meta) in references {
-                // Release records can reference the same physical object.
-                // A conflicting observation leaves the whole page provisional.
-                let saved = query(
-                    "INSERT INTO crab_billing_asset_baseline_objects AS observed
-                       (baseline, object_key, sha256, encoded_bytes, provider_etag, provider_version,
-                        provider_last_modified_ms)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)
-                     ON CONFLICT (baseline, object_key) DO UPDATE SET object_key = EXCLUDED.object_key
-                     WHERE (observed.sha256, observed.encoded_bytes, observed.provider_etag,
-                            observed.provider_version, observed.provider_last_modified_ms)
-                       IS NOT DISTINCT FROM (EXCLUDED.sha256, EXCLUDED.encoded_bytes, EXCLUDED.provider_etag,
-                                             EXCLUDED.provider_version, EXCLUDED.provider_last_modified_ms)",
-                ).bind(id).bind(key.as_ref()).bind(sha)
-                    .bind(i64::try_from(meta.size).map_err(|_| Error::Reconcile)?)
-                    .bind(meta.e_tag).bind(meta.version).bind(meta.last_modified.timestamp_millis())
-                    .execute(&mut *tx).await?;
-                if saved.rows_affected() != 1 {
-                    return Err(Error::Reconcile);
-                }
-                query(
-                    "INSERT INTO crab_billing_asset_baseline_references (baseline, reference, object_key)
-                     VALUES ($1, $2, $3)",
-                ).bind(id).bind(reference).bind(key.as_ref()).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
             if next.is_none() {
                 return Ok(());
             }
@@ -442,4 +395,27 @@ pub(super) fn matches_placement(
             record.placement_generation,
             &record.prefix,
         )
+}
+
+pub(super) async fn clocks(
+    cells: &CellClient,
+    repo: Uuid,
+    mut after: i64,
+    through: i64,
+) -> Result<Vec<native::Clock>, Error> {
+    let mut result = Vec::new();
+    while after < through {
+        let page = cells
+            .query::<native::Clocks>(crate::cells::Address::Billing, None, (repo, after, through))
+            .await?
+            .output;
+        let Some(last) = page.last() else { break };
+        after = last.sequence;
+        let done = page.len() < 256;
+        result.extend(page);
+        if done {
+            break;
+        }
+    }
+    Ok(result)
 }

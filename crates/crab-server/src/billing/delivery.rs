@@ -3,13 +3,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::cells::billing::{meter, webhooks};
 use axum::{
     body::{Body, BodyDataStream, Bytes},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, stream};
-use sqlx_core::query::query;
 use uuid::Uuid;
 
 use super::{Billing, Error, egress::Grant};
@@ -18,8 +18,8 @@ pub(super) const CHECKPOINT_BYTES: usize = 8 * 1024 * 1024;
 const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_HEARTBEAT: Duration = Duration::from_secs(60);
 pub(crate) const GIT_PACK_RESPONSE: &str = "x-crab-internal-git-pack";
-pub(super) const METER_REVISION: i32 = 1;
-pub(super) const STALE_CHECKPOINT_SECONDS: i64 = 15 * 60;
+pub(crate) const METER_REVISION: i32 = 1;
+pub(crate) const STALE_CHECKPOINT_SECONDS: i64 = 15 * 60;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Surface {
@@ -49,6 +49,16 @@ pub(crate) struct Delivery {
 }
 
 impl Delivery {
+    pub(super) fn source(&self, placement: u64) -> Result<meter::Source, Error> {
+        Ok(meter::Source {
+            organization: self.organization,
+            repository: self.repository,
+            repository_name: Some(self.repository_name.clone()),
+            ownership_epoch: i64::from(self.ownership_epoch),
+            placement_generation: Some(i64::try_from(placement).map_err(|_| Error::Reconcile)?),
+        })
+    }
+
     pub(crate) fn for_repository(repository: &crate::repository::Repository) -> Option<Self> {
         Some(Self {
             organization: repository.owning_organization()?,
@@ -100,92 +110,27 @@ pub(crate) fn payload(method: &axum::http::Method, path: &str) -> Option<Surface
 }
 
 impl Billing {
+    #[cfg(test)]
+    pub(crate) async fn deliveries(&self, payer: Uuid) -> Vec<meter::Attempt> {
+        let current = super::Period::at(time::OffsetDateTime::now_utc()).unwrap();
+        self.read::<crate::cells::billing::usage::Attempts>((payer, current.start, None))
+            .await
+            .unwrap()
+    }
+
     pub(super) async fn fence_stale_deliveries(&self) -> Result<(), Error> {
-        query(
-            "UPDATE crab_billing_deliveries SET incomplete = true WHERE attempt IN (
-                SELECT attempt FROM crab_billing_deliveries
-                WHERE NOT terminal AND NOT incomplete
-                  AND checkpointed_at < NOW() - $1::bigint * interval '1 second'
-                ORDER BY checkpointed_at, attempt LIMIT 400 FOR UPDATE SKIP LOCKED
-             )",
-        )
-        .bind(STALE_CHECKPOINT_SECONDS)
-        .execute(&self.pool)
-        .await?;
+        if self
+            .read::<webhooks::InspectQueue>(())
+            .await?
+            .stale_delivery
+        {
+            super::write::<meter::Fence>(&self.cells, ()).await?;
+        }
         Ok(())
     }
 
-    async fn begin_delivery(
-        &self,
-        target: &Delivery,
-        surface: Surface,
-    ) -> Result<Option<Segment>, Error> {
-        let attempt = Uuid::now_v7();
-        let placement = i64::try_from(target.placement_generation).map_err(|_| Error::Reconcile)?;
-        // Take the payer lock before sampling time. A request waiting behind a
-        // period close must enter the new period, even if its SQL started earlier.
-        let opened: Option<(Option<Uuid>, bool, i64, bool, i64)> =
-            sqlx_core::query_as::query_as(
-            "WITH account AS MATERIALIZED (
-                SELECT organization, cancellation_at, export_ends_at
-                FROM crab_billing_accounts WHERE organization = $2 FOR SHARE
-             ), clock AS MATERIALIZED (
-                SELECT account.*, clock_timestamp() AS admitted FROM account
-             ), admission AS (
-                SELECT floor(EXTRACT(epoch FROM admitted))::bigint AS admitted_at,
-                    (EXTRACT(epoch FROM admitted) * 1000000)::bigint AS admitted_micros,
-                    organization, export_ends_at, cancellation_at,
-                    EXTRACT(epoch FROM (month AT TIME ZONE 'UTC'))::bigint AS period_start,
-                    EXTRACT(epoch FROM ((month + INTERVAL '1 month') AT TIME ZONE 'UTC'))::bigint AS month_end,
-                    COALESCE(to_timestamp(cancellation_at) <= admitted, false) AS export,
-                    COALESCE(to_timestamp(export_ends_at) <= admitted, false) AS expired
-                FROM clock CROSS JOIN LATERAL (VALUES (date_trunc('month', admitted AT TIME ZONE 'UTC'))) AS utc(month)
-             ), opened AS (
-                INSERT INTO crab_billing_deliveries
-                    (attempt, organization, repository, ownership_epoch, period_start,
-                     repository_name, admitted_at, export, placement_generation, meter_revision, surface)
-                SELECT $1, organization, $3, $4, period_start, $5, admitted_at, export, $6, $7, $8
-                FROM admission WHERE NOT expired
-                RETURNING attempt
-             )
-             SELECT (SELECT attempt FROM opened), expired,
-                    LEAST(month_end, CASE WHEN export THEN export_ends_at ELSE cancellation_at END),
-                    COALESCE(export AND export_ends_at <= month_end, false), admitted_micros
-             FROM admission",
-        )
-        .bind(attempt)
-        .bind(target.organization)
-        .bind(target.repository)
-        .bind(i64::from(target.ownership_epoch))
-        .bind(&target.repository_name)
-        .bind(placement)
-        .bind(METER_REVISION)
-        .bind(surface.name())
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some((attempt, expired, end, expires, admitted)) = opened else {
-            return Ok(None);
-        };
-        if expired {
-            return Err(Error::ExportExpired);
-        }
-        // Use a monotonic timer to seal an idle stream. A busy stream also
-        // checks the database cutoff on each grant, even after a lock wait.
-        let remaining = end
-            .checked_mul(1_000_000)
-            .and_then(|value| value.checked_sub(admitted))
-            .and_then(|micros| u64::try_from(micros).ok())
-            .ok_or(Error::InvalidPeriod)?;
-        Ok(Some(Segment {
-            attempt: attempt.ok_or(Error::Conflict)?,
-            end,
-            deadline: Instant::now() + Duration::from_micros(remaining),
-            expires,
-        }))
-    }
-
     pub(crate) async fn observe(
-        self: &Arc<Self>,
+        &self,
         target: Delivery,
         surface: Surface,
         response: Response,
@@ -199,42 +144,89 @@ impl Billing {
         {
             return response;
         }
-        let segment = match self.begin_delivery(&target, surface).await {
-            Ok(Some(segment)) => segment,
-            Ok(None) => return response,
-            Err(Error::ExportExpired) => {
-                return super::http::repository_rejection(Error::ExportExpired);
-            }
+        // Unenrolled repositories must not generate durable admission receipts.
+        match self.account(target.organization).await {
+            Ok(None) => response,
+            Ok(Some(_)) => observe(&self.cells, target, surface, response).await,
             Err(error) => {
-                tracing::warn!(%error, "Could not open billing delivery observation");
-                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                tracing::warn!(%error,"Could not check delivery enrollment");
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
             }
-        };
-        let (parts, body) = response.into_parts();
-        let flow = Transfer {
-            billing: Arc::clone(self),
-            target,
-            surface,
-            segment,
-            remaining_hint: http_body::Body::size_hint(&body).lower(),
-            grant: None,
-            source: body.into_data_stream(),
-            remainder: Bytes::new(),
-            emitted: 0,
-            checkpointed: 0,
-            last_checkpoint: Instant::now(),
-            closed: false,
-        };
-        let body = Body::from_stream(stream::unfold(Some(flow), async |next| {
-            let mut next = next?;
-            match next.next().await {
-                Ok(Some(data)) => Some((Ok(data), Some(next))),
-                Ok(None) => None,
-                Err(error) => Some((Err(error), None)),
-            }
-        }));
-        Response::from_parts(parts, body)
+        }
     }
+}
+
+async fn begin_delivery(
+    cells: &crate::cells::CellClient,
+    target: &Delivery,
+    surface: Surface,
+) -> Result<Option<Segment>, Error> {
+    let attempt = Uuid::now_v7();
+    let source = target.source(target.placement_generation)?;
+    // Start the timer before dispatch. Waiting for a durable reply must
+    // never extend a segment beyond its UTC service cutoff.
+    let before = Instant::now();
+    let input = (source, attempt, surface.name().to_owned());
+    match super::write::<meter::Admit>(cells, input).await?.output {
+        meter::Admission::Unmanaged => Ok(None),
+        meter::Admission::Expired => Err(Error::ExportExpired),
+        meter::Admission::Open {
+            end,
+            remaining_ms,
+            expires,
+        } => {
+            let delay = u64::try_from(remaining_ms).map_err(|_| Error::InvalidPeriod)?;
+            Ok(Some(Segment {
+                attempt,
+                end,
+                deadline: before + Duration::from_millis(delay),
+                expires,
+            }))
+        }
+    }
+}
+
+pub(super) async fn observe(
+    cells: &Arc<crate::cells::CellClient>,
+    target: Delivery,
+    surface: Surface,
+    response: Response,
+) -> Response {
+    let segment = match begin_delivery(cells, &target, surface).await {
+        Ok(Some(segment)) => segment,
+        Ok(None) => return response,
+        Err(Error::ExportExpired) => {
+            return super::http::repository_rejection(Error::ExportExpired);
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not open billing delivery observation");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+    };
+    let (parts, body) = response.into_parts();
+    let flow = Transfer {
+        cells: Arc::clone(cells),
+        target,
+        surface,
+        segment,
+        remaining_hint: http_body::Body::size_hint(&body).lower(),
+        grant: None,
+        source: body.into_data_stream(),
+        remainder: Bytes::new(),
+        emitted: 0,
+        checkpointed: 0,
+        last_checkpoint: Instant::now(),
+        closed: false,
+    };
+    let body = Body::from_stream(stream::unfold(Some(flow), async |next| {
+        let mut next = next?;
+        match next.next().await {
+            Ok(Some(data)) => Some((Ok(data), Some(next))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
+        }
+    }));
+    Response::from_parts(parts, body)
 }
 
 #[cfg(test)]
@@ -274,7 +266,7 @@ struct Segment {
 }
 
 struct Transfer {
-    billing: Arc<Billing>,
+    cells: Arc<crate::cells::CellClient>,
     target: Delivery,
     surface: Surface,
     segment: Segment,
@@ -338,9 +330,7 @@ impl Transfer {
                 if self.segment.expires {
                     return Err(Error::ExportExpired.into());
                 }
-                self.segment = self
-                    .billing
-                    .begin_delivery(&self.target, self.surface)
+                self.segment = begin_delivery(&self.cells, &self.target, self.surface)
                     .await?
                     .ok_or(Error::Conflict)?;
                 self.grant = None;
@@ -373,7 +363,7 @@ impl Transfer {
                 .max(self.remainder.len() as u64)
                 .min(room as u64);
             let grant = Grant::reserve(
-                &self.billing,
+                &self.cells,
                 self.target.organization,
                 wanted as usize,
                 self.segment.end,
@@ -400,7 +390,7 @@ impl Transfer {
     }
 
     async fn checkpoint(&mut self, terminal: bool) -> Result<(), Error> {
-        persist(&self.billing, self.segment.attempt, self.emitted, terminal).await?;
+        persist(&self.cells, self.segment.attempt, self.emitted, terminal).await?;
         self.checkpointed = self.emitted;
         self.last_checkpoint = Instant::now();
         self.closed = terminal;
@@ -413,11 +403,11 @@ impl Drop for Transfer {
         if self.closed {
             return;
         }
-        let billing = Arc::clone(&self.billing);
+        let cells = Arc::clone(&self.cells);
         let attempt = self.segment.attempt;
         let emitted = self.emitted;
         tokio::spawn(async move {
-            if let Err(error) = persist(&billing, attempt, emitted, true).await {
+            if let Err(error) = persist(&cells, attempt, emitted, true).await {
                 tracing::warn!(%error, %attempt, "Billing delivery termination remains incomplete");
             }
         });
@@ -425,25 +415,15 @@ impl Drop for Transfer {
 }
 
 async fn persist(
-    billing: &Billing,
+    cells: &crate::cells::CellClient,
     attempt: Uuid,
     bytes: i64,
     terminal: bool,
 ) -> Result<(), Error> {
-    let persisted = query(
-        "UPDATE crab_billing_deliveries SET confirmed_bytes = GREATEST(confirmed_bytes, $2),
-           terminal = terminal OR $3,
-           checkpointed_at = CASE WHEN terminal THEN checkpointed_at ELSE clock_timestamp() END
-         WHERE attempt = $1 AND NOT incomplete AND waiver_digest IS NULL
-           AND (NOT terminal OR confirmed_bytes = $2)
-           AND (NOT $3 OR $2 >= confirmed_bytes)",
-    )
-    .bind(attempt)
-    .bind(bytes)
-    .bind(terminal)
-    .execute(&billing.pool)
-    .await?;
-    if persisted.rows_affected() != 1 {
+    if !super::write::<meter::Checkpoint>(cells, (attempt, bytes, terminal))
+        .await?
+        .output
+    {
         return Err(Error::Conflict);
     }
     Ok(())

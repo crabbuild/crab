@@ -7,7 +7,7 @@ use crate::billing::{Billing, Error};
 use crate::tests::{http::organizations, s3};
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn storage_limits_serialize_claims_and_block_publication_without_blocking_reads() {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -49,7 +49,25 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         configure(before + 8).await.unwrap().status(),
         StatusCode::OK
     );
-    let second = Billing::open(&restoration::billing_config()).await.unwrap();
+    // A checkpoint larger than a Cell request must be checked as a
+    // single reservation, including keys from the final page.
+    let checkpoint = || {
+        (0..5000).map(|n| {
+            let path = format!("checkpoint/{n}/{}", "x".repeat(880));
+            (object_store::path::Path::from(path), 1)
+        })
+    };
+    assert!(matches!(
+        billing.reserve_objects(&repo, checkpoint()).await,
+        Err(Error::StorageLimit)
+    ));
+    assert_eq!(
+        billing.storage_limit(payer).await.unwrap().reserved_bytes,
+        before
+    );
+    let second = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
     let (left, right) = tokio::join!(
         billing.protect_lfs_uploads(&repo, &[([1; 32], 8)]),
         second.protect_lfs_uploads(&repo, &[([2; 32], 8)])
@@ -60,34 +78,36 @@ async fn storage_limits_serialize_claims_and_block_publication_without_blocking_
         _ => panic!("exactly one worker should acquire the last eight bytes"),
     };
     assert_eq!(configure(1).await.unwrap().status(), StatusCode::OK);
-    let key: String = query_scalar(
-        "UPDATE crab_billing_storage_claims SET sweep_digest=repeat('a',64)
-                        WHERE repository=$1 AND encoded_bytes=8 RETURNING object_key",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::physical::Change;
+    let key = crab_lfs::LfsObjectStore::object_path_for_prefix(repo.layout.repo_prefix(), &winner)
+        .to_string();
+    let scope = crate::billing::capacity::target(&repo).unwrap();
+    let digest = "a".repeat(64);
+    billing
+        .change_claims(scope, Change::Mark(vec![key.clone()], digest.clone()))
+        .await
+        .unwrap();
     second
         .protect_lfs_uploads(&repo, &[(winner, 8)])
         .await
         .unwrap();
     // A delayed acknowledgement from the old collector cannot consume the
     // writer's renewed claim, even if the object key and size are identical.
-    let mut tx = billing.pool.begin().await.unwrap();
-    crate::billing::capacity::release(
-        &mut tx,
-        &repo,
-        crate::billing::capacity::Release::Swept(&[key], &"a".repeat(64)),
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
+    billing
+        .change_claims(
+            scope,
+            Change::Resolve {
+                digest,
+                removed: vec![key],
+                inspected: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
     assert!(matches!(
         billing.protect_lfs_uploads(&repo, &[(winner, 7)]).await,
         Err(Error::Reconcile)
     ));
-    second.pool.close().await;
     let credential: Value = h
         .write(
             reqwest::Method::POST,

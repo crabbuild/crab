@@ -1,5 +1,6 @@
 use std::{future::Future, pin::Pin};
 
+use crate::cells::billing::history;
 use axum::http::header;
 use crab_metadata::capsule_protocol::{
     GcFence, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, RootRecord, RootSnapshot,
@@ -8,7 +9,6 @@ use crab_metadata::capsule_protocol::{
 use crab_write::capsule_protocol::{RootTransitionObserver, begin_gc_observed};
 use object_store::{GetOptions, ObjectStoreExt as _, path::Path};
 use serde_json::{Value, json};
-use sqlx_core::query_as::query_as;
 
 use crate::{
     StorageConfig,
@@ -22,28 +22,28 @@ use super::{
 };
 
 #[tokio::test]
-#[ignore = "requires disposable versioned AWS S3, PostgreSQL, and Stripe test credentials"]
+#[ignore = "requires disposable versioned AWS S3 and Stripe test credentials"]
 async fn aws_s3_billing_clock_matches_exact_native_versions() {
     let (harness, region) = versioned_billing_harness().await;
     exercise_billing_clock(harness, Some(&region)).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable versioned AWS S3, PostgreSQL, and Stripe test credentials"]
+#[ignore = "requires disposable versioned AWS S3 and Stripe test credentials"]
 async fn aws_s3_billing_reclaims_only_retired_lfs_incarnations() {
     let (harness, _) = versioned_billing_harness().await;
     super::exercise_retired_payloads(harness, true, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable versioned AWS S3, PostgreSQL, and Stripe test credentials"]
+#[ignore = "requires disposable versioned AWS S3 and Stripe test credentials"]
 async fn aws_s3_billing_expires_unlinked_lfs_uploads() {
     let (harness, _) = versioned_billing_harness().await;
     exercise_unlinked_lfs(harness, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn unlinked_lfs_uploads_expire_without_history_retirement() {
     exercise_unlinked_lfs(billing_harness().await, false).await;
 }
@@ -56,14 +56,7 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     let (organization, actor, _) = organizations::bootstrap(&harness).await;
     let owner = harness.login().await;
     billing.setup(organization, actor).await.unwrap();
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(now())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    billing.fixture_active(organization, now()).await;
     let created: Value = harness
         .write(
             reqwest::Method::POST,
@@ -125,27 +118,11 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     assert!(after_upload > before_upload + abandoned.len() as i64);
     let origin = lfs.head(oid).await.unwrap();
     let key = origin.location.as_ref();
-    let set_due = || {
-        query(
-            "UPDATE crab_billing_lfs_upload_protection
-        SET expiry_retry_at='-infinity' WHERE repository=$1 AND object_key=$2",
-        )
-        .bind(id)
-        .bind(key)
-        .execute(&billing.pool)
-    };
-    let expiry_due = || {
-        query_scalar::<_, bool>(
-            "SELECT expiry_retry_at <= statement_timestamp()
-        FROM crab_billing_lfs_upload_protection WHERE repository=$1 AND object_key=$2",
-        )
-        .bind(id)
-        .bind(key)
-        .fetch_optional(&billing.pool)
-    };
-    query("UPDATE crab_billing_lfs_upload_protection SET protected_at=statement_timestamp()-interval '2 days'
-        WHERE repository=$1 AND object_key=$2")
-        .bind(id).bind(key).execute(&billing.pool).await.unwrap();
+    use crate::cells::billing::lfs::{Age, Status};
+    let scope = crate::billing::capacity::target(&repository).unwrap();
+    let set_due = || crate::billing::write::<Age>(&billing.cells, (scope, Some(key.to_string())));
+    let expiry_due = || billing.read::<Status>((scope, Some(key.to_string())));
+    assert_eq!(set_due().await.unwrap().output, 1);
 
     billing
         .capture_retained_payloads(&harness.server, &repository, cancel)
@@ -171,22 +148,16 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     );
     writer.release().await.unwrap();
 
-    let position: (Option<String>, Option<i64>) = query_as(
-        "SELECT projected_root_digest,projected_sequence FROM crab_billing_payload_baselines
-         WHERE repository=$1 AND retirement_event IS NULL",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    query(
-        "UPDATE crab_billing_payload_baselines SET projected_root_digest=repeat('e',64)
-        WHERE repository=$1 AND retirement_event IS NULL",
-    )
-    .bind(id)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    let mut live = billing.fixture_header(Inventory::Live(id)).await;
+    let position = live.git.as_ref().unwrap().projected.clone().unwrap();
+    live.git
+        .as_mut()
+        .unwrap()
+        .projected
+        .as_mut()
+        .unwrap()
+        .digest = "e".repeat(64);
+    billing.fixture_save(live.clone()).await;
     billing
         .expire_aged_lfs_fixture(&harness.server, &repository, cancel)
         .await
@@ -195,15 +166,8 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
         lfs.head(oid).await.is_ok(),
         "an unmatched projection cannot authorize deletion"
     );
-    query(
-        "UPDATE crab_billing_payload_baselines SET projected_root_digest=$2
-        WHERE repository=$1 AND retirement_event IS NULL",
-    )
-    .bind(id)
-    .bind(&position.0)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    live.git.as_mut().unwrap().projected = Some(position.clone());
+    billing.fixture_save(live).await;
 
     billing
         .expire_aged_lfs_fixture(&harness.server, &repository, cancel)
@@ -225,15 +189,31 @@ async fn exercise_unlinked_lfs(harness: Harness, versioned: bool) {
     ));
     assert!(lfs.head(pending).await.is_ok());
     assert_eq!(expiry_due().await.unwrap(), None);
-    let counts: (i64, i64) = query_as(
-       "SELECT (SELECT count(*) FROM crab_billing_history_retirements WHERE repository=$1),
-               (SELECT count(*) FROM crab_billing_payload_objects p
-                JOIN crab_billing_payload_baselines b ON b.id=p.baseline WHERE b.repository=$1 AND p.family='lfs')")
-       .bind(id).fetch_one(&billing.pool).await.unwrap();
-    assert_eq!(counts, (0, 0));
+    let jobs = billing
+        .read::<history::Lookup>((id, history::Find::Latest))
+        .await
+        .unwrap();
+    assert!(jobs.is_none());
+    let baselines = billing
+        .inventories(crate::cells::billing::inventory::Range::Repository(id))
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|h| h.git.map(|g| g.id));
+    let mut lfs_count = 0;
+    for baseline in baselines {
+        lfs_count += billing
+            .payload_objects(baseline, crate::cells::billing::payload::View::Captured)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.metadata.family == "lfs")
+            .count();
+    }
+    assert_eq!(lfs_count, 0);
     assert_eq!(
         load_root(layout).await.unwrap().record().digest(),
-        position.0.unwrap()
+        position.digest
     );
     if versioned {
         let recovered =
@@ -267,7 +247,7 @@ pub(super) async fn versioned_billing_harness() -> (Harness, String) {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn billing_clock_fixture_replays_retirement_before_provider_qualification() {
     exercise_billing_clock(billing_harness().await, None).await;
 }
@@ -279,14 +259,7 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
     billing.setup(organization, actor).await.unwrap();
     // A paid fixture starts with an empty inception baseline. A setup-only
     // account would snapshot the latest root and skip replay of earlier steps.
-    query(
-        "UPDATE crab_billing_accounts SET payment_ready=true,activated_at=$2 WHERE organization=$1",
-    )
-    .bind(organization)
-    .bind(now())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    billing.fixture_active(organization, now()).await;
 
     let catalog = harness.server.catalog().unwrap();
     let clock = || sample_clock(catalog.root(), qualified_region.is_some());
@@ -347,16 +320,17 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
 
     let (recovered_root, recovery_started, recovery_finished) =
         checkpoint(&WithoutAcknowledgement(observer.as_ref())).await;
-    let awaiting: bool = query_scalar(
-        "SELECT provider_last_modified_ms IS NULL FROM crab_billing_root_transitions
-         WHERE repository=$1 AND after_digest=$2",
-    )
-    .bind(id)
-    .bind(recovered_root.record().digest())
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(awaiting);
+    use crate::cells::billing::roots::{Find, Lookup};
+    let target = crate::billing::capacity::target(&repository).unwrap();
+    let pending = billing
+        .read::<Lookup>((
+            target,
+            Find::After(recovered_root.record().digest().to_owned()),
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending.observation.is_none() && !pending.superseded);
     // Separate recovery from publication at S3's one-second precision.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     let recovery_ack = clock().await;
@@ -386,9 +360,14 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         .capture_retained_payloads(&harness.server, &repository, cancellation)
         .await
         .unwrap();
-    let (projected, version): (i64, String) = query_as(
-        "SELECT projected_step,projected_root_digest FROM crab_billing_payload_baselines WHERE repository=$1",
-    ).bind(id).fetch_one(&billing.pool).await.unwrap();
+    let p = billing
+        .fixture_header(Inventory::Live(id))
+        .await
+        .git
+        .unwrap()
+        .projected
+        .unwrap();
+    let (projected, version) = (p.step, p.digest);
     assert_eq!(
         (projected, version.as_str()),
         (6, latest_root.record().digest())
@@ -423,22 +402,19 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         .await
         .unwrap();
     let retirement_finished = clock().await;
-    let (entered, retired, released, retirement_state, captures_pruned): (
-        String,
-        String,
-        String,
-        String,
-        bool,
-    ) = query_as(
-        "SELECT entered_digest,retired_digest,released_digest,state,captures_pruned_at IS NOT NULL
-         FROM crab_billing_history_retirements WHERE repository=$1",
-    )
-    .bind(id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert_eq!(retirement_state, "applied");
-    assert!(captures_pruned);
+    let row = billing
+        .read::<history::Lookup>((id, history::Find::Latest))
+        .await
+        .unwrap()
+        .unwrap();
+    let history::Job {
+        entered,
+        retired,
+        released,
+        ..
+    } = row.job;
+    assert_eq!(row.state, "applied");
+    assert!(row.pruned_ms.is_some());
     layout
         .store()
         .head(&layout.capsule_source_floor_path())
@@ -464,15 +440,19 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
         .unwrap();
     assert_eq!(downloaded, "Current write");
 
-    let applied: Vec<(String, i64)> = query_as(
-        "SELECT s.source,s.native_sequence FROM crab_billing_payload_steps s
-         JOIN crab_billing_payload_baselines p ON p.id=s.baseline
-         WHERE p.repository=$1 AND s.applied ORDER BY s.step",
-    )
-    .bind(id)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    let baseline = billing
+        .fixture_header(Inventory::Live(id))
+        .await
+        .git
+        .unwrap()
+        .id;
+    let applied = billing
+        .payload_steps(baseline)
+        .await
+        .into_iter()
+        .filter(|(_, ok)| *ok)
+        .map(|(s, _)| (s.source, s.native_sequence))
+        .collect::<Vec<_>>();
     assert_eq!(
         applied,
         [
@@ -502,15 +482,27 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
     };
 
     type GitActivation = (i64, String, Vec<u8>, String, String, i64, i64);
-    let activations: Vec<GitActivation> = query_as(
-        "SELECT sequence,activation,record,provider_version,provider_etag,
-                provider_last_modified_ms,marker_last_modified_ms
-         FROM crab_billing_git_activations WHERE repository=$1 ORDER BY sequence",
-    )
-    .bind(id)
-    .fetch_all(&billing.pool)
-    .await
-    .unwrap();
+    use crate::cells::billing::publication;
+    let mut activations: Vec<GitActivation> = Vec::new();
+    let (last, observed) = billing.read::<publication::Position>(id).await.unwrap();
+    assert!(observed);
+    for sequence in 1..=last {
+        let (_, o) = billing
+            .read::<publication::Lookup>((id, sequence))
+            .await
+            .unwrap()
+            .unwrap();
+        let o = o.unwrap();
+        activations.push((
+            sequence,
+            o.activation,
+            o.record,
+            o.version.unwrap(),
+            o.etag.unwrap(),
+            o.modified_ms,
+            o.marker_ms,
+        ));
+    }
     assert_eq!(
         activations
             .iter()
@@ -589,24 +581,23 @@ async fn exercise_billing_clock(harness: Harness, qualified_region: Option<&str>
             3,
         ),
     ] {
-        let (bytes, version, etag, clock, was_recovered, prepared, observed): (
-            Vec<u8>,
-            String,
-            String,
-            i64,
-            bool,
-            i64,
-            i64,
-        ) = query_as(
-            "SELECT after_record,provider_version,provider_etag,provider_last_modified_ms,
-                    recovered,prepared_sequence,observed_sequence
-             FROM crab_billing_root_transitions WHERE repository=$1 AND after_digest=$2",
-        )
-        .bind(id)
-        .bind(digest)
-        .fetch_one(&billing.pool)
-        .await
-        .unwrap();
+        let receipt = billing
+            .read::<Lookup>((target, Find::After(digest.to_owned())))
+            .await
+            .unwrap()
+            .unwrap();
+        let bytes = billing
+            .root_bytes(id, digest, receipt.proposal.after_size)
+            .await
+            .unwrap();
+        let r = receipt.observation.unwrap();
+        let (version, etag, clock) = (
+            r.provider_version.unwrap(),
+            r.provider_etag.unwrap(),
+            r.observed_at_ms,
+        );
+        let (was_recovered, prepared, observed) =
+            (r.recovered, r.prepared.unwrap(), r.observed.unwrap());
         assert_eq!(
             (was_recovered, prepared, observed),
             (recovered, position, position)
@@ -660,18 +651,28 @@ async fn reclaim_retired_history(
     );
     // Age the fixture's capture acknowledgement without changing any of the
     // provider receipts checked below.
-    query("UPDATE crab_billing_history_retirements SET captures_pruned_at=clock_timestamp()-interval '2 days'
-           WHERE repository=$1 AND captures_pruned_at IS NOT NULL")
-        .bind(repository.id).execute(&billing.pool).await.unwrap();
+    assert!(
+        crate::billing::write::<history::Update>(
+            &billing.cells,
+            (repository.id, history::Change::Age)
+        )
+        .await
+        .unwrap()
+        .output
+    );
     assert!(
         billing
             .queue_history_sweep(&harness.server, repository, cancel)
             .await
             .unwrap()
     );
-    let scheduled: String = query_scalar(
-        "SELECT reclamation::text FROM crab_billing_history_retirements WHERE repository=$1 AND reclamation IS NOT NULL",
-    ).bind(repository.id).fetch_one(&billing.pool).await.unwrap();
+    let scheduled = billing
+        .read::<history::Lookup>((repository.id, history::Find::Busy))
+        .await
+        .unwrap()
+        .unwrap()
+        .reclamation
+        .unwrap();
     let scheduled: Value = serde_json::from_str(&scheduled).unwrap();
     let fence: GcFence = serde_json::from_value(scheduled["fence"].clone()).unwrap();
     let interrupted =
@@ -705,15 +706,12 @@ async fn reclaim_retired_history(
         .resume_aged_history_sweep_fixture(&harness.server, repository, cancel)
         .await
         .unwrap();
-    let complete: bool = query_scalar(
-        "SELECT reclaimed_at IS NOT NULL AND reclamation IS NULL
-         FROM crab_billing_history_retirements WHERE repository=$1",
-    )
-    .bind(repository.id)
-    .fetch_one(&billing.pool)
-    .await
-    .unwrap();
-    assert!(complete);
+    let row = billing
+        .read::<history::Lookup>((repository.id, history::Find::Latest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row.reclaimed_ms.is_some() && row.reclamation.is_none());
     assert!(matches!(
         store.head(retired_path).await,
         Err(crab_storage::StorageError::NotFound { .. })

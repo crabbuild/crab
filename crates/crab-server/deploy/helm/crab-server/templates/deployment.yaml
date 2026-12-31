@@ -257,7 +257,7 @@ spec:
             secretName: {{ . | quote }}
             defaultMode: 0400
             items:
-              {{- range list "database-url" "stripe-key" "webhook-secret" }}
+              {{- range list "stripe-key" "webhook-secret" }}
               - key: {{ . }}
                 path: {{ . }}
               {{- end }}

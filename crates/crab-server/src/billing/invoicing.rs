@@ -1,14 +1,18 @@
 use std::{sync::Arc, time::Duration};
 
-use sqlx_core as sqlx;
+use crate::cells::billing::collection::{Hold, SetHold};
 use uuid::Uuid;
 
+use crate::cells::{
+    Address,
+    billing::{checkout, payments, settlement, webhooks},
+};
 use crate::server::Server;
 
 use super::{
     Billing, Error,
     adjustments::Kind,
-    stripe::{Event, Id, Invoice, InvoiceSnapshot, Session, SetupIntent, valid_id},
+    stripe::{Event, Invoice, InvoiceSnapshot, valid_id},
 };
 
 impl Billing {
@@ -48,16 +52,18 @@ impl Billing {
     }
 
     async fn reconcile_setup(&self, server: &Server) -> Result<(), Error> {
-        let session = sqlx::query_scalar::query_scalar::<_, String>(
-            "UPDATE crab_billing_accounts SET setup_refresh_after = NOW() + INTERVAL '1 minute'
-             WHERE organization = (
-                SELECT organization FROM crab_billing_accounts WHERE NOT payment_ready
-                  AND checkout_session IS NOT NULL AND setup_refresh_after <= NOW()
-                ORDER BY setup_refresh_after, organization LIMIT 1 FOR UPDATE SKIP LOCKED
-             ) RETURNING checkout_session",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
+        if !self
+            .cells
+            .query::<webhooks::InspectQueue>(Address::Billing, None, ())
+            .await?
+            .output
+            .checkout_due
+        {
+            return Ok(());
+        }
+        let session = super::write::<checkout::Claim>(&self.cells, ())
+            .await?
+            .output;
         if let Some(session) = session {
             self.complete_setup(server, &session).await?;
         }
@@ -65,20 +71,11 @@ impl Billing {
     }
 
     async fn reconcile_issued_invoice(&self) -> Result<(), Error> {
-        let invoice = sqlx::query_scalar::query_scalar::<_, String>(
-            "UPDATE crab_billing_periods SET invoice_refresh_after = NOW() + CASE
-                WHEN invoice_status IN ('open', 'uncollectible') THEN INTERVAL '5 minutes'
-                ELSE INTERVAL '1 day' END
-             WHERE stripe_invoice = (
-                SELECT stripe_invoice FROM crab_billing_periods
-                WHERE stripe_invoice IS NOT NULL AND invoice_refresh_after <= NOW()
-                ORDER BY invoice_refresh_after, stripe_invoice
-                LIMIT 1 FOR UPDATE SKIP LOCKED
-             ) RETURNING stripe_invoice",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(invoice) = invoice {
+        if let Some(invoice) = self.read::<settlement::Due>(()).await?
+            && super::write::<settlement::Claim>(&self.cells, invoice.clone())
+                .await?
+                .output
+        {
             self.refresh_invoice(&invoice).await?;
         }
         Ok(())
@@ -103,29 +100,43 @@ impl Billing {
         if !valid_id(&event.data.object.id, expected) {
             return Err(Error::StripeMismatch);
         }
-        sqlx::query::query(
-            "INSERT INTO crab_billing_webhooks (event, kind, stripe_object, event_created_at)
-             VALUES ($1, $2, $3, $4) ON CONFLICT (event) DO NOTHING",
-        )
-        .bind(event.id)
-        .bind(event.kind)
-        .bind(event.data.object.id)
-        .bind(event.created)
-        .execute(&self.pool)
-        .await?;
+        let input = webhooks::Event {
+            id: event.id,
+            kind: event.kind,
+            object: event.data.object.id,
+            created: event.created,
+        };
+        if !super::write::<webhooks::RecordEvent>(&self.cells, input)
+            .await?
+            .output
+        {
+            return Err(Error::StripeMismatch);
+        }
         Ok(())
     }
 
     pub(super) async fn consume_event(&self, server: &Server) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let event: Option<(String, String, String, i64)> = sqlx::query_as::query_as(
-            "SELECT event, kind, stripe_object, event_created_at FROM crab_billing_webhooks
-                WHERE NOT processed AND retry_after <= NOW()
-                ORDER BY retry_after, event LIMIT 1 FOR UPDATE SKIP LOCKED",
-        )
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some((event, kind, object, created)) = event else {
+        // Idle ticks must not append durable command receipts. The mutation
+        // rechecks eligibility if several workers observe the same head.
+        if !self
+            .cells
+            .query::<webhooks::InspectQueue>(Address::Billing, None, ())
+            .await?
+            .output
+            .due
+        {
+            return Ok(());
+        }
+        let claim = Uuid::now_v7();
+        let Some(webhooks::Event {
+            id,
+            kind,
+            object,
+            created,
+        }) = super::write::<webhooks::Claim>(&self.cells, claim)
+            .await?
+            .output
+        else {
             return Ok(());
         };
         let result = match kind.as_str() {
@@ -149,106 +160,17 @@ impl Billing {
         if kind != "checkout.session.completed" && matches!(result, Err(Error::StripeMismatch)) {
             server.metrics.billing().invoice_mismatch();
         }
-        if result.is_ok() {
-            sqlx::query::query(
-                "UPDATE crab_billing_webhooks SET processed = true WHERE event = $1",
-            )
-            .bind(&event)
-            .execute(&mut *tx)
-            .await?;
-        } else {
-            sqlx::query::query(
-                "UPDATE crab_billing_webhooks SET retry_after = NOW() + INTERVAL '1 minute' WHERE event = $1",
-            )
-            .bind(&event)
-            .execute(&mut *tx)
-            .await?;
+        if !super::write::<webhooks::Finish>(&self.cells, (id, claim, result.is_ok()))
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
         }
-        tx.commit().await?;
         result
     }
 
     async fn complete_setup(&self, server: &Server, session_id: &str) -> Result<(), Error> {
-        let Some(organization) = sqlx::query_scalar::query_scalar::<_, Uuid>(
-            "SELECT organization FROM crab_billing_accounts WHERE checkout_session = $1",
-        )
-        .bind(session_id)
-        .fetch_optional(&self.pool)
-        .await?
-        else {
-            // The same Stripe account can have unrelated test activity.
-            return Ok(());
-        };
-        let account = self.account(organization).await?.ok_or(Error::Conflict)?;
-        if account.payment_ready {
-            return Ok(());
-        }
-        let customer = account.stripe_customer.ok_or(Error::StripeMismatch)?;
-        let session: Session = self
-            .stripe
-            .get(&format!("checkout/sessions/{session_id}"))
-            .await?;
-        if session.id != session_id
-            || session.livemode
-            || session.mode != "setup"
-            || session.customer != customer
-        {
-            return Err(Error::StripeMismatch);
-        }
-        match session.status.as_str() {
-            "open" => return Ok(()),
-            "expired" => {
-                sqlx::query::query(
-                    "UPDATE crab_billing_accounts SET setup_refresh_after = 'infinity'
-                     WHERE organization = $1 AND checkout_session = $2 AND NOT payment_ready",
-                )
-                .bind(organization)
-                .bind(session_id)
-                .execute(&self.pool)
-                .await?;
-                return Ok(());
-            }
-            "complete" => {}
-            _ => return Err(Error::StripeMismatch),
-        }
-        let setup = session
-            .setup_intent
-            .filter(|id| valid_id(id, "seti_"))
-            .ok_or(Error::StripeMismatch)?;
-        let intent: SetupIntent = self.stripe.get(&format!("setup_intents/{setup}")).await?;
-        if intent.livemode
-            || intent.status != "succeeded"
-            || intent.customer != customer
-            || !valid_id(&intent.payment_method, "pm_")
-        {
-            return Err(Error::StripeMismatch);
-        }
-        if !super::activation::setup_owner(server, organization, account.authorizing_actor).await? {
-            return Err(Error::Conflict);
-        }
-        let updated: Id = self
-            .stripe
-            .post(
-                &format!("customers/{customer}"),
-                Some(&format!("crab-payment-method-{}", account.setup_attempt)),
-                &[(
-                    "invoice_settings[default_payment_method]",
-                    &intent.payment_method,
-                )],
-            )
-            .await?;
-        if updated.id != customer {
-            return Err(Error::StripeMismatch);
-        }
-        sqlx::query::query(
-            "UPDATE crab_billing_accounts SET payment_ready = true, payment_ready_at = clock_timestamp()
-             WHERE organization = $1 AND checkout_session = $2 AND stripe_customer = $3 AND NOT payment_ready",
-        )
-        .bind(organization)
-        .bind(session_id)
-        .bind(customer)
-        .execute(&self.pool)
-        .await?;
+        self.checkout().complete(server, session_id).await?;
         Ok(())
     }
 
@@ -261,13 +183,7 @@ impl Billing {
         id: &str,
         issue: Option<(&str, i64)>,
     ) -> Result<(), Error> {
-        let binding: Option<(Uuid, i64, String, i64)> = sqlx::query_as::query_as(
-            "SELECT p.organization, p.period_start, a.stripe_customer, p.invoice_total_cents FROM crab_billing_periods p
-             JOIN crab_billing_accounts a USING (organization) WHERE stripe_invoice = $1",
-        )
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
+        let binding = self.read::<settlement::Binding>(id.into()).await?;
         let Some((organization, start, customer, total)) = binding else {
             return Ok(());
         };
@@ -282,21 +198,42 @@ impl Billing {
         organization: Uuid,
         start: i64,
     ) -> Result<String, Error> {
-        let (id, customer, total): (String, String, i64) = sqlx::query_as::query_as(
-            "SELECT p.stripe_invoice, a.stripe_customer, p.invoice_total_cents
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             WHERE p.organization=$1 AND p.period_start=$2 AND p.invoice_status='open'",
-        )
-        .bind(organization)
-        .bind(start)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Conflict)?;
+        let (id, customer, total) = self
+            .read::<settlement::Open>((organization, start))
+            .await?
+            .ok_or(Error::Conflict)?;
         // Retrieve hosted links on demand. They expire and must stay out of
         // the ledger and browser overview.
         self.sync_payment(&id, organization, start, &customer, total, None)
             .await?
             .ok_or(Error::Conflict)
+    }
+
+    pub(super) async fn save_payment(
+        &self,
+        payer: Uuid,
+        period: i64,
+        invoice: Option<&Invoice>,
+        issue: Option<String>,
+        issue_at: i64,
+    ) -> Result<(), Error> {
+        let payment = payments::Payment {
+            payer,
+            period,
+            invoice: invoice.map(|i| i.id.clone()),
+            total: invoice.map_or(0, |i| i.total),
+            status: invoice.map_or_else(|| "no_charge".into(), |i| i.status.clone()),
+            next: invoice.and_then(Invoice::next_payment),
+            issue,
+            issue_at,
+        };
+        if !super::write::<payments::Reconcile>(&self.cells, payment)
+            .await?
+            .output
+        {
+            return Err(Error::StripeMismatch);
+        }
+        Ok(())
     }
 
     async fn sync_payment(
@@ -327,28 +264,25 @@ impl Billing {
         let problem = snapshot
             .payment_issue()?
             .or_else(|| issue.map(|(kind, _)| kind));
-        let updated = sqlx::query::query(
-            "UPDATE crab_billing_periods SET invoice_status = $2,
-                next_payment_at = $3, payment_issue = CASE WHEN $2 <> 'open' THEN NULL
-                    WHEN $5 = 0 THEN COALESCE($4, payment_issue)
-                    WHEN $5 > payment_issue_at OR ($5 = payment_issue_at AND $4 = 'action_required')
-                    THEN $4 ELSE payment_issue END,
-                payment_issue_at = GREATEST(payment_issue_at, $5)
-             WHERE stripe_invoice = $1 AND organization=$6 AND period_start=$7 AND
-             (invoice_status IS NULL OR invoice_status IN ('draft', 'open') OR invoice_status = $2
-                OR (invoice_status = 'uncollectible' AND $2 IN ('paid', 'void')))",
-        )
-        .bind(id)
-        .bind(&invoice.status)
-        .bind(invoice.next_payment())
-        .bind(problem)
-        .bind(issue.map_or(0, |(_, created)| created))
-        .bind(organization)
-        .bind(start)
-        .execute(&self.pool)
-        .await?;
         // A concurrent payment webhook can settle the invoice during the GET.
-        if invoice.status != "open" || updated.rows_affected() != 1 {
+        // A rejected stale update must not return an obsolete hosted URL.
+        let payment = payments::Payment {
+            payer: organization,
+            period: start,
+            invoice: Some(id.to_owned()),
+            total,
+            status: invoice.status.clone(),
+            next: invoice.next_payment(),
+            issue: problem.map(str::to_owned),
+            issue_at: issue.map_or(0, |(_, created)| created),
+        };
+        if !super::write::<payments::Reconcile>(&self.cells, payment)
+            .await?
+            .output
+        {
+            return Ok(None);
+        }
+        if invoice.status != "open" {
             return Ok(None);
         }
         snapshot
@@ -358,21 +292,21 @@ impl Billing {
     }
 
     pub(crate) async fn collection_paused(&self) -> Result<bool, Error> {
-        Ok(
-            sqlx::query_scalar::query_scalar("SELECT collection_paused FROM crab_billing_merchant")
-                .fetch_one(&self.pool)
-                .await?,
-        )
+        Ok(self.read::<Hold>(()).await?.0)
     }
 
     pub(crate) async fn set_collection_paused(&self, paused: bool) -> Result<(), Error> {
-        // The merchant row's shared collection lock drains any Stripe draft
-        // mutation already in progress before acknowledging a pause.
-        sqlx::query::query("UPDATE crab_billing_merchant SET collection_paused = $1")
-            .bind(paused)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        super::write::<SetHold>(&self.cells, paused).await?;
+        loop {
+            let (current, drained) = self.read::<Hold>(()).await?;
+            if current != paused {
+                return Err(Error::Conflict);
+            }
+            if drained {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 

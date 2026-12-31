@@ -12,7 +12,6 @@ use crab_write::capsule_protocol::{begin_gc_observed, end_gc_observed};
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -22,13 +21,10 @@ use super::{
     Billing, Error, Repository, Server, application, observer, root, settings, verify_digest,
     verify_placement,
 };
-use crate::billing::{
-    capacity::{self, Release},
-    payloads::check_cancel,
-    root_transitions::placement,
-};
+use crate::billing::{capacity::target, payloads::check_cancel, root_transitions::placement};
+use crate::cells::billing::physical::{Change, Pending};
 
-const GRACE_SECONDS: u64 = 24 * 60 * 60;
+use crate::cells::billing::history::{self, Find, GRACE_SECONDS, Lookup};
 const DELETE_CONCURRENCY: usize = 16;
 
 #[derive(Deserialize, Serialize)]
@@ -55,65 +51,63 @@ impl Billing {
             return Ok(false);
         }
         let generation = placement(repository)?;
-        let candidate: Option<String> = query_scalar(
-            "SELECT j.before_digest FROM crab_billing_history_retirements j
-             WHERE j.repository=$1 AND j.placement_generation=$2 AND j.reclaimed_at IS NULL
-               AND j.reclaim_retry_at <= clock_timestamp()
-               AND j.captures_pruned_at <= clock_timestamp() - $3::bigint * interval '1 second'
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_history_retirements active
-                   WHERE active.repository=$1 AND (active.state='queued' OR active.reclamation IS NOT NULL
-                       OR (active.placement_generation=$2 AND active.state='applied'
-                           AND (active.captures_pruned_at IS NULL OR
-                                active.captures_pruned_at > clock_timestamp() - $3::bigint * interval '1 second'))))
-             ORDER BY j.captures_pruned_at,j.before_digest LIMIT 1",
-        ).bind(repository.id).bind(generation).bind(GRACE_SECONDS as i64)
-            .fetch_optional(&self.pool).await?;
-        let Some(job) = candidate else {
+        let Some(candidate) = self
+            .read::<Lookup>((repository.id, Find::Due(generation)))
+            .await?
+        else {
             return Ok(false);
         };
+        let job = candidate.job.before;
         settings::with_ownership_lease(server, repository, |ownership| async move {
             async {
                 verify_placement(server, repository).await?;
                 let live = root(repository).await?;
-                if cancel.is_cancelled() || ownership.is_cancelled() || live.record().root().gc_fence().is_some() {
+                if cancel.is_cancelled()
+                    || ownership.is_cancelled()
+                    || live.record().root().gc_fence().is_some()
+                {
                     return Ok(false);
                 }
                 let organization = repository.owning_organization().ok_or(Error::Reconcile)?;
                 let fence_id = blake3::hash(Uuid::now_v7().as_bytes()).to_hex().to_string();
-                let expires = u64::try_from(crate::billing::now()).map_err(|_| Error::Reconcile)? + 3600;
+                let expires =
+                    u64::try_from(crate::billing::now()).map_err(|_| Error::Reconcile)? + 3600;
                 let fence = GcFence::new(fence_id, expires).map_err(Error::PublicationRecord)?;
                 let before = live.record().digest();
-                let entered = live.record().root().begin_gc(before, fence.clone())
-                    .and_then(RootRecord::encode).map_err(Error::PublicationRecord)?;
-                let released = entered.root().end_gc(entered.digest(), fence.id())
-                    .and_then(RootRecord::encode).map_err(Error::PublicationRecord)?;
+                let entered = live
+                    .record()
+                    .root()
+                    .begin_gc(before, fence.clone())
+                    .and_then(RootRecord::encode)
+                    .map_err(Error::PublicationRecord)?;
+                let released = entered
+                    .root()
+                    .end_gc(entered.digest(), fence.id())
+                    .and_then(RootRecord::encode)
+                    .map_err(Error::PublicationRecord)?;
                 let plan = Sweep {
-                    organization, epoch: repository.ownership_epoch, fence, before: before.to_owned(),
-                    entered: entered.digest().to_owned(), released: released.digest().to_owned(),
+                    organization,
+                    epoch: repository.ownership_epoch,
+                    fence,
+                    before: before.to_owned(),
+                    entered: entered.digest().to_owned(),
+                    released: released.digest().to_owned(),
                 };
                 let encoded = serde_json::to_string(&plan).map_err(Error::HistorySweepPlan)?;
                 // Stage the exact native fence before updating the provider
                 // root. Recovery can distinguish its fence from another sweep.
-                let saved = query(
-                    "UPDATE crab_billing_history_retirements SET reclamation=$4::text::jsonb
-                     WHERE repository=$1 AND placement_generation=$2 AND before_digest=$3
-                       AND reclaimed_at IS NULL AND captures_pruned_at IS NOT NULL
-                       AND reclaim_retry_at <= clock_timestamp()
-                       AND NOT EXISTS (SELECT 1 FROM crab_billing_history_retirements active
-                           WHERE active.repository=$1 AND (active.state='queued' OR active.reclamation IS NOT NULL
-                               OR (active.placement_generation=$2 AND active.state='applied'
-                                   AND (active.captures_pruned_at IS NULL OR
-                                        active.captures_pruned_at > clock_timestamp() - $8::bigint * interval '1 second'))))
-                       AND EXISTS (SELECT 1 FROM crab_billing_payload_baselines b
-                           WHERE b.repository=$1 AND b.placement_generation=$2 AND b.organization=$5
-                             AND b.ownership_epoch=$6 AND b.retirement_event IS NULL
-                             AND b.completed_at IS NOT NULL AND b.projected_root_digest=$7)",
-                ).bind(repository.id).bind(generation).bind(&job).bind(encoded).bind(organization)
-                    .bind(i64::from(plan.epoch)).bind(before).bind(GRACE_SECONDS as i64)
-                    .execute(&self.pool).await?;
-                Ok(saved.rows_affected() == 1)
-            }.await.map_err(application)
-        }).await.map_err(|error| Error::RootMutation(Box::new(error)))
+                self.schedule_history(
+                    repository,
+                    before,
+                    history::Change::Plan(generation, job, encoded),
+                )
+                .await
+            }
+            .await
+            .map_err(application)
+        })
+        .await
+        .map_err(|error| Error::RootMutation(Box::new(error)))
     }
 
     pub(in crate::billing) async fn resume_history_sweep(
@@ -229,15 +223,17 @@ impl Billing {
         &self,
         repository: &Repository,
     ) -> Result<Option<(String, String, bool)>, Error> {
-        Ok(query_as(
-            "SELECT before_digest,reclamation::text,sweep_finished_at IS NOT NULL
-            FROM crab_billing_history_retirements WHERE repository=$1 AND placement_generation=$2
-              AND reclamation IS NOT NULL",
-        )
-        .bind(repository.id)
-        .bind(placement(repository)?)
-        .fetch_optional(&self.pool)
-        .await?)
+        let Some(row) = self
+            .read::<Lookup>((repository.id, Find::Sweep(placement(repository)?)))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((
+            row.job.before,
+            row.reclamation.ok_or(Error::Reconcile)?,
+            row.finished_ms.is_some(),
+        )))
     }
 
     #[expect(
@@ -265,7 +261,9 @@ impl Billing {
             .sweep_root_confirmed(repository, sweep, &sweep.released)
             .await?
         {
-            return self.finish_history_sweep(repository, job).await;
+            return self
+                .finish_history_sweep(repository, job, &sweep.entered)
+                .await;
         }
         if done && live.record().digest() != sweep.entered {
             return Err(Error::Reconcile);
@@ -289,7 +287,9 @@ impl Billing {
             if provider_seconds >= sweep.fence.expires_at_unix()
                 || !self.sweep_anchor_current(server, repository, sweep).await?
             {
-                return self.finish_history_sweep(repository, job).await;
+                return self
+                    .finish_history_sweep(repository, job, &sweep.entered)
+                    .await;
             }
             verify_digest(
                 live.record()
@@ -313,7 +313,9 @@ impl Billing {
             {
                 return Err(Error::Reconcile);
             }
-            return self.finish_history_sweep(repository, job).await;
+            return self
+                .finish_history_sweep(repository, job, &sweep.entered)
+                .await;
         }
         let result = async {
             if !done && !cancel.is_cancelled() && provider_seconds < sweep.fence.expires_at_unix() {
@@ -359,7 +361,8 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        self.finish_history_sweep(repository, job).await?;
+        self.finish_history_sweep(repository, job, &sweep.entered)
+            .await?;
         result
     }
 
@@ -377,12 +380,20 @@ impl Billing {
         else {
             return Ok(false);
         };
-        Ok(query_scalar("SELECT EXISTS (SELECT 1 FROM crab_billing_payload_baselines
-            WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND placement_generation=$4
-              AND completed_at IS NOT NULL AND retirement_event IS NULL
-              AND projected_sequence=$5 AND projected_root_digest IN ($6,$7))")
-            .bind(repository.id).bind(sweep.organization).bind(i64::from(sweep.epoch)).bind(placement(repository)?)
-            .bind(sequence).bind(&sweep.before).bind(&sweep.entered).fetch_one(&self.pool).await?)
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization: sweep.organization,
+            epoch: i64::from(sweep.epoch),
+            generation: placement(repository)?,
+        };
+        Ok(self
+            .live_inventory(scope)
+            .await?
+            .and_then(|h| h.git)
+            .and_then(|g| g.projected)
+            .is_some_and(|p| {
+                p.sequence == sequence && (p.digest == sweep.before || p.digest == sweep.entered)
+            }))
     }
 
     async fn sweep_root_confirmed(
@@ -391,11 +402,13 @@ impl Billing {
         sweep: &Sweep,
         digest: &str,
     ) -> Result<bool, Error> {
-        Ok(query_scalar("SELECT EXISTS (SELECT 1 FROM crab_billing_root_transitions
-            WHERE repository=$1 AND organization=$2 AND ownership_epoch=$3 AND placement_generation=$4
-              AND after_digest=$5 AND provider_last_modified_ms IS NOT NULL)")
-            .bind(repository.id).bind(sweep.organization).bind(i64::from(sweep.epoch)).bind(placement(repository)?)
-            .bind(digest).fetch_one(&self.pool).await?)
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization: sweep.organization,
+            epoch: i64::from(sweep.epoch),
+            generation: placement(repository)?,
+        };
+        Ok(self.confirmed_root(scope, digest).await?.is_some())
     }
 
     async fn delete_retired_history(
@@ -414,14 +427,29 @@ impl Billing {
             .checked_sub(grace)
             .ok_or(Error::Reconcile)?;
         let cutoff_ms = i64::try_from(cutoff.as_millis()).map_err(|_| Error::Reconcile)?;
-        let aged: bool = query_scalar("SELECT NOT EXISTS (SELECT 1 FROM crab_billing_history_retirements j
-            LEFT JOIN crab_billing_root_transitions r ON (r.repository,r.organization,r.ownership_epoch,r.placement_generation,r.after_digest)
-                = (j.repository,j.organization,j.ownership_epoch,j.placement_generation,j.retired_digest)
-            WHERE j.repository=$1 AND j.placement_generation=$2 AND j.state='applied'
-              AND (r.provider_last_modified_ms IS NULL OR r.provider_last_modified_ms > $3))")
-            .bind(repository.id).bind(placement(repository)?).bind(cutoff_ms).fetch_one(&self.pool).await?;
-        if !aged {
-            return Ok(());
+        let generation = placement(repository)?;
+        let mut cursor = String::new();
+        loop {
+            let jobs = self
+                .read::<history::Applied>((repository.id, generation, cursor))
+                .await?;
+            let Some(last) = jobs.last() else { break };
+            cursor = last.before.clone();
+            for previous in jobs {
+                let scope = crate::cells::billing::physical::Target {
+                    repository: repository.id,
+                    organization: previous.organization,
+                    epoch: previous.epoch,
+                    generation,
+                };
+                if self
+                    .confirmed_root(scope, &previous.retired)
+                    .await?
+                    .is_none_or(|r| r.observed_at_ms > cutoff_ms)
+                {
+                    return Ok(());
+                }
+            }
         }
         let digest = live.record().digest().to_owned();
         let layout = &repository.layout;
@@ -460,35 +488,23 @@ impl Billing {
         .await?;
         let live_readers = plan.has_live_readers();
         let expected = plan.preview();
-        let keys = plan
+        let mut keys = plan
             .candidate_paths()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
         // Deleted objects disappear from later listings. Persist exactly the
         // matching capacity claims while the native fence still excludes reuse.
+        let scope = target(repository)?;
+        if !live_readers {
+            keys.extend(retired.xet_claims);
+        }
         if !keys.is_empty() {
-            let active: bool = query_scalar(
-                "WITH active AS (
-                     SELECT repository FROM crab_billing_history_retirements
-                     WHERE repository=$2 AND placement_generation=$3 AND before_digest=$6
-                       AND reclamation->>'entered'=$4 FOR UPDATE
-                 ), marked AS (
-                     UPDATE crab_billing_storage_claims SET sweep_digest=$4
-                     WHERE organization=$1 AND repository=$2 AND placement_generation=$3
-                       AND object_key=ANY($5) AND EXISTS (SELECT 1 FROM active)
-                 ) SELECT EXISTS (SELECT 1 FROM active)",
-            )
-            .bind(repository.owning_organization().ok_or(Error::Reconcile)?)
-            .bind(repository.id)
-            .bind(placement(repository)?)
-            .bind(&digest)
-            .bind(&keys)
-            .bind(job)
-            .fetch_one(&self.pool)
-            .await?;
-            if !active {
-                return Err(Error::Reconcile);
-            }
+            let mark = (scope, job.to_owned(), digest.clone(), keys.clone());
+            crate::billing::capacity::accepted(
+                crate::billing::write::<history::Mark>(&self.cells, mark)
+                    .await?
+                    .output,
+            )?;
         }
         if plan
             .reclaim_under(DELETE_CONCURRENCY, cancel, lease)
@@ -497,36 +513,34 @@ impl Billing {
         {
             return Err(Error::Reconcile);
         }
-        let detach = !live_readers && !retired.xet_claims.is_empty();
-        if !keys.is_empty() || detach {
-            let mut tx = self.pool.begin().await?;
-            if !keys.is_empty() {
-                capacity::release(&mut tx, repository, Release::Swept(&keys, &digest)).await?;
-            }
-            if detach {
-                capacity::release(&mut tx, repository, Release::Collected(&retired.xet_claims))
-                    .await?;
-            }
-            // Recheck after taking the payer lock. Losing exclusive admission
-            // while queued must roll back removal of potentially reused claims.
+        if !keys.is_empty() {
             check_cancel(cancel)?;
             lease
                 .read_retention_time()
                 .await
                 .map_err(Error::HistoryCleanupLease)?;
-            tx.commit().await?;
+            self.change_claims(
+                scope,
+                Change::Resolve {
+                    digest: digest.clone(),
+                    removed: keys,
+                    inspected: Vec::new(),
+                },
+            )
+            .await?;
         }
         if live_readers || retired.deferred {
             return Ok(());
         }
-        query(
-            "UPDATE crab_billing_history_retirements SET sweep_finished_at=clock_timestamp()
-               WHERE repository=$1 AND before_digest=$2 AND reclamation IS NOT NULL",
-        )
-        .bind(repository.id)
-        .bind(job)
-        .execute(&self.pool)
-        .await?;
+        if !self
+            .change_history(
+                repository.id,
+                history::Change::Finish(job.to_owned(), digest),
+            )
+            .await?
+        {
+            return Err(Error::Reconcile);
+        }
         Ok(())
     }
 
@@ -537,16 +551,10 @@ impl Billing {
         lease: &GcFenceLease,
         cancel: &CancellationToken,
     ) -> Result<(), Error> {
-        let payer = repository.owning_organization().ok_or(Error::Reconcile)?;
-        let generation = placement(repository)?;
+        let scope = target(repository)?;
         loop {
             check_cancel(cancel)?;
-            let keys: Vec<String> = query_scalar(
-                "SELECT object_key FROM crab_billing_storage_claims
-                 WHERE repository=$1 AND placement_generation=$2 AND organization=$3 AND sweep_digest=$4
-                 ORDER BY object_key LIMIT 64",
-            ).bind(repository.id).bind(generation).bind(payer).bind(digest)
-             .fetch_all(&self.pool).await?;
+            let keys = self.read::<Pending>((scope, digest.to_owned())).await?;
             if keys.is_empty() {
                 return Ok(());
             }
@@ -572,39 +580,28 @@ impl Billing {
                 .read_retention_time()
                 .await
                 .map_err(Error::HistoryCleanupLease)?;
-            let mut tx = self.pool.begin().await?;
-            if !missing.is_empty() {
-                capacity::release(&mut tx, repository, Release::Swept(&missing, digest)).await?;
-            }
-            query(
-                "UPDATE crab_billing_storage_claims SET sweep_digest=NULL
-                   WHERE repository=$1 AND placement_generation=$2 AND organization=$3
-                     AND sweep_digest=$4 AND object_key=ANY($5)",
+            self.change_claims(
+                scope,
+                Change::Resolve {
+                    digest: digest.to_owned(),
+                    removed: missing,
+                    inspected: keys,
+                },
             )
-            .bind(repository.id)
-            .bind(generation)
-            .bind(payer)
-            .bind(digest)
-            .bind(&keys)
-            .execute(&mut *tx)
             .await?;
-            tx.commit().await?;
         }
     }
 
-    async fn finish_history_sweep(&self, repository: &Repository, job: &str) -> Result<(), Error> {
-        query(
-            "UPDATE crab_billing_history_retirements AS job SET reclaimed_at=sweep_finished_at,
-                   reclaim_retry_at=clock_timestamp()+interval '10 minutes',
-                   sweep_finished_at=NULL,reclamation=NULL WHERE repository=$1 AND before_digest=$2
-                   AND reclamation IS NOT NULL AND NOT EXISTS (
-                       SELECT 1 FROM crab_billing_storage_claims c
-                       WHERE c.repository=job.repository AND c.placement_generation=job.placement_generation
-                         AND c.sweep_digest=job.reclamation->>'entered')",
+    async fn finish_history_sweep(
+        &self,
+        repository: &Repository,
+        job: &str,
+        entered: &str,
+    ) -> Result<(), Error> {
+        self.change_history(
+            repository.id,
+            history::Change::Release(target(repository)?, job.to_owned(), entered.to_owned()),
         )
-        .bind(repository.id)
-        .bind(job)
-        .execute(&self.pool)
         .await?;
         Ok(())
     }

@@ -1,14 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
     app,
     auth::tenant_access,
-    cells::{Address, directory::LookupIdentities},
+    cells::{Address, billing::service, directory::LookupIdentities},
     server::{Server, organization_membership},
 };
 
@@ -17,6 +16,7 @@ use super::{
     assets::matches_placement,
     delivery::METER_REVISION,
     storage_coverage::{native_heads_match, valid_digest},
+    write,
 };
 
 #[derive(Deserialize)]
@@ -101,12 +101,11 @@ impl Billing {
 
     pub(crate) async fn deployment(&self, server: &Server) -> Result<Deployment, Error> {
         let fingerprint = self.deployment_fingerprint(server)?;
-        let audit_digest = query_scalar(
-            "SELECT audit_digest FROM crab_billing_deployments WHERE fingerprint = $1",
-        )
-        .bind(&fingerprint)
-        .fetch_optional(&self.pool)
-        .await?;
+        let audit_digest = self
+            .cells
+            .query::<service::Qualification>(Address::Billing, None, fingerprint.clone())
+            .await?
+            .output;
         Ok(Deployment {
             fingerprint,
             audit_digest,
@@ -122,12 +121,13 @@ impl Billing {
         if fingerprint != approval.fingerprint || !valid_digest(&approval.audit_digest) {
             return Err(Error::Conflict);
         }
-        let audit_digest: String = query_scalar(
-            "INSERT INTO crab_billing_deployments AS saved (fingerprint,audit_digest) VALUES ($1,$2)
-             ON CONFLICT (fingerprint) DO UPDATE SET audit_digest=EXCLUDED.audit_digest
-                 WHERE saved.audit_digest=EXCLUDED.audit_digest RETURNING audit_digest",
-        ).bind(&fingerprint).bind(&approval.audit_digest).fetch_optional(&self.pool)
-            .await?.ok_or(Error::Conflict)?;
+        let audit_digest = approval.audit_digest;
+        if !write::<service::Approve>(&self.cells, (fingerprint.clone(), audit_digest.clone()))
+            .await?
+            .output
+        {
+            return Err(Error::Conflict);
+        }
         Ok(Deployment {
             fingerprint,
             audit_digest: Some(audit_digest),
@@ -149,19 +149,18 @@ impl Billing {
     }
 
     pub(super) async fn activate_next(self: &Arc<Self>, server: &Arc<Server>) -> Result<(), Error> {
+        let Some(organization) = self.read::<service::Next>(()).await? else {
+            return Ok(());
+        };
         let deployment = match self.deployment(server).await {
             Ok(deployment) if deployment.audit_digest.is_some() => deployment,
             Ok(_) | Err(Error::Conflict) => return Ok(()),
             Err(error) => return Err(error),
         };
-        let candidate: Option<(Uuid, Uuid, Uuid)> = query_as(
-            "UPDATE crab_billing_accounts SET activation_retry_after = clock_timestamp() + INTERVAL '10 seconds'
-             WHERE organization = (SELECT organization FROM crab_billing_accounts
-                 WHERE payment_ready AND activated_at IS NULL AND activation_retry_after <= clock_timestamp()
-                 ORDER BY activation_retry_after, organization LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING organization, setup_attempt, authorizing_actor",
-        ).fetch_optional(&self.pool).await?;
-        let Some((organization, setup, actor)) = candidate else {
+        let Some((setup, actor)) = write::<service::Claim>(&self.cells, organization)
+            .await?
+            .output
+        else {
             return Ok(());
         };
         let billing = Arc::clone(self);
@@ -217,28 +216,45 @@ impl Billing {
             }
             let generation =
                 i64::try_from(record.placement_generation).map_err(|_| Error::Reconcile)?;
-            type ActivationBaseline = (Uuid, i64, i64, String, Uuid, i64, Option<String>);
-            let baseline: Option<ActivationBaseline> = query_as(
-                "SELECT p.id,p.projected_sequence,p.projected_step,p.projected_root_digest,a.id,asset.sequence,asset.digest
-                   FROM crab_billing_payload_baselines p JOIN crab_billing_asset_baselines a
-                   USING (organization,repository,ownership_epoch,placement_generation,provider_namespace,prefix)
-                   JOIN crab_billing_asset_projections asset ON asset.baseline=a.id
-                  WHERE p.organization=$1 AND p.repository=$2 AND p.ownership_epoch=$3 AND p.placement_generation=$4
-                    AND p.provider_namespace=$5 AND p.prefix=$6 AND p.retirement_event IS NULL AND a.retirement_event IS NULL
-                    AND GREATEST(p.completed_at,a.completed_at)<=date_trunc('second',clock_timestamp())
-                    AND p.completed_at IS NOT NULL AND a.completed_at IS NOT NULL AND p.projected_sequence IS NOT NULL",
-            ).bind(organization).bind(record.id).bind(i64::from(record.ownership_epoch)).bind(generation)
-                .bind(&catalog.root().provider_namespace).bind(repository.layout.repo_prefix())
-                .fetch_optional(&self.pool).await?;
-            let Some((
-                git_baseline,
-                git_sequence,
-                git_step,
-                root_digest,
-                asset_baseline,
-                asset_sequence,
-                asset_digest,
-            )) = baseline
+            let scope = crate::cells::billing::physical::Target {
+                repository: record.id,
+                organization,
+                epoch: i64::from(record.ownership_epoch),
+                generation,
+            };
+            let Some(header) = self
+                .header(
+                    scope,
+                    &catalog.root().provider_namespace,
+                    repository.layout.repo_prefix(),
+                )
+                .await?
+            else {
+                return Ok(());
+            };
+            let Some((g, a)) = header.complete() else {
+                return Ok(());
+            };
+            let Some(projected) = &g.projected else {
+                return Ok(());
+            };
+            let boundary = super::now() * 1000;
+            if header.retired.is_some()
+                || g.completed > Some(boundary)
+                || a.completed > Some(boundary)
+            {
+                return Ok(());
+            }
+            let (git_baseline, git_sequence, git_step, root_digest, asset_baseline) = (
+                g.id,
+                projected.sequence,
+                projected.step,
+                projected.digest.clone(),
+                a.id,
+            );
+            let Some((asset_sequence, asset_digest)) = self
+                .read::<crate::cells::billing::assets::Position>(asset_baseline)
+                .await?
             else {
                 return Ok(());
             };
@@ -276,37 +292,32 @@ impl Billing {
         }
         scopes.sort_by_key(|scope| scope.repository);
         let manifest = serde_json::to_string(&scopes).map_err(Error::ActivationEncoding)?;
-        let mut tx = self.pool.begin().await?;
-        let current: Option<Uuid> = query_scalar(
-            "SELECT organization FROM crab_billing_accounts WHERE organization=$1 AND setup_attempt=$2
-             AND authorizing_actor=$3 AND payment_ready AND activated_at IS NULL FOR UPDATE",
-        ).bind(organization).bind(setup).bind(actor).fetch_optional(&mut *tx).await?;
-        if current.is_none() || lease.is_cancelled() {
+        if lease.is_cancelled() {
             return Ok(());
         }
-        // Take the same payer lock as delivery admission. Use a fresh statement
-        // so a pre-activation request that committed while we waited is visible.
-        // A quiet whole-second boundary keeps that traffic out of paid usage.
-        query(
-            "WITH cutoff AS MATERIALIZED (SELECT floor(EXTRACT(epoch FROM clock_timestamp()))::bigint AS start),
-              activated AS (
-               UPDATE crab_billing_accounts AS a SET activated_at=cutoff.start
-               FROM cutoff, crab_billing_deployments deployment
-               WHERE a.organization=$1 AND deployment.fingerprint=$2
-                 AND GREATEST(a.payment_ready_at,deployment.approved_at)<=to_timestamp(cutoff.start)
-                 AND a.payment_ready_at IS NOT NULL AND NOT EXISTS (
-                   SELECT 1 FROM crab_billing_deliveries d WHERE d.organization=$1 AND NOT d.export
-                     AND (NOT d.terminal OR d.admitted_at>=cutoff.start
-                          OR (d.confirmed_bytes>0 AND d.checkpointed_at>to_timestamp(cutoff.start))))
-               RETURNING a.organization,a.setup_attempt,a.authorizing_actor,a.activated_at
-              ) INSERT INTO crab_billing_activations
-                  (organization,setup_attempt,authorizing_actor,activated_at,deployment,scopes)
-                  SELECT organization,setup_attempt,authorizing_actor,activated_at,$2,$3::text::jsonb FROM activated",
-        ).bind(organization).bind(deployment).bind(manifest).execute(&mut *tx).await?;
-        if !lease.is_cancelled() {
-            tx.commit().await?;
-        }
+        // Activate compares the actor, setup attempt and paid boundary while
+        // serializing against deliveries in the same Cell transaction.
+        let activated = super::now();
+        let evidence = service::Evidence {
+            organization,
+            attempt: setup,
+            actor,
+            deployment: deployment.to_owned(),
+            activated,
+            scopes: manifest,
+        };
+        write::<service::Activate>(&self.cells, evidence).await?;
         Ok(())
+    }
+
+    pub(super) async fn schedule_cancellation(
+        &self,
+        organization: Uuid,
+    ) -> Result<(i64, i64), Error> {
+        write::<service::Cancel>(&self.cells, organization)
+            .await?
+            .output
+            .ok_or(Error::Conflict)
     }
 }
 

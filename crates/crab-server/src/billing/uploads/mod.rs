@@ -1,6 +1,13 @@
+use super::write;
+use crate::cells::{
+    Address, CellClient,
+    billing::{
+        ConfigureUploads, Inspect, Release, Reserve, Resize, Ticket,
+        custody::{Outstanding, Recover},
+    },
+};
 use serde::{Deserialize, Serialize};
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
-use sqlx_postgres::PgPool;
+use std::sync::Arc;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
 
@@ -25,25 +32,25 @@ pub(crate) struct Status {
     pub(crate) stored_part_bytes: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Pending {
-    worker: Uuid,
-    attempt: Uuid,
-    repository: Uuid,
-    started_at: i64,
-    reserved_bytes: i64,
-    multipart: Option<Uuid>,
-    part_key: Option<String>,
+    pub(crate) worker: Uuid,
+    pub(crate) attempt: Uuid,
+    pub(crate) repository: Uuid,
+    pub(crate) started_at: i64,
+    pub(crate) reserved_bytes: i64,
+    pub(crate) multipart: Option<Uuid>,
+    pub(crate) part_key: Option<String>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Review {
-    worker: Uuid,
-    attempt: Uuid,
-    reserved_bytes: i64,
-    multipart: Option<Uuid>,
-    audit_digest: String,
+    pub(crate) worker: Uuid,
+    pub(crate) attempt: Uuid,
+    pub(crate) reserved_bytes: i64,
+    pub(crate) multipart: Option<Uuid>,
+    pub(crate) audit_digest: String,
 }
 
 impl Billing {
@@ -52,29 +59,11 @@ impl Billing {
         payer: Uuid,
         worker: Option<Uuid>,
     ) -> Result<Option<Pending>, Error> {
-        let row = query_as::<_, (Uuid, Uuid, Uuid, i64, i64, Option<Uuid>, Option<String>)>(
-            "SELECT worker, attempt, repository, floor(extract(epoch FROM started_at))::bigint,
-                    reserved_bytes, multipart, part_key
-             FROM crab_billing_uploads WHERE organization=$1 AND ($2::uuid IS NULL OR worker=$2) AND NOT stored
-             ORDER BY started_at, attempt LIMIT 1",
-        )
-        .bind(payer)
-        .bind(worker)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(worker, attempt, repository, started_at, reserved_bytes, multipart, part_key)| {
-                Pending {
-                    worker,
-                    attempt,
-                    repository,
-                    started_at,
-                    reserved_bytes,
-                    multipart,
-                    part_key,
-                }
-            },
-        ))
+        Ok(self
+            .cells
+            .query::<Outstanding>(Address::Billing, None, (payer, worker))
+            .await?
+            .output)
     }
 
     pub(crate) async fn recover_upload(
@@ -86,75 +75,33 @@ impl Billing {
         if worker == self.worker || !super::storage_coverage::valid_digest(&review.audit_digest) {
             return Err(Error::Conflict);
         }
-        let mut tx = self.pool.begin().await?;
-        // The operator fences the process and verifies drained I/O. Lock the
-        // exact attempt against growth, part binding and concurrent recovery.
-        let receipt = query(
-            "INSERT INTO crab_billing_upload_recoveries
-                (attempt, organization, repository, worker, reserved_bytes, multipart, part_key, started_at, audit_digest)
-             SELECT attempt, organization, repository, worker, reserved_bytes, multipart, part_key, started_at, $6
-             FROM crab_billing_uploads
-             WHERE organization=$1 AND worker=$2 AND attempt=$3 AND reserved_bytes=$4
-               AND multipart IS NOT DISTINCT FROM $5 AND NOT stored FOR UPDATE",
-        )
-        .bind(payer).bind(worker).bind(review.attempt).bind(review.reserved_bytes)
-        .bind(review.multipart).bind(&review.audit_digest)
-        .execute(&mut *tx).await?;
-        if receipt.rows_affected() == 0 {
-            // A concurrent review can commit while the row lock waits. Use
-            // a fresh statement so an identical retry sees its receipt.
-            let replay: bool = query_scalar(
-                "SELECT EXISTS (SELECT FROM crab_billing_upload_recoveries
-                 WHERE organization=$1 AND worker=$2 AND attempt=$3 AND reserved_bytes=$4
-                   AND multipart IS NOT DISTINCT FROM $5 AND audit_digest=$6)",
-            )
-            .bind(payer)
-            .bind(worker)
-            .bind(review.attempt)
-            .bind(review.reserved_bytes)
-            .bind(review.multipart)
-            .bind(&review.audit_digest)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !replay {
-                return Err(Error::Conflict);
-            }
-        } else {
-            // Even a failed PUT may have reached storage. Free the writer
-            // slot but keep part bytes allocated until provider cleanup.
-            let change = if review.multipart.is_some() {
-                "UPDATE crab_billing_uploads SET stored=true WHERE attempt=$1"
-            } else {
-                "DELETE FROM crab_billing_uploads WHERE attempt=$1"
-            };
-            query(change).bind(review.attempt).execute(&mut *tx).await?;
+        if !write::<Recover>(&self.cells, (payer, review.clone()))
+            .await?
+            .output
+        {
+            return Err(Error::Conflict);
         }
-        tx.commit().await?;
         Ok(review)
     }
 
     pub(crate) async fn upload_limits(&self, payer: Uuid) -> Result<Option<Status>, Error> {
-        let row = query_as::<_, (i32, i64, i64, i64, i64)>(
-            "SELECT max_concurrent,staging_bytes,count(attempt) FILTER (WHERE NOT stored),
-                    COALESCE(sum(reserved_bytes),0)::bigint,
-                    COALESCE(sum(reserved_bytes) FILTER (WHERE stored),0)::bigint
-             FROM crab_billing_upload_limits l LEFT JOIN crab_billing_uploads USING(organization)
-             WHERE organization=$1 GROUP BY l.organization",
-        )
-        .bind(payer)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(max_concurrent, staging_bytes, active, reserved_bytes, stored_part_bytes)| Status {
-                limits: Limits {
-                    max_concurrent,
-                    staging_bytes,
-                },
-                active,
-                reserved_bytes,
-                stored_part_bytes,
+        let state = self
+            .cells
+            .query::<Inspect>(Address::Billing, None, payer)
+            .await?
+            .output;
+        let (Some(slots), Some(staging_bytes)) = (state.max_concurrent, state.staging_bytes) else {
+            return Ok(None);
+        };
+        Ok(Some(Status {
+            limits: Limits {
+                max_concurrent: i32::try_from(slots).map_err(|_| Error::Reconcile)?,
+                staging_bytes,
             },
-        ))
+            active: state.active,
+            reserved_bytes: state.reserved,
+            stored_part_bytes: state.stored,
+        }))
     }
 
     pub(crate) async fn set_upload_limits(
@@ -162,35 +109,24 @@ impl Billing {
         payer: Uuid,
         limits: &Limits,
     ) -> Result<(), Error> {
-        let saved = query(
-            "INSERT INTO crab_billing_upload_limits(organization,max_concurrent,staging_bytes)
-             SELECT organization,$2,$3 FROM crab_billing_accounts WHERE organization=$1
-             ON CONFLICT (organization) DO UPDATE SET max_concurrent=EXCLUDED.max_concurrent,
-                 staging_bytes=EXCLUDED.staging_bytes",
-        )
-        .bind(payer)
-        .bind(limits.max_concurrent)
-        .bind(limits.staging_bytes)
-        .execute(&self.pool)
-        .await?;
-        if saved.rows_affected() != 1 {
+        if self.account(payer).await?.is_none() {
             return Err(Error::Conflict);
         }
+        write::<ConfigureUploads>(
+            &self.cells,
+            (payer, limits.max_concurrent, limits.staging_bytes),
+        )
+        .await?;
         tracing::info!(organization=%payer, limits.max_concurrent, limits.staging_bytes,
             "Updated managed upload limits");
         Ok(())
     }
 }
 
-pub(crate) struct Upload(Ticket);
-
-struct Ticket {
-    pool: PgPool,
+pub(crate) struct Upload {
+    cells: Arc<CellClient>,
     tracker: TaskTracker,
-    payer: Uuid,
-    repository: Uuid,
-    worker: Uuid,
-    attempt: Uuid,
+    ticket: Ticket,
 }
 
 impl Server {
@@ -217,67 +153,61 @@ impl Billing {
         bytes: u64,
     ) -> Result<Option<Upload>, local_disk::Error> {
         let ticket = Ticket {
-            pool: self.pool.clone(),
-            tracker: tracker.clone(),
             payer,
             repository,
             worker: self.worker,
             attempt: Uuid::now_v7(),
         };
-        // Finish admission even if the caller disconnects in the middle of
-        // COMMIT. A dropped task result then releases the accepted ticket.
+        let cells = self.cells.clone();
+        let releases = tracker.clone();
+        let bytes = i64::try_from(bytes).map_err(|_| local_disk::Error::TooLarge)?;
+        // Finish admission after a disconnect. Dropping the undelivered
+        // result then schedules the same release as a normal request.
         tracker
             .spawn(async move {
-                if ticket.reserve(bytes, false).await? {
-                    Ok(Some(Upload(ticket)))
-                } else {
-                    Ok(None)
+                match write::<Reserve>(&cells, (ticket, bytes))
+                    .await
+                    .map_err(busy)?
+                    .output
+                {
+                    Some(true) => Ok(Some(Upload {
+                        cells,
+                        tracker: releases,
+                        ticket,
+                    })),
+                    Some(false) => Err(local_disk::Error::Busy(None)),
+                    None => Ok(None),
                 }
             })
             .await?
     }
 }
 
-impl Ticket {
-    async fn reserve(&self, bytes: u64, resizing: bool) -> Result<bool, local_disk::Error> {
-        let bytes = i64::try_from(bytes).map_err(|_| local_disk::Error::TooLarge)?;
-        let result: Option<bool> =
-            query_scalar("SELECT crab_billing_reserve_upload($1,$2,$3,$4,$5,$6)")
-                .bind(self.payer)
-                .bind(self.repository)
-                .bind(self.worker)
-                .bind(self.attempt)
-                .bind(bytes)
-                .bind(resizing)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|source| local_disk::Error::Busy(Some(Box::new(source))))?;
-        match result {
-            Some(true) => Ok(true),
-            None if !resizing => Ok(false),
-            _ => Err(local_disk::Error::Busy(None)),
-        }
-    }
+fn busy(source: Error) -> local_disk::Error {
+    local_disk::Error::Busy(Some(Box::new(source)))
 }
 
 impl Upload {
     pub(crate) async fn resize(&self, bytes: u64) -> Result<(), local_disk::Error> {
-        self.0.reserve(bytes, true).await.map(|_| ())
+        let size = i64::try_from(bytes).map_err(|_| local_disk::Error::TooLarge)?;
+        if !write::<Resize>(&self.cells, (self.ticket, size))
+            .await
+            .map_err(busy)?
+            .output
+        {
+            return Err(local_disk::Error::Busy(None));
+        }
+        Ok(())
     }
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let pool = self.0.pool.clone();
-        let attempt = self.0.attempt;
-        self.0.tracker.spawn(async move {
-            if let Err(error) =
-                query("DELETE FROM crab_billing_uploads WHERE attempt=$1 AND multipart IS NULL")
-                    .bind(attempt)
-                    .execute(&pool)
-                    .await
-            {
-                tracing::error!(%attempt, %error, "Managed upload release requires reconciliation");
+        let cells = self.cells.clone();
+        let ticket = self.ticket;
+        self.tracker.spawn(async move{
+            if let Err(error)=write::<Release>(&cells,ticket).await{
+                tracing::error!(attempt=%ticket.attempt,%error,"Managed upload release requires reconciliation");
             }
         });
     }

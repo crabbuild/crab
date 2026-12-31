@@ -1,12 +1,16 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
+use crate::cells::billing::{
+    physical::Target,
+    publication::PART_BYTES,
+    roots::{self, Find, Observation, Proposal, Receipt},
+};
 use bytes::Bytes;
 use crab_metadata::capsule_protocol::{MAX_ROOT_BYTES, RootRecord, RootSnapshot};
 use crab_storage::{ETag, Store, StoreLayout};
 use crab_write::{WriteError, capsule_protocol::RootTransitionObserver};
 use futures_util::TryStreamExt;
 use object_store::ObjectMeta;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use uuid::Uuid;
 
 use crate::{
@@ -100,12 +104,11 @@ impl Observer {
     }
 
     async fn stage(&self, before: &RootSnapshot, candidate: &RootRecord) -> Result<(), Error> {
-        if !query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts WHERE organization = $1)",
-        )
-        .bind(self.owner.organization)
-        .fetch_one(&self.billing.pool)
-        .await?
+        if self
+            .billing
+            .account(self.owner.organization)
+            .await?
+            .is_none()
         {
             return Ok(());
         }
@@ -138,39 +141,28 @@ impl Observer {
                 };
                 (key, source.object_size())
             });
-            let mut tx = self.billing.pool.begin().await?;
-            super::capacity::reserve_at(
-                &mut tx,
-                self.owner,
-                self.repository,
-                self.placement,
-                objects,
-            )
-            .await?;
-            tx.commit().await?;
+            self.billing
+                .reserve_at(self.owner, self.repository, self.placement, objects)
+                .await?;
         }
         let change = self.change(before.record(), candidate);
-        let saved = query(
-            "INSERT INTO crab_billing_root_transitions AS transition
-                (repository, organization, ownership_epoch, placement_generation, before_digest, after_digest,
-                 before_record, after_record, before_etag, before_version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-             ON CONFLICT (repository, ownership_epoch, placement_generation, after_digest)
-             DO UPDATE SET after_digest = EXCLUDED.after_digest
-             WHERE transition.provider_last_modified_ms IS NULL AND transition.superseded_at IS NULL
-               AND (transition.organization, transition.before_digest, transition.before_record,
-                    transition.after_record, transition.before_etag, transition.before_version)
-               IS NOT DISTINCT FROM
-                   (EXCLUDED.organization, EXCLUDED.before_digest, EXCLUDED.before_record,
-                    EXCLUDED.after_record, EXCLUDED.before_etag, EXCLUDED.before_version)",
-        ).bind(self.repository).bind(self.owner.organization).bind(i64::from(self.owner.ownership_epoch))
-         .bind(change.placement).bind(&change.before_digest).bind(&change.after_digest)
-         .bind(before.record().bytes().as_ref()).bind(candidate.bytes().as_ref())
-         .bind(&before.etag().e_tag).bind(&before.etag().version)
-         .execute(&self.billing.pool).await?;
-        if saved.rows_affected() != 1 {
-            return Err(Error::Reconcile);
-        }
+        let proposal = Proposal {
+            scope: scope(self.repository, &change),
+            before: change.before_digest.clone(),
+            after: change.after_digest.clone(),
+            before_size: before.record().bytes().len() as i64,
+            after_size: candidate.bytes().len() as i64,
+            etag: before.etag().e_tag.clone(),
+            version: before.etag().version.clone(),
+        };
+        let receipt = Receipt {
+            proposal,
+            observation: None,
+            superseded: false,
+        };
+        self.billing
+            .prepare_root(receipt, before.record().bytes(), candidate.bytes())
+            .await?;
         // Record every byte needed for recovery before reserving the Cell.
         // After the reservation, a replacement worker can finish the same CAS.
         let accepted = cells
@@ -233,7 +225,92 @@ impl Observer {
     }
 }
 
+fn scope(repository: Uuid, change: &RootChange) -> Target {
+    Target {
+        repository,
+        organization: change.owner.organization,
+        epoch: i64::from(change.owner.ownership_epoch),
+        generation: change.placement,
+    }
+}
+
 impl Billing {
+    pub(super) async fn prepare_root(
+        &self,
+        receipt: Receipt,
+        before: &[u8],
+        after: &[u8],
+    ) -> Result<(), Error> {
+        let p = &receipt.proposal;
+        for (digest, record) in [(&p.before, before), (&p.after, after)] {
+            let decoded = RootRecord::decode(Bytes::copy_from_slice(record))
+                .map_err(Error::PublicationRecord)?;
+            if decoded.digest() != digest {
+                return Err(Error::Reconcile);
+            }
+            self.stage_root(p.scope.repository, digest, record).await?;
+        }
+        if !super::write::<roots::Prepare>(&self.cells, receipt)
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn stage_root(
+        &self,
+        repo: Uuid,
+        digest: &str,
+        record: &[u8],
+    ) -> Result<(), Error> {
+        for (index, part) in record.chunks(PART_BYTES).enumerate() {
+            let input = (repo, digest.to_owned(), index as i64, part.to_vec());
+            if !super::write::<roots::Stage>(&self.cells, input)
+                .await?
+                .output
+            {
+                return Err(Error::Reconcile);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn root_bytes(
+        &self,
+        repo: Uuid,
+        digest: &str,
+        size: i64,
+    ) -> Result<Vec<u8>, Error> {
+        let size = usize::try_from(size).map_err(|_| Error::Reconcile)?;
+        if size > MAX_ROOT_BYTES as usize {
+            return Err(Error::Reconcile);
+        }
+        let mut bytes = Vec::with_capacity(size);
+        for index in 0..size.div_ceil(PART_BYTES) {
+            bytes.extend(
+                self.read::<roots::Part>((repo, digest.to_owned(), index as i64))
+                    .await?,
+            );
+        }
+        if bytes.len() != size {
+            return Err(Error::Reconcile);
+        }
+        Ok(bytes)
+    }
+
+    pub(super) async fn confirmed_root(
+        &self,
+        scope: Target,
+        digest: &str,
+    ) -> Result<Option<Observation>, Error> {
+        Ok(self
+            .read::<roots::Lookup>((scope, Find::After(digest.to_owned())))
+            .await?
+            .and_then(|r| r.observation))
+    }
+
     pub(crate) async fn recover_root_transition(
         &self,
         server: &Server,
@@ -252,7 +329,7 @@ impl Billing {
         }
         let prepared = self.prepared(repository.id, &reservation.change).await?;
         if prepared.confirmed || prepared.superseded {
-            return release(&cells, repository.id, reservation).await;
+            return release(&cells, repository.id, reservation, prepared.confirmed).await;
         }
         let layout = &repository.layout;
         let (bytes, meta) = observe_root(layout, None).await?;
@@ -292,45 +369,49 @@ impl Billing {
         // A different provider token fences any late CAS using the original
         // predecessor. Preserve this unconfirmed receipt for reconciliation.
         let change = &reservation.change;
-        query(
-            "UPDATE crab_billing_root_transitions SET superseded_at = statement_timestamp()
-             WHERE repository = $1 AND ownership_epoch = $2 AND placement_generation = $3
-               AND organization = $4 AND after_digest = $5 AND provider_last_modified_ms IS NULL
-               AND superseded_at IS NULL",
-        )
-        .bind(repository.id)
-        .bind(i64::from(change.owner.ownership_epoch))
-        .bind(change.placement)
-        .bind(change.owner.organization)
-        .bind(&change.after_digest)
-        .execute(&self.pool)
-        .await?;
-        release(&cells, repository.id, reservation).await
+        let input = (
+            scope(repository.id, change),
+            change.before_digest.clone(),
+            change.after_digest.clone(),
+            None,
+        );
+        let confirmed = if super::write::<roots::Resolve>(&self.cells, input)
+            .await?
+            .output
+        {
+            false
+        } else {
+            let prior = self.prepared(repository.id, change).await?;
+            if !prior.superseded && !prior.confirmed {
+                return Err(Error::Reconcile);
+            }
+            prior.confirmed
+        };
+        release(&cells, repository.id, reservation, confirmed).await
     }
 
     async fn prepared(&self, repository: Uuid, change: &RootChange) -> Result<Prepared, Error> {
-        let (before, candidate, before_etag, before_version, confirmed, superseded): (
-            Vec<u8>,
-            Vec<u8>,
-            Option<String>,
-            Option<String>,
-            bool,
-            bool,
-        ) = query_as(
-            "SELECT before_record, after_record, before_etag, before_version,
-                        provider_last_modified_ms IS NOT NULL, superseded_at IS NOT NULL
-                 FROM crab_billing_root_transitions WHERE repository = $1 AND ownership_epoch = $2
-                   AND placement_generation = $3 AND organization = $4 AND after_digest = $5
-                   AND before_digest = $6",
-        )
-        .bind(repository)
-        .bind(i64::from(change.owner.ownership_epoch))
-        .bind(change.placement)
-        .bind(change.owner.organization)
-        .bind(&change.after_digest)
-        .bind(&change.before_digest)
-        .fetch_one(&self.pool)
-        .await?;
+        let receipt = self
+            .read::<roots::Lookup>((
+                scope(repository, change),
+                Find::After(change.after_digest.clone()),
+            ))
+            .await?
+            .ok_or(Error::Reconcile)?;
+        let p = receipt.proposal;
+        if p.before != change.before_digest {
+            return Err(Error::Reconcile);
+        }
+        let before = self
+            .root_bytes(repository, &p.before, p.before_size)
+            .await?;
+        let candidate = self.root_bytes(repository, &p.after, p.after_size).await?;
+        let (before_etag, before_version, confirmed, superseded) = (
+            p.etag,
+            p.version,
+            receipt.observation.is_some(),
+            receipt.superseded,
+        );
         let before = RootRecord::decode(before.into()).map_err(Error::PublicationRecord)?;
         let candidate = RootRecord::decode(candidate.into()).map_err(Error::PublicationRecord)?;
         if before.digest() != change.before_digest || candidate.digest() != change.after_digest {
@@ -361,21 +442,31 @@ impl Billing {
         recovered: bool,
     ) -> Result<(), Error> {
         let change = &reservation.change;
-        let saved = query(
-            "UPDATE crab_billing_root_transitions
-             SET prepared_sequence = $5, observed_sequence = $5, provider_etag = $6, provider_version = $7,
-                 provider_last_modified_ms = $8, recovered = $9
-             WHERE repository = $1 AND ownership_epoch = $2 AND placement_generation = $3
-               AND organization = $4 AND after_digest = $10 AND after_record = $11
-               AND provider_last_modified_ms IS NULL AND superseded_at IS NULL",
-        ).bind(repository).bind(i64::from(change.owner.ownership_epoch)).bind(change.placement)
-         .bind(change.owner.organization).bind(reservation.sequence).bind(meta.e_tag).bind(meta.version)
-         .bind(meta.last_modified.timestamp_millis()).bind(recovered).bind(after.digest())
-         .bind(after.bytes().as_ref()).execute(&self.pool).await?;
-        if saved.rows_affected() == 0 && !self.prepared(repository, change).await?.confirmed {
+        if after.digest() != change.after_digest {
             return Err(Error::Reconcile);
         }
-        release(cells, repository, reservation).await
+        let observation = Observation {
+            prepared: Some(reservation.sequence),
+            observed: Some(reservation.sequence),
+            provider_etag: meta.e_tag,
+            provider_version: meta.version,
+            observed_at_ms: meta.last_modified.timestamp_millis(),
+            recovered,
+        };
+        let input = (
+            scope(repository, change),
+            change.before_digest.clone(),
+            change.after_digest.clone(),
+            Some(observation),
+        );
+        if !super::write::<roots::Resolve>(&self.cells, input)
+            .await?
+            .output
+            && !self.prepared(repository, change).await?.confirmed
+        {
+            return Err(Error::Reconcile);
+        }
+        release(cells, repository, reservation, true).await
     }
 }
 
@@ -419,9 +510,10 @@ async fn release(
     cells: &CellClient,
     repository: Uuid,
     reservation: RootReservation,
+    confirmed: bool,
 ) -> Result<(), Error> {
     cells
-        .command::<ReleaseRoot>(repository, identity()?, reservation)
+        .command::<ReleaseRoot>(repository, identity()?, (reservation, confirmed))
         .await?;
     Ok(())
 }

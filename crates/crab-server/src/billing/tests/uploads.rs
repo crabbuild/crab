@@ -26,7 +26,7 @@ async fn drained(billing: &Billing, payer: Uuid) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
     let h = restoration::billing_harness().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -45,7 +45,9 @@ async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
             .await
             .unwrap();
     }
-    let second = Billing::open(&restoration::billing_config()).await.unwrap();
+    let second = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
     let tracker = &h.server.receives;
     let mut attempts = stream::iter(0..32)
         .map(|i| {
@@ -107,7 +109,6 @@ async fn upload_limits_serialize_growth_across_workers_and_isolate_payers() {
     drop(isolated);
     drained(billing, payer).await;
     drained(billing, other).await;
-    second.pool.close().await;
     h.close().await;
 }
 
@@ -137,7 +138,7 @@ async fn upload_fixture() -> (Harness, Uuid, String, Arc<Repository>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
     let (h, payer, owner, repo) = upload_fixture().await;
     let billing = h.server.billing.as_ref().unwrap();
@@ -378,7 +379,7 @@ async fn lfs_disconnect_releases_capacity_for_signed_s3_and_browser_uploads() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads() {
     use crate::s3::multipart::sweep_once;
     use reqwest::Method;
@@ -552,7 +553,7 @@ async fn multipart_sweep_retries_fenced_sessions_without_blocking_other_uploads(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
     use reqwest::Method;
 
@@ -599,15 +600,43 @@ async fn reviewed_upload_recovery_holds_multipart_bytes_until_s3_cleanup() {
     .error_for_status()
     .unwrap();
 
-    let crashed = Billing::open(&restoration::billing_config()).await.unwrap();
-    let reserve = |size| crashed.reserve_upload(&h.server.receives, payer, repo.id, size);
-    let plain = reserve(10).await.unwrap().unwrap();
-    let part = reserve(20).await.unwrap().unwrap();
-    part.bind_part(upload, "uncertain").await.unwrap();
+    let crashed = Billing::open(&restoration::billing_config(), billing.cells.clone())
+        .await
+        .unwrap();
+    // Simulate losing the worker after its durable writes, before it
+    // receives the guards that schedule automatic release on drop.
+    use crate::cells::billing::{
+        Reserve, Ticket,
+        custody::{Multipart, Part},
+    };
     let worker = crashed.worker;
-    // Lose the worker's database connection before either drop can release a slot.
-    crashed.pool.close().await;
-    drop((plain, part));
+    let ticket = || Ticket {
+        payer,
+        repository: repo.id,
+        worker,
+        attempt: Uuid::now_v7(),
+    };
+    let plain = ticket();
+    let part = ticket();
+    for input in [(plain, 10), (part, 20)] {
+        assert_eq!(
+            crate::billing::write::<Reserve>(&crashed.cells, input)
+                .await
+                .unwrap()
+                .output,
+            Some(true)
+        );
+    }
+    assert!(
+        crate::billing::write::<Multipart>(
+            &crashed.cells,
+            Part::Bind(part, upload, "uncertain".into())
+        )
+        .await
+        .unwrap()
+        .output
+    );
+    drop(crashed);
     let private = crate::server::management::router(h.server.clone(), axum::Router::new());
     let path = |org| format!("/internal/organizations/{org}/billing/recover-upload");
     let endpoint = path(payer);

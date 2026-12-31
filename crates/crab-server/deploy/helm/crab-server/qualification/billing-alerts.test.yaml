@@ -102,7 +102,7 @@ tests:
           - exp_labels: *critical
             exp_annotations: &sample_expired
               summary: Crab billing ledger samples are stale
-              description: No billing worker in this release has sampled the ledger within two minutes. Check PostgreSQL connectivity and query health.
+              description: No billing worker in this release has sampled the ledger within two minutes. Check billing Cell availability and worker health.
   - name: enabled billing with no sample series still alerts
     input_series:
       - series: 'crab_server_billing_enabled{namespace="billing-test",crab_release="billing",pod="billing-crab-server-a"}'

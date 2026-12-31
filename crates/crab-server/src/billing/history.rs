@@ -1,12 +1,11 @@
+use crate::cells::billing::usage::{History, RepositoryUsageRow};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Serialize;
-use sqlx_core::{from_row::FromRow, row::Row};
-use sqlx_postgres::PgRow;
 use uuid::Uuid;
 
 use super::{Billing, BillingInvoice, Error, GIB, quantity, rating::Period};
 
-pub(super) const PAGE: usize = 50;
+pub(crate) const PAGE: usize = 50;
 
 #[derive(Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -61,51 +60,23 @@ impl Billing {
         organization: Uuid,
         current_start: i64,
     ) -> Result<Option<BillingPendingPeriod>, Error> {
-        // An unsealed month may have no ledger row at all. Start with the
-        // payer's UTC service calendar so a later invoice cannot hide a gap.
-        let row: Option<(i64, i64, bool, bool, bool)> = sqlx_core::query_as::query_as(
-            "WITH months AS (
-                SELECT a.organization,
-                       extract(epoch FROM m.start_at)::bigint AS period_start,
-                       extract(epoch FROM m.start_at + interval '1 month')::bigint AS period_end
-                FROM crab_billing_accounts a
-                CROSS JOIN LATERAL generate_series(
-                    date_trunc('month', to_timestamp(a.activated_at) AT TIME ZONE 'UTC'),
-                    to_timestamp(LEAST(a.cancellation_at, $2::bigint) - 1) AT TIME ZONE 'UTC',
-                    interval '1 month'
-                ) m(start_at)
-                WHERE a.organization=$1 AND a.payment_ready
-                  AND a.activated_at < LEAST(a.cancellation_at, $2::bigint)
-            )
-            SELECT m.period_start, m.period_end, p.coverage_digest IS NOT NULL,
-                   EXISTS (SELECT 1 FROM crab_billing_period_sources s
-                           WHERE (s.organization,s.period_start)=(m.organization,m.period_start)
-                             AND s.quarantined_at IS NOT NULL),
-                   p.stripe_invoice IS NOT NULL OR
-                   EXISTS (SELECT 1 FROM crab_billing_invoice_operations o
-                           WHERE (o.organization,o.period_start)=(m.organization,m.period_start))
-            FROM months m LEFT JOIN crab_billing_periods p USING (organization,period_start)
-            WHERE p.invoice_status IS NULL ORDER BY m.period_start LIMIT 1",
-        )
-        .bind(organization)
-        .bind(current_start)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(
-            row.map(|(period_start, period_end, sealed, quarantined, started)| {
-                let status = match (sealed, quarantined, started) {
-                    (_, true, _) => BillingCloseStatus::UsageReview,
-                    (false, _, _) => BillingCloseStatus::VerifyingUsage,
-                    (true, _, false) => BillingCloseStatus::AwaitingInvoice,
-                    (true, _, true) => BillingCloseStatus::ReconcilingInvoice,
-                };
-                BillingPendingPeriod {
-                    period_start,
-                    period_end,
-                    status,
-                }
-            }),
-        )
+        let Some((period_start, period_end, sealed, quarantined, started)) = self
+            .read::<crate::cells::billing::collection::Pending>((organization, current_start))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let status = match (sealed, quarantined, started) {
+            (_, true, _) => BillingCloseStatus::UsageReview,
+            (false, _, _) => BillingCloseStatus::VerifyingUsage,
+            (true, _, false) => BillingCloseStatus::AwaitingInvoice,
+            (true, _, true) => BillingCloseStatus::ReconcilingInvoice,
+        };
+        Ok(Some(BillingPendingPeriod {
+            period_start,
+            period_end,
+            status,
+        }))
     }
 
     pub(super) async fn invoice_history(
@@ -114,38 +85,12 @@ impl Billing {
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<BillingInvoice>, Error> {
-        Ok(sqlx_core::query_as::query_as(
-            "SELECT p.period_start, p.period_end, p.invoice_status AS status,
-                    p.invoice_total_cents AS total_cents, p.next_payment_at, p.payment_issue,
-                    COALESCE((SELECT SUM(n.amount_cents) FROM crab_billing_credit_notes n
-                              WHERE n.stripe_invoice = p.stripe_invoice AND NOT n.voided), 0)::bigint
-                    AS credited_cents,
-                    COALESCE((SELECT SUM(GREATEST(r.amount_cents - COALESCE((
-                          SELECT SUM(l.amount_cents) FROM crab_billing_credit_note_refunds l
-                          JOIN crab_billing_credit_notes n USING (stripe_credit_note)
-                          WHERE l.stripe_refund = r.stripe_adjustment
-                            AND n.stripe_invoice = p.stripe_invoice AND NOT n.voided
-                        ), 0), 0)) FROM crab_billing_payment_adjustments r
-                        WHERE r.stripe_invoice = p.stripe_invoice AND r.kind = 'refund'
-                          AND r.status = 'succeeded'), 0)::bigint AS standalone_refund_cents,
-                    dispute.status AS dispute_status, dispute.amount_cents AS disputed_cents
-             FROM crab_billing_periods p
-             LEFT JOIN LATERAL (
-                 SELECT d.status, d.amount_cents FROM crab_billing_payment_adjustments d
-                 WHERE d.stripe_invoice = p.stripe_invoice AND d.kind = 'dispute'
-                 ORDER BY (d.status IN ('won', 'lost', 'warning_closed', 'prevented')),
-                          d.created_at DESC, d.stripe_adjustment DESC LIMIT 1
-             ) dispute ON true
-             WHERE p.organization = $1
-                AND p.invoice_status IN ('open', 'paid', 'void', 'uncollectible')
-                AND ($2::bigint IS NULL OR p.period_start < $2)
-             ORDER BY p.period_start DESC LIMIT $3",
-        )
-        .bind(organization)
-        .bind(before)
-        .bind(limit as i64)
-        .fetch_all(&self.pool)
-        .await?)
+        self.read::<crate::cells::billing::settlement::History>((
+            organization,
+            before,
+            limit as i64,
+        ))
+        .await
     }
 
     pub(super) async fn repository_usage(
@@ -156,46 +101,9 @@ impl Billing {
     ) -> Result<Vec<BillingRepositoryUsage>, Error> {
         // Select the bounded repository page before aggregating attempts. The
         // latest retained footprint remains a timestamped shadow sample.
-        let rows = sqlx_core::query_as::query_as::<_, RepositoryUsageRow>(
-            "WITH selected AS (
-                SELECT repository FROM crab_billing_deliveries
-                  WHERE organization = $1 AND period_start = $2
-                    AND ($3::uuid IS NULL OR repository > $3)
-                UNION
-                SELECT repository FROM crab_billing_native_storage
-                  WHERE organization = $1 AND period_start = $2
-                    AND ($3::uuid IS NULL OR repository > $3)
-                ORDER BY repository LIMIT $4
-             ) SELECT selected.repository, COALESCE(sample.repository_name, latest.repository_name) AS name,
-                 downloads.bytes, downloads.export_bytes,
-                 sample.git_bytes, sample.xet_bytes, sample.lfs_bytes,
-                 sample.observed_at FROM selected
-             LEFT JOIN LATERAL (
-                SELECT (SUM(confirmed_bytes) FILTER (WHERE NOT export))::text AS bytes,
-                       (SUM(confirmed_bytes) FILTER (WHERE export))::text AS export_bytes
-                FROM crab_billing_deliveries WHERE organization = $1 AND period_start = $2
-                  AND repository = selected.repository
-             ) downloads ON true
-             LEFT JOIN LATERAL (
-                SELECT repository_name FROM crab_billing_deliveries
-                WHERE organization = $1 AND period_start = $2
-                  AND repository = selected.repository AND repository_name IS NOT NULL
-                ORDER BY attempt DESC LIMIT 1
-             ) latest ON true
-             LEFT JOIN LATERAL (
-                SELECT repository_name, git_bytes, xet_bytes, lfs_bytes, observed_at
-                FROM crab_billing_native_storage WHERE organization = $1
-                  AND repository = selected.repository AND period_start = $2
-                ORDER BY ownership_epoch DESC, placement_generation DESC, observed_at DESC LIMIT 1
-             ) sample ON true
-             ORDER BY selected.repository",
-        )
-        .bind(organization)
-        .bind(period.start)
-        .bind(after)
-        .bind((PAGE + 1) as i64)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = self
+            .read::<History>((organization, period.start, after))
+            .await?;
         rows.into_iter()
             .map(RepositoryUsageRow::summarize)
             .collect()
@@ -255,17 +163,6 @@ fn usage_cursor_is_bound_to_organization_and_period() {
     );
 }
 
-struct RepositoryUsageRow {
-    repository: Uuid,
-    name: Option<String>,
-    bytes: Option<String>,
-    export_bytes: Option<String>,
-    git_bytes: Option<i64>,
-    xet_bytes: Option<i64>,
-    lfs_bytes: Option<i64>,
-    observed_at: Option<i64>,
-}
-
 impl RepositoryUsageRow {
     fn summarize(self) -> Result<BillingRepositoryUsage, Error> {
         let gib = |value: Option<i64>| {
@@ -287,21 +184,6 @@ impl RepositoryUsageRow {
             native_xet_gib: gib(self.xet_bytes)?,
             native_lfs_gib: gib(self.lfs_bytes)?,
             storage_observed_at: self.observed_at,
-        })
-    }
-}
-
-impl FromRow<'_, PgRow> for RepositoryUsageRow {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx_core::error::Error> {
-        Ok(Self {
-            repository: row.try_get("repository")?,
-            name: row.try_get("name")?,
-            bytes: row.try_get("bytes")?,
-            export_bytes: row.try_get("export_bytes")?,
-            git_bytes: row.try_get("git_bytes")?,
-            xet_bytes: row.try_get("xet_bytes")?,
-            lfs_bytes: row.try_get("lfs_bytes")?,
-            observed_at: row.try_get("observed_at")?,
         })
     }
 }

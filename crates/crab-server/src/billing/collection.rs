@@ -1,21 +1,31 @@
 use std::collections::BTreeMap;
 
-use sqlx_core::{self as sqlx, from_row::FromRow, row::Row};
-use sqlx_postgres::PgRow;
+use crate::cells::billing::collection::{self, Action, Job, PeriodKey};
 use uuid::Uuid;
 
-use super::{
-    Billing, Charges, Error, RECOVERY_SECONDS, UsageRow,
-    invoicing::{intent, issued, verify_invoice},
-    now, rating,
-    stripe::{Id, Invoice, Page, valid_id},
+use crate::cells::{
+    Address, CellClient,
+    billing::payments::{Attempts, Journal, Operation, Seal},
 };
 
-struct Close {
-    organization: Uuid,
-    stripe_customer: String,
-    stripe_invoice: Option<String>,
-    usage: UsageRow,
+use super::{
+    Billing, Charges, Error, UsageRow,
+    invoicing::{intent, issued, verify_invoice},
+    now, rating,
+    stripe::{Id, Invoice, Page, Stripe, valid_id},
+};
+
+pub(super) struct Issuer<'a> {
+    pub cells: &'a CellClient,
+    pub stripe: &'a Stripe,
+}
+
+pub(super) struct Close {
+    pub coverage_digest: String,
+    pub organization: Uuid,
+    pub stripe_customer: String,
+    pub stripe_invoice: Option<String>,
+    pub usage: UsageRow,
 }
 
 enum StripeReceipt<'a> {
@@ -51,6 +61,13 @@ impl InvoiceItem<'_> {
 }
 
 impl Billing {
+    fn issuer(&self) -> Issuer<'_> {
+        Issuer {
+            cells: &self.cells,
+            stripe: &self.stripe,
+        }
+    }
+
     pub(crate) async fn recover_invoice(
         &self,
         organization: Uuid,
@@ -60,36 +77,46 @@ impl Billing {
         if !valid_id(invoice_id, "in_") {
             return Err(Error::StripeMismatch);
         }
-        let mut tx = self.pool.begin().await?;
-        // Keep collection paused until the verified invoice binding commits.
-        let paused: bool = sqlx::query_scalar::query_scalar(
-            "SELECT collection_paused FROM crab_billing_merchant FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if !paused {
+        let key = (organization, period_start);
+        self.with_claim(Job::Recover(key), self.recover(key, invoice_id))
+            .await?
+            .ok_or(Error::Conflict)
+    }
+
+    async fn period(&self, key: PeriodKey) -> Result<Close, Error> {
+        let row = self
+            .read::<collection::Lookup>(key)
+            .await?
+            .ok_or(Error::Conflict)?;
+        Ok(Close {
+            coverage_digest: row.evidence,
+            organization: key.0,
+            stripe_customer: row.customer,
+            stripe_invoice: row.invoice,
+            usage: row.usage,
+        })
+    }
+
+    async fn recover(
+        &self,
+        (organization, period_start): PeriodKey,
+        invoice_id: &str,
+    ) -> Result<(), Error> {
+        let mut close = self.period((organization, period_start)).await?;
+        let account = self.account(organization).await?.ok_or(Error::Conflict)?;
+        if !account.payment_ready
+            || account
+                .activated_at
+                .is_none_or(|t| t > close.usage.active_start)
+            || close.usage.period_end > now()
+            || close
+                .stripe_invoice
+                .as_deref()
+                .is_some_and(|id| id != invoice_id)
+        {
             return Err(Error::Conflict);
         }
-        let close: Close = sqlx::query_as::query_as(
-            "SELECT p.organization, p.period_start, p.period_end, p.active_start, p.active_end,
-                    p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
-                    p.measured_through, COALESCE(p.stripe_invoice, op.stripe_draft) AS stripe_invoice,
-                    a.stripe_customer
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             LEFT JOIN crab_billing_invoice_operations op ON op.organization=p.organization
-                  AND op.period_start=p.period_start AND op.step='draft'
-             WHERE p.organization=$1 AND p.period_start=$2 AND p.coverage_digest ~ '^[0-9a-f]{64}$'
-               AND p.period_end <= $3 AND a.payment_ready AND a.activated_at <= p.active_start
-               AND (p.invoice_status IS NULL OR p.stripe_invoice=$4)
-             FOR NO KEY UPDATE OF p",
-        )
-        .bind(organization)
-        .bind(period_start)
-        .bind(now())
-        .bind(invoice_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(Error::Conflict)?;
+        let attempts = close.load_seal(&self.cells).await?;
         if !valid_id(&close.stripe_customer, "cus_")
             || close
                 .stripe_invoice
@@ -98,7 +125,11 @@ impl Billing {
         {
             return Err(Error::StripeMismatch);
         }
-        let invoice = self.find_invoice(&close).await?.ok_or(Error::Reconcile)?;
+        let invoice = self
+            .issuer()
+            .find_invoice(&close)
+            .await?
+            .ok_or(Error::Reconcile)?;
         if invoice.id != invoice_id {
             return Err(Error::StripeMismatch);
         }
@@ -107,13 +138,13 @@ impl Billing {
         let charges = close.usage.charges()?;
         let expected = lines(charges);
         let total = charges.total()?;
-        let recovered = close.recovered_lines(&mut tx).await?;
+        let recovered = recovered_lines(attempts);
         let found = close.matching_lines(&invoice, &expected, &recovered)?;
         if invoice.status == "draft" {
             verify_draft(&invoice, &expected, &found)?;
             close
                 .record_operation(
-                    &mut tx,
+                    &self.cells,
                     "draft",
                     "invoices",
                     &close.draft_form(&intent),
@@ -130,7 +161,7 @@ impl Billing {
                     let item = close.item(&invoice.id, *charge);
                     close
                         .record_operation(
-                            &mut tx,
+                            &self.cells,
                             &format!("line-{}", charge.0),
                             "invoiceitems",
                             &item.form(),
@@ -139,7 +170,6 @@ impl Billing {
                         .await?;
                 }
             }
-            tx.commit().await?;
             return Ok(());
         }
         if total == 0
@@ -152,76 +182,91 @@ impl Billing {
         }
         // An existing binding can carry newer webhook evidence. Refresh it
         // using the same ordering rules as normal invoice reconciliation.
-        close.bind_issued(&mut tx, &invoice).await?;
-        tx.commit().await?;
+        self.save_payment(organization, period_start, Some(&invoice), None, 0)
+            .await?;
         self.refresh_invoice(invoice_id).await
     }
 
     pub(super) async fn collect_next(&self) -> Result<(), Error> {
-        let mut tx = self.pool.begin().await?;
-        let paused: bool = sqlx::query_scalar::query_scalar(
-            "SELECT collection_paused FROM crab_billing_merchant FOR SHARE",
-        )
-        .fetch_one(&mut *tx)
-        .await?;
-        if paused {
-            return Ok(());
-        }
-        // The period lock serializes Stripe workers. Journal inserts use a
-        // separate transaction so their clock survives a lost HTTP reply.
-        // Its foreign key check can take KEY SHARE alongside this lock.
-        let period: Option<Close> = sqlx::query_as::query_as(
-            "SELECT p.organization, p.period_start, p.period_end, p.active_start, p.active_end,
-                    p.stored_byte_seconds::text AS stored_byte_seconds, p.downloaded_bytes,
-                    p.measured_through, COALESCE(p.stripe_invoice, op.stripe_draft) AS stripe_invoice,
-                    a.stripe_customer
-             FROM crab_billing_periods p JOIN crab_billing_accounts a USING (organization)
-             LEFT JOIN crab_billing_invoice_operations op ON op.organization=p.organization
-                  AND op.period_start=p.period_start AND op.step='draft'
-             WHERE p.invoice_status IS NULL AND p.collection_retry_after <= NOW()
-               AND p.coverage_digest ~ '^[0-9a-f]{64}$' AND a.payment_ready
-               AND a.activated_at <= p.active_start AND p.period_end <= $1
-               AND (a.cancellation_at IS NULL OR p.active_end <= a.cancellation_at)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_deliveries d
-                   WHERE d.organization = p.organization AND d.period_start = p.period_start
-                   AND NOT d.export AND NOT d.terminal)
-             ORDER BY p.collection_retry_after, p.period_start, p.organization
-             LIMIT 1 FOR NO KEY UPDATE OF p SKIP LOCKED",
-        )
-        .bind(now())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(period) = period else {
+        let Some(key) = self.read::<collection::Due>(()).await? else {
             return Ok(());
         };
-        let organization = period.organization;
-        let start = period.usage.period_start;
-        if period.usage.charges()?.total()? == 0 {
-            sqlx::query::query(
-                "UPDATE crab_billing_periods SET invoice_status = 'no_charge', invoice_total_cents = 0
-                 WHERE organization = $1 AND period_start = $2",
-            ).bind(organization).bind(start).execute(&mut *tx).await?;
-            tx.commit().await?;
-            return Ok(());
-        }
-        let result = self.collect(&period).await;
-        match &result {
-            Ok(invoice) => {
-                period.bind_issued(&mut tx, invoice).await?;
-            }
-            Err(_) => {
-                sqlx::query::query(
-                    "UPDATE crab_billing_periods SET collection_retry_after = NOW() + INTERVAL '1 minute'
-                        WHERE organization = $1 AND period_start = $2",
-                )
-                .bind(organization).bind(start).execute(&mut *tx).await?;
-            }
-        }
-        tx.commit().await?;
-        result.map(|_| ())
+        self.with_claim(Job::Collect(key), self.issue(key)).await?;
+        Ok(())
     }
 
-    async fn collect(&self, close: &Close) -> Result<Invoice, Error> {
+    async fn issue(&self, key: PeriodKey) -> Result<(), Error> {
+        let mut close = self.period(key).await?;
+        let attempts = close.load_seal(&self.cells).await?;
+        let invoice = if close.usage.charges()?.total()? == 0 {
+            None
+        } else {
+            Some(self.issuer().collect(&close, attempts).await?)
+        };
+        self.save_payment(key.0, key.1, invoice.as_ref(), None, 0)
+            .await
+    }
+
+    // Keep ownership across provider calls. Stop polling the operation well
+    // before expiry on renewal failure. Cancellation leaves a bounded claim.
+    pub(super) async fn with_claim<T>(
+        &self,
+        job: Job,
+        work: impl Future<Output = Result<T, Error>>,
+    ) -> Result<Option<T>, Error> {
+        use tokio::time::{Duration, Instant, sleep_until, timeout_at};
+        let step = Duration::from_millis((collection::LEASE_MS / 3) as u64);
+        let mut issued = Instant::now();
+        let id = Uuid::now_v7();
+        if !super::write::<collection::Claim>(&self.cells, (job, id))
+            .await?
+            .output
+        {
+            return Ok(None);
+        }
+        tokio::pin!(work);
+        let result = loop {
+            tokio::select! {
+                biased;
+                ()=sleep_until(issued+step)=>{
+                    let deadline=issued+step*2;
+                    issued=Instant::now();
+                    let update=super::write::<collection::Update>(&self.cells,(id,Action::Renew));
+                    if issued>=deadline || !timeout_at(deadline,update).await.map_err(|_|Error::Conflict)??.output{
+                        return Err(Error::Conflict);
+                    }
+                }
+                result=&mut work=>break result
+            }
+        };
+        let action = match job {
+            Job::Collect(key) if result.is_err() => Action::Retry(key),
+            Job::Recover(key) if result.is_ok() => Action::Recovered(key),
+            _ => Action::Release,
+        };
+        if !super::write::<collection::Update>(&self.cells, (id, action))
+            .await?
+            .output
+        {
+            return Err(Error::Conflict);
+        }
+        result.map(Some)
+    }
+}
+
+fn recovered_lines(attempts: Vec<Operation>) -> Vec<(String, String)> {
+    attempts
+        .into_iter()
+        .filter_map(|op| Some((op.step.strip_prefix("line-")?.to_owned(), op.receipt?)))
+        .collect()
+}
+
+impl Issuer<'_> {
+    pub(super) async fn collect(
+        &self,
+        close: &Close,
+        attempts: Vec<Operation>,
+    ) -> Result<Invoice, Error> {
         let customer = &close.stripe_customer;
         if !valid_id(customer, "cus_") {
             return Err(Error::StripeMismatch);
@@ -253,7 +298,7 @@ impl Billing {
         // issued-invoice field private from webhook reconciliation until close.
         close
             .record_operation(
-                &mut *self.pool.acquire().await?,
+                self.cells,
                 "draft",
                 "invoices",
                 &draft_form,
@@ -263,9 +308,7 @@ impl Billing {
                 }),
             )
             .await?;
-        let recovered = close
-            .recovered_lines(&mut *self.pool.acquire().await?)
-            .await?;
+        let recovered = recovered_lines(attempts);
         let mut found = close.matching_lines(&invoice, &expected, &recovered)?;
         if invoice.status == "draft" {
             verify_draft(&invoice, &expected, &found)?;
@@ -349,7 +392,7 @@ impl Billing {
         form: &[(&str, &str)],
     ) -> Result<T, Error> {
         if !close
-            .record_operation(&mut *self.pool.acquire().await?, step, path, form, None)
+            .record_operation(self.cells, step, path, form, None)
             .await?
         {
             return Err(Error::Reconcile);
@@ -362,6 +405,40 @@ impl Billing {
 }
 
 impl Close {
+    pub(super) async fn load_seal(&mut self, cells: &CellClient) -> Result<Vec<Operation>, Error> {
+        // Compare the complete immutable evidence before deriving any Stripe
+        // request, including during operator recovery of a restored ledger.
+        let input = (
+            self.organization,
+            self.stripe_customer.clone(),
+            self.coverage_digest.clone(),
+            self.usage.clone(),
+        );
+        self.usage = super::write::<Seal>(cells, input)
+            .await?
+            .output
+            .ok_or(Error::Reconcile)?;
+        let attempts = cells
+            .query::<Attempts>(
+                Address::Billing,
+                None,
+                (self.organization, self.usage.period_start),
+            )
+            .await?
+            .output;
+        if let Some(id) = attempts
+            .iter()
+            .find(|op| op.step == "draft")
+            .and_then(|op| op.receipt.as_ref())
+        {
+            if self.stripe_invoice.as_ref().is_some_and(|seen| seen != id) {
+                return Err(Error::StripeMismatch);
+            }
+            self.stripe_invoice = Some(id.clone());
+        }
+        Ok(attempts)
+    }
+
     fn draft_form<'a>(&'a self, intent: &'a str) -> [(&'static str, &'a str); 6] {
         [
             ("customer", &self.stripe_customer),
@@ -387,7 +464,7 @@ impl Close {
 
     async fn record_operation(
         &self,
-        conn: &mut sqlx_postgres::PgConnection,
+        cells: &CellClient,
         step: &str,
         path: &str,
         form: &[(&str, &str)],
@@ -405,68 +482,18 @@ impl Close {
             Some(StripeReceipt::Line(item)) => (None, Some(item), None),
             None => (None, None, None),
         };
-        let within_window: Option<bool> = sqlx::query_scalar::query_scalar(
-            "INSERT INTO crab_billing_invoice_operations AS saved
-                (organization,period_start,step,request_digest,started_at,stripe_draft,stripe_invoice_item)
-             VALUES ($1,$2,$3,$4,COALESCE(to_timestamp($5::bigint),statement_timestamp()),$6,$7)
-             ON CONFLICT (organization,period_start,step) DO UPDATE
-             SET stripe_draft=COALESCE(saved.stripe_draft,EXCLUDED.stripe_draft),
-                 stripe_invoice_item=COALESCE(saved.stripe_invoice_item,EXCLUDED.stripe_invoice_item)
-             WHERE saved.request_digest=EXCLUDED.request_digest
-               AND (saved.stripe_draft IS NULL OR EXCLUDED.stripe_draft IS NULL
-                    OR saved.stripe_draft=EXCLUDED.stripe_draft)
-               AND (saved.stripe_invoice_item IS NULL OR EXCLUDED.stripe_invoice_item IS NULL
-                    OR saved.stripe_invoice_item=EXCLUDED.stripe_invoice_item)
-             RETURNING statement_timestamp() < started_at + $8::bigint * interval '1 second'
-               AND NOT (stripe_draft IS NOT NULL AND $6::text IS NULL)
-               AND NOT (stripe_invoice_item IS NOT NULL AND $7::text IS NULL)",
-        )
-        .bind(self.organization)
-        .bind(self.usage.period_start)
-        .bind(step)
-        .bind(digest)
-        .bind(created)
-        .bind(draft_id)
-        .bind(item_id)
-        .bind(RECOVERY_SECONDS)
-        .fetch_optional(conn)
-        .await?;
-        within_window.ok_or(Error::Reconcile)
-    }
-
-    async fn recovered_lines(
-        &self,
-        conn: &mut sqlx_postgres::PgConnection,
-    ) -> Result<Vec<(String, String)>, Error> {
-        Ok(sqlx::query_as::query_as(
-            "SELECT substr(step,6), stripe_invoice_item FROM crab_billing_invoice_operations
-             WHERE organization=$1 AND period_start=$2 AND stripe_invoice_item IS NOT NULL",
-        )
-        .bind(self.organization)
-        .bind(self.usage.period_start)
-        .fetch_all(conn)
-        .await?)
-    }
-
-    async fn bind_issued(
-        &self,
-        conn: &mut sqlx_postgres::PgConnection,
-        invoice: &Invoice,
-    ) -> Result<(), Error> {
-        sqlx::query::query(
-            "UPDATE crab_billing_periods SET stripe_invoice=$3, invoice_status=$4,
-                 invoice_total_cents=$5, next_payment_at=$6
-             WHERE organization=$1 AND period_start=$2 AND invoice_status IS NULL",
-        )
-        .bind(self.organization)
-        .bind(self.usage.period_start)
-        .bind(&invoice.id)
-        .bind(&invoice.status)
-        .bind(invoice.total)
-        .bind(invoice.next_payment())
-        .execute(conn)
-        .await?;
-        Ok(())
+        let operation = Operation {
+            payer: self.organization,
+            period: self.usage.period_start,
+            step: step.to_owned(),
+            digest,
+            started: created.unwrap_or_else(now),
+            receipt: draft_id.or(item_id).map(str::to_owned),
+        };
+        super::write::<Journal>(cells, operation)
+            .await?
+            .output
+            .ok_or(Error::Reconcile)
     }
 
     fn matching_lines(
@@ -562,16 +589,5 @@ impl UsageRow {
             stored,
             self.downloaded_bytes,
         )
-    }
-}
-
-impl FromRow<'_, PgRow> for Close {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            organization: row.try_get("organization")?,
-            stripe_customer: row.try_get("stripe_customer")?,
-            stripe_invoice: row.try_get("stripe_invoice")?,
-            usage: UsageRow::from_row(row)?,
-        })
     }
 }

@@ -1,5 +1,5 @@
+use crate::cells::billing::settlement;
 use serde::Deserialize;
-use sqlx_core::query::query;
 
 use super::{
     Billing, Error,
@@ -63,14 +63,10 @@ impl Billing {
         if !valid_id(&note.id, "cn_") || !valid_id(&note.invoice, "in_") {
             return Err(Error::StripeMismatch);
         }
-        let customer: Option<String> = sqlx_core::query_scalar::query_scalar(
-            "SELECT a.stripe_customer FROM crab_billing_periods p
-             JOIN crab_billing_accounts a USING (organization) WHERE p.stripe_invoice = $1",
-        )
-        .bind(&note.invoice)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(customer) = customer else {
+        let Some((_, _, customer, _)) = self
+            .read::<settlement::Binding>(note.invoice.clone())
+            .await?
+        else {
             return Ok(());
         };
         if note.livemode
@@ -82,60 +78,22 @@ impl Billing {
         {
             return Err(Error::StripeMismatch);
         }
-        let mut transaction = self.pool.begin().await?;
-        let saved = query(
-            "INSERT INTO crab_billing_credit_notes AS stored
-               (stripe_credit_note, stripe_invoice, amount_cents, created_at, voided)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (stripe_credit_note) DO UPDATE SET voided = stored.voided OR EXCLUDED.voided
-             WHERE (stored.stripe_invoice, stored.amount_cents, stored.created_at)
-                 = (EXCLUDED.stripe_invoice, EXCLUDED.amount_cents, EXCLUDED.created_at)",
-        )
-        .bind(&note.id)
-        .bind(&note.invoice)
-        .bind(note.amount)
-        .bind(note.created)
-        .bind(note.status == "void")
-        .execute(&mut *transaction)
-        .await?;
-        if saved.rows_affected() != 1 {
-            return Err(Error::Reconcile);
-        }
-        let mut linked = 0i64;
+        let mut links = Vec::with_capacity(note.refunds.len());
         for refund in &note.refunds {
             if !valid_id(&refund.refund, "re_") || refund.amount_refunded <= 0 {
                 return Err(Error::StripeMismatch);
             }
-            linked = linked
-                .checked_add(refund.amount_refunded)
-                .ok_or(Error::StripeMismatch)?;
-            let saved = query(
-                "INSERT INTO crab_billing_credit_note_refunds AS saved
-                   (stripe_credit_note, stripe_refund, amount_cents)
-                 VALUES ($1, $2, $3)
-                 ON CONFLICT (stripe_credit_note, stripe_refund)
-                 DO UPDATE SET amount_cents = EXCLUDED.amount_cents
-                 WHERE saved.amount_cents = EXCLUDED.amount_cents",
-            )
-            .bind(&note.id)
-            .bind(&refund.refund)
-            .bind(refund.amount_refunded)
-            .execute(&mut *transaction)
-            .await?;
-            if saved.rows_affected() != 1 {
-                return Err(Error::Reconcile);
-            }
+            links.push((refund.refund.clone(), refund.amount_refunded));
         }
-        let saved_count: i64 = sqlx_core::query_scalar::query_scalar(
-            "SELECT count(*) FROM crab_billing_credit_note_refunds WHERE stripe_credit_note = $1",
-        )
-        .bind(&note.id)
-        .fetch_one(&mut *transaction)
-        .await?;
-        if linked > note.amount || saved_count != note.refunds.len() as i64 {
-            return Err(Error::Reconcile);
-        }
-        transaction.commit().await?;
+        let credit = settlement::Credit {
+            note: note.id.clone(),
+            invoice: note.invoice.clone(),
+            amount: note.amount,
+            created: note.created,
+            voided: note.status == "void",
+            links,
+        };
+        super::write::<settlement::Note>(&self.cells, credit).await?;
         Ok(())
     }
 }

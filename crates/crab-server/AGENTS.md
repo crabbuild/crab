@@ -115,7 +115,8 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
 | `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
-| `src/cells/address.rs` | Identifies Repository, Directory and Organization targets. Commands and reads declare their native class. |
+| `src/cells/address.rs` | Identifies native targets. Commands and reads declare their native class. |
+| `src/cells/billing/` | Billing ledger, lifecycle audit, Stripe receipts, capacity and sealed usage. Keep repository baseline headers and custody changes in the same Cell. Run `tests/qualify_billing_capacity.py` for egress and upload performance. |
 | `src/cells/repository/schema.rs` | Repository initialization, using the canonical `src/cells/schema.sql`. |
 | `src/cells/repository/mod.rs` | Repository Cell facade that exposes typed operations. |
 | `cells/approvals.rs` | The signed approvals in the directory of an operator, also while they change: which ones this server uses, which runs they cover, which workflows an event starts and what the jobs may reach and show. |
@@ -730,7 +731,7 @@ These are the cross-path rules. Read them before changing any owner above.
 ### Process, S3, Hugging Face, and GitHub
 
 - Repository operations and maintenance share long-lived runtime ownership. Preserve explicit shutdown/draining when changing listener lifecycle. Source: `crates/crab-server/src/server/mod.rs`.
-- `src/billing/` owns the managed test billing database, Stripe checkout,
+- `src/billing/` owns the managed test billing ledger, Stripe checkout,
   and the owner-only billing APIs. HTTP responses, integrity snapshots, and
   native asset commits provide shadow data. A billing period seals only from
   matching certified retention and delivery records. Keep partial
@@ -756,10 +757,14 @@ These are the cross-path rules. Read them before changing any owner above.
   proof excludes reuse. Never pass shared keys to repository-local deletion.
 - `src/billing/capacity.rs` owns per-payer physical payload reservations.
   Reserve before a publication becomes irrevocable. Release only after
-  verified cleanup or custody transfer. Lock both payers in order before
-  copying claims. Check the sending epoch after locking the balance for
-  ordinary claims and cleanup. Customer charges use independently
-  projected intervals. See private `billing storage` in `docs/billing.md`.
+  verified cleanup or custody transfer. Copy claims and fence the sending
+  epoch in one Billing Cell mutation. Verify custody in the same transaction
+  as each ordinary claim or release. Commit LFS protection with its claim.
+  Customer charges use independently projected intervals. See private `billing storage` in `docs/billing.md`.
+- `src/billing/lifecycle.rs` captures audit pages in Cellar before applying
+  them to repository inventory. Preserve the original observation timestamp
+  and outgoing epoch on replay. Serialize inventory projection with baseline
+  creation using the catalog cursor.
 - `src/billing/transfer_capture.rs` owns the pending transfer reservation.
   Require complete source audit replay and a superseded or fenced catalog
   revision before discarding a preparation. An accepted transfer releases
@@ -778,14 +783,14 @@ These are the cross-path rules. Read them before changing any owner above.
   segment cutoff after waiting, including when switching to free export.
   `billing egress` is a private management command.
 - `src/billing/delivery_coverage.rs` owns the delivery-month audit binding,
-  admission freeze, and certificate. Freeze under the payer lock and compute
-  the certificate from immutable terminal attempts outside that lock.
+  admission freeze, and certificate. Freeze in the same Cell as admission
+  and compute the certificate from immutable terminal attempts in pages.
 - `src/billing/activation.rs` owns the deployment enrollment approval and
   first paid service timestamp. Recheck consent and native source heads, then
   serialize the service start with delivery admission.
 - `src/billing/storage_coverage/mod.rs` owns retained-storage certification. Bind
-  reviewed scope cutoffs to native replay and keep interval projection and the
-  source certificate in one database transaction.
+  reviewed scope cutoffs to native replay. Publish staged intervals and their
+  source certificate in one Billing Cell transaction.
 - `src/billing/storage_coverage/restoration.rs` verifies adjacent native
   lifecycle events and the matching outbound and inbound physical inventories
   before reopening storage charges for a restored epoch.
@@ -903,7 +908,7 @@ Dedicated and explicitly ignored qualifications:
 - `api::tests::large_downloads::browser_downloads_large_lfs_and_xet_without_cdn` is a local RustFS origin qualification. It drives directory downloads over 2 GiB for both formats and verifies saved hashes and range resume. `tests/qualify_browser_downloads.py` owns isolated storage setup and cleanup. Its external scratch and evidence command are in `README.md`.
 - `browser_downloads_large_lfs_and_xet_through_cloudfront` uses real S3 and the deployed edge. `tests/qualify_cloudfront_downloads.py` owns its AWS resources, HTTPS relay, deployment evidence, and cleanup. Local policy tests do not replace a successful native CloudFront run.
 - `tests/qualify_cellar_kubernetes.py` runs the Helm chart, container SIGKILL, large-file transfer, and complete-root restore on an explicitly selected three-node Kind cluster. Local setup and proof limits live in `deploy/operations.md`.
-- `tests/qualify_billing_alerts.py` checks a signed event across process death and PostgreSQL restore, then verifies private Prometheus scrapes and Alertmanager delivery. See `docs/billing.md` for the isolated fixture.
+- `tests/qualify_billing_alerts.py` checks a signed event across process death and Cellar restart, then verifies private Prometheus scrapes and Alertmanager delivery. See `docs/billing.md` for the isolated fixture.
 
 ## Related documentation
 

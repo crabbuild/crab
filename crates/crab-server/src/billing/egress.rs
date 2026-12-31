@@ -1,33 +1,28 @@
 use std::time::{Duration, Instant};
 
-use sqlx_core::{query_as::query_as, query_scalar::query_scalar};
+use crate::cells::{
+    Address,
+    billing::{ReserveEgress, SetEgress, Window},
+};
 use uuid::Uuid;
 
 use super::{Billing, Error};
 
 impl Billing {
     pub(crate) async fn egress_limit(&self, payer: Uuid) -> Result<Option<i64>, Error> {
-        let rate =
-            query_scalar("SELECT bytes_per_second FROM crab_billing_egress WHERE organization=$1")
-                .bind(payer)
-                .fetch_optional(&self.pool)
-                .await?;
-        Ok(rate)
+        let window = self
+            .cells
+            .query::<Window>(Address::Billing, None, payer)
+            .await?
+            .output;
+        Ok(window.map(|(rate, _, _)| rate))
     }
 
     pub(crate) async fn set_egress_limit(&self, payer: Uuid, rate: i64) -> Result<(), Error> {
-        let saved = sqlx_core::query::query(
-            "INSERT INTO crab_billing_egress (organization,bytes_per_second)
-             SELECT organization,$2 FROM crab_billing_accounts WHERE organization=$1
-             ON CONFLICT (organization) DO UPDATE SET bytes_per_second=EXCLUDED.bytes_per_second",
-        )
-        .bind(payer)
-        .bind(rate)
-        .execute(&self.pool)
-        .await?;
-        if saved.rows_affected() != 1 {
+        if rate <= 0 || self.account(payer).await?.is_none() {
             return Err(Error::Conflict);
         }
+        super::write::<SetEgress>(&self.cells, (payer, rate)).await?;
         tracing::info!(organization=%payer, bytes_per_second=rate, "Updated managed egress limit");
         Ok(())
     }
@@ -44,27 +39,23 @@ impl Grant {
     }
 
     pub(super) async fn reserve(
-        billing: &Billing,
+        cells: &crate::cells::CellClient,
         payer: Uuid,
         requested: usize,
         segment_end: i64,
     ) -> Result<Option<Self>, Error> {
         // Start the deadline before dispatch. A delayed response may waste
         // capacity but must never spend a previous second's reservation.
-        let mut connection = billing.pool.acquire().await?;
+        let requested = i32::try_from(requested).map_err(|_| Error::Reconcile)?;
         let started = Instant::now();
-        let grant = query_as::<_, (Option<i32>, i64)>(
-            "SELECT granted, valid_micros FROM crab_billing_reserve_egress($1,$2,$3)",
-        )
-        .bind(payer)
-        .bind(i32::try_from(requested).map_err(|_| Error::Reconcile)?)
-        .bind(segment_end)
-        .fetch_optional(&mut *connection)
-        .await?;
-        drop(connection);
-        let Some((bytes, micros)) = grant else {
+        let Some(grant) = super::write::<ReserveEgress>(cells, (payer, requested, segment_end))
+            .await?
+            .output
+        else {
             return Ok(None);
         };
+        let micros = grant.valid_micros;
+        let bytes = grant.bytes;
         let lifetime = Duration::from_micros(u64::try_from(micros).map_err(|_| Error::Reconcile)?);
         let remaining = match bytes {
             None => super::delivery::CHECKPOINT_BYTES,

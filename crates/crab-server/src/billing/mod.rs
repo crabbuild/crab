@@ -1,14 +1,8 @@
-use std::{path::PathBuf, time::Duration};
+use crate::cells::billing::service::{self, Account};
+use crate::cells::{Address, CellClient, MutationIdentity, application::Mutation};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use sqlx_core::{
-    self as sqlx,
-    from_row::FromRow,
-    migrate::{Migration, MigrationType, Migrator},
-    row::Row,
-    sql_str::SqlStr,
-};
-use sqlx_postgres::{PgPool, PgPoolOptions, PgRow};
 use time::OffsetDateTime;
 use url::Url;
 use uuid::Uuid;
@@ -18,6 +12,7 @@ mod adjustments;
 mod asset_projection;
 mod assets;
 pub(crate) mod capacity;
+mod checkout;
 mod close;
 mod collection;
 mod credit_notes;
@@ -31,6 +26,7 @@ pub(crate) mod history_retirement;
 pub(crate) mod http;
 mod import_capture;
 mod inception;
+mod inventory;
 mod invoicing;
 mod lfs;
 mod lifecycle;
@@ -44,23 +40,23 @@ mod retirement_capture;
 pub(crate) mod root_transitions;
 pub(crate) mod storage;
 pub(crate) mod storage_coverage;
-mod stripe;
+pub(crate) mod stripe;
 #[cfg(test)]
 mod tests;
 mod transfer_capture;
 pub(crate) mod uploads;
 
 pub(crate) use current_usage::BillingCurrentUsage;
-use rating::{Charges, GIB, Period};
-use stripe::{Id, Session, Stripe, valid_id};
+pub(crate) use rating::Period;
+use rating::{Charges, GIB};
+use stripe::Stripe;
 
-const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
+pub(crate) const RECOVERY_SECONDS: i64 = 23 * 60 * 60;
 
 /// Credentials and public Stripe return origin for the managed billing pilot.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BillingConfig {
-    pub database_url_file: PathBuf,
     pub stripe_key_file: PathBuf,
     pub stripe_webhook_secret_file: PathBuf,
     pub stripe_account: String,
@@ -73,10 +69,6 @@ pub(crate) enum Error {
     Config(&'static str),
     #[error("could not read billing secret file")]
     Secret(#[source] std::io::Error),
-    #[error("billing storage unavailable")]
-    Database(#[from] sqlx::error::Error),
-    #[error("could not initialize billing storage")]
-    Schema(#[from] sqlx::migrate::MigrateError),
     #[error("could not read native billing evidence")]
     NativeEvidence(#[from] crate::cells::Error),
     #[error("could not verify the catalog placement for billing evidence")]
@@ -152,32 +144,27 @@ impl Error {
 
 pub(crate) struct Billing {
     worker: Uuid,
-    pool: PgPool,
+    cells: std::sync::Arc<crate::cells::CellClient>,
     stripe: Stripe,
     public_url: Url,
 }
 
-struct Account {
-    authorizing_actor: Uuid,
-    setup_attempt: Uuid,
-    created_at: i64,
-    plan_revision: i32,
-    stripe_customer: Option<String>,
-    checkout_session: Option<String>,
-    payment_ready: bool,
-    activated_at: Option<i64>,
-    cancellation_at: Option<i64>,
-    export_ends_at: Option<i64>,
+pub(crate) fn service_deadlines(now: i64) -> Option<(i64, i64)> {
+    let end = Period::at(OffsetDateTime::from_unix_timestamp(now).ok()?)
+        .ok()?
+        .end;
+    Some((end, end.checked_add(rating::TEAM.export_days * 86_400)?))
 }
 
-struct UsageRow {
-    period_start: i64,
-    period_end: i64,
-    active_start: i64,
-    active_end: i64,
-    stored_byte_seconds: String,
-    downloaded_bytes: i64,
-    measured_through: i64,
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct UsageRow {
+    pub(crate) period_start: i64,
+    pub(crate) period_end: i64,
+    pub(crate) active_start: i64,
+    pub(crate) active_end: i64,
+    pub(crate) stored_byte_seconds: String,
+    pub(crate) downloaded_bytes: i64,
+    pub(crate) measured_through: i64,
 }
 
 #[derive(Serialize)]
@@ -234,7 +221,7 @@ pub(crate) struct BillingUsage {
     pub estimate_cents: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub(crate) struct BillingInvoice {
     pub period_start: i64,
@@ -270,8 +257,39 @@ impl BillingOverview {
     }
 }
 
+async fn write<C: Mutation>(
+    cells: &CellClient,
+    input: C::Input,
+) -> Result<crate::cells::Committed<C::Output>, Error> {
+    let issued_at_ms = crate::cells::unix_now_ms()?;
+    let identity = MutationIdentity {
+        request_id: uuid::Uuid::now_v7(),
+        issued_at_ms,
+        expires_at_ms: issued_at_ms
+            .checked_add(60_000)
+            .ok_or(Error::InvalidPeriod)?,
+    };
+    Ok(cells
+        .command::<C>(Address::Billing, identity, input)
+        .await?)
+}
+
 impl Billing {
-    pub(crate) async fn open(config: &BillingConfig) -> Result<Self, Error> {
+    async fn read<Q: crate::cells::application::Read>(
+        &self,
+        input: Q::Input,
+    ) -> Result<Q::Output, Error> {
+        Ok(self
+            .cells
+            .query::<Q>(Address::Billing, None, input)
+            .await?
+            .output)
+    }
+
+    pub(crate) async fn open(
+        config: &BillingConfig,
+        cells: std::sync::Arc<crate::cells::CellClient>,
+    ) -> Result<Self, Error> {
         crate::config::validate_identity_url(&config.public_url, true)
             .map_err(|_| Error::Config("invalid billing public URL"))?;
         if config.public_url.path() != "/"
@@ -280,75 +298,66 @@ impl Billing {
         {
             return Err(Error::Config("billing public URL must be an origin"));
         }
-        let database_url = secret(&config.database_url_file).await?;
+        use crate::cells::billing::payments::{Provision, Startup};
+        cells.initialize(Address::Billing).await?;
+        let merchant = cells
+            .query::<Startup>(Address::Billing, None, ())
+            .await?
+            .output;
+        if merchant
+            .as_ref()
+            .is_some_and(|m| m.account != config.stripe_account)
+        {
+            return Err(Error::Config(
+                "billing Cell belongs to another Stripe account",
+            ));
+        }
+        if merchant.as_ref().is_some_and(|m| !m.ready) {
+            return Err(Error::Config(
+                "finish the billing inventory import before starting this server",
+            ));
+        }
         let stripe = Stripe::new(
             secret(&config.stripe_key_file).await?,
             secret(&config.stripe_webhook_secret_file).await?,
             config.stripe_account.clone(),
         )?;
-        let pool = PgPoolOptions::new()
-            .max_connections(8)
-            .acquire_timeout(Duration::from_secs(3))
-            .connect(&database_url)
-            .await?;
-        Migrator {
-            migrations: vec![Migration::new(
-                1,
-                "managed billing".into(),
-                MigrationType::Simple,
-                SqlStr::from_static(include_str!("schema.sql")),
-                false,
-            )]
-            .into(),
-            ..Migrator::DEFAULT
-        }
-        .run(&pool)
-        .await?;
-        let existing: Option<String> =
-            sqlx::query_scalar::query_scalar("SELECT stripe_account FROM crab_billing_merchant")
-                .fetch_optional(&pool)
-                .await?;
-        if existing.is_none() {
-            // Bind the database only after proving a newly configured Stripe
-            // account. A typo must not strand initial provisioning.
+        if merchant.is_none() {
+            // Verify before binding a new Cell. Never mark a partially imported
+            // merchant ready, even when two servers race initial provisioning.
             stripe.verify_account().await?;
-            sqlx::query::query(
-                "INSERT INTO crab_billing_merchant (stripe_account) VALUES ($1)
-                 ON CONFLICT (test_mode) DO NOTHING",
-            )
-            .bind(&config.stripe_account)
-            .execute(&pool)
-            .await?;
-        }
-        let merchant: String =
-            sqlx::query_scalar::query_scalar("SELECT stripe_account FROM crab_billing_merchant")
-                .fetch_one(&pool)
-                .await?;
-        if merchant != config.stripe_account {
-            return Err(Error::Config(
-                "billing database belongs to another Stripe account",
-            ));
+            write::<Provision>(&cells, config.stripe_account.clone()).await?;
         }
         let worker = Uuid::now_v7();
         tracing::info!(%worker, "Started managed billing worker");
         Ok(Self {
             worker,
-            pool,
+            cells,
             stripe,
             public_url: config.public_url.clone(),
         })
     }
 
+    async fn payers(&self) -> Result<std::collections::HashSet<Uuid>, Error> {
+        let mut cursor = None;
+        let mut payers = std::collections::HashSet::new();
+        loop {
+            let page = self.read::<service::Payers>(cursor).await?;
+            cursor = page.last().copied();
+            let done = page.len() < crate::cells::billing::webhooks::PAGE;
+            payers.extend(page);
+            if done {
+                return Ok(payers);
+            }
+        }
+    }
+
     async fn account(&self, organization: Uuid) -> Result<Option<Account>, Error> {
-        sqlx::query_as::query_as(
-            "SELECT authorizing_actor, setup_attempt, created_at, plan_revision, stripe_customer, checkout_session,
-                payment_ready, activated_at, cancellation_at, export_ends_at FROM crab_billing_accounts
-                WHERE organization = $1",
-        )
-        .bind(organization)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(Into::into)
+        Ok(self
+            .cells
+            .query::<service::Status>(Address::Billing, None, organization)
+            .await?
+            .output)
     }
 
     /// Authorize repository changes and return whether to record managed usage.
@@ -362,58 +371,33 @@ impl Billing {
         organization: Uuid,
         write: bool,
     ) -> Result<bool, Error> {
-        let access: Option<(bool, bool)> = sqlx::query_as::query_as(
-            "SELECT COALESCE(cancellation_at <= EXTRACT(epoch FROM statement_timestamp()), false),
-                    COALESCE(export_ends_at <= EXTRACT(epoch FROM statement_timestamp()), false)
-             FROM crab_billing_accounts WHERE organization = $1",
-        )
-        .bind(organization)
-        .fetch_optional(&self.pool)
-        .await?;
-        match access {
-            Some((_, true)) => Err(Error::ExportExpired),
-            Some((true, false)) if write => Err(Error::ReadOnly),
-            Some(_) => Ok(true),
-            None => Ok(false),
+        let Some(account) = self.account(organization).await? else {
+            return Ok(false);
+        };
+        let at = account.observed_at;
+        if account.export_ends_at.is_some_and(|end| end <= at) {
+            return Err(Error::ExportExpired);
         }
+        if write && account.cancellation_at.is_some_and(|end| end <= at) {
+            return Err(Error::ReadOnly);
+        }
+        Ok(true)
     }
 
     pub(crate) async fn expired_organizations(
         &self,
         organizations: &[Uuid],
     ) -> Result<std::collections::HashSet<Uuid>, Error> {
-        if organizations.is_empty() {
-            return Ok(std::collections::HashSet::new());
+        let mut expired = std::collections::HashSet::new();
+        for page in organizations.chunks(256) {
+            expired.extend(
+                self.cells
+                    .query::<service::Expired>(Address::Billing, None, page.to_vec())
+                    .await?
+                    .output,
+            );
         }
-        Ok(sqlx::query_scalar::query_scalar(
-            "SELECT organization FROM crab_billing_accounts
-             WHERE organization = ANY($1) AND export_ends_at <= EXTRACT(epoch FROM statement_timestamp())",
-        )
-        .bind(organizations)
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .collect())
-    }
-
-    async fn schedule_cancellation(&self, organization: Uuid) -> Result<(i64, i64), Error> {
-        sqlx::query_as::query_as(
-            "WITH cutoff AS (
-                SELECT EXTRACT(epoch FROM (date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC')
-                    + INTERVAL '1 month') AT TIME ZONE 'UTC')::bigint AS next_month
-             )
-             UPDATE crab_billing_accounts
-             SET cancellation_at = COALESCE(cancellation_at, cutoff.next_month),
-                 export_ends_at = COALESCE(export_ends_at, cutoff.next_month + $2)
-             FROM cutoff
-             WHERE organization = $1 AND activated_at <= EXTRACT(epoch FROM statement_timestamp())
-             RETURNING cancellation_at, export_ends_at",
-        )
-        .bind(organization)
-        .bind(rating::TEAM.export_days * 86_400)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or(Error::Conflict)
+        Ok(expired)
     }
 
     async fn overview(
@@ -453,19 +437,11 @@ impl Billing {
                 account.as_ref(),
             )
             .await?;
-        let usage = sqlx::query_as::query_as::<_, UsageRow>(
-            "SELECT period_start, period_end, active_start, active_end,
-                stored_byte_seconds::text AS stored_byte_seconds,
-                downloaded_bytes, measured_through FROM crab_billing_periods
-                WHERE organization = $1 AND period_start < $2 AND coverage_digest IS NOT NULL
-                ORDER BY period_start DESC LIMIT 1",
-        )
-        .bind(organization)
-        .bind(period.start)
-        .fetch_optional(&self.pool)
-        .await?
-        .map(UsageRow::summarize)
-        .transpose()?;
+        let usage = self
+            .read::<crate::cells::billing::collection::Latest>((organization, period.start))
+            .await?
+            .map(UsageRow::summarize)
+            .transpose()?;
         let invoices = self.invoice_history(organization, None, 12).await?;
         let activated_at = account.as_ref().and_then(|account| account.activated_at);
         let collection_paused = activated_at.is_some() && self.collection_paused().await?;
@@ -490,7 +466,7 @@ impl Billing {
             pending_period,
             cancellation_at: account.as_ref().and_then(|account| account.cancellation_at),
             export_ends_at: account.as_ref().and_then(|account| account.export_ends_at),
-            accepted_plan_revision: account.as_ref().map(|account| account.plan_revision),
+            accepted_plan_revision: account.as_ref().map(|_| 1),
             activated_at,
             current_usage,
             export_download_gib,
@@ -504,119 +480,20 @@ impl Billing {
         url.into()
     }
 
+    fn checkout(&self) -> checkout::Checkout<'_> {
+        checkout::Checkout {
+            cells: &self.cells,
+            stripe: &self.stripe,
+        }
+    }
+
     async fn setup(&self, organization: Uuid, actor: Uuid) -> Result<String, Error> {
-        sqlx::query::query(
-            "INSERT INTO crab_billing_accounts (organization, authorizing_actor, setup_attempt, created_at, plan_revision)
-                VALUES ($1, $2, $3, $4, 1) ON CONFLICT (organization) DO NOTHING",
-        )
-        .bind(organization)
-        .bind(actor)
-        .bind(Uuid::now_v7())
-        .bind(now())
-        .execute(&self.pool)
-        .await?;
-        let mut account = self.account(organization).await?.ok_or(Error::Conflict)?;
-        if account.payment_ready || account.authorizing_actor != actor {
-            return Err(Error::Conflict);
-        }
-        if let Some(existing) = &account.checkout_session {
-            let session: Session = self
-                .stripe
-                .get(&format!("checkout/sessions/{existing}"))
-                .await?;
-            if session.id != *existing
-                || session.livemode
-                || session.mode != "setup"
-                || account.stripe_customer.as_deref() != Some(session.customer.as_str())
-            {
-                return Err(Error::StripeMismatch);
-            }
-            match session.status.as_str() {
-                "open" => return session.url.ok_or(Error::StripeMismatch),
-                "expired" => {}
-                _ => return Err(Error::Conflict),
-            }
-            // Stripe confirmed that the old session can no longer accept consent.
-            // Compare the previous session so parallel retries share one new attempt.
-            let attempt = Uuid::now_v7();
-            let created = now();
-            let changed = sqlx::query::query(
-                "UPDATE crab_billing_accounts
-                    SET setup_attempt = $3, created_at = $4, checkout_session = NULL
-                  WHERE organization = $1 AND checkout_session = $2 AND NOT payment_ready",
-            )
-            .bind(organization)
-            .bind(existing)
-            .bind(attempt)
-            .bind(created)
-            .execute(&self.pool)
+        let account = self.checkout().begin(organization, actor).await?;
+        let (_, url) = self
+            .checkout()
+            .session(account, &self.return_url(organization))
             .await?;
-            if changed.rows_affected() != 1 {
-                return Err(Error::Conflict);
-            }
-            account.setup_attempt = attempt;
-            account.created_at = created;
-        }
-        if now().saturating_sub(account.created_at) >= RECOVERY_SECONDS {
-            return Err(Error::Reconcile);
-        }
-        let customer = if let Some(customer) = account.stripe_customer {
-            customer
-        } else {
-            let customer: Id = self
-                .stripe
-                .post(
-                    "customers",
-                    Some(&format!("crab-customer-{organization}")),
-                    &[("metadata[crab_organization]", &organization.to_string())],
-                )
-                .await?;
-            if !valid_id(&customer.id, "cus_") {
-                return Err(Error::StripeMismatch);
-            }
-            sqlx::query::query("UPDATE crab_billing_accounts SET stripe_customer = $2 WHERE organization = $1 AND stripe_customer IS NULL")
-                .bind(organization).bind(&customer.id).execute(&self.pool).await?;
-            customer.id
-        };
-        let return_url = self.return_url(organization);
-        let session: Session = self
-            .stripe
-            .post(
-                "checkout/sessions",
-                Some(&format!("crab-checkout-{}", account.setup_attempt)),
-                &[
-                    ("mode", "setup"),
-                    ("currency", "usd"),
-                    ("allowed_payment_method_types[]", "card"),
-                    ("customer", &customer),
-                    ("success_url", &return_url),
-                    ("cancel_url", &return_url),
-                    ("metadata[crab_attempt]", &account.setup_attempt.to_string()),
-                ],
-            )
-            .await?;
-        if session.livemode
-            || session.customer != customer
-            || session.mode != "setup"
-            || session.status != "open"
-            || !valid_id(&session.id, "cs_test_")
-        {
-            return Err(Error::StripeMismatch);
-        }
-        let changed = sqlx::query::query(
-            "UPDATE crab_billing_accounts SET checkout_session = $2, setup_refresh_after = NOW()
-                WHERE organization = $1 AND setup_attempt = $3
-                AND (checkout_session IS NULL OR checkout_session = $2)",
-        )
-        .bind(organization)
-        .bind(&session.id)
-        .bind(account.setup_attempt)
-        .execute(&self.pool)
-        .await?;
-        if changed.rows_affected() != 1 {
-            return Err(Error::Conflict);
-        }
-        session.url.ok_or(Error::StripeMismatch)
+        Ok(url)
     }
 
     async fn portal(&self, organization: Uuid) -> Result<String, Error> {
@@ -691,52 +568,4 @@ async fn secret(path: &PathBuf) -> Result<String, Error> {
 
 fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
-}
-
-impl FromRow<'_, PgRow> for Account {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            authorizing_actor: row.try_get("authorizing_actor")?,
-            setup_attempt: row.try_get("setup_attempt")?,
-            created_at: row.try_get("created_at")?,
-            plan_revision: row.try_get("plan_revision")?,
-            stripe_customer: row.try_get("stripe_customer")?,
-            checkout_session: row.try_get("checkout_session")?,
-            payment_ready: row.try_get("payment_ready")?,
-            activated_at: row.try_get("activated_at")?,
-            cancellation_at: row.try_get("cancellation_at")?,
-            export_ends_at: row.try_get("export_ends_at")?,
-        })
-    }
-}
-
-impl FromRow<'_, PgRow> for UsageRow {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            period_start: row.try_get("period_start")?,
-            period_end: row.try_get("period_end")?,
-            active_start: row.try_get("active_start")?,
-            active_end: row.try_get("active_end")?,
-            stored_byte_seconds: row.try_get("stored_byte_seconds")?,
-            downloaded_bytes: row.try_get("downloaded_bytes")?,
-            measured_through: row.try_get("measured_through")?,
-        })
-    }
-}
-
-impl FromRow<'_, PgRow> for BillingInvoice {
-    fn from_row(row: &PgRow) -> Result<Self, sqlx::error::Error> {
-        Ok(Self {
-            period_start: row.try_get("period_start")?,
-            period_end: row.try_get("period_end")?,
-            status: row.try_get("status")?,
-            total_cents: row.try_get("total_cents")?,
-            credited_cents: row.try_get("credited_cents")?,
-            standalone_refund_cents: row.try_get("standalone_refund_cents")?,
-            dispute_status: row.try_get("dispute_status")?,
-            disputed_cents: row.try_get("disputed_cents")?,
-            next_payment_at: row.try_get("next_payment_at")?,
-            payment_issue: row.try_get("payment_issue")?,
-        })
-    }
 }

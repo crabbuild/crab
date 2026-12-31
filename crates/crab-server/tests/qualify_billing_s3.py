@@ -207,7 +207,7 @@ def run(args, parser, directory):
         return
     if state.get("cleaned_up") or any(not os.environ.get(key) for key in
                                       ("CRAB_BILLING_TEST_SECRETS", "CRAB_BILLING_TEST_ACCOUNT")):
-        parser.error("supply disposable PostgreSQL and Stripe test configuration for an unused run")
+        parser.error("supply Stripe test configuration for an unused run")
     if args.resume and not state.get("versioning_enabled_at"):
         parser.error("versioning setup did not finish. Clean up this receipt and start a fresh run.")
 

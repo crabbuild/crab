@@ -1,10 +1,8 @@
 use std::time::Duration;
 
-use sqlx_core::query_as::query_as;
-
 use crate::{metrics::BillingSnapshot, server::Server};
 
-use super::{Billing, Error, delivery::STALE_CHECKPOINT_SECONDS};
+use super::{Billing, Error};
 
 impl Billing {
     pub(crate) async fn run_monitoring(&self, server: &Server) {
@@ -31,24 +29,25 @@ impl Billing {
     }
 
     pub(super) async fn monitoring_snapshot(&self) -> Result<BillingSnapshot, Error> {
-        let (
-            sampled_at_seconds,
-            delivery_coverage_age_seconds,
-            retention_coverage_age_seconds,
-            stalled_delivery_age_seconds,
-            pending_webhook_age_seconds,
-            unresolved_invoice_age_seconds,
-        ) = query_as(include_str!("observability.sql"))
-            .bind(STALE_CHECKPOINT_SECONDS)
-            .fetch_one(&self.pool)
-            .await?;
+        let (sampled_at_seconds, delivery_coverage_age_seconds, retention_coverage_age_seconds) =
+            self.read::<crate::cells::billing::sources::Ages>(())
+                .await?;
+        let queue = self
+            .cells
+            .query::<crate::cells::billing::webhooks::InspectQueue>(
+                crate::cells::Address::Billing,
+                None,
+                (),
+            )
+            .await?
+            .output;
         Ok(BillingSnapshot {
             sampled_at_seconds,
             delivery_coverage_age_seconds,
             retention_coverage_age_seconds,
-            stalled_delivery_age_seconds,
-            pending_webhook_age_seconds,
-            unresolved_invoice_age_seconds,
+            stalled_delivery_age_seconds: queue.stalled_seconds,
+            pending_webhook_age_seconds: queue.age_seconds,
+            unresolved_invoice_age_seconds: queue.invoice_age_seconds,
         })
     }
 }

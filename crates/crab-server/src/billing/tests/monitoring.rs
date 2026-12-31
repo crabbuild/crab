@@ -6,7 +6,7 @@ use crate::metrics::CaptureSource;
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -14,29 +14,24 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query(
-        "INSERT INTO crab_billing_accounts
-           (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
-         VALUES ($1,$2,$3,$4,1,true,$4)",
+    billing.fixture_active(organization, previous.start).await;
+    use crate::cells::billing::{meter, sources::Certificate};
+    let source = || Certificate {
+        organization,
+        period_start: previous.start,
+        measured_through: previous.end,
+        active_start: previous.start,
+        active_end: previous.end,
+        quantity: "0".into(),
+        evidence_digest: "a".repeat(64),
+    };
+    write::<meter::Import>(
+        &billing.cells,
+        meter::Page::FixtureSources(vec![
+            ("delivery".into(), source(), false, false),
+            ("retention".into(), source(), true, false),
+        ]),
     )
-    .bind(organization)
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    query(
-        "INSERT INTO crab_billing_period_sources
-           (organization,period_start,source,measured_through,active_start,active_end,quantity,
-            evidence_digest,quarantined_at)
-         VALUES ($1,$2,'delivery',$3,$2,$3,0,repeat('a',64),NULL),
-                ($1,$2,'retention',$3,$2,$3,0,repeat('a',64),NOW())",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .bind(previous.end)
-    .execute(&billing.pool)
     .await
     .unwrap();
     let pending = billing
@@ -47,51 +42,72 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
         serde_json::to_value(pending).unwrap()["status"],
         "usage_review"
     );
-    query(
-        "INSERT INTO crab_billing_deliveries
-           (attempt,organization,repository,ownership_epoch,period_start,checkpointed_at,incomplete,export)
-         VALUES ($1,$3,$4,1,$5,NOW()-interval '45 minutes',true,false),
-                ($2,$3,$4,1,$5,NOW()-interval '2 days',true,true)",
+    // The metrics use Cellar's clock. Even subsecond skew in the database
+    // clock can move a just-imported checkpoint across an age boundary.
+    let sampled = billing
+        .monitoring_snapshot()
+        .await
+        .unwrap()
+        .sampled_at_seconds;
+    let repository = Uuid::now_v7();
+    let rows = [(2700, false), (172800, true)].map(|(age, export)| {
+        let mut row = fixtures::delivery(organization, repository, current.start, 0);
+        row.terminal = false;
+        row.incomplete = true;
+        row.export = export;
+        row.checkpoint_us = (sampled - age) * 1_000_000;
+        row
+    });
+    billing.fixture_attempts(rows.into()).await;
+    use crate::cells::billing::webhooks::{Event, Import};
+    let ms = sampled * 1000;
+    let event = || Event {
+        id: Uuid::now_v7().to_string(),
+        kind: "invoice.paid".into(),
+        object: "in_fixture".into(),
+        created: now(),
+    };
+    super::super::write::<Import>(
+        &billing.cells,
+        vec![
+            (event(), ms - 1_200_000, ms + 259_200_000, false),
+            (event(), ms - 259_200_000, ms, true),
+        ],
     )
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(organization)
-    .bind(Uuid::now_v7())
-    .bind(current.start)
-    .execute(&billing.pool)
     .await
     .unwrap();
-    query(
-        "INSERT INTO crab_billing_webhooks (event,kind,stripe_object,processed,retry_after,received_at)
-         VALUES ($1,'invoice.paid','in_fixture',false,NOW()+interval '3 days',NOW()-interval '20 minutes'),
-                ($2,'invoice.paid','in_fixture',true,NOW(),NOW()-interval '3 days')",
-    )
-    .bind(Uuid::now_v7().to_string())
-    .bind(Uuid::now_v7().to_string())
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    query(
-        "INSERT INTO crab_billing_periods
-           (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
-            downloaded_bytes,measured_through,coverage_digest)
-         VALUES ($1,$2,$3,$2,$3,0,0,$3,repeat('b',64))",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .bind(previous.end)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
-    query(
-        "INSERT INTO crab_billing_invoice_operations (organization,period_start,step,request_digest,started_at)
-         VALUES ($1,$2,'draft',repeat('c',64),NOW()-interval '2 hours')",
-    )
-    .bind(organization)
-    .bind(previous.start)
-    .execute(&billing.pool)
-    .await
-    .unwrap();
+    use crate::{
+        billing::{UsageRow, write},
+        cells::billing::payments::{Journal, Operation, Seal},
+    };
+    let usage = UsageRow {
+        period_start: previous.start,
+        period_end: previous.end,
+        active_start: previous.start,
+        active_end: previous.end,
+        stored_byte_seconds: "0".to_owned(),
+        downloaded_bytes: 0,
+        measured_through: previous.end,
+    };
+    let seal = (organization, "cus_test".to_owned(), "b".repeat(64), usage);
+    write::<Seal>(&billing.cells, seal)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
+    let op = Operation {
+        payer: organization,
+        period: previous.start,
+        step: "draft".into(),
+        digest: "c".repeat(64),
+        started: sampled - 7200,
+        receipt: None,
+    };
+    write::<Journal>(&billing.cells, op)
+        .await
+        .unwrap()
+        .output
+        .unwrap();
 
     let server = harness.server.clone();
     server.metrics.billing().invoice_mismatch();
@@ -153,9 +169,8 @@ async fn billing_monitoring_reports_durable_lag_on_private_metrics() {
     );
     assert!(!metrics.contains(&organization.to_string()));
 
-    query("UPDATE crab_billing_periods SET invoice_status='paid' WHERE organization=$1")
-        .bind(organization)
-        .execute(&billing.pool)
+    billing
+        .save_payment(organization, previous.start, None, None, 0)
         .await
         .unwrap();
     assert_eq!(
@@ -181,7 +196,7 @@ fn value(metrics: &str, sample: &str) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -197,30 +212,25 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
     let mar = month(2024, time::Month::March);
     let apr = month(2024, time::Month::April);
     let may = month(2024, time::Month::May);
-    query(
-        "INSERT INTO crab_billing_accounts
-          (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at,cancellation_at,export_ends_at)
-         VALUES ($1,$2,$3,$4,1,true,$4,$5,$6)",
-    )
-    .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(mar - 1).bind(apr)
-    .bind(may)
-    .execute(&billing.pool).await.unwrap();
-    let record = |start, end, active, status: &'static str| {
-        query(
-            "INSERT INTO crab_billing_periods
-             (organization,period_start,period_end,active_start,active_end,stored_byte_seconds,
-              downloaded_bytes,measured_through,coverage_digest,invoice_status,invoice_total_cents)
-             VALUES ($1,$2,$3,$4,$3,0,0,$3,repeat('b',64),$5,$6)",
+    billing
+        .fixture_service(payer, Uuid::now_v7(), None, Some(mar - 1), Some((apr, may)))
+        .await;
+    let record = |period, status: &str| {
+        super::super::write::<crate::cells::billing::payments::Reconcile>(
+            &billing.cells,
+            crate::cells::billing::payments::Payment {
+                payer,
+                period,
+                invoice: None,
+                total: if status == "paid" { 3900 } else { 0 },
+                status: status.into(),
+                next: None,
+                issue: None,
+                issue_at: 0,
+            },
         )
-        .bind(payer)
-        .bind(start)
-        .bind(end)
-        .bind(active)
-        .bind(status)
-        .bind(if status == "paid" { 3900_i64 } else { 0 })
-        .execute(&billing.pool)
     };
-    record(mar, apr, mar, "paid").await.unwrap();
+    assert!(record(mar, "paid").await.unwrap().output);
     let pending = billing.pending_period(payer, may).await.unwrap();
     assert_eq!(
         serde_json::to_value(pending).unwrap(),
@@ -228,7 +238,7 @@ async fn pending_month_survives_a_later_invoice_and_stops_at_cancellation() {
             "period_start": feb, "period_end": mar, "status": "verifying_usage"
         })
     );
-    record(feb, mar, mar - 1, "no_charge").await.unwrap();
+    assert!(record(feb, "no_charge").await.unwrap().output);
     assert!(billing.pending_period(payer, may).await.unwrap().is_none());
     harness.close().await;
 }

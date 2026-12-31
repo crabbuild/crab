@@ -30,7 +30,7 @@ async fn declined_payment(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials and agent-browser"]
+#[ignore = "requires Stripe test credentials and agent-browser"]
 async fn stripe_invoice_action_survives_misordered_notifications_and_stale_payment_link() {
     let config = restoration::billing_config();
     let secret = std::fs::read_to_string(&config.stripe_webhook_secret_file).unwrap();
@@ -124,7 +124,7 @@ async fn stripe_invoice_action_survives_misordered_notifications_and_stale_payme
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials, Stripe CLI and agent-browser"]
+#[ignore = "requires Stripe test credentials, Stripe CLI and agent-browser"]
 async fn stripe_hosted_invoice_recovers_a_declined_payment() {
     let (harness, mut listener, secret) = forwarding("invoice.payment_failed,invoice.paid").await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -234,7 +234,7 @@ async fn stripe_hosted_invoice_recovers_a_declined_payment() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL, Stripe test credentials and agent-browser"]
+#[ignore = "requires Stripe test credentials and agent-browser"]
 async fn owner_replaces_the_default_payment_method_in_stripe_portal() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();

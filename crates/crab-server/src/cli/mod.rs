@@ -1296,13 +1296,14 @@ async fn management_request(
     let authorities = reqwest::Certificate::from_pem_bundle(&std::fs::read(&config.cells.peer_ca)?)
         .map_err(|source| crab_server::Error::Healthcheck { source })?;
     let (url, resolution) = management_target(config, path)?;
+    let timeout = 35;
     let mut client = reqwest::Client::builder()
         // PEM identities use Rustls; additive workspace features can select
         // Native TLS by default, which rejects this identity before connecting.
         .use_rustls_tls()
         // A native operation may use its full 30-second budget before returning
         // a terminal or pending result. Do not abandon that answer at ten seconds.
-        .timeout(Duration::from_secs(35))
+        .timeout(Duration::from_secs(timeout))
         .https_only(true)
         .identity(identity)
         .tls_built_in_root_certs(false);

@@ -16,7 +16,7 @@ pub(super) struct Stripe {
     http: Client,
     api_key: String,
     webhook_key: String,
-    account: String,
+    pub(super) account: String,
     account_verified: tokio::sync::OnceCell<()>,
     #[cfg(test)]
     lost_reply_key: std::sync::Mutex<Option<String>>,
@@ -326,7 +326,7 @@ impl Stripe {
     }
 }
 
-pub(super) fn valid_id(id: &str, prefix: &str) -> bool {
+pub(crate) fn valid_id(id: &str, prefix: &str) -> bool {
     id.strip_prefix(prefix).is_some_and(|suffix| {
         !suffix.is_empty()
             && suffix.len() <= 128

@@ -4,7 +4,7 @@ use tower::ServiceExt as _;
 use super::*;
 
 #[tokio::test]
-#[ignore = "requires disposable PostgreSQL and authorized Stripe test credentials"]
+#[ignore = "requires authorized Stripe test credentials"]
 async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_coverage() {
     let harness = restoration::billing_harness().await;
     let billing = harness.server.billing.as_ref().unwrap();
@@ -13,17 +13,12 @@ async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_c
     let current = Period::at(OffsetDateTime::now_utc()).unwrap();
     let previous =
         Period::at(OffsetDateTime::from_unix_timestamp(current.start - 1).unwrap()).unwrap();
-    query("INSERT INTO crab_billing_accounts
-             (organization,authorizing_actor,setup_attempt,created_at,plan_revision,payment_ready,activated_at)
-           VALUES ($1,$2,$3,$4,1,true,$4)")
-        .bind(payer).bind(Uuid::now_v7()).bind(Uuid::now_v7()).bind(previous.start)
-        .execute(&billing.pool).await.unwrap();
-    query("INSERT INTO crab_billing_deliveries
-             (attempt,organization,repository,ownership_epoch,period_start,admitted_at,confirmed_bytes,
-              checkpointed_at,meter_revision,surface,placement_generation)
-           VALUES ($1,$2,$3,1,$4,$4,8192,to_timestamp($4::bigint),$5,'browser',1)")
-        .bind(attempt).bind(payer).bind(Uuid::now_v7()).bind(previous.start).bind(METER_REVISION)
-        .execute(&billing.pool).await.unwrap();
+    billing.fixture_active(payer, previous.start).await;
+    let mut a = fixtures::delivery(payer, Uuid::now_v7(), previous.start, 8192);
+    a.terminal = false;
+    a.attempt = attempt;
+    a.checkpoint_us = previous.start * 1_000_000;
+    billing.fixture_attempts(vec![a]).await;
     billing
         .approve_delivery_coverage(
             payer,
@@ -116,17 +111,13 @@ async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_c
             .status()
             .is_client_error()
     );
-    for sql in [
-        "UPDATE crab_billing_deliveries SET incomplete=false, terminal=true WHERE attempt=$1",
-        "UPDATE crab_billing_deliveries SET confirmed_bytes=8193 WHERE attempt=$1",
-        "DELETE FROM crab_billing_deliveries WHERE attempt=$1",
-    ] {
+    use crate::cells::billing::{meter, usage};
+    for (bytes, terminal) in [(8192, true), (8193, false), (8193, true)] {
         assert!(
-            query(sql)
-                .bind(attempt)
-                .execute(&billing.pool)
+            !super::super::write::<meter::Checkpoint>(&billing.cells, (attempt, bytes, terminal))
                 .await
-                .is_err()
+                .unwrap()
+                .output
         );
     }
     let (first, retry) = tokio::join!(
@@ -145,18 +136,25 @@ async fn private_review_seals_only_the_fenced_checkpoint_and_unblocks_delivery_c
         StatusCode::CONFLICT
     );
     assert!(
-        query("UPDATE crab_billing_deliveries SET waiver_digest=repeat('c',64) WHERE attempt=$1")
-            .bind(attempt)
-            .execute(&billing.pool)
+        !super::super::write::<meter::Checkpoint>(&billing.cells, (attempt, 8192, true))
             .await
-            .is_err()
+            .unwrap()
+            .output
     );
     billing.certify_delivery_period().await.unwrap();
-    let saved: (String, String, bool) = sqlx_core::query_as::query_as(
-        "SELECT s.quantity::text, d.waiver_digest, d.waived_at IS NOT NULL AND d.checkpointed_at=to_timestamp(d.admitted_at)
-         FROM crab_billing_period_sources s JOIN crab_billing_deliveries d USING (organization,period_start)
-         WHERE d.attempt=$1 AND s.source='delivery'")
-        .bind(attempt).fetch_one(&billing.pool).await.unwrap();
-    assert_eq!(saved, ("8192".to_owned(), digest, true));
+    let bytes = certificate(billing, payer, previous.start, "delivery")
+        .await
+        .0;
+    let row = billing
+        .read::<usage::Attempts>((payer, previous.start, None))
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(row.attempt, attempt);
+    assert_eq!(bytes, "8192");
+    assert_eq!(row.waiver_digest, Some(digest));
+    assert!(row.waived_us.is_some());
+    assert_eq!(row.checkpoint_us, row.admitted_at * 1_000_000);
     harness.close().await;
 }

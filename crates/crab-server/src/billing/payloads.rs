@@ -1,8 +1,5 @@
-use std::{
-    collections::{BTreeMap, HashSet},
-    path::PathBuf,
-    time::Duration,
-};
+use crate::cells::billing::inventory::{Change, Header, Origin};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use crab_metadata::capsule_protocol::{
     HistorySegment, MAX_HISTORY_CHAIN_BYTES, MAX_HISTORY_CHAIN_SEGMENTS, PackSourceDescriptor,
@@ -19,7 +16,6 @@ use crab_read::{
 use crab_storage::{Store, StoreLayout};
 use futures_util::{StreamExt, future::BoxFuture, stream};
 use object_store::path::Path;
-use sqlx_core::{query::query, query_as::query_as, query_scalar::query_scalar};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -53,12 +49,7 @@ impl Billing {
     }
 
     pub(crate) async fn capture_payloads(&self, server: &Server) -> Result<(), Error> {
-        let accounts: HashSet<Uuid> =
-            query_scalar("SELECT organization FROM crab_billing_accounts")
-                .fetch_all(&self.pool)
-                .await?
-                .into_iter()
-                .collect();
+        let accounts = self.payers().await?;
         if accounts.is_empty() {
             return Ok(());
         }
@@ -112,17 +103,19 @@ impl Billing {
         let Some(organization) = repository.owning_organization() else {
             return Ok(());
         };
-        let enrolled: bool = query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM crab_billing_accounts WHERE organization = $1)
-              AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_lifecycle
-                               WHERE organization = $1 AND repository = $2 AND ownership_epoch = $3 AND action IN ('deleted','transferred_out'))",
-        )
-        .bind(organization)
-        .bind(repository.id)
-        .bind(i64::from(repository.ownership_epoch))
-        .fetch_one(&self.pool)
-        .await?;
-        if !enrolled {
+        let current = super::lifecycle::Scope::Epoch(
+            organization,
+            repository.id,
+            i64::from(repository.ownership_epoch),
+        );
+        if self.account(organization).await?.is_none()
+            || self
+                .lifecycle(current)
+                .await?
+                .rows
+                .iter()
+                .any(|r| r.outgoing())
+        {
             return Ok(());
         }
         let _permit = tokio::select! {
@@ -199,16 +192,10 @@ impl Billing {
         };
         // A Cell acknowledgement by itself cannot anchor a replay after a
         // partial database restore. Its provider observation must also be durable.
-        if !query_scalar::<_, bool>(
-            "SELECT COALESCE((SELECT MAX(sequence) FROM crab_billing_git_publications
-                             WHERE repository = $1), 0) = $2
-                AND ($2 = 0 OR EXISTS (SELECT 1 FROM crab_billing_git_activations
-                                       WHERE repository = $1 AND sequence = $2))",
-        )
-        .bind(repository.id)
-        .bind(sequence)
-        .fetch_one(&self.pool)
-        .await?
+        if self
+            .read::<crate::cells::billing::publication::Position>(repository.id)
+            .await?
+            != (sequence, true)
         {
             return Err(Error::Reconcile);
         }
@@ -233,57 +220,54 @@ impl Billing {
         let generation =
             i64::try_from(binding.placement_generation).map_err(|_| Error::Reconcile)?;
         let epoch = i64::from(binding.ownership_epoch);
-        let mut tx = self.pool.begin().await?;
-        super::lifecycle::lock_lifecycle(organization, &mut tx).await?;
-        let proposed = Uuid::now_v7();
-        let baseline: Option<(Uuid, i32, bool)> = query_as(
-            "INSERT INTO crab_billing_payload_baselines AS saved
-                (id, repository, organization, ownership_epoch, placement_generation, provider_namespace,
-                 prefix, root_digest, view_digest, source_sequence, root_record, frontier_digest)
-             SELECT $1::uuid, $2::uuid, $3::uuid, $4::bigint, $5::bigint,
-                    $6::text, $7::text, $8::text, $9::text, $10::bigint, $11::bytea, $12::text
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM crab_billing_repository_lifecycle
-                 WHERE organization = $3 AND repository = $2 AND ownership_epoch = $4
-                   AND action IN ('deleted','transferred_out','transferred_in')
-             )
-             ON CONFLICT (repository) WHERE retirement_event IS NULL AND source_sequence IS NOT NULL
-             DO UPDATE SET repository = EXCLUDED.repository
-             WHERE (saved.organization, saved.ownership_epoch, saved.placement_generation,
-                    saved.provider_namespace, saved.prefix)
-                 = (EXCLUDED.organization, EXCLUDED.ownership_epoch, EXCLUDED.placement_generation,
-                    EXCLUDED.provider_namespace, EXCLUDED.prefix)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_restoration_captures c WHERE c.payload_baseline=saved.id)
-               AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_imports i WHERE i.payload_baseline=saved.id)
-             RETURNING id, next_source,
-                root_digest = $8 AND view_digest = $9 AND source_sequence = $10
-                    AND frontier_digest = $12 AND completed_at IS NULL",
-        ).bind(proposed).bind(repository.id).bind(organization).bind(epoch).bind(generation)
-            .bind(provider).bind(prefix).bind(root_digest).bind(&view_digest)
-            .bind(sequence).bind(view.root().bytes().as_ref()).bind(&frontier)
-            .fetch_optional(&mut *tx).await?;
-        let Some((id, cursor, same_capture)) = baseline else {
-            return Err(Error::Reconcile);
+        let scope = crate::cells::billing::physical::Target {
+            repository: repository.id,
+            organization,
+            epoch,
+            generation,
         };
-        if !same_capture {
-            // A fresh view can replace only an unfinished candidate with the
-            // same owner and placement. Completed evidence stays immutable.
-            query(
-                "DELETE FROM crab_billing_payload_baselines
-                 WHERE id = $1 AND completed_at IS NULL AND retirement_event IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM crab_billing_restoration_captures c WHERE c.payload_baseline=$1)
-                   AND NOT EXISTS (SELECT 1 FROM crab_billing_repository_imports i WHERE i.payload_baseline=$1)",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
+        let stored = self.header(scope, provider, prefix).await?;
+        if stored
+            .as_ref()
+            .is_some_and(|h| h.retired.is_some() || h.origin != Origin::Scan)
+        {
             return Ok(());
         }
-        if id == proposed {
-            save_frontier(id, &capture, &mut tx).await?;
-        }
-        tx.commit().await?;
+        let (id, cursor) = if let Some(g) = stored.and_then(|h| h.git) {
+            if g.completed.is_some() {
+                return Ok(());
+            }
+            if g.root != root_digest
+                || g.view != view_digest
+                || g.sequence != sequence
+                || g.frontier != frontier
+            {
+                self.inventory(Change::ResetGit(g.id)).await?;
+                return Ok(());
+            }
+            (g.id, g.next)
+        } else {
+            let mut h = Header::new(scope, provider, prefix, Origin::Scan);
+            h.pin_git(
+                self,
+                &capture,
+                &view,
+                sequence,
+                crab_storage::ETag {
+                    e_tag: None,
+                    version: None,
+                },
+            )
+            .await?;
+            let id = h.git.as_ref().ok_or(Error::Reconcile)?.id;
+            if !self
+                .inventory(Change::Open(Box::new(h), None, Vec::new()))
+                .await?
+            {
+                return Ok(());
+            }
+            (id, 0)
+        };
         let mut writer = PayloadWriter::new(self, layout, cancellation, id, sequence, None, None);
         let Some(end) = writer.scan_baseline(&view, histories, cursor).await? else {
             return Ok(());
@@ -305,14 +289,8 @@ impl Billing {
         if !matches_placement(&catalog, &binding, repository) {
             return Err(Error::Reconcile);
         }
-        query(
-            "UPDATE crab_billing_payload_baselines SET completed_at = statement_timestamp()
-               WHERE id = $1 AND next_source = $2 AND completed_at IS NULL AND retirement_event IS NULL",
-        )
-        .bind(id)
-        .bind(end)
-        .execute(&self.pool)
-        .await?;
+        self.inventory(Change::Progress(id, end, None, true))
+            .await?;
         Ok(())
     }
 }
@@ -345,43 +323,140 @@ pub(super) fn frontier_digest(capture: &CapsuleRepositoryCapture) -> Result<Stri
 }
 
 pub(super) async fn save_frontier(
+    billing: &Billing,
     baseline: Uuid,
     capture: &CapsuleRepositoryCapture,
-    tx: &mut sqlx_postgres::PgConnection,
 ) -> Result<(), Error> {
     let mut heads = capture.committed_ref_heads();
     while heads.len() != 0 {
-        let (names, records) = heads
+        let rows = heads
             .by_ref()
-            .take(BATCH)
+            .take(8)
             .map(|head| {
                 let head = head?;
                 let record = head.encode().map_err(Error::PublicationRecord)?;
                 Ok((head.ref_name().to_owned(), record.to_vec()))
             })
-            .collect::<Result<(Vec<_>, Vec<_>), Error>>()?;
-        query(
-            "INSERT INTO crab_billing_payload_baseline_heads (baseline, ref_name, head_record)
-             SELECT $1::uuid, item.ref_name, item.head_record
-             FROM UNNEST($2::text[], $3::bytea[]) AS item(ref_name, head_record)",
-        )
-        .bind(baseline)
-        .bind(&names)
-        .bind(&records)
-        .execute(&mut *tx)
-        .await?;
+            .collect::<Result<Vec<_>, Error>>()?;
+        billing.save_heads(baseline, payload::INITIAL, rows).await?;
     }
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
-struct Observation {
-    family: &'static str,
-    payload: i64,
-    encoded: i64,
-    etag: Option<String>,
-    version: Option<String>,
-    modified_ms: i64,
+use crate::cells::billing::payload::{self, Metadata};
+#[cfg(test)]
+use crate::cells::billing::payload::{Object, View};
+
+pub(super) async fn clocks(
+    cells: &crate::cells::CellClient,
+    scope: crate::cells::billing::physical::Target,
+    baseline: Uuid,
+    mut after: i64,
+    through: i64,
+) -> Result<Vec<payload::Clock>, Error> {
+    let mut rows = Vec::new();
+    while after < through {
+        let page = cells
+            .query::<payload::Clocks>(
+                crate::cells::Address::Billing,
+                None,
+                (scope, baseline, after, through),
+            )
+            .await?
+            .output;
+        let Some(last) = page.last() else { break };
+        after = last.step;
+        let done = page.len() < 128;
+        rows.extend(page);
+        if done {
+            break;
+        }
+    }
+    Ok(rows)
+}
+
+impl Billing {
+    #[cfg(test)]
+    pub(crate) async fn payload_steps(&self, baseline: Uuid) -> Vec<(payload::Step, bool)> {
+        self.read::<payload::Steps>(baseline).await.unwrap()
+    }
+
+    pub(super) async fn save_heads(
+        &self,
+        baseline: Uuid,
+        step: i64,
+        rows: Vec<(String, Vec<u8>)>,
+    ) -> Result<(), Error> {
+        for page in rows.chunks(8) {
+            if !super::write::<payload::SaveHeads>(&self.cells, (baseline, step, page.to_vec()))
+                .await?
+                .output
+            {
+                return Err(Error::Reconcile);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn payload_heads(
+        &self,
+        baseline: Uuid,
+        through: i64,
+    ) -> Result<Vec<(String, Vec<u8>)>, Error> {
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .read::<payload::Heads>((baseline, through, after))
+                .await?;
+            after = page.last().map(|r| r.0.clone());
+            let done = page.len() < 8;
+            rows.extend(page);
+            if rows.len() > crab_metadata::capsule_protocol::MAX_CAPSULE_REF_HEADS {
+                return Err(Error::Reconcile);
+            }
+            if done {
+                return Ok(rows);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn publish_payload(
+        &self,
+        baseline: Uuid,
+        previous: Option<i64>,
+        step: i64,
+    ) -> Result<(), Error> {
+        if !super::write::<payload::Publish>(&self.cells, (baseline, previous, step))
+            .await?
+            .output
+        {
+            return Err(Error::Reconcile);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn payload_objects(
+        &self,
+        baseline: Uuid,
+        view: View,
+    ) -> Result<Vec<Object>, Error> {
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let page = self
+                .read::<payload::Page>((baseline, view.clone(), after))
+                .await?;
+            after = page.last().map(|o| (o.object_key.clone(), o.opened));
+            let done = page.len() < 128;
+            rows.extend(page);
+            if done {
+                return Ok(rows);
+            }
+        }
+    }
 }
 
 pub(super) struct PayloadWriter<'a> {
@@ -392,7 +467,7 @@ pub(super) struct PayloadWriter<'a> {
     sequence: i64,
     previous: Option<i64>,
     retirement_event: Option<Uuid>,
-    pending: BTreeMap<Path, Observation>,
+    pending: BTreeMap<Path, Metadata>,
 }
 
 impl<'a> PayloadWriter<'a> {
@@ -438,17 +513,17 @@ impl<'a> PayloadWriter<'a> {
                 self.historical(&histories[cursor - 1]).await?;
             }
             self.flush().await?;
-            let advanced = query(
-                "UPDATE crab_billing_payload_baselines SET next_source = next_source + 1
-                 WHERE id = $1 AND next_source = $2 AND completed_at IS NULL
-                   AND retirement_event IS NOT DISTINCT FROM $3",
-            )
-            .bind(self.id)
-            .bind(i32::try_from(cursor).map_err(|_| Error::Reconcile)?)
-            .bind(self.retirement_event)
-            .execute(&self.billing.pool)
-            .await?;
-            if advanced.rows_affected() != 1 {
+            let previous = i32::try_from(cursor).map_err(|_| Error::Reconcile)?;
+            if !self
+                .billing
+                .inventory(Change::Progress(
+                    self.id,
+                    previous,
+                    self.retirement_event,
+                    false,
+                ))
+                .await?
+            {
                 return Ok(None);
             }
             cursor += 1;
@@ -652,8 +727,8 @@ impl<'a> PayloadWriter<'a> {
         if meta.size != encoded || payload > encoded {
             return Err(Error::Reconcile);
         }
-        let observation = Observation {
-            family,
+        let observation = Metadata {
+            family: family.to_owned(),
             payload: i64::try_from(payload).map_err(|_| Error::Reconcile)?,
             encoded: i64::try_from(encoded).map_err(|_| Error::Reconcile)?,
             etag: meta.e_tag,
@@ -678,61 +753,18 @@ impl<'a> PayloadWriter<'a> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let keys: Vec<&str> = self.pending.keys().map(Path::as_ref).collect();
-        let families: Vec<&str> = self.pending.values().map(|value| value.family).collect();
-        let payloads: Vec<i64> = self.pending.values().map(|value| value.payload).collect();
-        let encoded: Vec<i64> = self.pending.values().map(|value| value.encoded).collect();
-        let etags: Vec<Option<&str>> = self
-            .pending
-            .values()
-            .map(|value| value.etag.as_deref())
+        let objects = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|(path, m)| (path.to_string(), m))
             .collect();
-        let versions: Vec<Option<&str>> = self
-            .pending
-            .values()
-            .map(|value| value.version.as_deref())
-            .collect();
-        let modified: Vec<i64> = self
-            .pending
-            .values()
-            .map(|value| value.modified_ms)
-            .collect();
-        let mut tx = self.billing.pool.begin().await?;
-        let open: Option<Uuid> = query_scalar(
-            "SELECT id FROM crab_billing_payload_baselines WHERE id = $1 AND retirement_event IS NOT DISTINCT FROM $4
-               AND (($2::bigint IS NULL AND completed_at IS NULL AND source_sequence = $3)
-                    OR (completed_at IS NOT NULL AND projected_step = $2 AND EXISTS (
-                        SELECT 1 FROM crab_billing_payload_steps
-                        WHERE baseline = $1 AND step = $3 AND NOT applied))) FOR UPDATE",
-        )
-        .bind(self.id)
-        .bind(self.previous)
-        .bind(self.sequence)
-        .bind(self.retirement_event)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if open.is_none() {
+        let batch = (self.id, self.sequence, objects);
+        if !self
+            .billing
+            .inventory(Change::Stage(self.retirement_event, self.previous, batch))
+            .await?
+        {
             return Err(Error::Reconcile);
         }
-        let written = query(
-            "INSERT INTO crab_billing_payload_objects AS saved
-                (baseline, capture_sequence, object_key, family, payload_bytes, encoded_bytes,
-                 provider_etag, provider_version, provider_last_modified_ms)
-             SELECT $1, $9::bigint, observed.* FROM UNNEST($2::text[], $3::text[], $4::bigint[], $5::bigint[],
-                         $6::text[], $7::text[], $8::bigint[]) AS observed
-             ON CONFLICT (baseline, capture_sequence, object_key) DO UPDATE SET object_key = EXCLUDED.object_key
-             WHERE (saved.family, saved.payload_bytes, saved.encoded_bytes, saved.provider_etag,
-                    saved.provider_version, saved.provider_last_modified_ms)
-                 IS NOT DISTINCT FROM
-                   (EXCLUDED.family, EXCLUDED.payload_bytes, EXCLUDED.encoded_bytes, EXCLUDED.provider_etag,
-                    EXCLUDED.provider_version, EXCLUDED.provider_last_modified_ms)",
-        ).bind(self.id).bind(&keys).bind(&families).bind(&payloads).bind(&encoded)
-            .bind(&etags).bind(&versions).bind(&modified).bind(self.sequence).execute(&mut *tx).await?;
-        if written.rows_affected() != self.pending.len() as u64 {
-            return Err(Error::Reconcile);
-        }
-        tx.commit().await?;
-        self.pending.clear();
         Ok(())
     }
 }
