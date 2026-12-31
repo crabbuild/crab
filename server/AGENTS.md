@@ -233,9 +233,9 @@ Under `cells/repository/` unless the path says otherwise.
 
 | Owner path | Owns |
 | --- | --- |
-| `search/` | Shared issue/PR query grammar. |
+| `search/` | Issue/PR query grammar and Cell bindings. `server/crates/discussion-search` owns tokenization, quoting, count and text predicates, and ordering. |
 | `search/results/` | Tagged issue/PR results and the mixed list operation. |
-| `search/counts/` | Exact integer comment/reaction/interaction comparisons and ranges over the transactional index. |
+| `server/crates/discussion-search/src/counts.rs` | Exact integer comment/reaction/interaction comparisons and ranges over the transactional index. |
 | `search/navigation/` | Query edits and state destinations. Shares global-conjunction extraction, bounded destinations, and choice records between facets and state controls. |
 | `search/index/` | Transactional projections, full counts, sorting/query-bound cursors, and explicit bounded preparation. |
 | `search/index/locks.rs` | Projects persisted lock records for indexed filtering. |
@@ -244,7 +244,7 @@ Under `cells/repository/` unless the path says otherwise.
 | `search/people/` | Qualified identity digests, public name validation, and shared resolved bindings. |
 | `search/authors/` | Global author-facet destinations and personal-view selection. |
 | `search/contributions/` | Per-contribution qualified identities, text/FTS maintenance, canonical deletion triggers, and bounded five-source rebuilding. |
-| `search/text/` | Field scopes, text predicates, and relevance SQL. |
+| `server/crates/discussion-search/src/text.rs` | Field scopes, text predicates, and relevance SQL. |
 | `search/reviews/` | Reviewer predicates, transactional review/request projections, and bounded rebuild source cursors. Its `status/` owner binds source epochs and effective branch rules for repository-wide review status predicates and grammar-preserving menu choices. Tests stay beside it. |
 | `search/assignees/` | Stable-ID predicates, resolved binding validation, historical snapshot choices, and personal selection. |
 | `search/labels/` | Bounded active-label choices and include/exclude/no-label transitions. Reuses the canonical label decoder. |

@@ -1,4 +1,4 @@
-use super::order::{Direction, Sort, issue_order_sql};
+use crab_server_discussion_search::order::{Direction, Sort, issue_order_sql};
 use rusqlite::{Connection, StatementStatus};
 
 #[test]

@@ -1,6 +1,5 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
-mod order;
 #[cfg(test)]
 mod tests;
 pub(crate) mod work;
@@ -11,7 +10,8 @@ use crate::cells::repository::search::{
     Expression, Metadata, Query, Term, heads,
     text::{self, Fields},
 };
-pub(crate) use order::{Direction, Sort};
+use crab_server_discussion_search::order;
+pub(crate) use crab_server_discussion_search::order::{Direction, Sort};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

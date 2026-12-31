@@ -1,14 +1,14 @@
 #[derive(Clone, Copy, Debug, serde::Serialize)]
-pub(super) struct Fields(u8);
+pub struct Fields(u8);
 
 impl Fields {
     const TITLE_BIT: u8 = 1;
     const BODY: u8 = 2;
     const COMMENTS: u8 = 4;
-    pub(super) const TITLE: Self = Self(Self::TITLE_BIT);
-    pub(super) const ALL: Self = Self(Self::TITLE_BIT | Self::BODY | Self::COMMENTS);
+    pub const TITLE: Self = Self(Self::TITLE_BIT);
+    pub const ALL: Self = Self(Self::TITLE_BIT | Self::BODY | Self::COMMENTS);
 
-    pub(super) fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         let mut selected = 0;
         for field in value.to_ascii_lowercase().split(',') {
             selected |= match field {
@@ -25,7 +25,7 @@ impl Fields {
         Ok(Self(selected))
     }
 
-    pub(super) fn union(self, other: Self) -> Self {
+    pub fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
@@ -40,7 +40,7 @@ impl Fields {
         self.0 & Self::COMMENTS != 0
     }
 
-    pub(super) fn source(self) -> String {
+    pub fn source(self) -> String {
         let mut fields = self.header();
         if self.comments() {
             fields.push("comments");
@@ -54,11 +54,7 @@ impl Fields {
     }
 }
 
-pub(super) fn predicate(
-    text: &str,
-    fields: Fields,
-    mut bind: impl FnMut(&str) -> String,
-) -> String {
+pub fn predicate(text: &str, fields: Fields, mut bind: impl FnMut(&str) -> String) -> String {
     if text.chars().count() < 3 {
         // Trigram MATCH cannot represent one or two Unicode scalars. Keep
         // literal substring semantics, including non-ASCII comment bodies.
@@ -87,11 +83,7 @@ pub(super) fn predicate(
     format!("d.rowid IN ({})", sources.join(" UNION "))
 }
 
-pub(super) fn relevance(
-    text: &str,
-    fields: Fields,
-    mut bind: impl FnMut(&str) -> String,
-) -> String {
+pub fn relevance(text: &str, fields: Fields, mut bind: impl FnMut(&str) -> String) -> String {
     if text.chars().count() < 3 {
         return "0.0".into();
     }
@@ -112,7 +104,3 @@ pub(super) fn relevance(
 fn quote(text: &str) -> String {
     format!("\"{}\"", text.replace('"', "\"\""))
 }
-
-#[cfg(test)]
-#[path = "text_tests.rs"]
-mod tests;

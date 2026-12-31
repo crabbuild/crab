@@ -18,13 +18,13 @@ enum Comparison {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(super) struct Filter {
+pub struct Filter {
     metric: Metric,
     comparison: Comparison,
 }
 
 impl Filter {
-    pub(super) fn parse(qualifier: &str, value: &str) -> Result<Self, &'static str> {
+    pub fn parse(qualifier: &str, value: &str) -> Result<Self, &'static str> {
         let metric = match qualifier {
             "comments" => Metric::Comments,
             "reactions" => Metric::Reactions,
@@ -58,7 +58,7 @@ impl Filter {
         Ok(Self { metric, comparison })
     }
 
-    pub(super) fn sql(&self, mut bind: impl FnMut(i64) -> String) -> String {
+    pub fn sql(&self, mut bind: impl FnMut(i64) -> String) -> String {
         let field = match self.metric {
             Metric::Comments => "d.comments",
             Metric::Reactions => "d.reactions",
@@ -88,7 +88,3 @@ fn number(value: &str) -> Result<i64, &'static str> {
         .parse()
         .map_err(|_| "Count bound exceeds the maximum integer (9223372036854775807)")
 }
-
-#[cfg(test)]
-#[path = "counts_tests.rs"]
-mod tests;
