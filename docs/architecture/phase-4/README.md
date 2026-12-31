@@ -34,7 +34,7 @@ importing files in each direction.
 The one direct `Arc<Server>` argument is in [client](../../../server/src/cells/client.rs).
 LocalOwner and [enrollment](../../../server/src/cells/enrollment.rs) also
 hold weak references. Moving the client alone would retain those callbacks.
-[Address](../../../server/src/cells/address.rs) imports Actions and agent keys
+[Address](https://github.com/crabbuild/crab/blob/2e396faf681/server/src/cells/address.rs) imports Actions and agent keys
 plus Catalog and Xet partitions. Preserve its tagged JSON and namespace mapping.
 
 No other workspace package directly depends on `crab-server` in locked

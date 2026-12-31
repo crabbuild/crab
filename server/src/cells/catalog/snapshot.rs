@@ -15,7 +15,7 @@ pub(crate) const PAGE_BYTES: usize = 16 * 1024;
 // A fully escaped page can expand by six bytes per input byte. This batch
 // stays within the 2 MiB reply envelope even at that bound.
 pub(crate) const PAGE_BATCH: usize = 16;
-pub(crate) const SHARD_COUNT: u16 = 64;
+pub(crate) use crate::cells::address::catalog::SHARD_COUNT;
 pub(crate) const MAX_PAGES: usize = 1024;
 
 #[derive(Deserialize, Serialize)]

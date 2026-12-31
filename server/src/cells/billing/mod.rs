@@ -40,8 +40,7 @@ pub(crate) mod webhooks;
 pub(crate) use egress::{ImportEgress, ReserveEgress, SetEgress, Window};
 pub(crate) use uploads::{ConfigureUploads, Release, Reserve, Resize, Ticket};
 
-pub(in crate::cells) const CLASS: &str = "Billing";
-pub(in crate::cells) const NAMESPACE: &str = "BILLING";
+pub(super) use super::address::bindings::{BILLING_CLASS as CLASS, BILLING_NAMESPACE as NAMESPACE};
 
 pub(in crate::cells) fn initialize(context: &Transaction<'_>, create: bool) -> Result<()> {
     let exists = context.query(

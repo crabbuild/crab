@@ -2,23 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-const GLOBAL_PREFIX_BITS: u8 = 6;
 pub(crate) const XORB_REUSE_SECONDS: i64 = 22 * 24 * 60 * 60;
 pub(crate) const CANDIDATE_PAGE: usize = 16;
-
-impl Partition {
-    pub(crate) fn candidates(hash: &Hash) -> Self {
-        Self {
-            repository: Uuid::nil(),
-            bits: GLOBAL_PREFIX_BITS,
-            prefix: prefix(hash, GLOBAL_PREFIX_BITS),
-        }
-    }
-
-    pub(super) fn shared(self) -> bool {
-        self.repository.is_nil() && self.bits == GLOBAL_PREFIX_BITS
-    }
-}
 
 fn candidate_partition(context: &Transaction<'_>) -> Result<Partition> {
     context
@@ -173,7 +158,7 @@ impl Mutation for OfferXorb {
         let partition = partition(context)?;
         if credential.is_nil()
             || offer.source.is_nil()
-            || offer.source == partition.repository
+            || offer.source == partition.repository()
             || !partition.contains(&hash)
         {
             return Err(Error::Invalid("Xet reuse offer authority is invalid"));
