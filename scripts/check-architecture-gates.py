@@ -1839,6 +1839,13 @@ ALLOWED_SERVER_DEV_FIXTURES = {
     "crab-cache-server": {"crab-cli", "crab-cache-store"},
     "crab-s3-gateway": set(),
 }
+# Records feed both durable rows and submission digests. Their encoding must
+# remain usable without an HTTP stack or the server's generated UI bundle.
+CELL_RECORD_DEPENDENCIES = {"bytes", "serde", "serde_json", "thiserror"}
+CELL_RECORD_UI_OR_HTTP = re.compile(
+    r"\b(?:axum|http|hyper|crab_server_http|crab_server_assets)\s*::"
+    r"|\bcrate::(?:assets|server::http)\b|packages/ui/dist/|/assets\.rs\b"
+)
 CELL_RUNTIME_SERVER_SOURCE_PATHS = ("server/src", "server/crates")
 LEGACY_CELL_PACKAGES = frozenset(
     {"crab-cell-runtime", "crab-cell-app", "crab-cell-host", "crab-cell-peer-http", "crab-ltx", "cellule-runtime", "cellule-app", "cellule-host", "cellule-store", "cellule-ltx"}
@@ -1849,7 +1856,6 @@ LEGACY_CELL_IMPORT_PATTERNS = (
     "cellule_runtime::", "cellule_app::", "cellule_host::", "cellule_store::", "cellule_ltx::",
 )
 CELL_RUNTIME_SERVER_CONSTRUCTOR_PATTERNS = (
-    "Node::start_external(",
     "CellRuntime::new(",
     "CellRuntime::new_with_replica_host(",
     "CellRuntime::new_with_replica_host_requiring_node_lease(",
@@ -2332,6 +2338,8 @@ def check_product_crates(metadata: dict) -> bool:
         source = package["name"]
         for dependency in package["dependencies"]:
             target = dependency["name"]
+            if source == "crab-server-cell-records" and target not in CELL_RECORD_DEPENDENCIES:
+                errors.append(f"{source}: {target} is outside the record encoding dependencies")
             if target in private and private[target] != private.get(source, source):
                 errors.append(f"{source}: cannot use {target}, private to {private[target]}")
             if source in private and target in owners:
@@ -2642,6 +2650,9 @@ def check_cell_runtime_server_boundary(root: Path, metadata: dict) -> bool:
         for candidate in candidates:
             relative = rel(root, candidate)
             text = candidate.read_text(encoding="utf-8")
+            codec = relative == "server/src/cells/records.rs" or relative.startswith(
+                "server/crates/cell-records/"
+            )
             allowed_lines = rust_test_only_lines(text)
             if (
                 candidate.name == "tests.rs"
@@ -2650,18 +2661,28 @@ def check_cell_runtime_server_boundary(root: Path, metadata: dict) -> bool:
             ):
                 allowed_lines.update(range(1, len(text.splitlines()) + 1))
             for number, line in enumerate(text.splitlines(), start=1):
+                code = line.split("//", 1)[0]
+                if codec and CELL_RECORD_UI_OR_HTTP.search(code):
+                    violations.append(f"{relative}:{number}: record codecs must stay independent of HTTP and UI")
                 if any(pattern in line for pattern in LEGACY_CELL_IMPORT_PATTERNS):
                     violations.append(f"{relative}:{number}: {line.strip()}")
                 if (
-                    any(pattern in line for pattern in CELL_RUNTIME_SERVER_CONSTRUCTOR_PATTERNS)
-                    and number not in allowed_lines
+                    number not in allowed_lines
                     and relative != "server/src/cells/runtime.rs"
+                    and (
+                        # Renaming Node or taking a function pointer still transfers startup.
+                        re.search(r"::\s*start_external\b", code)
+                        or any(pattern in code for pattern in CELL_RUNTIME_SERVER_CONSTRUCTOR_PATTERNS)
+                    )
                 ):
                     violations.append(
                         f"{relative}:{number}: native Cellar construction belongs in cells/runtime.rs"
                     )
-            if relative == "server/src/server/mod.rs":
-                escaped = production_struct_fields(text, "Server") & CELL_RUNTIME_SERVER_COMPONENT_FIELDS
+            if re.search(r"\bstruct\s+Server\b", text):
+                production = "\n".join(
+                    line for number, line in enumerate(text.splitlines(), 1) if number not in allowed_lines
+                )
+                escaped = production_struct_fields(production, "Server") & CELL_RUNTIME_SERVER_COMPONENT_FIELDS
                 for field in sorted(escaped):
                     violations.append(
                         f"{relative}: production Server field {field!r} is a retired runtime component; retain native ownership inside Cellar"

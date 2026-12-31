@@ -113,6 +113,20 @@ by the [Cellar adapter driver](../../server/tests/actions/qualify_cellar.py).
 It does not expand macros or prove that a particular feature runs a test.
 Keep the focused Cargo checks for the affected targets.
 
+### Cell extraction checks
+
+Keep native startup in [the runtime owner](../../server/src/cells/runtime.rs).
+The [architecture gates](../../scripts/check-architecture-gates.py) scan both
+`server/src` and `server/crates` for retired components and misplaced startup.
+They inspect source text and Cargo metadata. Review indirect calls and
+macro expansion separately.
+
+Keep [record codecs](../../server/src/cells/records.rs) free of HTTP and UI
+inputs. The planned `crab-server-cell-records` package may directly use
+`bytes`, `serde`, `serde_json` and `thiserror`. Review additions across all
+dependency kinds. Register each internal edge in the workspace policy.
+Run `make architecture-check` from the repository root.
+
 ### 1. Protect CI coverage
 
 Test the [CI classifier](../../.github/workflows/rust.yml) with the old

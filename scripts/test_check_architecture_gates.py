@@ -21,6 +21,7 @@ class ProductCrateTests(unittest.TestCase):
             ("crab-server", "server"), ("crab-cli", "cli"), ("crab-types", "crates/crab-types"),
             ("crab-server-a", "server/crates/a"), ("crab-server-b", "server/crates/b"),
             ("crab-cli-c", "cli/crates/c"),
+            ("crab-server-cell-records", "server/crates/cell-records"),
         ]:
             package = {"name": name, "manifest_path": f"/repo/{directory}/Cargo.toml",
                        "publish": [], "dependencies": []}
@@ -48,6 +49,15 @@ class ProductCrateTests(unittest.TestCase):
             for kind in (None, "dev", "build"):
                 with self.subTest(source=source, target=target, kind=kind):
                     self.assertEqual(self.check(source, target, kind), allowed)
+
+    def test_record_codec_dependencies_stay_limited_to_encoding(self):
+        for kind in (None, "build", "dev"):
+            for target in ("bytes", "serde", "serde_json", "thiserror"):
+                with self.subTest(target=target, kind=kind):
+                    self.assertTrue(self.check("crab-server-cell-records", target, kind))
+            for target in ("axum", "http", "crab-server-assets", "crab-server-http", "crab-server"):
+                with self.subTest(target=target, kind=kind):
+                    self.assertFalse(self.check("crab-server-cell-records", target, kind))
 
     def test_product_library_identity(self):
         for change in ({"publish": None}, {"name": "crab-a"},
@@ -204,6 +214,13 @@ class WorkspaceDependencyTests(unittest.TestCase):
         package.update(dependencies=dependencies, features=features or {})
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return GATES.check_workspace_dependency_policy({"packages": packages})
+
+    def test_private_sibling_still_needs_a_registered_workspace_edge(self):
+        for kind in (None, "dev", "build"):
+            edge = {"name": "crab-server-dataset-filter", "kind": kind,
+                    "rename": "filter", "optional": True, "target": "cfg(unix)"}
+            with self.subTest(kind=kind):
+                self.assertFalse(self.workspace_policy("crab-server-discussion-search", [edge]))
 
     def test_storage_fixture_overlay_is_dev_only_on_an_existing_allowed_edge(self):
         native = {"name": "crab-storage", "kind": None, "features": [], "uses_default_features": False}
@@ -435,6 +452,28 @@ class CellarBoundaryTests(unittest.TestCase):
         ]:
             with self.subTest(relative=relative):
                 self.assertEqual(self.check_source(source, relative=relative), expected)
+
+    def test_aliased_native_start_cannot_move_to_a_private_crate(self):
+        source = "use cellule::sdk::Node as Local;\nfn boot() { let start = Local::start_external; }"
+        self.assertFalse(self.check_source(source, relative="server/crates/sample/src/lib.rs"))
+
+    def test_unrelated_external_work_and_startup_docs_are_allowed(self):
+        source = "// See Node::start_external in runtime.rs\nfn work() { Jobs::start_external_job(); }"
+        self.assertTrue(self.check_source(source, relative="server/crates/sample/src/lib.rs"))
+
+    def test_private_server_fields_are_checked_only_in_production(self):
+        path = "server/crates/sample/src/state.rs"
+        retired = "struct Server { follower_store: FollowerStore }"
+        self.assertFalse(self.check_source(retired, relative=path))
+        self.assertTrue(self.check_source("#[cfg(test)]\nmod tests {\n" + retired + "\n}", relative=path))
+
+    def test_codec_source_cannot_embed_ui_or_import_routes(self):
+        for path in ("server/src/cells/records.rs", "server/crates/cell-records/src/lib.rs"):
+            for source in ('include_bytes!("../../../packages/ui/dist/index.html");',
+                           'include!(concat!(env!("OUT_DIR"), "/assets.rs"));',
+                           "use crate::assets;", "use axum::Router;"):
+                with self.subTest(path=path, source=source):
+                    self.assertFalse(self.check_source(source, relative=path))
 
     def test_product_catalog_and_routing_stay_outside_native_ownership(self):
         self.assertTrue(self.check_source(
