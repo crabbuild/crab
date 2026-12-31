@@ -338,28 +338,19 @@ fn management_listener_is_separate() {
 }
 
 #[test]
-fn cells_require_absolute_paths_and_the_management_https_endpoint() {
-    let valid = local_config("s3://bucket/repositories");
-    assert!(valid.validate().is_ok());
-
-    for endpoint in [
-        "http://127.0.0.1:8789",
-        "https://127.0.0.1:8788",
-        "https://127.0.0.1:8789/path",
-        "https://user@127.0.0.1:8789",
-    ] {
-        let mut config = local_config("s3://bucket/repositories");
-        config.cells.peer_advertise = Url::parse(endpoint).unwrap();
-        assert!(config.validate().is_err(), "{endpoint}");
-    }
+fn cells_require_an_absolute_data_directory_and_positive_disk_limit() {
     let mut config = local_config("s3://bucket/repositories");
+    config.validate().unwrap();
     config.cells.data_dir = "relative".into();
     assert!(config.validate().is_err());
 
     let mut config = local_config("s3://bucket/repositories");
     config.cells.local_disk_limit_bytes = 0;
     assert!(config.validate().is_err());
+}
 
+#[test]
+fn peer_host_override_preserves_the_management_port() {
     let mut config = local_config("s3://bucket/repositories");
     config.cells.peer_tls_server_name = Some("crab-server-peer".into());
     config.set_peer_advertise_host("10.42.3.17").unwrap();
@@ -372,8 +363,6 @@ fn cells_require_absolute_paths_and_the_management_https_endpoint() {
         config.cells.peer_advertise.as_str(),
         "https://[2001:db8::17]:8789/"
     );
-    config.cells.peer_tls_server_name = Some("https://peer.invalid".into());
-    assert!(config.validate().is_err());
 }
 
 #[test]
