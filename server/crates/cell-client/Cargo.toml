@@ -1,0 +1,16 @@
+[package]
+name = "crab-server-cell-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded requests, typed receipts and Cell retry decisions."
+publish = false
+
+[dependencies]
+bytes = { workspace = true }
+crab-server-cell-protocol = { workspace = true }
+http = "1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
