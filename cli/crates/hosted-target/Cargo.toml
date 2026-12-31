@@ -1,0 +1,11 @@
+[package]
+name = "crab-cli-hosted-target"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Crab Server host and repository selection for the CLI."
+publish = false
+
+[dependencies]
+url = { workspace = true }

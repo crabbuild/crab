@@ -23,6 +23,7 @@ mod xet;
 
 use clap::{Args, Subcommand};
 use crab_auth::token_cache::{ServerLogin, ServerLogins};
+use crab_cli_hosted_target::authority;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
@@ -176,23 +177,6 @@ pub enum Auth {
         generation: Option<Uuid>,
         operation: String,
     },
-}
-
-fn authority(value: &str) -> std::result::Result<String, &'static str> {
-    let invalid = "expected an HTTPS hostname or hostname:port";
-    if value.is_empty()
-        || value.ends_with(':')
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b))
-    {
-        return Err(invalid);
-    }
-    let url = url::Url::parse(&format!("https://{value}")).map_err(|_| invalid)?;
-    if url.port() == Some(0) || url.host_str().is_none() {
-        return Err(invalid);
-    }
-    Ok(url[url::Position::BeforeHost..url::Position::AfterPort].to_owned())
 }
 
 fn select<'a>(
@@ -470,32 +454,6 @@ impl Auth {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn server_authority_canonicalizes_https_without_accepting_credentials_or_paths() {
-        for (value, expected) in [
-            ("HOST.test:443", "host.test"),
-            ("host.test:8443", "host.test:8443"),
-            ("[::1]:9443", "[::1]:9443"),
-        ] {
-            assert_eq!(authority(value).unwrap(), expected);
-        }
-        for value in [
-            "",
-            "http://host.test",
-            "host.test/",
-            "alice@host.test",
-            "host.test?token",
-            "host.test#",
-            "host.test:0",
-            "host.test:",
-            "host.test:65536",
-            "host.test%2fuser",
-            "host.test\\user",
-        ] {
-            assert!(authority(value).is_err(), "{value}");
-        }
-    }
 
     #[test]
     fn only_a_single_server_login_can_be_inferred() {

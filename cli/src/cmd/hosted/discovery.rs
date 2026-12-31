@@ -6,7 +6,7 @@ use super::{
     Accounts, Client, Error, Options, Result,
     collaboration::{Kind, Limit, Target, field, safe, scoped_search},
     pr::validate_oid,
-    repo, select, snapshot,
+    select, snapshot,
 };
 
 pub(super) fn url(path: &str, params: &[(&str, &str)]) -> String {
@@ -202,7 +202,7 @@ impl Search {
                 let client = workspace(&accounts, &target.options)?;
                 let mut params = vec![("q", words.as_str())];
                 if let Some(owner) = &terms.owner {
-                    if !repo::component(owner) {
+                    if !crab_cli_hosted_target::component(owner) {
                         return Err(Error::Input("Expected an owner name").into());
                     }
                     params.push(("scope", owner));

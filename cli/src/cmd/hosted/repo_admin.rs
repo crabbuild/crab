@@ -2,10 +2,11 @@
 use super::{
     Accounts, Client, Error, Options, Result,
     collaboration::{Repository, field},
-    repo::{component, resolve},
+    repo::resolve,
     select,
 };
 use clap::{Args, Subcommand};
+use crab_cli_hosted_target::component;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::IsTerminal, time::Duration};
 use uuid::Uuid;

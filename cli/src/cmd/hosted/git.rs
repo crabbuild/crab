@@ -214,7 +214,7 @@ pub(crate) async fn read_transport(
     remote: &str,
     skip_smudge: Option<bool>,
 ) -> Result<Option<Command>> {
-    let Some((host, full)) = repo::remote(url) else {
+    let Some((host, full)) = crab_cli_hosted_target::remote(url) else {
         return Ok(None);
     };
     let accounts = snapshot()?;

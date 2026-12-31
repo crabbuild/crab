@@ -1,5 +1,5 @@
 //! Upload-only Git LFS custom transfer adapter for Crab Server.
-use super::{Error, Result, ServerLogin, client, git, repo};
+use super::{Error, Result, ServerLogin, client, git};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crab_xet::chunker::GearChunker;
 use serde::{Deserialize, Serialize};
@@ -292,7 +292,7 @@ async fn transfer(
 
 pub(super) async fn run(host: &str, full: &str, login: &ServerLogin) -> Result<()> {
     let url = format!("https://{host}/git/{full}.git");
-    if repo::remote(&url)
+    if crab_cli_hosted_target::remote(&url)
         .as_ref()
         .is_none_or(|(h, r)| h != host || r != full)
     {

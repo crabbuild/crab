@@ -24,12 +24,7 @@ pub(super) struct Repository<'a> {
 impl Target {
     pub(super) async fn resolve<'a>(&self, accounts: &'a Accounts) -> Result<Repository<'a>> {
         let hostname = self.options.hostname.as_deref();
-        let (host, full) = if let Some(name) = &self.repo {
-            let (host, full) = repo::target(name, hostname)?;
-            (select(accounts, host.as_deref())?.0.to_owned(), full)
-        } else {
-            repo::infer(accounts, hostname).await?
-        };
+        let (host, full) = repo::resolve(accounts, hostname, None, self.repo.as_deref()).await?;
         let (host, login) = accounts
             .get_key_value(&host)
             .ok_or(Error::Access("No login for that server"))?;

@@ -1782,6 +1782,7 @@ DELETED_WORKFLOW_REEXPORT_ADAPTER_FORBIDDEN_PATTERNS = {
     "pub use yaml::",
 }
 PRIVATE_INTERNAL_PACKAGES = {
+    "crab-cli-hosted-target",
     "crab-server-iceberg-metadata",
     "crab-server-graphql",
     "crab-server-dataset-schema",
@@ -1910,8 +1911,10 @@ WORKSPACE_DEPENDENCY_POLICY = {
             "crab-remote",
         },
     },
+    "crab-cli-hosted-target": {},
     "crab-cli": {
         "normal": {
+            "crab-cli-hosted-target",
             "crab-auth",
             "crab-auth-store",
             "crab-cache",
@@ -2035,6 +2038,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
     "crab-xtask": {},
 }
 WORKSPACE_DEPENDENCY_PATHS = {
+    "crab-cli-hosted-target": "cli/crates/hosted-target",
     "crab-server-iceberg-metadata": "server/crates/iceberg-metadata",
     "crab-server-graphql": "server/crates/graphql",
     "crab-server-dataset-schema": "server/crates/dataset-schema",

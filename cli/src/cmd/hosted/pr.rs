@@ -3,7 +3,7 @@ use super::{
     collaboration::{DETAILS, Kind, List, PULL_FIELDS, Repository, Target, field},
     git,
     pr_workflow::{self, Workflow},
-    repo, snapshot,
+    snapshot,
 };
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -233,7 +233,8 @@ impl Pr {
             Self::Checkout(_) => {
                 require_checkout(repo).await?;
                 let full = field(&pr["headRepository"], "nameWithOwner")?;
-                let (_, name) = repo::target(full, Some(repo.client.host))?;
+                let (_, name) = crab_cli_hosted_target::target(full, Some(repo.client.host))
+                    .map_err(Error::Input)?;
                 if name != full {
                     return Err(Error::Invalid("Invalid head repository"));
                 }
@@ -403,7 +404,10 @@ async fn create(
         let (owner, name) = source
             .split_once('/')
             .ok_or(Error::Input("For a fork specify OWNER/REPO:BRANCH"))?;
-        if !repo::component(owner) || !repo::component(name) || branch.contains(':') {
+        if !crab_cli_hosted_target::component(owner)
+            || !crab_cli_hosted_target::component(name)
+            || branch.contains(':')
+        {
             return Err(Error::Input("Invalid fork or branch"));
         }
         let fork = repo
@@ -465,7 +469,7 @@ async fn require_checkout(repo: &Repository<'_>) -> Result<()> {
     let matches = git::remotes()
         .await?
         .iter()
-        .filter_map(|url| repo::remote(url))
+        .filter_map(|url| crab_cli_hosted_target::remote(url))
         .any(|(host, full)| host == repo.client.host && full.eq_ignore_ascii_case(&repo.full));
     if !matches {
         return Err(Error::Input(

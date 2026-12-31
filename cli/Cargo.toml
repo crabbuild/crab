@@ -154,6 +154,7 @@ gix-all = [
 ]
 
 [dependencies]
+crab-cli-hosted-target = { workspace = true }
 apache-avro = "0.21"
 # Shared cross-crate contracts.
 crab-auth = { workspace = true, features = ["aws-oidc-client", "azure-entra-client", "crab-auth-client", "gcp-workload-identity-client"] }
@@ -397,7 +398,7 @@ rust_decimal = "1"
 quick-xml = { version = "0.37", features = ["serialize"] }
 
 # URL parsing for credential redaction.
-url = "2.5"
+url = { workspace = true }
 
 # Parquet footer parsing for format-aware diff annotations and inventory report consumption.
 parquet = { version = "55", default-features = false, features = ["arrow", "snap", "lz4"] }
