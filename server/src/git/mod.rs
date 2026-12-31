@@ -71,6 +71,9 @@ pub(crate) enum GitError {
     Request(&'static str),
     #[error("repository not found")]
     NotFound,
+    #[cfg(feature = "git-assembly-qualification")]
+    #[error("Git delivery authorization failed")]
+    Delivery(#[source] Box<crate::app::Error>),
     #[error("Git transport is busy")]
     Busy,
     #[error("Git transport was cancelled")]
@@ -831,7 +834,12 @@ async fn fetch(
             #[cfg(feature = "git-assembly-qualification")]
             if qualify && matches!(ready, Ready::Finished(_)) {
                 let principal = principal.as_ref().ok_or(GitError::NotFound)?;
-                let grant = crate::app::membership(&server, principal, &entry).await?;
+                let grant = crate::app::membership(&server, principal, &entry)
+                    .await
+                    .map_err(|error| match error {
+                        crate::app::Error::NotFound => GitError::NotFound,
+                        error => GitError::Delivery(Box::new(error)),
+                    })?;
                 if !grant.principal.can_read(entry.id) || !principal.is_admitted(&server).await {
                     return Err(GitError::NotFound);
                 }

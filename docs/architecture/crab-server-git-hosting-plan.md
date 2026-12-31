@@ -366,7 +366,7 @@ building the embedded UI, run the
 [issuer crash test](../../server/src/git/retention_process_tests.rs).
 
 ```sh
-cargo test -p crab-server --lib --locked --features git-assembly-qualification \
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked --features git-assembly-qualification \
   rustfs_worker_keeps_sources_but_rejects_output_after_issuer_death -- --ignored
 ```
 
@@ -450,9 +450,9 @@ The local two-node test checks capacity refusal and cancellation while
 storage reads are held.
 
 ```sh
-cargo test -p crab-server --lib --locked --features git-assembly-qualification \
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked --features git-assembly-qualification \
   peer_refusal_keeps_local_admission_and_disconnect_drains_storage
-cargo test -p crab-server --lib --locked --features git-assembly-qualification \
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked --features git-assembly-qualification \
   rustfs_peer_executes_an_owner_job_over_mutual_tls -- --ignored
 ```
 
@@ -536,18 +536,20 @@ python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --nodes 2 \
 The flag enables fetch tracing. The runner compares the counts of offers,
 acceptances and verified completions with the total producers, candidates,
 encoded selections and generated packs across both routes. It rejects an
-empty sample, refusals, worker cancellations, local builds and incomplete attempts. Waiters can
-share a single producer. The counts cover the measurement window and do
+empty sample, refusals, worker cancellations, local builds and incomplete
+attempts. Waiters can share a single producer. The counts cover the measurement window and do
 not identify individual clients. Keep the regular client success and
 mirror integrity checks. Measure performance separately without tracing.
 
 Run the [two-node Git tests](../../server/src/server/peer_e2e_tests/push_log_assembly.rs)
 from the repository root after building the UI. These use two native
 Cellule nodes, real HTTP and private mutual TLS in one process, a local
-Cell bucket and an in-memory Git object store.
+Cell bucket and an in-memory Git object store. Use the same 8 MiB worker
+stack as the [server runtime](../../server/src/main.rs) and CI. The default
+test stack can overflow during native Git publication.
 
 ```sh
-cargo nextest run -p crab-server --locked --lib --features git-assembly-qualification \
+RUST_MIN_STACK=8388608 cargo nextest run -p crab-server --locked --lib --features git-assembly-qualification \
   --test-threads 1 -E 'test(peer_e2e_tests::push_log::assembly::)'
 ```
 
@@ -841,6 +843,7 @@ and keep scratch data on the mounted volume.
 ```sh
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
+export RUST_MIN_STACK=8388608
 cargo nextest run -p crab-server --locked --lib \
   -E 'test(peer_e2e_tests::push_log::) | test(git::receive::tests::) | test(git_log::tests::) | test(logged_pushes::) | test(git::receive::push_log::)'
 cargo nextest run -p crab-server --locked --lib \
