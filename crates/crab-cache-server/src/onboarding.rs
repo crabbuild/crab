@@ -1304,7 +1304,7 @@ crab doctor --cache-service-active-probe --json
 ```bash
 make cache-service-onboarding-rustfs-smoke
 make cache-service-release-gate \
-  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=../cache-service-release-evidence \
+  CACHE_SERVICE_RELEASE_EVIDENCE_DIR=cache-service-release-evidence \
   CACHE_SERVICE_RELEASE_EXPECTED_RUN_ID=gha-<github-run-id>-<attempt>
 ```
 "#,

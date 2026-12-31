@@ -93,7 +93,7 @@ fn makefile_exposes_cache_service_release_gate_and_hosted_dispatch() {
 
     for needle in [
         "make cache-service-release-gate",
-        "CACHE_SERVICE_RELEASE_EVIDENCE_DIR ?= ../cache-service-release-evidence",
+        "CACHE_SERVICE_RELEASE_EVIDENCE_DIR ?= cache-service-release-evidence",
         "CACHE_SERVICE_RELEASE_EXPECTED_RUN_ID ?=",
         "CACHE_SERVICE_RELEASE_VERIFY_OUTPUT ?= cache-service-release-evidence-verify.json",
         "CACHE_SERVICE_RELEASE_DOCTOR_TEXT_OUTPUT ?= cache-service-release-evidence-doctor.txt",
