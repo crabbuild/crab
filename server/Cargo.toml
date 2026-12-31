@@ -24,6 +24,7 @@ crab-server-cell-records = { workspace = true }
 crab-server-cell-protocol = { workspace = true }
 crab-server-cell-application = { workspace = true }
 crab-server-cell-client = { workspace = true }
+crab-server-xet-index = { workspace = true }
 crab-server-dataset-filter = { workspace = true }
 crab-server-dataset-schema = { workspace = true }
 datafusion = { workspace = true }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 mod tests;
 
 pub trait Registered<const WRITE: bool> {
-    type Context<'a>;
+    type Context<'a>: ?Sized;
     type Error: From<serde_json::Error>;
     const NAME: &'static str;
 }

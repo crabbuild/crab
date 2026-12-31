@@ -140,7 +140,7 @@ pub(super) fn revision(context: &Transaction<'_>, target: Address) -> Result<u64
         Address::Billing => "SELECT app_revision FROM billing_identity WHERE singleton = 1",
         Address::Tenant(_) => "SELECT app_revision FROM tenant_identity WHERE singleton = 1",
         Address::Catalog(_) => return catalog::revision(context),
-        Address::XetIndex(_) => return xet_index::revision(context),
+        Address::XetIndex(_) => return xet_index::revision(context).map_err(Error::from),
         Address::PackageRegistryCatalog => {
             "SELECT app_revision FROM package_registry_catalog_identity WHERE singleton = 1"
         }

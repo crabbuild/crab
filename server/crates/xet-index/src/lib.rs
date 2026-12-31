@@ -1,22 +1,55 @@
 //! Durable, repository-scoped placement projections of verified Xet catalogs.
 
-pub(crate) use crab_server_cell_protocol::xet_index::{Hash, Partition};
+pub use crab_server_cell_protocol::xet_index::{Hash, Partition};
 use std::collections::BTreeSet;
 
 use crab_metadata::capsule_protocol::XorbCatalogEntry;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{
-    Error, Result,
-    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
+pub use cellule_native::sql::Value as SqlValue;
+use crab_server_cell_application::{
+    Mutation, MutationResult, OperationId, Read, Registered, invoke_mutation, invoke_read,
 };
+use serde_json::Value;
 
-pub(super) use crab_server_cell_protocol::bindings::{
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("invalid Xet index request: {0}")]
+    Invalid(&'static str),
+    #[error("Xet index requires initialization")]
+    NotInitialized,
+    #[error("Xet index JSON encoding failed")]
+    Json(#[from] serde_json::Error),
+    #[error("Xet index storage failed")]
+    Storage(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Operations on the caller's existing transaction. Counters and partition
+/// identity share its commit boundary with SQL placements and command receipts.
+pub trait Store {
+    fn query(&self, sql: &str, parameters: &[SqlValue]) -> Result<Vec<Vec<SqlValue>>>;
+
+    fn install_schema(&self, schema: &str) -> Result<()>;
+
+    fn partition(&self, key: &str) -> Result<Option<Partition>>;
+
+    fn put_partition(&self, key: &str, value: &Partition) -> Result<()>;
+
+    fn counter(&self, key: &str) -> Result<Option<u64>>;
+
+    fn put_counter(&self, key: &str, value: &u64) -> Result<()>;
+
+    fn now_ms(&self) -> i64;
+}
+
+pub use crab_server_cell_protocol::bindings::{
     XET_INDEX_CLASS as CLASS, XET_INDEX_NAMESPACE as NAMESPACE,
 };
-pub(super) const INDEX_BYTES: u64 = 5_000_000_000;
-pub(crate) const CHUNK_BATCH: usize = 2048;
+pub const INDEX_BYTES: u64 = 5_000_000_000;
+pub const CHUNK_BATCH: usize = 2048;
 const IDENTITY: &str = "xet-index/v1/partition";
 const REVISION: &str = "xet-index/v1/revision";
 const EPOCH: &str = "xet-index/v1/epoch";
@@ -24,7 +57,7 @@ const MAX_MEMBERS: usize = 8192;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Position {
+pub struct Position {
     pub root: String,
     pub members: BTreeSet<String>,
 }
@@ -52,12 +85,16 @@ impl Position {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct Ticket {
+pub struct Ticket {
     epoch: u64,
     revision: u64,
 }
 
 impl Ticket {
+    pub fn epoch(self) -> u64 {
+        self.epoch
+    }
+
     fn validate(self) -> Result<()> {
         if self.epoch == 0 || self.revision < self.epoch {
             return Err(Error::Invalid("invalid Xet index publication ticket"));
@@ -73,7 +110,7 @@ struct Snapshot {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) enum Plan {
+pub enum Plan {
     Ready(Ticket),
     Build {
         ticket: Ticket,
@@ -81,18 +118,18 @@ pub(crate) enum Plan {
     },
 }
 
-pub(crate) struct Current;
+pub struct Current;
 
-pub(crate) struct Begin;
+pub struct Begin;
 
-pub(crate) struct Publish;
+pub struct Publish;
 
 impl Read for Current {
     const CLASS: &str = CLASS;
     type Input = Position;
     type Output = Option<Ticket>;
 
-    fn execute(context: &mut Transaction<'_>, position: Position) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, position: Position) -> Result<Self::Output> {
         directory(context)?;
         let ready = snapshot(context, "ready")?;
         let working = snapshot(context, "working")?;
@@ -112,7 +149,10 @@ impl Mutation for Begin {
     type Input = Position;
     type Output = Plan;
 
-    fn execute(context: &mut Transaction<'_>, position: Position) -> Result<MutationResult<Plan>> {
+    fn execute(
+        context: &mut Self::Context<'_>,
+        position: Position,
+    ) -> Result<MutationResult<Plan>> {
         directory(context)?;
         position.validate()?;
         let ready = snapshot(context, "ready")?;
@@ -151,7 +191,7 @@ impl Mutation for Publish {
     type Input = Ticket;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, ticket: Ticket) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Self::Context<'_>, ticket: Ticket) -> Result<MutationResult<bool>> {
         directory(context)?;
         let Some(work) = snapshot(context, "working")?.filter(|work| work.ticket == ticket) else {
             return Ok(MutationResult::Rejected(false));
@@ -163,35 +203,35 @@ impl Mutation for Publish {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) enum Rows {
+pub enum Rows {
     Chunks(Vec<(Hash, Hash)>),
     Xorb(Hash, XorbCatalogEntry),
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct WriteBatch {
+pub struct WriteBatch {
     pub ticket: Ticket,
     pub rows: Rows,
 }
 
-pub(crate) struct Write;
+pub struct Write;
 
 impl Mutation for Write {
     const CLASS: &str = CLASS;
     type Input = WriteBatch;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, batch: WriteBatch) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Self::Context<'_>, batch: WriteBatch) -> Result<MutationResult<bool>> {
         let partition = partition(context)?;
         batch.ticket.validate()?;
-        let epoch = context.document::<u64>(EPOCH)?.unwrap_or_default();
+        let epoch = context.counter(EPOCH)?.unwrap_or_default();
         if batch.ticket.epoch < epoch {
             return Ok(MutationResult::Rejected(false));
         }
         if batch.ticket.epoch > epoch {
             context.query("DELETE FROM xet_chunks", &[])?;
             context.query("DELETE FROM xet_xorbs", &[])?;
-            context.put_document(EPOCH, &batch.ticket.epoch)?;
+            context.put_counter(EPOCH, &batch.ticket.epoch)?;
         }
         let revision = sql_revision(batch.ticket.revision)?;
         match batch.rows {
@@ -229,21 +269,21 @@ impl Mutation for Write {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct PlacementQuery {
+pub struct PlacementQuery {
     pub ticket: Ticket,
     pub hash: Hash,
 }
 
-pub(crate) struct Chunk;
+pub struct Chunk;
 
-pub(crate) struct Xorb;
+pub struct Xorb;
 
 impl Read for Chunk {
     const CLASS: &str = CLASS;
     type Input = PlacementQuery;
     type Output = Option<Hash>;
 
-    fn execute(context: &mut Transaction<'_>, query: PlacementQuery) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, query: PlacementQuery) -> Result<Self::Output> {
         lookup(
             context,
             query,
@@ -263,7 +303,7 @@ impl Read for Xorb {
     type Input = PlacementQuery;
     type Output = Option<XorbCatalogEntry>;
 
-    fn execute(context: &mut Transaction<'_>, query: PlacementQuery) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, query: PlacementQuery) -> Result<Self::Output> {
         lookup(
             context,
             query,
@@ -277,24 +317,24 @@ impl Read for Xorb {
 // File identities record verified bytes. A catalog rebuild clears placements,
 // but cannot change the identity of a file selected by its immutable hash.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
+pub struct FileIdentity {
     pub hash: Hash,
     pub sha256: Hash,
     pub size: u64,
 }
 
-pub(crate) struct RecordFileIdentities;
+pub struct RecordFileIdentities;
 
-pub(crate) struct FileIdentities;
+pub struct FileIdentities;
 
-pub(crate) struct FilesBySha;
+pub struct FilesBySha;
 
 impl Read for FilesBySha {
     const CLASS: &str = CLASS;
     type Input = Vec<Hash>;
     type Output = Vec<FileIdentity>;
 
-    fn execute(context: &mut Transaction<'_>, hashes: Self::Input) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, hashes: Self::Input) -> Result<Self::Output> {
         if partition(context)?.is_directory() || !(1..=CHUNK_BATCH).contains(&hashes.len()) {
             return Err(Error::Invalid(
                 "Xet file lookup exceeds the batch or partition bounds",
@@ -306,7 +346,7 @@ impl Read for FilesBySha {
                 "SELECT hash, size FROM xet_file_identities WHERE sha256 = ? ORDER BY hash LIMIT 1",
                 &[SqlValue::Blob(sha256.into())],
             )?;
-            match result.rows.first().map(Vec::as_slice) {
+            match result.first().map(Vec::as_slice) {
                 None => {}
                 Some([SqlValue::Blob(hash), SqlValue::Integer(size)]) => {
                     let invalid = || Error::Invalid("stored Xet file identity is invalid");
@@ -324,16 +364,16 @@ impl Read for FilesBySha {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub(crate) struct CopySource {
+pub struct CopySource {
     pub repository: Uuid,
     pub source_epoch: u32,
     pub target_epoch: u32,
     pub identity: FileIdentity,
 }
 
-pub(crate) struct RecordCopies;
+pub struct RecordCopies;
 
-pub(crate) struct StagedCopies;
+pub struct StagedCopies;
 
 impl Mutation for RecordCopies {
     const CLASS: &str = CLASS;
@@ -341,7 +381,7 @@ impl Mutation for RecordCopies {
     type Output = ();
 
     fn execute(
-        context: &mut Transaction<'_>,
+        context: &mut Self::Context<'_>,
         (credential, copies): Self::Input,
     ) -> Result<MutationResult<()>> {
         check_identity_batch(
@@ -379,7 +419,7 @@ impl Read for StagedCopies {
     type Output = Vec<CopySource>;
 
     fn execute(
-        context: &mut Transaction<'_>,
+        context: &mut Self::Context<'_>,
         (credential, hashes): Self::Input,
     ) -> Result<Self::Output> {
         check_identity_batch(context, hashes.len(), hashes.iter())?;
@@ -393,7 +433,7 @@ impl Read for StagedCopies {
                     SqlValue::Integer(context.now_ms()),
                 ],
             )?;
-            match result.rows.first().map(Vec::as_slice) {
+            match result.first().map(Vec::as_slice) {
                 None => {}
                 Some([SqlValue::Blob(bytes)]) => found.push(serde_json::from_slice(bytes)?),
                 _ => return Err(Error::Invalid("stored Xet copy authority is invalid")),
@@ -408,7 +448,10 @@ impl Mutation for RecordFileIdentities {
     type Input = Vec<FileIdentity>;
     type Output = ();
 
-    fn execute(context: &mut Transaction<'_>, entries: Self::Input) -> Result<MutationResult<()>> {
+    fn execute(
+        context: &mut Self::Context<'_>,
+        entries: Self::Input,
+    ) -> Result<MutationResult<()>> {
         check_identity_batch(
             context,
             entries.len(),
@@ -441,7 +484,7 @@ impl Read for FileIdentities {
     type Input = Vec<Hash>;
     type Output = Vec<FileIdentity>;
 
-    fn execute(context: &mut Transaction<'_>, hashes: Self::Input) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, hashes: Self::Input) -> Result<Self::Output> {
         check_identity_batch(context, hashes.len(), hashes.iter())?;
         hashes
             .into_iter()
@@ -451,7 +494,7 @@ impl Read for FileIdentities {
 }
 
 fn check_identity_batch<'a>(
-    context: &Transaction<'_>,
+    context: &dyn Store,
     count: usize,
     mut keys: impl Iterator<Item = &'a Hash>,
 ) -> Result<()> {
@@ -464,13 +507,13 @@ fn check_identity_batch<'a>(
     Ok(())
 }
 
-fn file_identity(context: &Transaction<'_>, hash: Hash) -> Result<Option<FileIdentity>> {
+fn file_identity(context: &dyn Store, hash: Hash) -> Result<Option<FileIdentity>> {
     let result = context.query(
         "SELECT sha256, size FROM xet_file_identities WHERE hash = ?",
         &[SqlValue::Blob(hash.into())],
     )?;
     let invalid = || Error::Invalid("stored Xet file identity is invalid");
-    match result.rows.into_iter().next().as_deref() {
+    match result.into_iter().next().as_deref() {
         None => Ok(None),
         Some([SqlValue::Blob(sha256), SqlValue::Integer(size)]) => {
             let sha256 = sha256.as_slice().try_into().map_err(|_| invalid())?;
@@ -481,12 +524,12 @@ fn file_identity(context: &Transaction<'_>, hash: Hash) -> Result<Option<FileIde
     }
 }
 
-fn lookup(context: &Transaction<'_>, query: PlacementQuery, sql: &str) -> Result<Option<Vec<u8>>> {
+fn lookup(context: &dyn Store, query: PlacementQuery, sql: &str) -> Result<Option<Vec<u8>>> {
     if !partition(context)?.contains(&query.hash) {
         return Err(Error::Invalid("Xet lookup belongs to another partition"));
     }
     query.ticket.validate()?;
-    if context.document::<u64>(EPOCH)? != Some(query.ticket.epoch) {
+    if context.counter(EPOCH)? != Some(query.ticket.epoch) {
         return Ok(None);
     }
     let result = context.query(
@@ -497,7 +540,6 @@ fn lookup(context: &Transaction<'_>, query: PlacementQuery, sql: &str) -> Result
         ],
     )?;
     match result
-        .rows
         .into_iter()
         .next()
         .and_then(|row| row.into_iter().next())
@@ -508,14 +550,14 @@ fn lookup(context: &Transaction<'_>, query: PlacementQuery, sql: &str) -> Result
     }
 }
 
-fn partition(context: &Transaction<'_>) -> Result<Partition> {
+fn partition(context: &dyn Store) -> Result<Partition> {
     context
-        .document::<Partition>(IDENTITY)?
+        .partition(IDENTITY)?
         .filter(|partition| !partition.shared())
         .ok_or(Error::NotInitialized)
 }
 
-fn directory(context: &Transaction<'_>) -> Result<()> {
+fn directory(context: &dyn Store) -> Result<()> {
     if !partition(context)?.is_directory() {
         return Err(Error::Invalid(
             "Xet index publication belongs to the directory partition",
@@ -524,19 +566,19 @@ fn directory(context: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-fn snapshot(context: &Transaction<'_>, slot: &str) -> Result<Option<Snapshot>> {
+fn snapshot(context: &dyn Store, slot: &str) -> Result<Option<Snapshot>> {
     let result = context.query(
         "SELECT snapshot FROM xet_catalog_positions WHERE slot = ?",
         &[SqlValue::Text(slot.to_owned())],
     )?;
-    match result.rows.first().map(Vec::as_slice) {
+    match result.first().map(Vec::as_slice) {
         None => Ok(None),
         Some([SqlValue::Blob(bytes)]) => Ok(Some(serde_json::from_slice(bytes)?)),
         _ => Err(Error::Invalid("stored Xet catalog position is invalid")),
     }
 }
 
-fn save(context: &Transaction<'_>, slot: &str, snapshot: &Snapshot) -> Result<()> {
+fn save(context: &dyn Store, slot: &str, snapshot: &Snapshot) -> Result<()> {
     context.query(
         "INSERT INTO xet_catalog_positions (slot, snapshot) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET snapshot = excluded.snapshot",
         &[SqlValue::Text(slot.to_owned()), SqlValue::Blob(serde_json::to_vec(snapshot)?)],
@@ -548,40 +590,63 @@ fn sql_revision(revision: u64) -> Result<i64> {
     i64::try_from(revision).map_err(|_| Error::Invalid("Xet index revision exceeds its bound"))
 }
 
-pub(super) fn initialize(
-    context: &Transaction<'_>,
-    address: Partition,
-    create: bool,
-) -> Result<()> {
+pub fn initialize(context: &dyn Store, address: Partition, create: bool) -> Result<()> {
     if !address.valid() {
         return Err(Error::Invalid("invalid Xet index partition"));
     }
-    match context.document::<Partition>(IDENTITY)? {
+    match context.partition(IDENTITY)? {
         Some(actual) if actual == address => Ok(()),
         Some(_) => Err(Error::Invalid(
             "Xet index Cell does not own the requested prefix",
         )),
         None if create => {
             context.install_schema(include_str!("schema.sql"))?;
-            context.put_document(IDENTITY, &address)
+            context.put_partition(IDENTITY, &address)
         }
         None => Err(Error::NotInitialized),
     }
 }
 
-pub(super) fn revision(context: &Transaction<'_>) -> Result<u64> {
-    Ok(context.document(REVISION)?.unwrap_or_default())
+pub fn revision(context: &dyn Store) -> Result<u64> {
+    Ok(context.counter(REVISION)?.unwrap_or_default())
 }
 
-fn advance(context: &Transaction<'_>) -> Result<u64> {
+fn advance(context: &dyn Store) -> Result<u64> {
     let next = revision(context)?
         .checked_add(1)
         .ok_or(Error::Invalid("Xet index revision is exhausted"))?;
-    context.put_document(REVISION, &next)?;
+    context.put_counter(REVISION, &next)?;
     Ok(next)
 }
 
-crate::cells::operation::dispatch! {
+// Keep each wire name next to its dispatch arm. Reads and mutations
+// have independent ID spaces, with collisions rejected by the compiler.
+macro_rules! dispatch {
+    (Read $function:ident, $unknown:literal; $($entries:tt)*) => {
+        dispatch!(@impl false, $function, invoke_read, Value, $unknown, $($entries)*);
+    };
+    (Mutation $function:ident, $unknown:literal; $($entries:tt)*) => {
+        dispatch!(@impl true, $function, invoke_mutation, MutationResult<Value>, $unknown, $($entries)*);
+    };
+    (@impl $write:literal, $function:ident, $invoke:ident, $output:ty, $unknown:literal, $($handler:ty => $name:literal),+ $(,)?) => {
+        $(
+            impl Registered<$write> for $handler {
+                type Context<'a> = dyn Store + 'a;
+                type Error = Error;
+                const NAME: &'static str = $name;
+            }
+        )+
+        pub fn $function(context: &mut dyn Store, operation: u32, input: Value) -> Result<$output> {
+            #[deny(unreachable_patterns)]
+            match operation {
+                $(<$handler as OperationId<$write>>::ID => $invoke::<$handler>(context, input),)+
+                _ => Err(Error::Invalid($unknown)),
+            }
+        }
+    }
+}
+
+dispatch! {
     Read dispatch_read, "unknown Xet index read";
     Current => "xet_index.current",
     Chunk => "xet_index.chunk",
@@ -594,7 +659,7 @@ crate::cells::operation::dispatch! {
     PlanCandidates => "xet_index.plan_candidates",
 }
 
-crate::cells::operation::dispatch! {
+dispatch! {
     Mutation dispatch_mutation, "unknown Xet index mutation";
     Begin => "xet_index.begin",
     Publish => "xet_index.publish",
@@ -610,7 +675,7 @@ crate::cells::operation::dispatch! {
 mod tests;
 
 mod sharing;
-pub(crate) use sharing::{
+pub use sharing::{
     CANDIDATE_PAGE, CandidatePlan, Candidates, OfferXorb, PlanCandidates, PublishCandidates,
     RecordCandidates, ReusedXorb, XORB_REUSE_SECONDS, XorbOffer,
 };

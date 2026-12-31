@@ -660,6 +660,7 @@ fn dispatch_mutation(
         }
         Address::XetIndex(_) => {
             xet_index::dispatch_mutation(application, request.operation, request.input)
+                .map_err(Error::from)
         }
         Address::PackageRegistryCatalog => package_registry_catalog::dispatch_mutation(
             application,

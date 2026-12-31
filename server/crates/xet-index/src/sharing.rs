@@ -2,12 +2,12 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-pub(crate) const XORB_REUSE_SECONDS: i64 = 22 * 24 * 60 * 60;
-pub(crate) const CANDIDATE_PAGE: usize = 16;
+pub const XORB_REUSE_SECONDS: i64 = 22 * 24 * 60 * 60;
+pub const CANDIDATE_PAGE: usize = 16;
 
-fn candidate_partition(context: &Transaction<'_>) -> Result<Partition> {
+fn candidate_partition(context: &dyn Store) -> Result<Partition> {
     context
-        .document::<Partition>(IDENTITY)?
+        .partition(IDENTITY)?
         .filter(|partition| partition.shared())
         .ok_or(Error::Invalid(
             "Xet candidates require a shared index partition",
@@ -17,21 +17,21 @@ fn candidate_partition(context: &Transaction<'_>) -> Result<Partition> {
 const CANDIDATE_POSITION: &str = "candidates";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) enum CandidatePlan {
+pub enum CandidatePlan {
     Skip,
     Build { after: Option<Position> },
 }
 
-pub(crate) struct PlanCandidates;
+pub struct PlanCandidates;
 
-pub(crate) struct PublishCandidates;
+pub struct PublishCandidates;
 
 impl Read for PlanCandidates {
     const CLASS: &str = CLASS;
     type Input = Ticket;
     type Output = CandidatePlan;
 
-    fn execute(context: &mut Transaction<'_>, ticket: Ticket) -> Result<Self::Output> {
+    fn execute(context: &mut Self::Context<'_>, ticket: Ticket) -> Result<Self::Output> {
         directory(context)?;
         let Some(ready) = snapshot(context, "ready")?.filter(|ready| ready.ticket == ticket) else {
             return Ok(CandidatePlan::Skip);
@@ -55,7 +55,7 @@ impl Mutation for PublishCandidates {
     type Input = Ticket;
     type Output = bool;
 
-    fn execute(context: &mut Transaction<'_>, ticket: Ticket) -> Result<MutationResult<bool>> {
+    fn execute(context: &mut Self::Context<'_>, ticket: Ticket) -> Result<MutationResult<bool>> {
         directory(context)?;
         // An older builder can finish late. A newer projection must be replayed
         // from the last candidate checkpoint until every prefix acknowledges it.
@@ -68,9 +68,9 @@ impl Mutation for PublishCandidates {
     }
 }
 
-pub(crate) struct RecordCandidates;
+pub struct RecordCandidates;
 
-pub(crate) struct Candidates;
+pub struct Candidates;
 
 impl Mutation for RecordCandidates {
     const CLASS: &str = CLASS;
@@ -78,7 +78,7 @@ impl Mutation for RecordCandidates {
     type Output = ();
 
     fn execute(
-        context: &mut Transaction<'_>,
+        context: &mut Self::Context<'_>,
         (repository, hashes): Self::Input,
     ) -> Result<MutationResult<()>> {
         let partition = candidate_partition(context)?;
@@ -109,7 +109,10 @@ impl Read for Candidates {
     type Input = (Hash, Uuid);
     type Output = Vec<Uuid>;
 
-    fn execute(context: &mut Transaction<'_>, (hash, after): Self::Input) -> Result<Self::Output> {
+    fn execute(
+        context: &mut Self::Context<'_>,
+        (hash, after): Self::Input,
+    ) -> Result<Self::Output> {
         if !candidate_partition(context)?.contains(&hash) {
             return Err(Error::Invalid(
                 "Xet lookup is outside this candidate partition",
@@ -124,7 +127,6 @@ impl Read for Candidates {
             ],
         )?;
         result
-            .rows
             .iter()
             .map(|row| match row.as_slice() {
                 [SqlValue::Blob(bytes)] => Uuid::from_slice(bytes)
@@ -136,15 +138,15 @@ impl Read for Candidates {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-pub(crate) struct XorbOffer {
+pub struct XorbOffer {
     pub source: Uuid,
     pub source_epoch: u32,
     pub target_epoch: u32,
 }
 
-pub(crate) struct OfferXorb;
+pub struct OfferXorb;
 
-pub(crate) struct ReusedXorb;
+pub struct ReusedXorb;
 
 impl Mutation for OfferXorb {
     const CLASS: &str = CLASS;
@@ -152,7 +154,7 @@ impl Mutation for OfferXorb {
     type Output = ();
 
     fn execute(
-        context: &mut Transaction<'_>,
+        context: &mut Self::Context<'_>,
         (credential, hash, offer): Self::Input,
     ) -> Result<MutationResult<()>> {
         let partition = partition(context)?;
@@ -187,7 +189,7 @@ impl Read for ReusedXorb {
     type Output = Option<XorbOffer>;
 
     fn execute(
-        context: &mut Transaction<'_>,
+        context: &mut Self::Context<'_>,
         (credential, hash): Self::Input,
     ) -> Result<Self::Output> {
         if !partition(context)?.contains(&hash) {
@@ -201,7 +203,7 @@ impl Read for ReusedXorb {
                 SqlValue::Integer(context.now_ms()),
             ],
         )?;
-        match result.rows.first().map(Vec::as_slice) {
+        match result.first().map(Vec::as_slice) {
             None => Ok(None),
             Some([SqlValue::Blob(bytes)]) => Ok(Some(serde_json::from_slice(bytes)?)),
             _ => Err(Error::Invalid("stored Xet reuse offer is invalid")),
