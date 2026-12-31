@@ -423,6 +423,30 @@ def fetch_trace(lines):
     return result
 
 
+def assembly_trace(lines, routes, *, required):
+    """Count owner events in the same window as the producers, without job or repository IDs."""
+    events = Counter()
+    for line in lines:
+        if b"Git assembly event" not in line:
+            continue
+        outcome = re.search(rb'\boutcome="(offered|accepted|completed_remote|refused|rebuilt_local)"', line)
+        if not outcome:
+            raise ValueError("Unknown Git assembly event")
+        events[outcome[1].decode()] += 1
+    if required:
+        # A warm cache hit has no producer. Require a cold generation and
+        # account for every producer, including a failed or local attempt.
+        total = sum(route["producers"] for route in routes.values())
+        expected = Counter(offered=total, accepted=total, completed_remote=total)
+        if (not total or events != expected
+                or any(route["producers"] != route["classes"].get("candidate", 0)
+                       or route["producers"] != route.get("generated", {}).get("packs", 0)
+                       or route["producers"] != route.get("preflight", {}).get("encoded", 0)
+                       for route in routes.values())):
+            raise RuntimeError(f"Expected every pack producer to complete remotely, producers={total}, events={dict(events)}")
+    return events
+
+
 def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anonymous=False, trace=None):
     """One new commit per burst. Exclude setup, publication and verification from client timings."""
     clients = [f"reader-{readers}-{i}" for i in range(readers)]
@@ -575,6 +599,8 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             counts.update(server_events(lines))
             if args.trace_fetch:
                 metrics["fetch_trace"] = fetch_trace(lines)
+                metrics["assembly_events"] = assembly_trace(
+                    lines, metrics["fetch_trace"], required=args.require_remote_assembly)
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
             # Even an idle node renews its lease, so a long gap is a stall.
@@ -848,6 +874,8 @@ if __name__ == "__main__":
     node_options(parser)
     parser.add_argument("--trace-fetch", action="store_true",
                         help="Trace Crab pack producers and owner phases in a separate diagnostic run")
+    parser.add_argument("--require-remote-assembly", action="store_true",
+                        help="Trace one cold Crab clone level and reject missing or local pack generation")
     parser.add_argument("--trace-replication", action="store_true",
                         help="Record Cellule replication timings on a separate diagnostic run")
     parser.add_argument("--append-requests", type=int, choices=(1, 2, 4, 8), help=argparse.SUPPRESS)
@@ -857,6 +885,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.storage_delay_ms is not None and args.storage_delay_ms < 0:
         parser.error("--storage-delay-ms cannot be negative")
+    if args.require_remote_assembly:
+        if (args.targets != ["crab"] or args.nodes < 2 or args.strategy != "clone"
+                or args.clone_depth != 0 or args.warmup or len(args.writers) != 1):
+            parser.error("--require-remote-assembly requires only crab, at least two nodes, one writer level, "
+                         "--strategy clone --clone-depth 0 --warmup 0")
+        args.trace_fetch = True
     if args.trace_fetch and ("crab" not in args.targets or args.strategy not in ("fetch", "pull", "clone", "session")):
         parser.error("--trace-fetch requires a Crab fetch, pull, clone or session workload")
     if args.trace_fetch and args.strategy in ("clone", "session") and args.warmup:

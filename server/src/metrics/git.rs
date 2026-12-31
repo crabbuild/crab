@@ -366,7 +366,10 @@ impl RemoteGitMetrics for Metrics {
 impl Metrics {
     #[cfg(feature = "git-assembly-qualification")]
     pub(crate) fn assembly(&self, event: AssemblyEvent) {
-        self.inner.git.assembly[event as usize].increment(1);
+        let index = event as usize;
+        self.inner.git.assembly[index].increment(1);
+        tracing::debug!(target: "crab_server::git::assembly",
+            outcome = ASSEMBLY_EVENTS[index], "Git assembly event");
     }
 
     pub(crate) fn fetch(&self, forwarded: bool) -> &FetchMetrics {

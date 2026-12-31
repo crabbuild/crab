@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import qualify_forgemark
 from benchmark_forgemark import (
-    accepted_groups, backend, benchmark, failure_counts, fetch_trace, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
+    accepted_groups, assembly_trace, backend, benchmark, failure_counts, fetch_trace, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
     receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
@@ -39,6 +39,35 @@ class PushCostsTest(unittest.TestCase):
         ):
             hosted(None, {}, None, scenario=None, run_client=None, args=args)
         self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
+    def test_remote_assembly_requires_verified_generation_for_each_producer(self):
+        phases = [b'Git fetch phase completed route="local" phase="write" elapsed_us=40']
+        producer = [
+            b'Git pack producer route="forwarded" pack_class="candidate"',
+            b'Git selection preflight forwarded=true outcome="encoded" elapsed_us=3',
+            b'Git pack generated forwarded=true objects=3 bytes=120 selection_bytes=100',
+        ]
+        events = [b'Git assembly event outcome="' + stage + b'" repo="private"'
+                  for stage in (b"offered", b"accepted", b"completed_remote")]
+        routes = fetch_trace(phases + producer)
+        report = assembly_trace(events, routes, required=True)
+        self.assertEqual(report, dict(offered=1, accepted=1, completed_remote=1))
+        self.assertNotIn("private", json.dumps(report))
+        self.assertEqual(assembly_trace([], routes, required=False), {})
+        for name, attempts, observed in [
+            ("cached", [], []), ("no dispatch", producer, []),
+            ("missing confirmation", producer, events[::2]),
+            ("incomplete", producer, events[:2]),
+            ("missing generated pack", producer[:-1], events),
+            ("duplicate", producer, events * 2),
+            ("partial delegation", producer * 2, events),
+            ("refused", producer, events + [b'Git assembly event outcome="refused"']),
+            ("rebuilt", producer, events[:1] + [b'Git assembly event outcome="rebuilt_local"']),
+        ]:
+            with self.subTest(name=name), self.assertRaises(RuntimeError):
+                assembly_trace(observed, fetch_trace(phases + attempts), required=True)
+        with self.assertRaises(ValueError):
+            assembly_trace([b'Git assembly event outcome="private"'], routes, required=False)
 
     def test_fetch_trace_counts_only_producers_and_omits_private_fields(self):
         result = fetch_trace([

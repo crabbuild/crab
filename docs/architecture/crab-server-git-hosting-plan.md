@@ -236,8 +236,8 @@ If the bottleneck is delivery, prioritize M4 design over expanding eligibility.
 #### Measure local pack generation
 
 The [classifier](../../server/src/git/assembly.rs) runs when
-the elected producer starts generating a pack. All work still runs on the
-owner. This measurement adds no object-store requests or Cell writes.
+the elected producer starts generating a pack. Default builds keep pack
+generation on the owner. Tracing adds no object-store requests or Cell writes.
 
 | Metric | Interpretation |
 | --- | --- |
@@ -517,6 +517,32 @@ Inspect the owner counter `crab_git_assembly_events_total` by
 increments `refused`. A successful retry after connection loss
 increments `rebuilt_local`. Completion counts verified builds,
 independent of how many clients finish downloading.
+
+#### Prove remote execution
+
+Run from the repository root with isolated RustFS, ForgeMark, the CLI and a
+server built with the qualification feature. Each invocation starts a fresh
+fixture. Use a single concurrency level so another level cannot warm its cache.
+
+```sh
+python3 -B scripts/e2e/benchmark_forgemark.py --targets crab --nodes 2 \
+  --strategy clone --clone-depth 0 --warmup 0 --writers 4 \
+  --seed-files 100 --seed-bytes 102400 --require-remote-assembly
+```
+
+The flag enables fetch tracing. The runner compares the counts of offers,
+acceptances and verified completions with the total producers, candidates,
+encoded selections and generated packs across both routes. It rejects an
+empty sample, refusals, local builds and incomplete attempts. Waiters can
+share a single producer. The counts cover the measurement window and do
+not identify individual clients. Keep the regular client success and
+mirror integrity checks. Measure performance separately without tracing.
+
+The [two-node Git tests](../../server/src/server/peer_e2e_tests/push_log.rs)
+check a direct clone and a relayed clone against the same tip, followed by
+an incremental fetch of a new commit. A separate test revokes the client's
+credential while a worker read is held. It requires a verified completion,
+a fatal Git response and zero pack data bytes.
 
 #### Verification gates
 
@@ -803,7 +829,9 @@ cargo nextest run -p crab-server --locked --lib \
 cargo nextest run -p crab-server --locked --lib \
   -E 'test(git::assembly::tests::) | test(git::replies::tests::) | test(git::clones::tests::) | test(git::shallow_fetch_tests::) | test(metrics::tests::fetch_metrics)'
 cargo nextest run -p crab-server --locked --lib --features git-assembly-qualification \
-  -E 'test(git::retention::tests::) | test(git::keepalive::tests::) | test(git::assembly::tests::)'
+  -E 'test(git::retention::tests::) | test(git::dispatch::tests::) | test(git::keepalive::tests::) | test(git::assembly::tests::) | test(git::clones::tests::) | test(metrics::tests::delegated_assembly) | test(stock_git_reuses_one_verified_peer_pack) | test(revocation_during_peer_execution)'
+cargo nextest run -p crab-remote-git --locked --lib \
+  -E 'test(verified_response_keeps) | test(a_matching_peer_digest) | test(response_staging_rejects)'
 cargo nextest run -p crab-metadata --locked --lib --features storage \
   -E 'test(ref_capture_tests::)'
 cargo nextest run -p crab-read --locked --lib \
