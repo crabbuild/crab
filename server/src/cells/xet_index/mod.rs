@@ -1,6 +1,6 @@
 //! Durable, repository-scoped placement projections of verified Xet catalogs.
 
-pub(crate) use super::address::xet_index::{Hash, Partition};
+pub(crate) use crab_server_cell_protocol::xet_index::{Hash, Partition};
 use std::collections::BTreeSet;
 
 use crab_metadata::capsule_protocol::XorbCatalogEntry;
@@ -12,7 +12,7 @@ use super::{
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
-pub(super) use super::address::bindings::{
+pub(super) use crab_server_cell_protocol::bindings::{
     XET_INDEX_CLASS as CLASS, XET_INDEX_NAMESPACE as NAMESPACE,
 };
 pub(super) const INDEX_BYTES: u64 = 5_000_000_000;

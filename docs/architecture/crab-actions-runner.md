@@ -162,7 +162,7 @@ reflects the provider-neutral pipeline API on the qualification revision.
 | Surface | Existing behavior and source | Reuse or change |
 | --- | --- | --- |
 | Cell composition | `server/src/cells/runtime.rs`: external Cellar node, native class graph, `containers: None`, empty container declarations | Wire the engine and execution class deliberately |
-| Cell dispatch | `server/src/cells/address/mod.rs`, `application.rs`: Repository/Directory/Organization addresses; synchronous transactional commands and bounded replies | Add the run authority and asynchronous orchestration outside SQL callbacks |
+| Cell dispatch | `server/crates/cell-protocol/src/lib.rs`, `application.rs`: Repository/Directory/Organization addresses; synchronous transactional commands and bounded replies | Add the run authority and asynchronous orchestration outside SQL callbacks |
 | Durable recovery | `server/src/cells/application/issue_transfer_recovery.rs`: alarm-driven cross-Cell delivery and acknowledgement | Follow its transactional outbox pattern; coordinate the single alarm deadline |
 | Publication events | `server/src/git/receive/publish.rs`, `server/webhooks.rs`: reserve before publication; require exact immutable publication receipt | Native trigger reservation must not depend on a webhook subscription |
 | Connected CI | `server/src/api/integrations/pipelines/mod.rs` and `server/src/cells/repository/integrations/pipelines.rs` | Preserve dispatch identity, provider build binding and exact-SHA confirmation. Native workflows require no connection. |

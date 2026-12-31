@@ -12,7 +12,7 @@ pub(crate) trait OperationId<const WRITE: bool> {
 }
 
 impl<T: Registered<WRITE>, const WRITE: bool> OperationId<WRITE> for T {
-    const ID: u32 = generated(T::NAME);
+    const ID: u32 = crab_server_cell_protocol::operation_id(T::NAME);
 }
 
 // Two implementations claiming the same slot conflict even when their
@@ -30,24 +30,7 @@ pub(in crate::cells) trait Claim<const CLASS: u32, const WRITE: bool, const ID: 
     };
 }
 
-// FNV-1a over the explicit UTF-8 wire name. Rust paths and source order
-// must not affect the bytes used for command replay.
-pub(in crate::cells) const fn hash(name: &str) -> u32 {
-    let bytes = name.as_bytes();
-    let mut value = 0x811c_9dc5_u32;
-    let mut index = 0;
-    while index < bytes.len() {
-        value = (value ^ bytes[index] as u32).wrapping_mul(0x0100_0193);
-        index += 1;
-    }
-    value
-}
-
-const fn generated(name: &str) -> u32 {
-    assert!(!name.is_empty(), "Cell operations need a stable wire name");
-    // The high bits 10 exclude both control operations (zero and all ones).
-    0x8000_0000 | (hash(name) & 0x3fff_ffff)
-}
+pub(in crate::cells) use crab_server_cell_protocol::hash;
 
 macro_rules! register {
     ($kind:ident; $( $(#[$attr:meta])* $handler:ty => $name:literal ),+ $(,)?) => {

@@ -2,15 +2,15 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use uuid::Uuid;
 
-use super::{Error, Result};
+use super::InvalidAddress;
 
-pub(crate) const SHARD_COUNT: u16 = 64;
-pub(crate) const ROW_SHARDS: u16 = 16;
+pub const SHARD_COUNT: u16 = 64;
+pub const ROW_SHARDS: u16 = 16;
 const INDEX_SHARDS: u16 = 64;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Partition {
+pub enum Partition {
     Snapshot(u16),
     Rows(u16),
     Names(u16),
@@ -19,14 +19,14 @@ pub(crate) enum Partition {
 }
 
 impl Partition {
-    pub(crate) fn is_transactional(self) -> bool {
+    pub fn is_transactional(self) -> bool {
         matches!(
             self,
             Self::Rows(_) | Self::Names(_) | Self::Prefixes(_) | Self::Decisions(_)
         )
     }
 
-    pub(crate) fn valid(self) -> bool {
+    pub fn valid(self) -> bool {
         match self {
             Self::Snapshot(index) => (1..=SHARD_COUNT).contains(&index),
             Self::Rows(index) => index <= ROW_SHARDS,
@@ -36,23 +36,23 @@ impl Partition {
         }
     }
 
-    pub(super) fn parse(name: &str) -> Result<Self> {
+    pub(super) fn parse(name: &str) -> Result<Self, InvalidAddress> {
         let Some((kind, index)) = name.split_once('-') else {
-            return Err(Error::Invalid("catalog partition address is invalid"));
+            return Err(InvalidAddress("catalog partition address is invalid"));
         };
         let index = index
             .parse::<u16>()
-            .map_err(|_| Error::Invalid("catalog partition address is invalid"))?;
+            .map_err(|_| InvalidAddress("catalog partition address is invalid"))?;
         let partition = match kind {
             "snapshot" => Self::Snapshot(index),
             "rows" => Self::Rows(index),
             "names" => Self::Names(index),
             "prefixes" => Self::Prefixes(index),
             "decisions" => Self::Decisions(index),
-            _ => return Err(Error::Invalid("catalog partition address is invalid")),
+            _ => return Err(InvalidAddress("catalog partition address is invalid")),
         };
         if !partition.valid() || partition.to_string() != name {
-            return Err(Error::Invalid("catalog partition address is invalid"));
+            return Err(InvalidAddress("catalog partition address is invalid"));
         }
         Ok(partition)
     }
@@ -71,11 +71,11 @@ impl fmt::Display for Partition {
 }
 
 impl Partition {
-    pub(crate) fn rows(repository: Uuid) -> Self {
+    pub fn rows(repository: Uuid) -> Self {
         Self::Rows(1 + index("crab catalog rows v2", repository.as_bytes(), ROW_SHARDS))
     }
 
-    pub(crate) fn names(name: &str) -> Self {
+    pub fn names(name: &str) -> Self {
         Self::Names(index(
             "crab catalog names v2",
             name.as_bytes(),
@@ -83,7 +83,7 @@ impl Partition {
         ))
     }
 
-    pub(crate) fn prefixes(prefix: &str) -> Self {
+    pub fn prefixes(prefix: &str) -> Self {
         let root = prefix.split('/').next().unwrap_or_default();
         Self::Prefixes(index(
             "crab catalog prefixes v2",
@@ -92,7 +92,7 @@ impl Partition {
         ))
     }
 
-    pub(crate) fn decision(id: Uuid) -> Self {
+    pub fn decision(id: Uuid) -> Self {
         Self::Decisions(index(
             "crab catalog decisions v2",
             id.as_bytes(),

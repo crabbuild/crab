@@ -1,10 +1,10 @@
 //! Private AgentSession authority. Only Repository start delivery creates a session.
-pub(crate) use super::address::agents::Key;
 use super::{
     Error, Result,
     application::{Mutation, MutationResult, Read, SqlValue, Transaction},
     directory::IdentityKey,
 };
+pub(crate) use crab_server_cell_protocol::agents::Key;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -25,7 +25,9 @@ pub(crate) use preview::{PreviewAction, PreviewFrame, ReadPreview, preview_path}
 mod journal;
 pub(crate) use journal::*;
 
-pub(super) use super::address::bindings::{AGENTS_CLASS as CLASS, AGENTS_NAMESPACE as NAMESPACE};
+pub(super) use crab_server_cell_protocol::bindings::{
+    AGENTS_CLASS as CLASS, AGENTS_NAMESPACE as NAMESPACE,
+};
 const STATE: &str = "agents/v1/session";
 pub(crate) const QUEUE_MINUTES: u16 = 10;
 pub(crate) const QUEUE_MS: i64 = QUEUE_MINUTES as i64 * 60_000;

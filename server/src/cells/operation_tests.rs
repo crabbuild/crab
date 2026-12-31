@@ -107,20 +107,7 @@ fn cell_bindings_keep_their_durable_names() {
 }
 
 #[test]
-fn ordinary_requests_and_stored_replies_keep_their_wire_bytes() {
-    const COMMAND: &[u8] = br#"{"target":{"kind":"repository","id":"00000000-0000-0000-0000-000000000001"},"operation":2989890803,"mutation":{"request_id":"00000000-0000-0000-0000-000000000002","issued_at_ms":1000,"expires_at_ms":2000},"input":true,"minimum":null}"#;
-    const REPLY: &[u8] = br#"{"revision":7,"rejected":true,"output":4}"#;
-    let command: application::Request = serde_json::from_slice(COMMAND).unwrap();
-    assert_eq!(
-        command.target,
-        crate::cells::Address::Repository(Uuid::from_u128(1))
-    );
-    assert_eq!(command.operation, <Counter as OperationId<true>>::ID);
-    assert_eq!(command.mutation.unwrap().request_id, Uuid::from_u128(2));
-    assert_eq!(serde_json::to_vec(&command).unwrap(), COMMAND);
-    let reply: application::Reply = serde_json::from_slice(REPLY).unwrap();
-    assert!(reply.rejected);
-    assert_eq!(serde_json::to_vec(&reply).unwrap(), REPLY);
+fn control_and_domain_operation_ids_are_stable() {
     assert_eq!(
         [
             application::INITIALIZE,

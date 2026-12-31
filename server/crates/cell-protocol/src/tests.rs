@@ -104,3 +104,35 @@ fn partitions_and_attempts_reject_noncanonical_names() {
         assert!(Address::parse(&path).is_err(), "{path}");
     }
 }
+
+#[test]
+fn ordinary_requests_and_stored_replies_keep_their_wire_bytes() {
+    const COMMAND: &[u8] = br#"{"target":{"kind":"repository","id":"00000000-0000-0000-0000-000000000001"},"operation":2989890803,"mutation":{"request_id":"00000000-0000-0000-0000-000000000002","issued_at_ms":1000,"expires_at_ms":2000},"input":true,"minimum":null}"#;
+    const REPLY: &[u8] = br#"{"revision":7,"rejected":true,"output":4}"#;
+    let command: Request = serde_json::from_slice(COMMAND).unwrap();
+    assert_eq!(command.target, Address::Repository(Uuid::from_u128(1)));
+    assert_eq!(command.operation, operation_id("repository.test.counter"));
+    assert_eq!(command.mutation.unwrap().request_id, Uuid::from_u128(2));
+    assert_eq!(serde_json::to_vec(&command).unwrap(), COMMAND);
+    let reply: Reply = serde_json::from_slice(REPLY).unwrap();
+    assert!(reply.rejected);
+    assert_eq!(serde_json::to_vec(&reply).unwrap(), REPLY);
+}
+
+#[test]
+fn envelopes_reject_unknown_fields() {
+    let request = serde_json::json!({
+        "target":{"kind":"directory"}, "operation":1, "input":null, "extra":1
+    });
+    assert!(serde_json::from_value::<Request>(request).is_err());
+    let reply = serde_json::json!({"revision":1, "rejected":false, "output":0, "extra":1});
+    assert!(serde_json::from_value::<Reply>(reply).is_err());
+    let identity = serde_json::json!({"request_id":Uuid::from_u128(1), "issued_at_ms":1, "expires_at_ms":2, "extra":1});
+    assert!(serde_json::from_value::<MutationIdentity>(identity).is_err());
+}
+
+#[test]
+fn script_version_and_transport_limits_are_stable() {
+    assert_eq!((SCRIPT, VERSION), ("crab-repository", "v1"));
+    assert_eq!((MAX_REQUEST_BYTES, MAX_RESULT_BYTES), (4194304, 2097152));
+}

@@ -10,7 +10,7 @@ use crate::cells::{
     application::{Mutation, MutationResult, Read, Transaction, invoke_mutation, invoke_read},
 };
 
-pub(crate) use crate::cells::address::catalog::ROW_SHARDS;
+pub(crate) use crab_server_cell_protocol::catalog::ROW_SHARDS;
 pub(crate) const WINDOW_MS: i64 = 30_000;
 const RETRY_MS: i64 = 1_000;
 const HEAD: &str = "catalog/v2/head";
