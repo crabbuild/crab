@@ -1,4 +1,4 @@
-"""Retire only pull_request runs owned by this merge, including older revisions."""
+"""Retire active pull_request runs owned by merged PRs, including older revisions."""
 
 import json
 import os
@@ -23,7 +23,9 @@ def belongs_to(run, pr, pulls):
     head = pr["head"]
     created = run["created_at"]
     if (
-        run["event"] != "pull_request"
+        not pr["merged_at"]
+        or not head["repo"]
+        or run["event"] != "pull_request"
         or run["status"] not in ACTIVE
         or run["head_branch"] != head["ref"]
         or (run["head_repository"] or {}).get("id") != head["repo"]["id"]
@@ -43,50 +45,54 @@ def belongs_to(run, pr, pulls):
     )
 
 
-def outstanding(pr, pulls):
-    ids = set()
+def active_runs():
     for status in ACTIVE:
-        for page in pages("actions/runs", event="pull_request", branch=pr["head"]["ref"], status=status):
+        for page in pages("actions/runs", event="pull_request", status=status):
             if page["total_count"] > 1000:
                 raise RuntimeError("GitHub truncated the filtered workflow run list")
-            for run in page["workflow_runs"]:
-                if belongs_to(run, pr, pulls):
-                    ids.add(run["id"])
-    return ids
+            yield from page["workflow_runs"]
 
 
-def cleanup(event):
-    pr = event["pull_request"]
-    if event["action"] != "closed" or not pr["merged"]:
-        return
-    head = pr["head"]
-    repo = event["repository"]
-    if not head["repo"]:
-        return
-    if head["repo"]["id"] == repo["id"] and head["ref"] in ("main", repo["default_branch"]):
-        return
+def outstanding(repo):
+    # A push can cover multiple merges. Look up each active source once per
+    # scan, including after its branch was deleted.
+    branches = {}
+    targets = {}
+    for run in active_runs():
+        source = run["head_repository"]
+        branch = run["head_branch"]
+        if not source or not branch:
+            continue
+        if source["id"] == repo["id"] and branch in ("main", repo["default_branch"]):
+            continue
+        label = f"{source['owner']['login']}:{branch}"
+        if label not in branches:
+            branches[label] = [p for page in pages("pulls", state="all", head=label) for p in page]
+        pulls = branches[label]
+        for pr in pulls:
+            if belongs_to(run, pr, pulls):
+                targets[run["id"]] = pr["number"]
+    return targets
 
-    pulls = [p for page in pages("pulls", state="all", head=head["label"]) for p in page]
-    if not any(p["number"] == pr["number"] and p["merged_at"] for p in pulls):
-        raise RuntimeError("Could not confirm the merge for this source branch")
 
+def cleanup(repo):
     # Cancellation is asynchronous. Rescan before escalating, including runs
     # that became visible late. Never force a run on its first observation.
     requested = set()
     for attempt in range(4):
-        active = outstanding(pr, pulls)
+        active = outstanding(repo)
         if not active:
-            print(f"No outstanding runs for PR #{pr['number']}")
+            print("No outstanding runs for merged PRs")
             return
         if attempt == 3:
             raise RuntimeError(f"Runs still active after cancellation: {sorted(active)}")
-        for run_id in sorted(active):
+        for run_id, number in sorted(active.items()):
             action = "force-cancel" if run_id in requested else "cancel"
-            print(f"PR #{pr['number']} {action} run {run_id}", flush=True)
+            print(f"PR #{number} {action} run {run_id}", flush=True)
             # Runs can complete between listing and POST. Verify on the next
             # scan and keep processing the rest even if one request conflicts.
             result = subprocess.run([
-                "gh", "api", "--method", "POST",
+                "gh", "api", "--silent", "--method", "POST",
                 f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/{action}",
             ])
             if result.returncode == 0:
@@ -95,4 +101,4 @@ def cleanup(event):
 
 
 if __name__ == "__main__":
-    cleanup(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text()))
+    cleanup(json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["repository"])
