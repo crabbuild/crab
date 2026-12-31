@@ -1980,6 +1980,14 @@ async fn a_capture_shares_only_the_refs_that_are_still_there() {
     let moved = current(Some(&again)).await;
     assert!(!moved.shows_the_same(&again));
     assert_eq!(moved.ref_view().unwrap().head(), next);
+    let before = again.git_view(TEST_LIMITS).await.unwrap();
+    let after = moved.git_view(TEST_LIMITS).await.unwrap();
+    assert!(!before.git_capture_is_current(&router, 2).await.unwrap());
+    assert!(after.git_capture_is_current(&router, 2).await.unwrap());
+    assert_ne!(
+        before.git_capture_digest().unwrap(),
+        after.git_capture_digest().unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1994,6 +2002,53 @@ async fn capsule_must_match_every_root_pointer_identity() {
         .expect_err("mismatched transaction identity must fail");
 
     assert!(matches!(error, ReadError::CorruptObject { .. }));
+}
+
+#[tokio::test]
+async fn git_view_reports_an_attached_overlay_even_before_it_has_objects() {
+    let inner = Arc::new(InMemory::new());
+    seed_one_capsule(inner.clone(), None).await;
+    let origin = StoreLayout::new(Store::new(inner), "repositories/test".to_owned());
+    let overlay = origin.with_pending_objects(&PendingObjects::default());
+    for (router, expected) in [(&origin, false), (&overlay, true)] {
+        let root = load_root(router).await.unwrap();
+        let view = open_git_view_from_root(router, root, TEST_LIMITS)
+            .await
+            .unwrap();
+        assert_eq!(view.has_pending_overlay(), expected);
+        assert_eq!(view.git_capture_digest().is_none(), expected);
+    }
+}
+
+#[tokio::test]
+async fn git_capture_digest_is_local_and_refuses_an_active_gc_fence() {
+    let inner = Arc::new(InMemory::new());
+    seed_one_capsule(inner.clone(), None).await;
+    let observer = Arc::new(RecordingObserver::default());
+    let store = Store::new(inner).with_storage_observer(observer.clone());
+    let router = StoreLayout::new(store, "repositories/test".to_owned());
+    let root = load_root(&router).await.unwrap();
+    let view = open_git_view_from_root(&router, root.clone(), TEST_LIMITS)
+        .await
+        .unwrap();
+    observer.observations.lock().unwrap().clear();
+    assert!(view.git_capture_digest().is_some());
+    assert!(observer.observations.lock().unwrap().is_empty());
+
+    let fence = crab_metadata::capsule_protocol::GcFence::new("6".repeat(64), 1).unwrap();
+    let record = root.record();
+    let fenced = record.root().begin_gc(record.digest(), fence).unwrap();
+    let bytes = RootRecord::encode(fenced).unwrap().bytes().clone();
+    router
+        .store()
+        .put_overwrite(&router.capsule_root_path(), bytes)
+        .await
+        .unwrap();
+    let current = load_root(&router).await.unwrap();
+    let view = open_git_view_from_root(&router, current, TEST_LIMITS)
+        .await
+        .unwrap();
+    assert!(view.git_capture_digest().is_none());
 }
 
 #[tokio::test]
@@ -2015,12 +2070,66 @@ async fn git_view_keeps_the_probed_activation_until_the_next_capture() {
 
     let pinned = capture.git_view(TEST_LIMITS).await.unwrap();
     assert_eq!(pinned.state_digest(), activity.state_digest());
+    assert!(pinned.git_capture_digest().is_none());
+    assert!(pinned.git_committed_heads().is_none());
+    assert!(!pinned.git_capture_is_current(&router, 2).await.unwrap());
     assert!(pinned.refs().is_empty());
     let current = open_git_view_from_root(&router, root, TEST_LIMITS)
         .await
         .unwrap();
     assert_ne!(current.state_digest(), activity.state_digest());
+    let digest = current.git_capture_digest().unwrap();
+    let reopened = open_git_view_from_root(&router, current.root_snapshot().clone(), TEST_LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(reopened.git_capture_digest(), Some(digest));
+    assert!(!current.git_capture_is_current(&router, 1).await.unwrap());
+    assert!(current.git_capture_is_current(&router, 2).await.unwrap());
     assert_eq!(current.refs().len(), 2);
+}
+
+#[tokio::test]
+async fn committed_git_frontier_reopens_after_mutable_activation_and_heads_disappear() {
+    use crab_metadata::capsule_protocol::{CapsuleRefHead, capsule_ref_name_key};
+
+    let inner = Arc::new(InMemory::new());
+    let committed = seed_prepared_multi_ref(inner.clone(), true, false).await;
+    let router = StoreLayout::new(Store::new(inner), "repositories/test".to_owned());
+    let root = load_root(&router).await.unwrap();
+    let view = open_git_view_from_root(&router, root.clone(), TEST_LIMITS)
+        .await
+        .unwrap();
+    let mut heads = Vec::new();
+    for head in view.git_committed_heads().unwrap() {
+        let bytes = head.unwrap().encode().unwrap();
+        let decoded = CapsuleRefHead::decode(&bytes).unwrap();
+        assert!(decoded.prepared_activation_id().is_none());
+        let key = capsule_ref_name_key(decoded.ref_name());
+        router
+            .store()
+            .delete(&router.capsule_ref_head_path(&key))
+            .await
+            .unwrap();
+        heads.push(decoded);
+    }
+    assert_eq!(heads.len(), 2);
+    router
+        .store()
+        .delete(&router.capsule_transaction_path(committed.activation_id()))
+        .await
+        .unwrap();
+    router
+        .store()
+        .delete(&router.capsule_root_path())
+        .await
+        .unwrap();
+    let reopened = open_git_view_from_committed_frontier(&router, root, &heads, TEST_LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(reopened.refs(), view.refs());
+    assert_eq!(reopened.state_digest(), view.state_digest());
+    assert_eq!(reopened.capsule_run_pointers(), view.capsule_run_pointers());
+    assert!(reopened.git_committed_heads().is_none());
 }
 
 #[tokio::test]
