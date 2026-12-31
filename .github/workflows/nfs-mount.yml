@@ -19,7 +19,6 @@ on:
       - "scripts/verify-nfs-smoke-report.py"
       - "cli/src/bin/crab_nfs_mount.rs"
       - "cli/src/cmd/mount.rs"
-      - "cli/src/vfs/**"
       - "cli/tests/prop_coordinator.rs"
       - "crates/crab-vfs/**"
   pull_request:
@@ -39,7 +38,6 @@ on:
       - "scripts/verify-nfs-smoke-report.py"
       - "cli/src/bin/crab_nfs_mount.rs"
       - "cli/src/cmd/mount.rs"
-      - "cli/src/vfs/**"
       - "cli/tests/prop_coordinator.rs"
       - "crates/crab-vfs/**"
   workflow_dispatch:
