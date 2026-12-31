@@ -42,6 +42,7 @@ on:
       - "packages/agent-worker/worker.ts"
       - "packages/agent-worker/package-lock.json"
       - "packages/ui/**"
+      - "packages/web/crab.optimized.svg"
       - "packages/workflow-results/**"
   workflow_dispatch:
     inputs:

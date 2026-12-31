@@ -247,6 +247,31 @@ jobs:
           python3 scripts/ci-test.py ui npm test --prefix packages/ui
           npm run build --prefix packages/ui
 
+      - name: Check product workflow filters against tracked paths and embedded inputs
+        run: |
+          ruby -ryaml -rjson <<'RUBY'
+          inputs = JSON.parse(File.read("packages/ui/dist/.crab-ui-build.json")).fetch("inputs").keys
+          tracked = `git ls-files -z`.split("\0")
+          flags = File::FNM_PATHNAME | File::FNM_DOTMATCH
+          %w[http-server-container replica-enterprise nfs-mount].each do |name|
+            workflow = YAML.safe_load(File.read(".github/workflows/#{name}.yml"))
+            # Psych can parse the unquoted YAML key "on" as true.
+            events = workflow.fetch("on") { workflow.fetch(true) }
+            events.each do |event, trigger|
+              next unless trigger && trigger.key?("paths")
+              covered = trigger.fetch("paths").flat_map do |pattern|
+                glob = pattern.end_with?("/**") ? "#{pattern}/*" : pattern
+                matches = tracked.select { |file| File.fnmatch?(glob, file, flags) }
+                abort "#{name} #{event} matches no tracked files for #{pattern}" if matches.empty?
+                matches
+              end
+              next unless name == "http-server-container" && event == "pull_request"
+              missing = inputs - covered
+              abort "Container CI misses UI inputs #{missing.join(", ")}" unless missing.empty?
+            end
+          end
+          RUBY
+
       - name: Verify offline Actions catalog and runner probes
         run: |
           python3 scripts/ci-test.py catalog python3 -B -m unittest scripts.tests.test_verify_actions_catalog
