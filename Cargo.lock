@@ -3747,6 +3747,7 @@ dependencies = [
  "crab-server-graphql",
  "crab-server-iceberg-metadata",
  "crab-server-sql-protocol",
+ "crab-server-sql-worker",
  "crab-storage",
  "crab-types",
  "crab-workflow",
@@ -3869,6 +3870,24 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "crab-server-sql-worker"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "crab-server-sql-protocol",
+ "datafusion",
+ "futures-util",
+ "lz4_flex 0.14.2",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
 ]
 
 [[package]]

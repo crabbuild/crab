@@ -38,8 +38,8 @@ manual resize, resource accounting and failover pass. Keep the initial
 | Boundary at #1145 | Consequence for implementation |
 | --- | --- |
 | [Placement](../../server/src/iceberg/scheduler/placement.rs) chooses up to 16 slots including the coordinator. [Scan planning](../../server/src/iceberg/dependencies/scan/mod.rs) can split one dominant file. | A fast peer can take pending work on takeover. A slow running slot still determines stage latency. More peers cannot divide an already assigned bucket. |
-| [Exchange](../../server/src/sql_worker/exchange.rs) has 32 MiB across a mapper's buckets. Equal keys go to one reducer. | A frequent join key can dominate after perfectly balanced reads. Grouped partial counts and sums already reduce some skew. |
-| [Ordered merge](../../server/src/sql_worker/ordered.rs) reads one disk stream per slot. Each run gets eight 8 MiB chunks. | A two-slot job can fail on one 65 MiB run with most of the total 1 GiB checkpoint envelope unused. |
+| [Exchange](../../server/crates/sql-worker/src/exchange.rs) has 32 MiB across a mapper's buckets. Equal keys go to one reducer. | A frequent join key can dominate after perfectly balanced reads. Grouped partial counts and sums already reduce some skew. |
+| [Ordered merge](../../server/crates/sql-worker/src/ordered.rs) reads one disk stream per slot. Each run gets eight 8 MiB chunks. | A two-slot job can fail on one 65 MiB run with most of the total 1 GiB checkpoint envelope unused. |
 | [Query ledger](../../server/src/cells/repository/iceberg_query.rs) stores a bounded slot vector and supports a scan plus optional exchange. | Increasing the slot constant enlarges receipts, retries and shuffle fan-out together. Page task state first. |
 | [Admission](../../server/src/cells/directory/sql_quota.rs) limits concurrent coordinators to two per account and three per organization. Each repository allows four active jobs. | A 16-way job and a local job can each hold one coordinator reservation. Add task and byte accounting before growing the fleet. |
 | [Result storage](../../server/src/cells/repository/iceberg_outputs.rs) charges 1 GiB per repository including incomplete uploads and pending deletion. [Streaming](../../server/src/iceberg/query/streaming.rs) caps results at 4,096 pages of up to 1,000 rows. | More scan or sort capacity does not increase deliverable result size. A full 1 GiB plaintext export needs separate quota and page-index work. |
@@ -144,7 +144,7 @@ contain no SQL, key values, user identifiers, paths or per-task labels.
 
 ### P0.2 Split hot join work safely
 
-**Owners.** [Mapper and reducer](../../server/src/sql_worker/exchange.rs),
+**Owners.** [Mapper and reducer](../../server/crates/sql-worker/src/exchange.rs),
 [placement](../../server/src/iceberg/scheduler/placement.rs)
 and [dispatch](../../server/src/iceberg/scheduler/mod.rs).
 
@@ -193,12 +193,12 @@ the busiest half to process at most half the probe rows rounded up.
 
 ### P0.3 Merge external sorts in bounded passes
 
-**Owners.** [Ordered worker](../../server/src/sql_worker/ordered.rs),
+**Owners.** [Ordered worker](../../server/crates/sql-worker/src/ordered.rs),
 [checkpoint streaming](../../server/src/iceberg/query/streaming.rs)
 and [disk reservations](../../server/src/local_disk.rs).
 
 1. Preserve the eligible single-table background ORDER BY subset and the
-   separate [top-N path](../../server/src/sql_worker/top_n.rs).
+   separate [top-N path](../../server/crates/sql-worker/src/top_n.rs).
    Pool the current 128 checkpoint chunks across the selected width. For
    width W, initially cap each slot at `floor(128 / W)` chunks of 8 MiB
    including framing. Two slots can each use 512 MiB and sixteen retain
@@ -342,7 +342,7 @@ static placement on the same workload.
 ### P0.6 Bound shuffle, recovery and cleanup
 
 **Owners.** [Shuffle storage](../../server/src/iceberg/scheduler/shuffle.rs),
-[worker exchange](../../server/src/sql_worker/exchange.rs),
+[worker exchange](../../server/crates/sql-worker/src/exchange.rs),
 [reader renewal](../../server/src/iceberg/query/retention.rs),
 [wake index](../../server/src/cells/repository/iceberg_wakes.rs)
 and [result publication](../../server/src/iceberg/query/output.rs).
@@ -391,7 +391,7 @@ referenced generation. Compare retained bytes and requests with the
 
 Keep [Crab Server](../../server/src/server/mod.rs) as the
 public entry point. Introduce a compute-only supervisor in the same
-package. Reuse the [isolated child](../../server/src/sql_worker/mod.rs)
+package. Reuse the [isolated child](../../server/crates/sql-worker/src/lib.rs)
 and server-owned range reader in both deployment modes.
 
 | Role | Responsibilities | Boundary |
@@ -423,7 +423,7 @@ and server-owned range reader in both deployment modes.
    job. Budget the DataFusion pool, decode, IPC, compression, shuffle and
    other allocations together. Test forced termination and restart cleanup.
    Preserve [dataset SQL](../../server/src/api/datasets/sharded/sql.rs)
-   and [row comparison](../../server/src/sql_worker/compare.rs)
+   and [row comparison](../../server/crates/sql-worker/src/compare.rs)
    behavior as shared protocol consumers.
 
 **Gate.** Run the same corpus embedded and on dedicated workers. Verify
@@ -583,7 +583,7 @@ and physically separate machines.
 
 | Level | Extend | Required evidence |
 | --- | --- | --- |
-| State machines | [Ledger](../../server/src/cells/repository/iceberg_query.rs), [scheduler](../../server/src/iceberg/scheduler/tests.rs) and [worker tests](../../server/src/sql_worker/tests.rs) | Randomized state transitions, exact pair and range coverage, deterministic retries and bounded readers |
+| State machines | [Ledger](../../server/src/cells/repository/iceberg_query.rs), [scheduler](../../server/src/iceberg/scheduler/tests.rs) and [worker tests](../../server/crates/sql-worker/src/tests.rs) | Randomized state transitions, exact pair and range coverage, deterministic retries and bounded readers |
 | Authenticated HTTP | [Native query fixtures](../../server/src/iceberg/tests/preview/query.rs) and browser workbench | Real children, remote task counts, visible job state, downloads, fresh and revoked grants, no fallback masking a test |
 | Process failures | [Recovery suite](../../server/tests/qualify_iceberg_recovery.py) and [peer tests](../../server/src/server/peer_e2e_tests/iceberg.rs) | Kill real processes at each commit boundary, verify storage request counts, cleanup, restore and the original Git revision |
 | Physical input | [Corpus generator](../../server/tests/iceberg_physical.py) and [scale tests](../../server/src/iceberg/tests/preview/scale.rs) | Independent data files, full decoded checksums, measured range bytes, tenant and Git controls |
@@ -598,7 +598,7 @@ dedicated worker deployment.
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bin crab-server
-cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server-sql-worker --locked --lib
 cargo test -p crab-server --locked --lib cells::repository::iceberg_query
 RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib \
   -- --ignored --test-threads=1 \

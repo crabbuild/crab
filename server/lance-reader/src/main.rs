@@ -25,10 +25,10 @@ mod edit;
 mod linux;
 mod nearest;
 mod partition;
-#[path = "../../src/sql_worker/policy.rs"]
+#[path = "../../crates/sql-worker/src/policy.rs"]
 mod policy;
 mod sql;
-#[path = "../../src/sql_worker/sum.rs"]
+#[path = "../../crates/sql-worker/src/sum.rs"]
 mod sum;
 mod transaction;
 

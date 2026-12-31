@@ -832,9 +832,9 @@ Only expose filters whose null, type and ordering semantics match Crab.
 
 For server SQL, reuse the planner's read-only subset. Pass projection and
 supported predicates to the Lance scan. Send bounded Arrow batches to the
-[worker](../../server/src/sql_worker/mod.rs) under a distinct
+[worker](../../server/crates/sql-worker/src/lib.rs) under a distinct
 input type. Apply residual predicates in DataFusion before limits or aggregation.
-The current [Parquet range reader](../../server/src/sql_worker/ranges.rs)
+The current [Parquet range reader](../../server/crates/sql-worker/src/ranges.rs)
 decodes column chunks and cannot consume Lance files. Compare the
 [upstream DataFusion integration](https://lance.org/integrations/datafusion/)
 against the same admission and isolation requirements before adopting it.

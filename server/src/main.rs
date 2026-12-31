@@ -3,7 +3,6 @@
 #![recursion_limit = "256"]
 
 mod cli;
-mod sql_worker;
 
 // Cellar's pressure accounting and reclamation use jemalloc; without this,
 // those controls observe a different heap from the application's Rust data.
@@ -18,7 +17,7 @@ fn main() -> crab_server::Result<std::process::ExitCode> {
     // The child reads only the private pipe protocol. Never initialize server
     // configuration, peer credentials or the multithreaded runtime here.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--sql-worker")) {
-        return Ok(sql_worker::main());
+        return Ok(crab_server_sql_worker::main());
     }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--actions-guard")) {
         return Ok(crab_server::actions_guard());
