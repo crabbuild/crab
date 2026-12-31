@@ -115,7 +115,8 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
 | `crates/cell-application/src/lib.rs` | Typed operation contracts and invocation. Registration binds the transaction and error types. |
-| `src/cells/application/mod.rs` | Replay dispatch and the output gate. |
+| `src/cells/application/mod.rs` | Domain dispatch and the output gate. |
+| `src/cells/application/receipts.rs` | Revision lookup, replay, pruning and terminal reply persistence. |
 | `src/cells/application/transaction/` | Synchronous savepoints, bounded documents and SQL on the same native storage handle. |
 | `server/crates/cell-records/` | Bounded encoding and decoding. Repository types own their stored representations. |
 | `crates/cell-protocol/src/lib.rs` | Identifies native targets. Commands and reads declare their native class. |
