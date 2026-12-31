@@ -22,6 +22,8 @@ on:
       - "scripts/check-crate-interface-builds.py"
       - "scripts/check-sdk-features.py"
       - "scripts/tests/test_check_sdk_features.py"
+      - "scripts/measure_rust_edit.py"
+      - "scripts/tests/test_measure_rust_edit.py"
       - "scripts/check-final-integration.py"
       - "scripts/release/check-install-layout.py"
       - "scripts/release/check-release-archive-contents.py"
@@ -70,6 +72,8 @@ on:
       - "scripts/check-crate-interface-builds.py"
       - "scripts/check-sdk-features.py"
       - "scripts/tests/test_check_sdk_features.py"
+      - "scripts/measure_rust_edit.py"
+      - "scripts/tests/test_measure_rust_edit.py"
       - "scripts/check-final-integration.py"
       - "scripts/release/check-install-layout.py"
       - "scripts/release/check-release-archive-contents.py"
@@ -157,6 +161,9 @@ jobs:
 
       - name: Run architecture checks
         run: make architecture-check
+
+      - name: Verify Rust benchmark measurements and source restoration
+        run: python3 -m unittest scripts.tests.test_measure_rust_edit
 
       - name: Check SDK dependency boundaries
         run: |

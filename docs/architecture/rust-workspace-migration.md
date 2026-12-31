@@ -46,6 +46,30 @@ cargo nextest run --locked -p crab-server --lib api::datasets::index::features
 cargo build --locked -p crab-server --bin crab-server --timings
 ```
 
+### Repeat a warm edit on the current workspace
+
+From a disposable checkout on macOS or Linux, build the UI once for server
+targets. The [runner](../../scripts/measure_rust_edit.py) warms Cargo, then
+times five runs with the same arguments. Put runner options before the Cargo
+action. Omit `--edit` for a no-op control.
+
+```sh
+python3 scripts/measure_rust_edit.py check -p crab-server --lib -j1
+python3 scripts/measure_rust_edit.py --edit server/crates/sql-protocol/src/lib.rs 250_000 250_000_usize test -p crab-server-sql-protocol --lib -j1
+python3 scripts/measure_rust_edit.py --edit server/src/api/datasets/mod.rs 'usize = 16;' 'usize = 16_usize;' check -p crab-server --lib -j1
+python3 scripts/measure_rust_edit.py test -p crab-server --lib --no-run -j1
+python3 scripts/measure_rust_edit.py build -p crab-server --bin crab-server -j1
+```
+
+Choose a unique replacement with the same meaning in a clean, tracked Rust
+file. The runner alternates the replacement and original bytes and restores
+the file on exit. Keep the checkout idle. Capture stdout as JSON Lines.
+Each sample includes elapsed seconds, peak process RSS in MiB, rebuilt
+targets and any Cargo blocking messages. Check that the expected target
+rebuilt. Compare uncontended samples separately. Wall time includes waits.
+Use the Cargo timing reports for individual build units and retain the CI
+job timestamps for time to first feedback and total duration.
+
 ### Comparison point
 
 At `382629d3b07`, locked Cargo metadata lists 27 workspace packages with
