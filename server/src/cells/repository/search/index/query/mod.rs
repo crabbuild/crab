@@ -1,5 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
+mod order;
 #[cfg(test)]
 mod tests;
 pub(crate) mod work;
@@ -10,67 +11,7 @@ use crate::cells::repository::search::{
     Expression, Metadata, Query, Term, heads,
     text::{self, Fields},
 };
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Sort {
-    #[default]
-    Created,
-    Updated,
-    Comments,
-    Reactions,
-    ThumbsUp,
-    ThumbsDown,
-    Laugh,
-    Hooray,
-    Confused,
-    Heart,
-    Rocket,
-    Eyes,
-    Relevance,
-}
-
-impl Sort {
-    pub(crate) fn is_workspace_sort(self) -> bool {
-        matches!(
-            self,
-            Self::Created | Self::Updated | Self::Comments | Self::Reactions
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Direction {
-    Asc,
-    #[default]
-    Desc,
-}
-
-impl Direction {
-    fn sql(self) -> &'static str {
-        match self {
-            Self::Asc => "ASC",
-            Self::Desc => "DESC",
-        }
-    }
-
-    fn seek(self, inclusive: bool) -> &'static str {
-        match (self, inclusive) {
-            (Self::Asc, false) => ">",
-            (Self::Asc, true) => ">=",
-            (Self::Desc, false) => "<",
-            (Self::Desc, true) => "<=",
-        }
-    }
-
-    pub(crate) fn compare<T: Ord>(self, left: T, right: T) -> std::cmp::Ordering {
-        match self {
-            Self::Asc => left.cmp(&right),
-            Self::Desc => right.cmp(&left),
-        }
-    }
-}
+pub(crate) use order::{Direction, Sort};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -521,7 +462,7 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     let totals = if issue_only {
         context.query("SELECT state,total FROM discussion_issue_totals", &[])?
     } else {
-        let (source, predicate) = search_plan(context, &base, &mut bindings, true)?;
+        let (source, predicate) = search_plan(&base, &mut bindings, || Ok(true))?;
         let count_filter = format!("{kind_clause} AND ({predicate})");
         context.query(&format!(
             "{} SELECT d.state, COUNT(*) FROM {source} {} WHERE {count_filter} GROUP BY d.state",
@@ -565,19 +506,13 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
             ))?,
     };
     let rows = if issue_only
-        && matches!(input.sort, Sort::Created | Sort::Updated)
         && let super::super::navigation::StateNavigation::State { selected, .. } = &navigation
+        && let Some(sql) = order::issue_order_sql(input.sort, input.direction, cursor.is_some())
     {
         let state = match selected {
             super::super::navigation::StateSelection::Open => 0,
             super::super::navigation::StateSelection::Closed => 1,
         };
-        let column = if input.sort == Sort::Created {
-            "created_at_ms"
-        } else {
-            "updated_at_ms"
-        };
-        let sql = issue_order_sql(column, input.direction, cursor.is_some());
         let mut parameters = vec![
             SqlValue::Integer(state),
             SqlValue::Integer(i64::from(input.limit) + 1),
@@ -593,7 +528,9 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     } else {
         let mut bindings = Bindings::new(&input, &criteria, context.now_ms(), subject_kind)?;
         let kind_clause = kind_filter(subject_kind, &mut bindings);
-        let (source, predicate) = search_plan(context, &query.expression, &mut bindings, false)?;
+        let (source, predicate) = search_plan(&query.expression, &mut bindings, || {
+            sparse_dependencies(context)
+        })?;
         let filter = format!("{kind_clause} AND ({predicate})");
         let order = sort_expression(input.sort, &query.expression, &mut bindings);
         let direction = input.direction.sql();
@@ -752,28 +689,6 @@ pub(in crate::cells::repository) fn page<T: Serialize + Labelled, S>(
     })
 }
 
-fn issue_order_sql(column: &str, direction: Direction, continuation: bool) -> String {
-    let select = format!(
-        "SELECT o.number AS number, o.{column} AS sort_key, d.comments, d.reactions, 0 AS kind
-         FROM discussion_issue_order o CROSS JOIN discussion_index d ON d.kind=0 AND d.number=o.number
-         WHERE o.state=?1"
-    );
-    let range = if continuation {
-        // SQLite can seek only the timestamp prefix of the row-value comparison
-        // when number aliases rowid. Merge two disjoint index ranges so even
-        // a bulk import with one timestamp starts at the cursor's number.
-        let op = direction.seek(false);
-        format!(
-            "{select} AND o.{column}=?3 AND o.number {op} ?4
-                UNION ALL {select} AND o.{column} {op} ?3"
-        )
-    } else {
-        select
-    };
-    let order = direction.sql();
-    format!("{range} ORDER BY sort_key {order}, number {order} LIMIT ?2")
-}
-
 fn kind_filter(subject_kind: Option<SubjectKind>, bindings: &mut Bindings<'_>) -> String {
     match subject_kind {
         Some(subject_kind) => {
@@ -784,11 +699,25 @@ fn kind_filter(subject_kind: Option<SubjectKind>, bindings: &mut Bindings<'_>) -
     }
 }
 
+// Probe only for the first eligible dependency in a page. Counts always
+// use the neighbor set and need no extra read on the same snapshot.
+fn sparse_dependencies(context: &Transaction<'_>) -> crate::cells::Result<bool> {
+    // Allow two full pages or one edge per 64 issues. Dense graphs keep
+    // the ordered scan and early LIMIT instead of sorting every neighbor.
+    Ok(context
+        .query(
+            "SELECT 1 FROM discussion_index_dependencies LIMIT 1 OFFSET
+         (SELECT min(4096,max(100,sum(total)/64)) FROM discussion_issue_totals)",
+            &[],
+        )?
+        .rows
+        .is_empty())
+}
+
 fn search_plan(
-    context: &Transaction<'_>,
     expression: &Expression,
     bindings: &mut Bindings<'_>,
-    counting: bool,
+    use_neighbors: impl Fn() -> crate::cells::Result<bool>,
 ) -> crate::cells::Result<(String, String)> {
     // Only a positive global conjunct can constrain the outer scan. Keep
     // conditional, negated and additional relationships as membership tests.
@@ -818,20 +747,8 @@ fn search_plan(
                 && source.is_none()
                 && let Some(ids) = filter.open_neighbors() =>
             {
-                // Allow two full pages or one edge per 64 issues, whichever
-                // is larger. Cap both the probe and the candidate sort so
-                // dense graphs keep the ordered scan and early LIMIT.
                 consider_dependencies = false;
-                if counting
-                    || context
-                        .query(
-                            "SELECT 1 FROM discussion_index_dependencies LIMIT 1 OFFSET
-                             (SELECT min(4096,max(100,sum(total)/64)) FROM discussion_issue_totals)",
-                            &[],
-                        )?
-                        .rows
-                        .is_empty()
-                {
+                if use_neighbors()? {
                     source = Some(ids);
                     "d.state=0".into()
                 } else {
