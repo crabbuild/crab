@@ -126,6 +126,38 @@ pub(super) struct Request {
     pub maximum: Usage,
 }
 
+// Only fixed categories may reach tracing. Provider errors can echo prompts,
+// URLs or credentials. The journal still records one unconfirmed reservation.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Rejection {
+    Credential,
+    Client,
+    Timeout,
+    Transport,
+    HttpStatus,
+    ContentType,
+    InvalidJson,
+    InvalidFrame {
+        text: bool,
+        tool: bool,
+        stopped: bool,
+    },
+    IncompleteStream,
+    ResponseLimit,
+    Decision,
+    Usage,
+}
+
+impl Rejection {
+    pub(super) fn transport(error: reqwest::Error) -> Self {
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport
+        }
+    }
+}
+
 impl Request {
     pub fn new(
         profile: &AgentProfile,
@@ -186,12 +218,17 @@ impl Request {
         profile: &AgentProfile,
         exec: &AgentExecution,
         publish: impl FnMut(&str),
-    ) -> Option<(Part, Usage, Option<CodexContinuation>)> {
-        let file = tokio::fs::File::open(&profile.credential_file).await.ok()?;
+    ) -> Result<(Part, Usage, Option<CodexContinuation>), Rejection> {
+        let file = tokio::fs::File::open(&profile.credential_file)
+            .await
+            .map_err(|_| Rejection::Credential)?;
         let mut key = String::new();
-        file.take(4097).read_to_string(&mut key).await.ok()?;
+        file.take(4097)
+            .read_to_string(&mut key)
+            .await
+            .map_err(|_| Rejection::Credential)?;
         if key.len() > 4096 || key.trim().is_empty() {
-            return None;
+            return Err(Rejection::Credential);
         }
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -199,7 +236,7 @@ impl Request {
             .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(45))
             .build()
-            .ok()?;
+            .map_err(|_| Rejection::Client)?;
         let destination = profile.provider.endpoint().to_owned();
         #[cfg(test)]
         let destination = exec
@@ -226,29 +263,46 @@ impl Request {
             .body(self.payload)
             .send()
             .await
-            .ok()?;
+            .map_err(Rejection::transport)?;
         if !response.status().is_success() {
-            return None;
+            return Err(Rejection::HttpStatus);
         }
         let body = super::streaming::read(response, profile.provider, publish).await?;
         let (part, input, output, continuation) = match profile.provider {
             AgentProvider::DeepSeekFlash => {
                 let (part, usage) = decode(&body, exec, self.maximum)?;
-                return Some((part, usage, None));
+                return Ok((part, usage, None));
             }
-            AgentProvider::Gpt53Codex => providers::codex_response(&body)?,
-            AgentProvider::ClaudeSonnet46 => providers::claude_response(&body)?,
+            AgentProvider::Gpt53Codex => {
+                providers::codex_response(&body).ok_or(Rejection::Decision)?
+            }
+            AgentProvider::ClaudeSonnet46 => {
+                providers::claude_response(&body).ok_or(Rejection::Decision)?
+            }
         };
         if !(1..=self.maximum.input).contains(&input)
             || !(1..=self.maximum.output).contains(&output)
         {
-            return None;
+            return Err(Rejection::Usage);
         }
-        Some((part, usage(exec, input, output), continuation))
+        Ok((part, usage(exec, input, output), continuation))
     }
 }
 
-fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Option<(Part, Usage)> {
+fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Result<(Part, Usage), Rejection> {
+    let tokens = |name: &str, max: u32| {
+        let n = u32::try_from(body["usage"][name].as_u64()?).ok()?;
+        (n > 0 && n <= max).then_some(n)
+    };
+    let used = usage(
+        exec,
+        tokens("prompt_tokens", maximum.input).ok_or(Rejection::Usage)?,
+        tokens("completion_tokens", maximum.output).ok_or(Rejection::Usage)?,
+    );
+    Ok((decision(body).ok_or(Rejection::Decision)?, used))
+}
+
+fn decision(body: &Value) -> Option<Part> {
     let [choice] = body["choices"].as_array()?.as_slice() else {
         return None;
     };
@@ -256,18 +310,9 @@ fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Option<(Part, 
     if msg["role"] != "assistant" || !msg["reasoning_content"].is_null() {
         return None;
     }
-    let tokens = |name: &str, max: u32| {
-        let n = u32::try_from(body["usage"][name].as_u64()?).ok()?;
-        (n > 0 && n <= max).then_some(n)
-    };
-    let used = usage(
-        exec,
-        tokens("prompt_tokens", maximum.input)?,
-        tokens("completion_tokens", maximum.output)?,
-    );
-    let part = match choice["finish_reason"].as_str()? {
-        "stop" if msg["tool_calls"].is_null() => answer(&msg["content"])?,
-        "tool_calls" if msg["content"].is_null() || msg["content"] == "" => {
+    match choice["finish_reason"].as_str()? {
+        "stop" if msg["tool_calls"].is_null() => answer(&msg["content"]),
+        "tool_calls" => {
             let [call] = msg["tool_calls"].as_array()?.as_slice() else {
                 return None;
             };
@@ -277,11 +322,20 @@ fn decode(body: &Value, exec: &AgentExecution, maximum: Usage) -> Option<(Part, 
             if call["type"] != "function" || arguments.len() > 4096 {
                 return None;
             }
-            call_part(id, name, serde_json::from_str(arguments).ok()?)?
+            let part = call_part(id, name, serde_json::from_str(arguments).ok()?)?;
+            // DeepSeek can narrate before a function call. Only the validated
+            // call belongs in Pi history, never a second assistant decision.
+            if !msg["content"].is_null() && msg["content"] != "" {
+                let preamble = msg["content"].as_str()?;
+                if preamble.len() > 24 * 1024 || !super::disclosure::text(preamble) {
+                    return None;
+                }
+                tracing::info!("DeepSeek tool call accepted with discarded preamble");
+            }
+            Some(part)
         }
-        _ => return None,
-    };
-    Some((part, used))
+        _ => None,
+    }
 }
 
 pub(super) fn answer(value: &Value) -> Option<Part> {
@@ -366,13 +420,40 @@ mod tests {
         assert_eq!(decode(&response, &rates, maximum).unwrap().1.microusd, 1);
         for tokens in [json!(0), json!(51), Value::Null, json!("1")] {
             response["usage"]["completion_tokens"] = tokens;
-            assert!(decode(&response, &rates, maximum).is_none());
+            assert!(matches!(
+                decode(&response, &rates, maximum),
+                Err(Rejection::Usage)
+            ));
         }
         response["usage"]["completion_tokens"] = json!(10);
         response["choices"][0]["message"]["reasoning_content"] = json!("private");
-        assert!(decode(&response, &rates, maximum).is_none());
+        assert!(matches!(
+            decode(&response, &rates, maximum),
+            Err(Rejection::Decision)
+        ));
         assert!(tool("shell", &json!({"command":"test"})).is_none());
         assert!(tool("verify", &json!({})).is_none());
         assert!(tool("read_file", &json!({"tool":"read_issue","number":42})).is_none());
+    }
+
+    #[test]
+    fn only_a_single_validated_call_survives_a_deepseek_preamble() {
+        let call = json!({"type":"function","id":"c","function":{"name":"read_issue","arguments":"{\"number\":1}"}});
+        let mut body = json!({"choices":[{"finish_reason":"tool_calls","message":{
+            "role":"assistant","content":"I will read the issue.","tool_calls":[call]}}]});
+        assert!(
+            matches!(decision(&body), Some(Part::ToolCall { name, .. }) if name == "read_issue")
+        );
+        for invalid in [
+            json!(true),
+            json!("x".repeat(24577)),
+            json!("API_KEY = 'example-only'"),
+        ] {
+            body["choices"][0]["message"]["content"] = invalid;
+            assert!(decision(&body).is_none());
+        }
+        body["choices"][0]["message"]["content"] = json!("Checking.");
+        body["choices"][0]["message"]["tool_calls"] = json!([call, call]);
+        assert!(decision(&body).is_none());
     }
 }

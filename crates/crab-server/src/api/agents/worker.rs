@@ -614,7 +614,10 @@ impl Run<'_> {
                 }
             })
             .await
-            .ok_or(Failure::UnconfirmedCharge)?;
+            .map_err(|reason| {
+                tracing::warn!(provider = ?self.profile.provider, ?reason, decision, "Agent gateway rejected provider response");
+                Failure::UnconfirmedCharge
+            })?;
         self.permit().await?;
         self.save(Record::Decision {
             part,

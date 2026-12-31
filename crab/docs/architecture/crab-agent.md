@@ -1036,12 +1036,24 @@ wire limit is 2 MiB per request, with 128 KiB per frame and assembled
 decision and a 45-second deadline. A provider that answers the same POST
 with a complete JSON decision skips previews.
 
-Only answer text enters the preview path. Screen the entire prefix and
-withhold unfinished credential values. Keep reasoning, function arguments,
+DeepSeek may start with prose before requesting a tool. The UI can show
+that prefix as an unsaved preview. Once the function begins, Crab stops
+previewing and accepts only one validated call with terminal usage. Pi
+replays the call without the preamble. A second call or new text after
+the call begins invalidates the decision.
+
+Screen the entire preview prefix and withhold unfinished credential
+values. Keep reasoning, function arguments,
 questions and usage private until the normal decision checks run. A complete
 terminal response with bounded usage still needs fresh authorization and
 a durable decision before Pi can proceed. Losing a paid response leaves
 the reservation unconfirmed. Replay cannot dispatch that request again.
+
+Gateway warnings identify the provider, decision sequence and failure
+category. For invalid frames, flags indicate whether the parser saw text,
+a tool block or a stop. The diagnostics omit provider payloads, transport
+error strings and credentials. An informational trace records when Crab
+discards a DeepSeek tool preamble.
 
 The [SSE handler](../../../crates/crab-server/src/api/agents/events.rs)
 subscribes before reading the journal. The UI opts into cursorless
@@ -1078,6 +1090,15 @@ active diagrams. Model links, remote images and raw HTML stay inert.
 The [Pi test](../../../crates/crab-server/src/api/agents/provider_tests.rs)
 holds the provider open until a reader sees the preview. It checks both
 completion and interruption after disconnect.
+
+A synthetic DeepSeek Develop run requested a brief introduction before a
+workspace read and a Markdown summary after the proposal. Chromium saw
+three SSE previews. Both narrated calls reached a metered checkpoint and
+the journal replayed neither preamble. All six decisions accounted for
+43,039 input tokens and 1,038 output tokens ($0.014160 at pilot rates).
+The model read one file twice. An edit failed its version check and the
+next request exceeded the five-tool limit. Live final Markdown and
+publication through this streaming path remain unverified.
 
 The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
 generated browser types, an author-only list, deletion, issue selection and

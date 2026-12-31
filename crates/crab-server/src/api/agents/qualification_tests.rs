@@ -22,6 +22,12 @@ pub(super) fn configure(profile: &mut AgentProfile, exec: &mut crate::AgentExecu
     );
     profile.credential_file = path.into();
     assert!(profile.credential_file.is_absolute());
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            "crab_server::api::agents::gateway=info,crab_server::api::agents::worker=warn",
+        )
+        .with_test_writer()
+        .try_init();
     exec.fixture_port = None;
     true
 }
@@ -50,7 +56,11 @@ async fn scripted(
             assert_eq!(receipt(3)["body"], fixture["issue"]["body"]);
             call("read_workspace", json!({"path":fixture["paths"][0]}))
         }
-        (6, _) => call("read_workspace", json!({"path":fixture["paths"][1]})),
+        (6, _) => {
+            // Replay carries only the tool decision, even after a narrated call.
+            assert!(messages[4]["content"].is_null());
+            call("read_workspace", json!({"path":fixture["paths"][1]}))
+        }
         (8, true) => call("run_command", json!({"revision":0,"command":commands[0]})),
         (8, false) | (10, true) => {
             if signed {
@@ -112,9 +122,14 @@ async fn scripted(
         "tool_calls"
     };
     let frame = json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}],"usage":{"prompt_tokens":100,"completion_tokens":50}});
+    let preamble = if id == 4 {
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"I will inspect the file.\"}}]}\n\n"
+    } else {
+        ""
+    };
     (
         [("content-type", "text/event-stream")],
-        format!("data: {frame}\n\ndata: [DONE]\n\n"),
+        format!("{preamble}data: {frame}\n\ndata: [DONE]\n\n"),
     )
 }
 

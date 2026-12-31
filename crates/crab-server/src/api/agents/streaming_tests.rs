@@ -40,6 +40,39 @@ fn bounded_single_decision_requires_matching_terminal_events() {
 }
 
 #[test]
+fn deepseek_preamble_allows_one_metered_tool_and_no_following_text() {
+    let call = json!({"index":0,"type":"function","id":"call_1","function":{"name":"read_issue","arguments":"{\"number\":1}"}});
+    let delta = json!({"choices":[{"index":0,"delta":{"tool_calls":[call]}}]});
+    let prefix = format!("{FIRST}data: {delta}\n\n");
+    let mut stream = Stream::default();
+    let mut seen = vec![];
+    stream
+        .push(prefix.as_bytes(), DeepSeekFlash, &mut |text| {
+            seen.push(text.to_owned())
+        })
+        .unwrap();
+    assert_eq!(seen, ["Hello 🦀 "]);
+    assert!(
+        stream
+            .push(LAST.as_bytes(), DeepSeekFlash, &mut |_| panic!())
+            .is_none()
+    );
+
+    let end = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":100,"completion_tokens":20}});
+    let mut stream = Stream::default();
+    let data = format!("{prefix}data: {end}\n\ndata: [DONE]\n\n");
+    stream
+        .push(data.as_bytes(), DeepSeekFlash, &mut |_| {})
+        .unwrap();
+    let body = stream.finish().unwrap();
+    assert_eq!(body["usage"]["completion_tokens"], 20);
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"],
+        call["function"]
+    );
+}
+
+#[test]
 fn tool_arguments_are_assembled_without_a_preview() {
     let mut stream = Stream::default();
     for (chunk, finish) in [
