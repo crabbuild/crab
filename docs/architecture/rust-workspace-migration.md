@@ -208,7 +208,9 @@ for all four new libraries. Schema edits also select conversion tests.
 Protocol edits select placement and worker tests alongside protocol tests
 and the server check. The [Lance reader](../../server/lance-reader/src/main.rs)
 is a separate workspace that includes `policy.rs` and `sum.rs` from the worker.
-Check its [source build](../../server/README.md#from-source) when either file changes.
+The selector checks its own manifest for changes under `server/lance-reader/`
+or to either shared file. Install the [Protobuf prerequisites](../../server/README.md#from-source)
+for those checks. Preview the selection with `python3 scripts/check_affected.py list`.
 
 ### Phase 3 measurements
 

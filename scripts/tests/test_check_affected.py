@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts.check_affected import ROOT, affected, changed_paths, run_targets
 
@@ -43,6 +43,35 @@ class AffectedPackages(unittest.TestCase):
             with self.subTest(paths=changes):
                 self.assertEqual(affected(metadata, map(Path, changes)), expected)
 
+    def test_standalone_reader_follows_shared_sources_even_in_mixed_diffs(self):
+        packages = [
+            package("server", "crab-server", "crab-server-sql-worker"),
+            package("server/crates/sql-worker", "crab-server-sql-worker"),
+        ]
+        metadata = {"workspace_root": "/repo", "packages": packages}
+        worker = {"crab-server", "crab-server-sql-worker"}
+        reader = {"crab-lance-reader"}
+        for paths, expected in [
+            (["server/lance-reader/Cargo.lock"], reader),
+            (["server/lance-reader/src/main.rs"], reader),
+            (["server/crates/sql-worker/src/lib.rs"], worker),
+            (["server/crates/sql-worker/src/policy.rs"], worker | reader),
+            (["server/crates/sql-worker/src/sum.rs"], worker | reader),
+            (["README.md", "server/lance-reader/src/sql.rs"], worker | reader),
+        ]:
+            with self.subTest(paths=paths):
+                self.assertEqual(affected(metadata, map(Path, paths)), expected)
+
+    def test_reader_uses_its_own_manifest_and_propagates_failure(self):
+        names = {"crab-server", "crab-server-sql-worker", "crab-lance-reader"}
+        with patch("subprocess.call", side_effect=[0, 101]) as cargo, redirect_stdout(io.StringIO()):
+            self.assertEqual(run_targets("check", names), 101)
+            self.assertEqual(cargo.call_args_list, [
+                call(["cargo", "check", "--locked", "-p", "crab-server"], cwd=ROOT),
+                call(["cargo", "check", "--locked", "--manifest-path",
+                      "server/lance-reader/Cargo.toml"], cwd=ROOT),
+            ])
+
     def test_local_edits_include_new_files_but_ci_only_compares_commits(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -66,7 +95,9 @@ class AffectedPackages(unittest.TestCase):
                 Path("new file.rs"), Path("file.rs"), Path("staged.rs"),
             ])
             self.assertEqual(changed_paths("HEAD", root), [])
-            self.assertEqual(changed_paths("0" * 40, root), [Path("Cargo.toml")])
+            self.assertEqual(changed_paths("0" * 40, root), [
+                Path("Cargo.toml"), Path("server/lance-reader/Cargo.toml"),
+            ])
 
     def test_application_only_edit_reports_skipped_tests_and_next_command(self):
         output = io.StringIO()

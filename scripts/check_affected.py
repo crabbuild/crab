@@ -10,6 +10,12 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTS = {"crab-cli", "crab-server"}
+LANCE = Path("server/lance-reader")
+# The standalone decoder imports these by #[path], outside Cargo's graph.
+LANCE_SOURCES = {
+    Path("server/crates/sql-worker/src/policy.rs"),
+    Path("server/crates/sql-worker/src/sum.rs"),
+}
 
 
 def affected(metadata, paths):
@@ -20,6 +26,11 @@ def affected(metadata, paths):
     }
     selected = set()
     for path in paths:
+        if path.is_relative_to(LANCE):
+            selected.add("crab-lance-reader")
+            continue
+        if path in LANCE_SOURCES:
+            selected.add("crab-lance-reader")
         # Start at the deepest manifest so a leaf edit does not select siblings.
         owner = next((directories[d] for d in path.parents if d in directories), None)
         if owner:
@@ -29,7 +40,7 @@ def affected(metadata, paths):
         else:
             # Workspace inputs, removed manifests and unowned sources can affect
             # every crate. Never silently drop a deleted or renamed package.
-            return set(directories.values())
+            selected.update(directories.values())
 
     # Use declared edges including optional, target-specific, build and dev
     # dependencies. Dev cycles are possible, so visit each package just once.
@@ -49,7 +60,7 @@ def affected(metadata, paths):
 def changed_paths(base, root=ROOT):
     if base is not None and not base.strip("0"):
         # A workflow without a comparison commit must run every check.
-        return [Path("Cargo.toml")]
+        return [Path("Cargo.toml"), LANCE / "Cargo.toml"]
 
     revisions = [base, "HEAD"] if base else ["HEAD"]
     diff = subprocess.check_output(
@@ -64,7 +75,7 @@ def changed_paths(base, root=ROOT):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["test", "check"])
+    parser.add_argument("mode", choices=["test", "check", "list"])
     parser.add_argument("--base", help="Compare a revision to HEAD instead of checking local edits")
     args = parser.parse_args()
     paths = changed_paths(args.base)
@@ -72,6 +83,10 @@ def main():
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT
     ))
     names = affected(metadata, paths)
+    if args.mode == "list":
+        for name in sorted(names):
+            print(name)
+        return 0
     return run_targets(args.mode, names)
 
 
@@ -81,21 +96,31 @@ def run_targets(mode, names):
     targets = libraries if mode == "test" else products
     label = "Focused Rust tests" if mode == "test" else "Affected application checks"
     lines = [f"### {label}"]
-    status = 0
+    commands = []
     if targets:
         command = ["cargo", mode, "--locked"]
         for name in targets:
             command.extend(["-p", name])
+        commands.append((command, ", ".join(targets)))
+    reader = ["cargo", "check", "--locked", "--manifest-path", str(LANCE / "Cargo.toml")]
+    if mode == "check" and "crab-lance-reader" in names:
+        commands.append((reader, "crab-lance-reader"))
+
+    status = 0
+    for command, description in commands:
         print(*command, flush=True)
         start = time.monotonic()
         status = subprocess.call(command, cwd=ROOT)
         duration = time.monotonic() - start
         result = "Failed" if status else "Passed"
-        lines.append(f"{result} in {duration:.2f} s for {', '.join(targets)}.")
-    elif mode == "test":
-        lines.append("Skipped. No private library tests selected.")
-    else:
-        lines.append("Skipped. No affected applications.")
+        lines.append(f"{result} in {duration:.2f} s for {description}.")
+        if status:
+            break
+    if not commands:
+        lines.append("Skipped. No private library tests selected." if mode == "test"
+                     else "Skipped. No affected applications.")
+    if mode == "test" and "crab-lance-reader" in names:
+        lines.append(f"Check the standalone Lance reader with `{' '.join(reader)}`.")
     if mode == "test" and products:
         flags = " ".join(f"-p {name}" for name in products)
         lines.append(f"Check the affected applications with `cargo check --locked {flags}`.")
