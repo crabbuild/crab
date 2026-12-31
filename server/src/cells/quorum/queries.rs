@@ -184,4 +184,102 @@ mod tests {
             assert!(result.is_err());
         }
     }
+
+    #[test]
+    fn quorum_read_ids_are_scoped_to_their_authority() {
+        let catalog = Address::Catalog(catalog::Partition::Rows(1));
+        let organization = Address::Organization(Uuid::from_u128(1));
+        for (owner, other, actual, expected) in [
+            (catalog, organization, ReadView::ID, 0xa7c5_a13c),
+            (organization, catalog, Applicable::ID, 0xb15e_e392),
+            (organization, catalog, GetBinding::ID, 0xa541_52f8),
+        ] {
+            assert_eq!(actual, expected);
+            assert!(Queries::supports(owner, expected));
+            assert!(!Queries::supports(other, expected));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quorum_image_enforces_the_minimum_revision_on_the_catalog_wire_request() {
+        use crate::cells::runtime;
+        use cellule::sdk::{
+            Cell, Context, HandlerFuture, Invocation, Output, Registry, ShutdownMode,
+            consensus::{ClusterId, IncarnationId, NamespaceId},
+        };
+
+        // Supply real Cell storage to the read-only entry point without starting
+        // three voters. The ordinary client and Quorum must agree on the reply.
+        struct Image;
+        impl Cell for Image {
+            fn invoke(
+                self: Arc<Self>,
+                context: Context,
+                event: Invocation,
+            ) -> HandlerFuture<Output> {
+                Box::pin(async move {
+                    let Invocation::Fetch(_) = event else {
+                        return Ok(Output::Done);
+                    };
+                    let target = Address::Catalog(catalog::Partition::Rows(1));
+                    let history = CellHistory {
+                        cluster: ClusterId::new([1; 16])?,
+                        namespace: NamespaceId::new([2; 16])?,
+                        cell: cell_id(target)?,
+                        incarnation: IncarnationId::new([3; 16])?,
+                    };
+                    let storage = context.storage()?;
+                    let input = br#"{"target":{"kind":"catalog","id":{"rows":1}},"operation":2814746940,"mutation":null,"input":null,"minimum":0}"#;
+                    let mut request: application::Request = serde_json::from_slice(input)?;
+                    assert_eq!(serde_json::to_vec(&request)?, input);
+                    let read = |bytes: &[u8]| {
+                        Queries::execute("CatalogPartition", &history, &storage, bytes)
+                    };
+                    let reply = read(input)?;
+                    request.minimum = Some(1);
+                    assert!(matches!(
+                        read(&serde_json::to_vec(&request)?),
+                        Err(Error::StaleRead)
+                    ));
+                    request.target = Address::Catalog(catalog::Partition::Rows(2));
+                    assert!(matches!(
+                        read(&serde_json::to_vec(&request)?),
+                        Err(Error::Invalid(_))
+                    ));
+                    let response = cellule::sdk::http::Response::new(200, reply, vec![]);
+                    Ok(Output::Http(response.into_http(&context)?))
+                })
+            }
+        }
+
+        let app = application::compiled(None).unwrap();
+        let worker = app.clone();
+        let mut registry = Registry::new(move |ctx, event| worker.clone().invoke(ctx, event));
+        for &(_, class) in runtime::CELL_BINDINGS {
+            let app = app.clone();
+            registry = registry
+                .cell(class, move |ctx, identity| {
+                    if class == catalog::CLASS {
+                        return Ok(Arc::new(Image) as Arc<dyn Cell>);
+                    }
+                    app.create_cell(ctx, identity)
+                })
+                .unwrap();
+        }
+        let path = tempfile::tempdir().unwrap();
+        let public = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = runtime::test_node_with_application(
+            path.path(),
+            public.local_addr().unwrap(),
+            Arc::new(registry),
+        )
+        .await;
+        let target = Address::Catalog(catalog::Partition::Rows(1));
+        let result = node.client.query::<ReadView>(target, None, ()).await;
+        runtime::finish_shutdown(node.node.shutdown(ShutdownMode::Preserve).await.unwrap())
+            .unwrap();
+        let read = result.unwrap();
+        assert_eq!(read.receipt.revision, 0);
+        assert_eq!(read.output.head.generation, 0);
+    }
 }
