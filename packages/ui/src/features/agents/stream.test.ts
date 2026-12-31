@@ -12,6 +12,45 @@ function stream(text: string) {
 }
 
 describe("private agent events", () => {
+  it("previews cumulative text without advancing the replay cursor", async () => {
+    const seen: string[] = [];
+    const frames = ["Hello", "Hello 🦀"]
+      .map(
+        (text) =>
+          "data: " +
+          JSON.stringify({ type: "preview", after: 2, text }) +
+          "\n\n",
+      )
+      .join("");
+    expect(
+      await readEvents(
+        stream(frames),
+        2,
+        () => {
+          throw new Error("unexpected commit");
+        },
+        (text) => seen.push(text),
+      ),
+    ).toBe(2);
+    expect(seen).toEqual(["Hello", "Hello 🦀"]);
+  });
+
+  it.each([
+    'id: 2\ndata: {"type":"preview","after":2,"text":"answer"}\n\n',
+    'data: {"type":"preview","after":3,"text":"answer"}\n\n',
+    'data: {"type":"preview","seq":3,"after":2,"text":"answer"}\n\n',
+    'data: {"type":"preview","after":2,"text":"a"}\n\ndata: {"type":"preview","after":2,"text":"b"}\n\n',
+  ])("rejects conflicting previews %j", async (input) => {
+    await expect(
+      readEvents(
+        stream(input),
+        2,
+        () => {},
+        () => {},
+      ),
+    ).rejects.toBeInstanceOf(StreamGap);
+  });
+
   it("accepts a quiet connection with only Axum keep-alives", async () => {
     expect(await readEvents(stream(":\n\n:\n\n"), 3, () => {})).toBe(3);
   });

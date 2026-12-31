@@ -76,7 +76,7 @@ function taskText(node: RootContent): string {
   return node.children.map(taskText).join("");
 }
 
-function markdownSemantics() {
+export function markdownSemantics() {
   return (root: Root) => {
     function visit(parent: Root | Element) {
       for (const node of parent.children) {
@@ -145,7 +145,7 @@ const controls = {
 
 // Mermaid's own palette parsing needs literal colors; these mirror GitHub's
 // light and dark surfaces and keep the diagram background on the page canvas.
-const mermaidThemes = {
+export const mermaidThemes = {
   light: {
     background: "transparent",
     mainBkg: "#f6f8fa",
@@ -195,7 +195,7 @@ const mermaidThemes = {
     noteBorderColor: "#9e6a03",
   },
 } satisfies Record<"light" | "dark", MermaidConfig["themeVariables"]>;
-const semanticEmphasis: StreamdownProps["components"] = {
+export const semanticEmphasis: StreamdownProps["components"] = {
   strong: ({ children }) => <strong>{children}</strong>,
   em: ({ children }) => <em>{children}</em>,
   del: ({ children }) => <del>{children}</del>,
@@ -208,7 +208,7 @@ function markdownUrl(value: string) {
     : "";
 }
 // Highlighting replaces code nodes asynchronously; keep its scroll areas reachable by keyboard.
-function keyboardCodeScroll(root: HTMLDivElement | null) {
+export function keyboardCodeScroll(root: HTMLDivElement | null) {
   if (!root) return;
   const update = () =>
     root

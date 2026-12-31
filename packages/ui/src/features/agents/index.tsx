@@ -173,10 +173,14 @@ function AgentPanel({
   const root = repoHref(repo, { view: "agents" });
   const path = "agents/sessions" + (id ? "/" + id : "");
   const capture = useRequestLifetime({ scope: repo.id, route: true });
-  const { detail, starting, events, error, reconnect } = useConversation(
-    repo,
-    id,
-  );
+  const {
+    detail,
+    starting,
+    events,
+    preview: responsePreview,
+    error,
+    reconnect,
+  } = useConversation(repo, id);
   const caps = useRequest<AgentCapabilities>(
     endpoint(repo, "agents/capabilities"),
     repo.id,
@@ -1296,6 +1300,7 @@ function AgentPanel({
             <Transcript
               ref={focusResult}
               events={events}
+              preview={responsePreview}
               active={!!active}
               phase={
                 starting

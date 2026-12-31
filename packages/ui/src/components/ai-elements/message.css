@@ -1,0 +1,122 @@
+.discussion-markdown.agent-markdown {
+  padding: 0;
+  font-size: 0.9375rem;
+  line-height: 1.65;
+  min-width: 0;
+}
+
+.discussion-markdown.agent-markdown [data-streamdown^="heading-"] {
+  padding: 0;
+  border: 0;
+  margin-bottom: 0.5rem;
+  font-size: 1em;
+  line-height: 1.4;
+  letter-spacing: -0.015em;
+}
+
+.discussion-markdown.agent-markdown :is(h1, h2)[data-streamdown] {
+  font-size: 1.15em;
+}
+
+.agent-markdown.discussion-markdown :is(p, ul, ol, blockquote) {
+  margin-bottom: 0.75rem;
+}
+
+.agent-markdown.discussion-markdown > :last-child,
+.agent-markdown.discussion-markdown li > :last-child {
+  margin-bottom: 0;
+}
+
+.agent-markdown.discussion-markdown [data-streamdown="inline-code"] {
+  background: var(--secondary);
+  border-radius: 0.32rem;
+  padding: 0.13em 0.36em;
+  font-weight: 500;
+}
+
+.agent-markdown.discussion-markdown [data-streamdown="code-block"] {
+  border: 1px solid var(--border);
+  border-radius: 0.8rem;
+  margin-block: 0.875rem;
+  min-width: 0;
+  background: var(--muted);
+}
+
+.agent-markdown.discussion-markdown [data-streamdown="code-block-header"] {
+  min-height: 2.5rem;
+  padding-inline: 1rem 5rem;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--secondary) 65%, var(--background));
+}
+
+.agent-markdown [data-streamdown="code-block-header"] span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-markdown [data-streamdown="code-block-header"] span:empty::before {
+  content: "text";
+}
+
+.agent-markdown.discussion-markdown [data-streamdown="code-block-body"] {
+  padding: 0.875rem 1rem;
+  font: 0.8125rem/1.65 var(--font-mono);
+  tab-size: 2;
+  overscroll-behavior-x: contain;
+}
+
+.agent-markdown
+  [data-streamdown="code-block-actions"]
+  [data-streamdown="code-block-copy-button"] {
+  width: auto;
+  height: 2rem;
+  gap: 0.35rem;
+  padding-inline: 0.5rem;
+  margin-top: -0.25rem;
+  font-size: 0.75rem;
+}
+
+.agent-markdown
+  [data-streamdown="code-block-copy-button"][aria-label="Copy code"]::after {
+  content: "Copy";
+}
+
+.agent-markdown [data-streamdown="code-block-body"] :is(pre, code) {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+.agent-markdown.discussion-markdown [data-streamdown="table-wrapper"] {
+  max-width: 100%;
+  border-radius: 0.625rem;
+  border: 1px solid var(--border);
+  overflow: hidden;
+  font-size: 0.875rem;
+}
+
+.agent-markdown.discussion-markdown :is(th, td)[data-streamdown] {
+  padding: 0.5rem 0.75rem;
+  border: 0;
+  text-align: start;
+  min-width: 6rem;
+}
+
+.agent-markdown.discussion-markdown th[data-streamdown] {
+  background: var(--secondary);
+}
+
+.agent-markdown.discussion-markdown tr[data-streamdown] + tr {
+  border-top: 1px solid var(--border);
+}
+
+.agent-markdown .agent-diagram {
+  background: radial-gradient(var(--border) 0.7px, transparent 0.9px) 0 0 / 14px
+    14px var(--background);
+}
+
+.agent-markdown.discussion-markdown .markdown-alert {
+  border-radius: 0.25rem 0.625rem 0.625rem 0.25rem;
+  background: color-mix(in srgb, var(--alert-accent) 6%, var(--background));
+  padding: 0.75rem 1rem;
+}

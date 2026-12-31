@@ -2540,6 +2540,210 @@ test("returning to an idle conversation rechecks access before showing the saved
   expect(history).toEqual([]);
 });
 
+async function openAgentStream(page: Page) {
+  const { root, session, lifecycle } = await setup(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const usage = { input: 10, output: 2, microusd: 3 };
+  const events: AgentEvent[] = [
+    {
+      type: "user",
+      seq: 1,
+      request_id: session,
+      text: "How should I filter the project list?",
+    },
+    { type: "reserved", seq: 2, maximum: usage },
+  ];
+  const detail: AgentSessionView = {
+    session_id: session,
+    profile: "pilot",
+    status: "running",
+    model_execution: true,
+    tool_calls: 0,
+    remaining_turns: 19,
+    source: {
+      develop: false,
+      branch: "refs/heads/main",
+      commit: lifecycle.head,
+      issue: null,
+      issue_version: null,
+    },
+    title: "Project filters",
+    revision: 2,
+    last_seq: 2,
+    usage,
+    resumable: false,
+    updated_ms: Date.now(),
+    expires_ms: Date.now() + 600_000,
+  };
+  const requests: string[] = [];
+  page.on("request", (req) => {
+    if (req.url().includes("image.invalid")) requests.push(req.url());
+  });
+  await page.route(
+    (u) => u.pathname.startsWith(root),
+    (route) => {
+      const path = new URL(route.request().url()).pathname.slice(root.length);
+      if (path === "/capabilities")
+        return route.fulfill({ json: { profiles: profiles(false) } });
+      if (path === "/sessions") return route.fulfill({ json: [detail] });
+      if (path === "/sessions/" + session)
+        return route.fulfill({ json: detail });
+      if (path.endsWith("/events"))
+        return route.fulfill({
+          json: { events, next: events.length, last_seq: events.length },
+        });
+      return route.fulfill({ status: 404 });
+    },
+  );
+  // Hold the stream open across assertions so React must render each prefix
+  // before the next frame exists, including a split Markdown code fence.
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = async (input, init) => {
+      if (!String(input).includes("/events?after=2&preview=true"))
+        return fetch(input, init);
+      return new Response(
+        new ReadableStream({
+          start(controller) {
+            window.addEventListener("fixture-frame", (event) => {
+              const data = (event as CustomEvent).detail;
+              controller.enqueue(
+                new TextEncoder().encode(
+                  "data: " + JSON.stringify(data) + "\n\n",
+                ),
+              );
+              if (data.type === "completed") controller.close();
+            });
+            document.body.dataset.streaming = "ready";
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    };
+  });
+  const emit = (data: unknown) =>
+    page.evaluate(
+      (data) =>
+        window.dispatchEvent(
+          new CustomEvent("fixture-frame", { detail: data }),
+        ),
+      data,
+    );
+  await page.goto("/team/project/agents/" + session);
+  await expect(page.locator("body")).toHaveAttribute("data-streaming", "ready");
+  async function complete(text: string) {
+    events.push(
+      { type: "assistant", seq: 3, text, usage },
+      { type: "completed", seq: 4 },
+    );
+    Object.assign(detail, { status: "completed", revision: 4, last_seq: 4 });
+    await emit(events[2]);
+    await emit(events[3]);
+    return page.getByRole("article", { name: "Crab Agent answer" });
+  }
+  return { emit, complete, requests };
+}
+
+test("incremental Markdown stays private and is replaced by one saved answer", async ({
+  page,
+}) => {
+  const { emit, complete, requests } = await openAgentStream(page);
+  const preview = page.getByRole("article", { name: "Crab Agent preview" });
+  const intro = "**Filter by name** before rendering the list.";
+  await emit({ type: "preview", after: 2, text: intro });
+  await expect(preview.locator("strong")).toHaveText("Filter by name");
+  const prefix =
+    intro +
+    "\n\n```ts\nconst visible = projects.filter(p =>\n  p.name.includes(query)";
+  await emit({ type: "preview", after: 2, text: prefix });
+  await expect(preview.locator("code")).toContainText("projects.filter");
+  await expect(page.getByText("Unsaved preview")).toBeVisible();
+  await expect(page.getByText("Develop from this answer")).toHaveCount(0);
+  const text =
+    prefix +
+    "\n);\n```\n\n[Details](https://image.invalid/link) ![alt](https://image.invalid/photo) <img src='https://image.invalid/b'>";
+  await emit({ type: "preview", after: 2, text });
+  await expect(preview).toContainText("Details");
+  await expect(preview.locator("a,img")).toHaveCount(0);
+  const answer = await complete(text);
+  await expect(preview).toHaveCount(0);
+  await expect(answer.locator("strong")).toHaveText("Filter by name");
+  await expect(answer.locator("img,a[href^=http]")).toHaveCount(0);
+  await expect(page.getByText("Turn complete", { exact: true })).toBeVisible();
+  expect(requests).toEqual([]);
+});
+
+test("saved messages highlight code and render passive diagrams in both themes", async ({
+  page,
+}) => {
+  const { emit, complete, requests } = await openAgentStream(page);
+  const code =
+    "const visible = projects.filter(p =>\n  p.name.includes(query)\n);";
+  const text = [
+    "## Filter the list",
+    "Keep `projects` intact. Return matching names in the original order.",
+    "```ts\n" + code + "\n```",
+    "```mermaid\nflowchart LR\n  A[Projects] --> B{Match?}\n  B -->|Yes| C[Visible]\n```",
+    "| Query | Result |\n| --- | --- |\n| Empty | All projects |\n| Text | Matching names |",
+    "> [!TIP]\nTrim the query before filtering.",
+    "- [x] Preserve the original order",
+  ].join("\n\n");
+  await emit({ type: "preview", after: 2, text });
+  const preview = page.getByRole("article", { name: "Crab Agent preview" });
+  await expect(preview).toContainText("flowchart LR");
+  await expect(preview.locator("img, button")).toHaveCount(0);
+  const answer = await complete(text);
+  const image = answer.getByRole("img", { name: "Mermaid diagram" });
+  await expect(image).toBeVisible({ timeout: 12000 });
+  await expect(
+    answer.getByRole("cell", { name: "Matching names" }),
+  ).toBeVisible();
+  await expect(
+    answer.getByRole("checkbox", { name: "Preserve the original order" }),
+  ).toBeChecked();
+  const colors = () =>
+    answer
+      .locator("[data-streamdown=code-block-body] code span[style]")
+      .evaluateAll((tokens) =>
+        Array.from(
+          new Set(tokens.map((token) => getComputedStyle(token).color)),
+        ),
+      );
+  await expect.poll(async () => (await colors()).length).toBeGreaterThan(1);
+  const light = await colors();
+  await expectNoAccessibilityViolations(page);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await answer.getByRole("button", { name: "Copy code", exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+    .toBe(code);
+  await answer.getByRole("button", { name: "Zoom in" }).click();
+  await answer.getByRole("button", { name: "Fit diagram" }).click();
+  await answer.getByRole("button", { name: "Source", exact: true }).click();
+  await expect(answer.locator("figure pre")).toContainText("flowchart LR");
+  await answer.getByRole("button", { name: "Diagram", exact: true }).click();
+  expect(
+    await page.evaluate(() => document.body.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 930 });
+  await selectDarkTheme(page);
+  await expect.poll(colors).not.toEqual(light);
+  await expect(image).toBeVisible();
+  await expectNoAccessibilityViolations(page);
+  expect(requests).toEqual([]);
+});
+
+test("active Mermaid directives remain source text", async ({ page }) => {
+  const { complete, requests } = await openAgentStream(page);
+  const answer = await complete(
+    '```mermaid\ngraph TD\nA --> B\nclick B "https://image.invalid/leave"\n```',
+  );
+  await expect(answer).toContainText("Diagram unavailable");
+  await expect(answer.locator("figure pre")).toContainText("click B");
+  await expect(answer.locator("img,iframe,a[href^=http]")).toHaveCount(0);
+  expect(requests).toEqual([]);
+});
+
 const liveFailures = [
   "gap",
   "truncated frame",

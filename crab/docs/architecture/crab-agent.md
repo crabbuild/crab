@@ -1022,14 +1022,43 @@ Claiming work replaces that retry with a 60-second lease. A check at
 healthy renewal moves that check forward. If the check fires early it
 arms the exact expiry without granting another attempt. After expiry a
 new attempt can replay the saved journal without an open browser.
-Provider calls return complete decisions. The pilot streams committed
-events without token deltas. The [SSE handler](../../../crates/crab-server/src/api/agents/events.rs)
-subscribes before reading the journal. Each active session on this process
-shares a change signal. A confirmed append or revocation wakes its readers.
-Many changes collapse into one pending wake per reader. The signal carries
-no text, credentials or cursor. Each reader keeps at most one replay page,
-checks the original delegation for each event and resumes at its own
-confirmed sequence.
+
+#### Streaming answers and checkpoints
+
+The [gateway](../../../crates/crab-server/src/api/agents/gateway.rs)
+requests a single streamed decision. Cellule first acknowledges the
+reservation. Its absolute sequence identifies one inference within the
+repository and session, even after journal pages move to the archive.
+The [provider reader](../../../crates/crab-server/src/api/agents/streaming.rs)
+assembles DeepSeek chat deltas, OpenAI Responses events or Anthropic
+Messages blocks. It checks frame boundaries before decoding UTF-8. The
+wire limit is 2 MiB per request, with 128 KiB per frame and assembled
+decision and a 45-second deadline. A provider that answers the same POST
+with a complete JSON decision skips previews.
+
+Only answer text enters the preview path. Screen the entire prefix and
+withhold unfinished credential values. Keep reasoning, function arguments,
+questions and usage private until the normal decision checks run. A complete
+terminal response with bounded usage still needs fresh authorization and
+a durable decision before Pi can proceed. Losing a paid response leaves
+the reservation unconfirmed. Replay cannot dispatch that request again.
+
+The [SSE handler](../../../crates/crab-server/src/api/agents/events.rs)
+subscribes before reading the journal. The UI opts into cursorless
+previews with `preview=true`. Each process keeps one replaceable answer
+prefix per active generation, capped at 24 KiB of encoded JSON text.
+Readers authorize each delivery. A slow reader can skip prefixes and
+still display the next one in full. A confirmed append or revocation
+replaces the pending preview with a wake. Worker cancellation drops the
+prefix. Each reader keeps one replay page and advances only on saved events.
+
+Publish at most eight prefixes per second. With a warm owner, a five-second
+answer allows 40 preview authorization checks per reader and no additional
+journal reads, object writes or archives per token. The same limit applies
+to a large repository. A full 45-second call bounds preview text at
+360 × 24 KiB per reader before framing. Cold authorization reads depend
+on the catalog and session caches. Keep the existing three-second refresh
+independent of preview activity.
 
 A remote worker, a lost reply or a catalog change can leave the local
 signal quiet. A caught-up reader rechecks the journal and access after
@@ -1037,6 +1066,18 @@ three seconds. No Cell call stays open during the wait. A completed,
 interrupted or waiting turn closes the stream after the last saved event.
 A new turn or a new connection starts with another authorized snapshot.
 Long streams use bulk read admission to preserve the metadata reserve.
+Previews are process-local. A reader on another process can miss all
+previews and still receive the same saved decision. Cross-owner preview
+forwarding and proxy buffering under load remain qualification work.
+
+The [AI Elements message components](../../../packages/ui/src/components/ai-elements/message.tsx)
+use Streamdown for incremental Markdown and the repository code palette.
+Only saved answers enable copying, diagrams and the Ask-to-Develop handoff.
+Render bounded passive Mermaid as an image. Show source for unsupported or
+active diagrams. Model links, remote images and raw HTML stay inert.
+The [Pi test](../../../crates/crab-server/src/api/agents/provider_tests.rs)
+holds the provider open until a reader sees the preview. It checks both
+completion and interruption after disconnect.
 
 The [Agents UI](../../../packages/ui/src/features/agents/index.tsx) uses
 generated browser types, an author-only list, deletion, issue selection and
@@ -1050,7 +1091,7 @@ The [browser reader](../../../packages/ui/src/features/agents/conversation.ts)
 retains a consecutive event prefix in memory for the active route and
 sign-in. After a follow-up or tab activation it checks the authorized
 snapshot, pinned commit, profile, deadline and sequence before reuse.
-A complete event needs a terminating blank line, a consecutive sequence
+A committed event needs a terminating blank line, a consecutive sequence
 and a matching ID when present. The browser limits each frame to 32 KiB
 of UTF-8, including delimiters. A broken stream, sequence gap or HTTP 429
 with a retry delay of 1–60 seconds shares a budget of two read retries.

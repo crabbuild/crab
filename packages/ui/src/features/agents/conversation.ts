@@ -57,6 +57,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
   const capture = useRequestLifetime({ scope: repo.id, route: true });
   const [snapshot, setSnapshot] = useState<Detail>();
   const [events, setEvents] = useState<AgentEvent[]>([]);
+  const [preview, setPreview] = useState("");
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const reconnect = useCallback(() => setRetry((v) => v + 1), []);
@@ -68,6 +69,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
   useLayoutEffect(() => {
     setSnapshot(undefined);
     setEvents([]);
+    setPreview("");
     setError("");
     if (
       history.current?.owner !== capture ||
@@ -90,6 +92,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
       window.clearTimeout(expiry);
       history.current = null;
       setEvents([]);
+      setPreview("");
       setSnapshot(undefined);
       setError(message);
     }
@@ -146,12 +149,19 @@ export function useConversation(repo: Repository, id: string | undefined) {
             lifetime.check();
             arm(snapshot.expires_ms);
             journal.events = [...journal.events, ...batch];
+            setPreview("");
             setEvents(journal.events);
           };
           const fetchEvents = async (accept: string) => {
             const after = String(journal.events.length);
             const response = await lifetime.fetch(
-              endpoint(repo, path + "/events", { after }),
+              endpoint(
+                repo,
+                path + "/events",
+                accept === "text/event-stream"
+                  ? { after, preview: "true" }
+                  : { after },
+              ),
               {
                 signal,
                 headers: { "X-Crab-Repository-Id": repo.id, Accept: accept },
@@ -186,9 +196,23 @@ export function useConversation(repo: Repository, id: string | undefined) {
           streaming = true;
           const response = await fetchEvents("text/event-stream");
           if (!response.body) throw new Error(unavailable);
-          await readEvents(response.body, journal.events.length, (event) =>
-            append([event]),
-          );
+          try {
+            await readEvents(
+              response.body,
+              journal.events.length,
+              (event) => append([event]),
+              (text) => {
+                lifetime.check();
+                arm(snapshot.expires_ms);
+                if (journal.events.at(-1)?.type !== "reserved")
+                  throw new StreamGap("Missing model reservation.");
+                setPreview(text);
+              },
+            );
+          } finally {
+            // A preview never enters the reconnect cache or survives a disconnect.
+            if (lifetime.current()) setPreview("");
+          }
           streaming = false;
           lifetime.check();
           if (endsStream(journal.events.at(-1))) {
@@ -241,6 +265,7 @@ export function useConversation(repo: Repository, id: string | undefined) {
     detail: snapshot?.model_execution ? snapshot : undefined,
     starting: snapshot?.status === "starting",
     events,
+    preview,
     error,
     reconnect,
   };

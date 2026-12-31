@@ -1,5 +1,4 @@
 import {
-  Fragment,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -7,13 +6,16 @@ import {
   type ReactNode,
   type Ref,
 } from "react";
-import { unified } from "unified";
-import remarkParse from "remark-parse";
-import type { RootContent } from "mdast";
+import {
+  Message,
+  MessageContent,
+  MessageResponse,
+} from "@/components/ai-elements/message";
 import type { AgentCitation, AgentEvent } from "@/lib/contracts";
 import { Link } from "@/components/navigation/link";
 import {
   ArrowDown,
+  Bot,
   FileText,
   Search,
   CheckCircle2,
@@ -22,54 +24,37 @@ import {
 import { Button } from "@/components/ui/button";
 import { CommandResult, commandFailed } from "./commands";
 
-const parser = unified().use(remarkParse);
-
-// Only server-created citations become links. Raw HTML, image sources,
-// embedded diagrams and arbitrary URLs from the provider stay inert.
-function markdown(node: RootContent): ReactNode {
-  const children =
-    "children" in node
-      ? node.children.map((n, i) => <Fragment key={i}>{markdown(n)}</Fragment>)
-      : null;
-  switch (node.type) {
-    case "text":
-    case "html":
-      return node.value;
-    case "code":
-      return (
-        <pre className="my-2 overflow-auto rounded-md bg-muted p-3 text-xs">
-          <code>{node.value}</code>
-        </pre>
-      );
-    case "inlineCode":
-      return <code className="rounded bg-muted px-1">{node.value}</code>;
-    case "strong":
-    case "heading":
-      return (
-        <strong className={node.type === "heading" ? "block mt-3" : undefined}>
-          {children}
-        </strong>
-      );
-    case "emphasis":
-      return <em>{children}</em>;
-    case "paragraph":
-      return <p className="my-2">{children}</p>;
-    case "list":
-      return node.ordered ? (
-        <ol className="list-decimal pl-5">{children}</ol>
-      ) : (
-        <ul className="list-disc pl-5">{children}</ul>
-      );
-    case "listItem":
-      return <li>{children}</li>;
-    case "break":
-      return <br />;
-    case "image":
-    case "imageReference":
-      return node.alt;
-    default:
-      return children;
-  }
+function Answer({
+  text,
+  streaming = false,
+  children,
+}: {
+  text: string;
+  streaming?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <article
+      aria-label={streaming ? "Crab Agent preview" : "Crab Agent answer"}
+      aria-busy={streaming}
+      className="min-w-0"
+    >
+      <Message from="assistant">
+        <div className="flex items-center gap-2 text-xs font-medium">
+          <Bot size={16} aria-hidden /> Crab Agent
+          {streaming && (
+            <span className="rounded-full bg-muted px-2 py-0.5 text-muted-foreground">
+              Unsaved preview
+            </span>
+          )}
+        </div>
+        <MessageContent>
+          <MessageResponse isAnimating={streaming}>{text}</MessageResponse>
+        </MessageContent>
+      </Message>
+      {children}
+    </article>
+  );
 }
 
 const labels: Record<string, string> = {
@@ -182,7 +167,7 @@ function SavedText({ text }: { text: string }) {
   );
 }
 
-function Message({
+function JournalEntry({
   event,
   latest,
   revision,
@@ -201,12 +186,14 @@ function Message({
     case "answered":
     case "user":
       return (
-        <div className="ml-auto max-w-[90%] rounded-xl bg-muted px-4 py-3 whitespace-pre-wrap [overflow-wrap:anywhere]">
-          <span className="sr-only">
-            {event.type === "answered" ? "You chose " : "You asked "}
-          </span>
-          {event.text}
-        </div>
+        <Message from="user">
+          <MessageContent>
+            <span className="sr-only">
+              {event.type === "answered" ? "You chose " : "You asked "}
+            </span>
+            {event.text}
+          </MessageContent>
+        </Message>
       );
     case "file_context":
       return (
@@ -237,13 +224,7 @@ function Message({
       );
     case "assistant":
       return (
-        <article
-          aria-label="Crab Agent answer"
-          className="min-w-0 leading-6 [overflow-wrap:anywhere]"
-        >
-          {parser.parse(event.text).children.map((node, i) => (
-            <Fragment key={i}>{markdown(node)}</Fragment>
-          ))}
+        <Answer text={event.text}>
           {developHref && (
             <Link
               href={developHref(event.seq)}
@@ -252,7 +233,7 @@ function Message({
               Develop from this answer
             </Link>
           )}
-        </article>
+        </Answer>
       );
     case "file_list":
       return (
@@ -428,6 +409,7 @@ function activity(event: AgentEvent) {
 export function Transcript({
   ref,
   events,
+  preview,
   active,
   phase,
   status,
@@ -435,6 +417,7 @@ export function Transcript({
 }: {
   ref: Ref<(seq: number) => void>;
   events: AgentEvent[];
+  preview: string;
   active: boolean;
   phase?: string;
   status: string;
@@ -485,7 +468,7 @@ export function Transcript({
       .find((e) => e.type === "workspace")?.revision ?? 0;
   const items: ReactNode[] = [];
   const render = (event: AgentEvent) => (
-    <Message
+    <JournalEntry
       key={event.seq}
       event={event}
       latest={event === events.at(-1)}
@@ -535,7 +518,9 @@ export function Transcript({
   const last = events.at(-1);
   const progress =
     last?.type === "reserved"
-      ? "Waiting for the model…"
+      ? preview
+        ? "Writing answer…"
+        : "Waiting for the model…"
       : last?.type === "command_call"
         ? "Running an offline command…"
         : last?.type === "tool_call"
@@ -562,6 +547,7 @@ export function Transcript({
       >
         <div className="grid min-w-0 gap-3">
           {items}
+          {preview && <Answer text={preview} streaming />}
           <p
             role="status"
             className="flex items-center gap-2 text-xs text-muted-foreground"

@@ -8,6 +8,7 @@ export async function readEvents(
   stream: ReadableStream<Uint8Array>,
   after: number,
   onEvent: (event: AgentEvent) => void,
+  onPreview?: (text: string) => void,
 ) {
   const reader = stream.getReader();
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -17,6 +18,7 @@ export async function readEvents(
   let received = false;
   let data: string | undefined;
   let id: string | undefined;
+  let preview = "";
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -43,14 +45,33 @@ export async function readEvents(
         if (line || (id !== undefined && data === undefined))
           throw new StreamGap("Unexpected event frame.");
         if (data !== undefined) {
-          const event: AgentEvent = JSON.parse(data);
-          if (
-            event.seq !== after + 1 ||
-            (id !== undefined && id !== String(event.seq))
-          )
-            throw new StreamGap("Conversation changed. Reconnect to reload.");
-          after = event.seq;
-          onEvent(event);
+          const event:
+            | AgentEvent
+            | { type: "preview"; after: number; text: string } =
+            JSON.parse(data);
+          if (event.type === "preview") {
+            if (
+              !onPreview ||
+              id !== undefined ||
+              "seq" in event ||
+              event.after !== after ||
+              typeof event.text !== "string" ||
+              !event.text.startsWith(preview) ||
+              event.text.length <= preview.length
+            )
+              throw new StreamGap("Unexpected response preview.");
+            preview = event.text;
+            onPreview(preview);
+          } else {
+            if (
+              event.seq !== after + 1 ||
+              (id !== undefined && id !== String(event.seq))
+            )
+              throw new StreamGap("Conversation changed. Reconnect to reload.");
+            after = event.seq;
+            preview = "";
+            onEvent(event);
+          }
         }
         length = start = 0;
         id = data = undefined;
