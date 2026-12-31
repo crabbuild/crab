@@ -42,7 +42,7 @@ compilation separately from executing the selected tests.
 ```sh
 cargo check --locked -p crab-server --lib --timings
 cargo test --locked -p crab-server --lib --no-run --timings
-cargo nextest run --locked -p crab-server --lib api::datasets::index::features
+cargo nextest run --locked -p crab-server --lib api::datasets::index::convert
 cargo build --locked -p crab-server --bin crab-server --timings
 ```
 
@@ -191,7 +191,11 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 
 | Package | Review here | Application still owns |
 | --- | --- | --- |
+| [`crab-server-actions-plan`](../../server/crates/actions-plan/src/lib.rs) | YAML, event patterns, schedules and matrices | Git ref validation, approval, catalog and run binding |
+| [`crab-server-dataset-conversion`](../../server/crates/dataset-conversion/src/lib.rs) | Source limits, encodings and streaming text, CSV and JSON readers | Arrow, Parquet, SQLite and job lifecycle |
+| [`crab-server-dataset-filter`](../../server/crates/dataset-filter/src/lib.rs) | Viewer SQL, typed conditions, scalar keys and ordering | Schema lookup, HTTP errors and read budgets |
 | [`crab-server-dataset-schema`](../../server/crates/dataset-schema/src/lib.rs) | YAML, JSON, Arrow features and labels | Data Studio indexing, Hub responses |
+| [`crab-server-discussion-search`](../../server/crates/discussion-search/src/lib.rs) | Tokens, quoting, count and text predicates, issue ordering | Qualifier resolution, Cell transactions and pagination |
 | [`crab-server-graphql`](../../server/crates/graphql/src/lib.rs) | Parsing, validation, budgets and execution | Schema, resolvers, authorization |
 | [`crab-server-iceberg-metadata`](../../server/crates/iceberg-metadata/src/lib.rs) | Schema evolution, managed locations, requirements | REST errors, storage and Git commits |
 | [`crab-server-query-placement`](../../server/crates/query-placement/src/lib.rs) | Scan width, slot assignment and join skew | Verified inputs, peer admission, scan mutation and recovery |
@@ -199,15 +203,22 @@ Review the [GitHub endpoint](../../server/src/github/mod.rs) if resolver behavio
 | [`crab-server-sql-worker`](../../server/crates/sql-worker/src/lib.rs) | DataFusion planning, execution and spill | Input selection, authorization and the child entry point |
 | [`crab-cli-hosted-target`](../../cli/crates/hosted-target/src/lib.rs) | Host, explicit target and remote selection | Git processes, login state, output and error codes |
 
-The SQL protocol has two consumers. A protocol edit selects both the worker
-suite and the server check. The [Lance reader](../../server/lance-reader/src/main.rs)
+The [affected check](../../scripts/check_affected.py) selects the server
+for all four new libraries. Schema edits also select conversion tests.
+Protocol edits select placement and worker tests alongside protocol tests
+and the server check. The [Lance reader](../../server/lance-reader/src/main.rs)
 is a separate workspace that includes `policy.rs` and `sum.rs` from the worker.
 Check its [source build](../../server/README.md#from-source) when either file changes.
 
-### Measurements
+### Phase 3 measurements
+
+See the [Phase 3 results](rust-phase-3.md) for focused test costs, changes
+to the server dependency graph and the next measurements to collect.
+
+### Phase 2 measurements
 
 At `3319ad4aefb`, the locked server and CLI dependency graphs contained 767
-and 699 packages. With the extra libraries the full graphs contain 772 and
+and 699 packages. At the end of Phase 2 the full graphs contained 772 and
 700. Counts include the target and dev dependencies, deduplicated by name
 and version using `cargo tree --locked -p PACKAGE --prefix none --format '{p}'`.
 
