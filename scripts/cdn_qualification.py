@@ -15,7 +15,7 @@ from typing import Any, Callable, NamedTuple
 
 from release_cli_features import packaged_cli_features
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crab/deploy/cdn"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/cdn"))
 from public_inventory import ExportError, native_placement, read_publication, validate_public_origins  # noqa: E402
 
 

@@ -38,7 +38,7 @@ on:
       - "scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
       - "scripts/e2e/collect_front_door_deployment_policy.py"
       - "scripts/e2e/test_cdn_front_door_deployment_qualification.py"
-      - "crab/deploy/cdn/**"
+      - "deploy/cdn/**"
       - "scripts/e2e/collect_cdn_fixture_cleanup.py"
       - "scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
       - "scripts/e2e/assemble_cdn_qualification.py"
@@ -148,7 +148,7 @@ on:
       - "scripts/e2e/test_cdn_cloud_cdn_deployment_qualification.py"
       - "scripts/e2e/collect_front_door_deployment_policy.py"
       - "scripts/e2e/test_cdn_front_door_deployment_qualification.py"
-      - "crab/deploy/cdn/**"
+      - "deploy/cdn/**"
       - "scripts/e2e/collect_cdn_fixture_cleanup.py"
       - "scripts/e2e/test_cdn_fixture_cleanup_qualification.py"
       - "scripts/e2e/assemble_cdn_qualification.py"
@@ -285,12 +285,12 @@ jobs:
 
       - name: Verify CDN fixture policy and public publishers
         run: |
-          node crab/deploy/cdn/aws/check_fixture.mjs
+          node deploy/cdn/aws/check_fixture.mjs
           python3 -m venv "$RUNNER_TEMP/cdn-publisher-python"
           publisher_python="$RUNNER_TEMP/cdn-publisher-python/bin/python"
           "$publisher_python" -m pip install --disable-pip-version-check 'google-cloud-storage==3.17.1'
           for provider in aws gcp/public-export azure/public-export; do
-            "$publisher_python" -B "crab/deploy/cdn/$provider/test_publish_export.py"
+            "$publisher_python" -B "deploy/cdn/$provider/test_publish_export.py"
           done
 
       - name: Verify CloudFront fixture templates
@@ -299,9 +299,9 @@ jobs:
           python3 -m venv "$tools"
           "$tools/bin/python" -m pip install --disable-pip-version-check 'cfn-lint==1.61.0'
           "$tools/bin/cfn-lint" --regions us-east-1 --template \
-            crab/deploy/cdn/aws/cloudfront.yaml \
-            crab/deploy/cdn/aws/public-export.yaml \
-            crab/deploy/cdn/aws/qualification-logs.yaml
+            deploy/cdn/aws/cloudfront.yaml \
+            deploy/cdn/aws/public-export.yaml \
+            deploy/cdn/aws/qualification-logs.yaml
 
       - name: Verify Cloud CDN fixture plans
         shell: bash
@@ -315,7 +315,7 @@ jobs:
           printf '%s  %s\n' 71fc43d92ea09907be5d416d2405a6a9c2d1ceaed633f5e175c0af26e8c4b365 \
             "$tools/terraform.zip" | sha256sum --check
           unzip -q "$tools/terraform.zip" terraform -d "$tools"
-          for module in crab/deploy/cdn/gcp crab/deploy/cdn/gcp/public-export; do
+          for module in deploy/cdn/gcp deploy/cdn/gcp/public-export; do
             "$tools/terraform" -chdir="$module" init -backend=false -input=false -no-color
             "$tools/terraform" -chdir="$module" validate -no-color
             "$tools/terraform" -chdir="$module" test -no-color
@@ -330,7 +330,7 @@ jobs:
           printf '%s  %s\n' 64c345a58e0c3e48b1bc98a4e62d6b3adb1d238281297de3400aeafb2697aa5a \
             "$tools/bicep" | sha256sum --check
           chmod +x "$tools/bicep"
-          for fixture in crab/deploy/cdn/azure crab/deploy/cdn/azure/public-export; do
+          for fixture in deploy/cdn/azure deploy/cdn/azure/public-export; do
             "$tools/bicep" build "$fixture/main.bicep" --outfile "$tools/fixture.json"
             python3 -B "$fixture/tests/check_fixture.py" "$tools/fixture.json"
           done

@@ -22,7 +22,7 @@ from cdn_qualification import (
 )
 
 
-TEMPLATES = Path(__file__).resolve().parents[2] / "crab/deploy/cdn/aws"
+TEMPLATES = Path(__file__).resolve().parents[2] / "deploy/cdn/aws"
 RESOURCE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 PUBLIC_ACCESS_BLOCK = dict.fromkeys(("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets"), True)
 

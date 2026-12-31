@@ -25,7 +25,8 @@ Telegraph style. Root rules apply throughout the repository. Read the nearest sc
 .
 ├── Makefile           Workspace commands
 ├── scripts/           CI, release and qualification tooling
-├── crab/              Deployment and engineering docs
+├── deploy/            Auth, cache, CDN and CLI deployment bundles
+├── crab/              Engineering docs
 ├── server/            Crab Server, embedded UI integration and deployment
 ├── cli/               Crab CLI and Git remote helper
 ├── crates/            Shared Rust crates, other services and workspace tools

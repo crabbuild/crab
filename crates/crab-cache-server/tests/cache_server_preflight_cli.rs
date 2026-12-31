@@ -122,7 +122,7 @@ fn makefile_exposes_cache_service_release_gate_and_hosted_dispatch() {
 
 #[test]
 fn enterprise_onboarding_bundle_matches_cache_service_contract() {
-    let bundle = repo_root().join("crab/deploy/cache-service/enterprise-onboarding");
+    let bundle = repo_root().join("deploy/cache-service/enterprise-onboarding");
     let server_config_path = bundle.join("server-config.toml");
     let policy_path = bundle.join("policy.yaml");
     let client_config_path = bundle.join("client-config.toml");
@@ -193,7 +193,7 @@ fn enterprise_onboarding_bundle_matches_cache_service_contract() {
 
 #[test]
 fn onboarding_check_stable_codes_are_documented_for_ci() {
-    let readme = workflow_body("crab/deploy/cache-service/enterprise-onboarding/README.md");
+    let readme = workflow_body("deploy/cache-service/enterprise-onboarding/README.md");
     let deployment = workflow_body("packages/web/content/docs/cli/cache-service/deployment.mdx");
 
     for body in [&readme, &deployment] {

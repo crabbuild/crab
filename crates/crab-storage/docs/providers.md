@@ -83,4 +83,4 @@ and the selected data-plane endpoint before installing the route.
 An account-qualified Cloudflare R2 endpoint selects a distinct private CDN
 policy while preserving the S3-compatible storage identity. The direct CLI
 qualification build binds the Worker to the selected bucket and repository.
-See the [Cloudflare Worker setup](../../../crab/deploy/cdn/cloudflare/README.md).
+See the [Cloudflare Worker setup](../../../deploy/cdn/cloudflare/README.md).

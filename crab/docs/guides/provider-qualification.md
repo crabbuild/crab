@@ -133,7 +133,7 @@ threshold, positive request metrics, and absence of credential field names.
 
 ## CDN release evidence
 
-For a private R2 repository, the [Cloudflare Worker guide](../../deploy/cdn/cloudflare/README.md)
+For a private R2 repository, the [Cloudflare Worker guide](../../../deploy/cdn/cloudflare/README.md)
 describes direct CLI qualification on a dedicated bucket.
 
 Keep the native `report.json`, the `cdn-report.json` supplement, and a
@@ -518,7 +518,7 @@ Authorize the exact protected workflow subject
 for `fetch` on only the test repository, with read permissions. Use the
 repository's actual subject format, including immutable owner and repository
 IDs where configured. Keep the service's cloud role, signing key, and viewer
-export scoped to that fixture. [GitHub OIDC discovery](https://token.actions.githubusercontent.com/.well-known/openid-configuration) · [GitHub environment subjects](https://docs.github.com/en/actions/reference/security/oidc#filtering-for-a-specific-environment) · [Crab Auth configuration](../../deploy/auth-service/README.md)
+export scoped to that fixture. [GitHub OIDC discovery](https://token.actions.githubusercontent.com/.well-known/openid-configuration) · [GitHub environment subjects](https://docs.github.com/en/actions/reference/security/oidc#filtering-for-a-specific-environment) · [Crab Auth configuration](../../../deploy/auth-service/README.md)
 
 The canary requests the GitHub token and primary viewer grant after passing the
 deployment preflight. It checks the provider, native origin, viewer authority,
@@ -643,7 +643,7 @@ identifiers and digests. Keep it with the operator's deployment records. It
 contains no viewer grants. Review and pin the file in Crab Auth's trusted
 policy before running hosted private canaries with issuer-granted viewer
 credentials. Bootstrap with the test deployment's operator-signed viewer
-credential file. [Crab Auth approval and required permissions](../../deploy/auth-service/README.md#cdn-viewer-grants)
+credential file. [Crab Auth approval and required permissions](../../../deploy/auth-service/README.md#cdn-viewer-grants)
 
 ### Collect approval for a customer repository
 
@@ -713,7 +713,7 @@ and in the client's private binding.
 The native and edge reads, warm authorization and out-of-scope denial
 probes must pass, and the deployment policy must still match afterward.
 The release workflow keeps its separate fixture namespace and workflow
-provenance. [Crab Auth approval setup](../../deploy/auth-service/README.md#cdn-viewer-grants)
+provenance. [Crab Auth approval setup](../../../deploy/auth-service/README.md#cdn-viewer-grants)
 
 ### Bind public export evidence to the verified object
 

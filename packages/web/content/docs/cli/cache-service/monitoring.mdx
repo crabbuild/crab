@@ -56,7 +56,7 @@ scrape_configs:
 ```
 
 For Prometheus Operator, apply
-`crab/deploy/cache-service/kubernetes/service-monitor.yaml`. It selects the
+`deploy/cache-service/kubernetes/service-monitor.yaml`. It selects the
 `app=crab-cache-server` Service and scrapes `/v1/metrics` on the Service port
 named `https`. If native TLS terminates inside `crab-cache-server`, add the
 appropriate ServiceMonitor TLS settings for your cluster trust bundle.
@@ -312,7 +312,7 @@ If the gate fails, start with the doctor output, then use the
 
 ## Useful Dashboard Panels
 
-Import `crab/deploy/cache-service/grafana-dashboard.json` for a starter
+Import `deploy/cache-service/grafana-dashboard.json` for a starter
 Grafana dashboard backed by the Prometheus datasource you select during import.
 The dashboard covers the panels below and is checked by the cache-service
 manifest validation gate.
@@ -380,7 +380,7 @@ Recommended alerts:
 | Auth failures spike | 401 or 403 rate increases unexpectedly. |
 
 Starter Prometheus rules are checked in at
-`crab/deploy/cache-service/kubernetes/prometheus-rules.yaml` for Prometheus
+`deploy/cache-service/kubernetes/prometheus-rules.yaml` for Prometheus
 Operator deployments. Apply that manifest when your Prometheus instance selects
 rules with `app=crab-cache-server`. Each bundled rule includes a `runbook_url`
 annotation that points to [Cache Service Runbooks](/docs/cli/cache-service/runbooks).

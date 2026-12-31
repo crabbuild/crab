@@ -41,7 +41,7 @@ def source_tree():
     digest = hashlib.sha256()
     files = git("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
                 "Cargo.toml", "Cargo.lock", ".cargo",
-                "crab", "scripts", "Makefile", "crates", "cli", "server", "packages/desktop", "packages/ui", "packages/workflow-results",
+                "crab", "deploy", "scripts", "Makefile", "crates", "cli", "server", "packages/desktop", "packages/ui", "packages/workflow-results",
                 "packages/web/public/examples/ml-results-lab",
                 ".github/workflows/desktop.yml", ".github/workflows/workflow-native.yml",
                 ".github/workflows/sdk.yml").split(b"\0")

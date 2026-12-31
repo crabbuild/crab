@@ -2,10 +2,10 @@ name: Desktop v2
 on:
   pull_request:
     branches: [main, crab-v2]
-    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
+    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'deploy/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
   push:
     branches: [main, crab-v2]
-    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
+    paths: ['packages/desktop/**', 'packages/workflow-results/**', 'packages/ui/**', 'crab/**', 'deploy/**', 'scripts/**', 'Makefile', 'crates/**', 'server/**', 'cli/**', 'Cargo.toml', 'Cargo.lock', '.github/workflows/desktop.yml']
   workflow_dispatch:
   workflow_call:
     inputs:

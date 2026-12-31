@@ -63,7 +63,7 @@ jobs:
           (cd download && grep "  $ASSET\$" SHA256SUMS.txt | sha256sum --check)
           mkdir context
           mv "download/$ASSET" "context/crab-linux-$ARCH.tar.gz"
-          docker build --file crab/deploy/cli/Dockerfile \
+          docker build --file deploy/cli/Dockerfile \
             --label "org.opencontainers.image.version=${TAG#v}" \
             --tag "$CLI_IMAGE:${TAG#v}-$ARCH" context
 
@@ -71,7 +71,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(docker run --rm "$CLI_IMAGE:${TAG#v}-$ARCH" --version)" = "crab ${TAG#v}"
-          crab/deploy/cli/smoke.sh "$CLI_IMAGE:${TAG#v}-$ARCH"
+          deploy/cli/smoke.sh "$CLI_IMAGE:${TAG#v}-$ARCH"
 
       - name: Reject fixable high-severity image vulnerabilities
         run: |

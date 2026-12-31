@@ -26,7 +26,7 @@ Scale disk first. Most low hit-rate problems are caused by a cache that is small
 
 ## Enterprise Onboarding Bundle
 
-Start from `crab/deploy/cache-service/enterprise-onboarding/` when wiring a
+Start from `deploy/cache-service/enterprise-onboarding/` when wiring a
 new enterprise cache-service deployment. The bundle contains:
 
 - `server-config.toml` with strict mutable-path mode and policy enforcement.
@@ -126,7 +126,7 @@ then verifies the retained evidence with `make cache-service-release-gate`.
 Build:
 
 ```bash
-docker build -f crab/deploy/cache-service/Dockerfile -t crab-cache-server:latest .
+docker build -f deploy/cache-service/Dockerfile -t crab-cache-server:latest .
 ```
 
 Run:
@@ -192,8 +192,8 @@ after adjusting your selectors:
 ```bash
 make cache-service-validate-manifests
 cd ..
-kubectl apply -f crab/deploy/cache-service/kubernetes/service-monitor.yaml
-kubectl apply -f crab/deploy/cache-service/kubernetes/prometheus-rules.yaml
+kubectl apply -f deploy/cache-service/kubernetes/service-monitor.yaml
+kubectl apply -f deploy/cache-service/kubernetes/prometheus-rules.yaml
 ```
 
 For proxy-terminated TLS or proxy-terminated mTLS, add
@@ -210,7 +210,7 @@ mkdir -p /data/crab-cache /etc/crab-cache-server
 chown -R crab-cache:crab-cache /data/crab-cache
 install -m 0755 crab-cache-server /usr/local/bin/
 install -m 0640 config.toml /etc/crab-cache-server/config.toml
-install -m 0644 crab/deploy/cache-service/crab-cache-server.service /etc/systemd/system/
+install -m 0644 deploy/cache-service/crab-cache-server.service /etc/systemd/system/
 sudo -u crab-cache crab-cache-server --config /etc/crab-cache-server/config.toml check --profile enterprise
 systemctl daemon-reload
 systemctl enable --now crab-cache-server

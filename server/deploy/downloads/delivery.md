@@ -5,7 +5,7 @@
 ## Provider readiness
 
 There are two CDN layers. The physical-object layer under
-`crab/deploy/cdn/` accelerates immutable Git, LFS and Xet objects consumed by
+`deploy/cdn/` accelerates immutable Git, LFS and Xet objects consumed by
 Crab readers. This directory implements logical-file browser delivery, which
 serves complete reconstructed files to ordinary browser download managers.
 

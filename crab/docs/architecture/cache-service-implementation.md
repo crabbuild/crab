@@ -2,7 +2,7 @@
 
 Trace a read from [the client wrapper](../../../crates/crab-cache-store/src/lib.rs)
 to [the HTTP handlers](../../../crates/crab-cache-server/src/handlers.rs).
-For deployment, start with the [operator guide](../../deploy/cache-service/README.md).
+For deployment, start with the [operator guide](../../../deploy/cache-service/README.md).
 
 ![Immutable reads can hit the cache. Mutable reads and repository writes go to the origin in strict mode.](../../../diagram/crab-cache-mechanism/routes.svg)
 
