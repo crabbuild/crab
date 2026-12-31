@@ -85,3 +85,34 @@ async fn document_pages_bound_the_read_and_exclude_the_cursor() {
     }))
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_precedes_expiration_and_does_not_repeat_rejected_writes() {
+    use super::super::{Address, MutationIdentity, Request, receipts};
+    use uuid::Uuid;
+    action_output_tests::with_storage(Arc::new(|storage| Box::pin(async move {
+        storage.transaction_sync(|storage| {
+            let mut tx = Transaction::alarm(storage, 10);
+            tx.install_schema("CREATE TABLE repository_identity(singleton INTEGER PRIMARY KEY, app_revision INTEGER);
+            INSERT INTO repository_identity VALUES (1, 7);
+            CREATE TABLE repository_command_receipts(request_id BLOB PRIMARY KEY, digest BLOB, expires_at_ms INTEGER, reply BLOB);")?;
+            let id = MutationIdentity { request_id: Uuid::from_u128(1), issued_at_ms: 1, expires_at_ms: 20 };
+            let request = |input: u32| Request {
+                target: Address::Repository(Uuid::from_u128(2)), operation: 1,
+                mutation: Some(id), input: input.into(), minimum: None,
+            };
+            let rejected = receipts::execute(&mut tx, request(1), id, true, |nested, _| {
+                nested.put_document("rejected", &true)?;
+                Ok(MutationResult::Rejected(42.into()))
+            })?;
+            assert_eq!(tx.document::<bool>("rejected")?, None);
+            assert_eq!(serde_json::to_string(&rejected)?, r#"{"revision":7,"rejected":true,"output":42}"#);
+            tx.wait(20);
+            tx.query("UPDATE repository_identity SET app_revision = 8", &[])?;
+            let replay = receipts::execute(&mut tx, request(1), id, true, |_, _| unreachable!())?;
+            assert_eq!(serde_json::to_vec(&replay)?, serde_json::to_vec(&rejected)?);
+            assert!(matches!(receipts::execute(&mut tx, request(2), id, false, |_, _| unreachable!()), Err(Error::RequestConflict)));
+            Ok(())
+        })
+    }))).await;
+}
