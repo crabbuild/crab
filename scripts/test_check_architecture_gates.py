@@ -14,6 +14,49 @@ GATES = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GATES)
 
 
+class ProductCrateTests(unittest.TestCase):
+    def check(self, source, target, kind=None, **overrides):
+        packages = []
+        for name, directory in [
+            ("crab-server", "server"), ("crab-cli", "cli"), ("crab-types", "crates/crab-types"),
+            ("crab-server-a", "server/crates/a"), ("crab-server-b", "server/crates/b"),
+            ("crab-cli-c", "cli/crates/c"),
+        ]:
+            package = {"name": name, "manifest_path": f"/repo/{directory}/Cargo.toml",
+                       "publish": [], "dependencies": []}
+            if name == "crab-server-a":
+                package.update(overrides)
+            if name == source:
+                package["dependencies"].append({"name": target, "kind": kind, "optional": True,
+                                                "rename": "alias", "target": "cfg(unix)"})
+            packages.append(package)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return GATES.check_product_crates({"workspace_root": "/repo", "packages": packages})
+
+    def test_ownership_for_all_dependency_kinds(self):
+        for source, target, allowed in [
+            ("crab-server", "crab-server-a", True),
+            ("crab-cli", "crab-cli-c", True),
+            ("crab-server-b", "crab-server-a", True),
+            ("crab-server-a", "crab-types", True),
+            ("crab-types", "crab-server-a", False),
+            ("crab-server-a", "crab-server", False),
+            ("crab-server-a", "crab-cli", False),
+            ("crab-cli", "crab-server-a", False),
+            ("crab-server-a", "crab-cli-c", False),
+        ]:
+            for kind in (None, "dev", "build"):
+                with self.subTest(source=source, target=target, kind=kind):
+                    self.assertEqual(self.check(source, target, kind), allowed)
+
+    def test_product_library_identity(self):
+        for change in ({"publish": None}, {"name": "crab-a"},
+                       {"manifest_path": "/repo/crates/a/Cargo.toml"},
+                       {"manifest_path": "/repo/server/crates/b/Cargo.toml"}):
+            with self.subTest(change=change):
+                self.assertFalse(self.check("crab-server", "crab-server-a", **change))
+
+
 class CoordinationScopeTests(unittest.TestCase):
     def check_scope(self, path, source, *, enabled=None, **codec):
         package = {
