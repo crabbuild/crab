@@ -1,6 +1,5 @@
 use cellule::sdk::{
     Application, Cell, Context, HandlerFuture, Invocation, Output, Registry, Storage,
-    clone::{self, Object, StructuredValue},
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -32,375 +31,19 @@ mod dataset_recovery;
 mod issue_transfer_recovery;
 mod project_issue_recovery;
 
-pub(crate) use cellule::sdk::storage::SqlValue;
-
 use crab_server_cell_protocol::MAX_REQUEST_BYTES;
 pub(crate) use crab_server_cell_protocol::{
     INITIALIZE, MAX_RESULT_BYTES, MutationIdentity, REPOSITORY_OWNER, Reply, Request, SCRIPT,
     VERSION,
 };
 
-pub(super) const MAX_DOCUMENT_BYTES: usize = 128 * 1024;
 const MAX_RETRY_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
 
-pub(crate) struct SqlStatement {
-    pub sql: String,
-    pub parameters: Vec<SqlValue>,
-}
-
-pub(crate) struct SqlBatch {
-    pub statements: Vec<SqlStatement>,
-}
-
-pub(crate) struct SqlResultSet {
-    pub rows: Vec<Vec<SqlValue>>,
-    pub rows_affected: u64,
-}
-
-// Cell handlers are synchronous. Taking a delta around a read isolates its
-// storage calls even when other fixtures are active on different threads.
+mod transaction;
+pub(super) use transaction::MAX_DOCUMENT_BYTES;
 #[cfg(test)]
-thread_local! {
-    pub(super) static READ_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-mod transaction_tests;
-
-pub(crate) struct Transaction<'a> {
-    storage: &'a Storage,
-    now_ms: i64,
-    owner_epoch: Option<u64>,
-    pub(super) result_bytes: usize,
-    pub(super) executor: Option<&'a dyn super::enrollment::ExecutionPolicy>,
-}
-
-impl<'a> Transaction<'a> {
-    pub(in crate::cells) fn alarm(storage: &'a Storage, now_ms: i64) -> Self {
-        Self {
-            storage,
-            now_ms,
-            owner_epoch: None,
-            result_bytes: MAX_RESULT_BYTES,
-            executor: None,
-        }
-    }
-
-    pub(crate) fn now_ms(&self) -> i64 {
-        self.now_ms
-    }
-
-    #[cfg(test)]
-    pub(super) fn wait(&mut self, ms: i64) {
-        self.now_ms += ms;
-    }
-
-    #[cfg(test)]
-    pub(super) fn alarm_deadline(&self) -> Result<Option<i64>> {
-        self.storage.get_alarm().map_err(Error::sdk)
-    }
-
-    pub(crate) fn owner_epoch(&self) -> Result<u64> {
-        self.owner_epoch.ok_or(Error::Unavailable)
-    }
-
-    pub(crate) fn apply<T>(
-        &self,
-        operation: impl FnOnce(&mut Transaction<'_>) -> Result<MutationResult<T>>,
-    ) -> Result<MutationResult<T>> {
-        // Rejected domain work rolls back in its own scope. Its caller may
-        // still commit a terminal decision alongside the transport receipt.
-        self.storage
-            .transaction_sync(|storage| {
-                // A savepoint changes only storage. Keep the request's clock,
-                // fencing epoch, reply budget and executor policy.
-                let mut application = Transaction { storage, ..*self };
-                let result = operation(&mut application)?;
-                if matches!(result, MutationResult::Rejected(_)) {
-                    storage.rollback()?;
-                }
-                Ok(result)
-            })
-            .map_err(|error| error.downcast::<Error>().unwrap_or_else(Error::sdk))
-    }
-
-    pub(crate) fn document<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        #[cfg(test)]
-        READ_CALLS.set(READ_CALLS.get() + 1);
-        self.storage
-            .get(key)
-            .map_err(Error::sdk)?
-            .map(decode_document)
-            .transpose()
-    }
-
-    pub(crate) fn put_document<T: Serialize>(&self, key: &str, value: &T) -> Result<()> {
-        let value = serde_json::to_value(value)?;
-        if serde_json::to_vec(&value)?.len() > MAX_DOCUMENT_BYTES {
-            return Err(Error::Invalid("Cell document exceeds its byte limit"));
-        }
-        // Native KV and application SQL share this SDK transaction. Metadata,
-        // indexes, and the command receipt must commit or roll back together.
-        self.storage.put_json(key, &value).map_err(Error::sdk)
-    }
-
-    pub(crate) fn delete_document(&self, key: &str) -> Result<bool> {
-        self.storage.delete(key).map_err(Error::sdk)
-    }
-
-    /// Deletes values without decoding them, so that a large one cannot stop
-    /// the cleanup of the others. Returns their number.
-    pub(in crate::cells) fn delete_first(&self, prefix: &str, limit: usize) -> Result<usize> {
-        let options = cellule::sdk::storage::ListOptions {
-            prefix: Some(prefix.to_owned()),
-            limit: Some(limit),
-            ..Default::default()
-        };
-        let values = self.storage.list(&options).map_err(Error::sdk)?;
-        for (key, _) in &values {
-            self.delete_document(key)?;
-        }
-        Ok(values.len())
-    }
-
-    pub(in crate::cells) fn set_alarm(&self, deadline: Option<i64>) -> Result<()> {
-        match deadline {
-            Some(deadline) => self.storage.set_alarm(deadline),
-            None => self.storage.delete_alarm(),
-        }
-        .map_err(Error::sdk)
-    }
-
-    /// Store bytes, which take less space than a document that spells them out.
-    ///
-    /// Keep them under a prefix of their own, because no document read accepts them.
-    pub(in crate::cells) fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
-        let buffer = Object::ArrayBuffer {
-            bytes,
-            max_length: None,
-            immutable: false,
-        };
-        let value = StructuredValue {
-            root: clone::Value::Reference(0),
-            objects: vec![buffer],
-        };
-        self.storage.put_clone(key, &value).map_err(Error::sdk)
-    }
-
-    /// Stored bytes with their keys, the latest key first.
-    ///
-    /// This reads one row at a time. Finish with it before listing other bytes,
-    /// which would end it.
-    pub(in crate::cells) fn bytes(
-        &self,
-        prefix: &str,
-    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
-        self.byte_rows(cellule::sdk::storage::ListOptions {
-            prefix: Some(prefix.to_owned()),
-            reverse: true,
-            ..Default::default()
-        })
-    }
-
-    /// Like [`Self::bytes`], but in ascending order and only what follows a key.
-    pub(in crate::cells) fn bytes_after(
-        &self,
-        prefix: &str,
-        after: Option<String>,
-    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
-        self.byte_rows(cellule::sdk::storage::ListOptions {
-            prefix: Some(prefix.to_owned()),
-            start_after: after,
-            ..Default::default()
-        })
-    }
-
-    /// Every key with a prefix, whatever it holds.
-    #[cfg(test)]
-    pub(in crate::cells) fn keys(&self, prefix: &str) -> Result<Vec<String>> {
-        let options = cellule::sdk::storage::ListOptions {
-            prefix: Some(prefix.to_owned()),
-            ..Default::default()
-        };
-        let values = self.storage.list(&options).map_err(Error::sdk)?;
-        Ok(values.into_iter().map(|(key, _)| key).collect())
-    }
-
-    fn byte_rows(
-        &self,
-        options: cellule::sdk::storage::ListOptions,
-    ) -> Result<impl Iterator<Item = Result<(String, Vec<u8>)>> + use<>> {
-        #[cfg(test)]
-        READ_CALLS.set(READ_CALLS.get() + 1);
-        let rows = self.storage.list_cursor(&options).map_err(Error::sdk)?;
-        Ok(rows.map(|row| {
-            let (key, value) = row.map_err(Error::sdk)?;
-            Ok((key, decode_bytes(value)?))
-        }))
-    }
-
-    pub(crate) fn documents<T: DeserializeOwned>(
-        &self,
-        prefix: &str,
-        before: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(String, T)>> {
-        // Descending pagination needs the exclusive upper bound.
-        self.document_page(
-            prefix,
-            cellule::sdk::storage::ListOptions {
-                end: before.map(str::to_owned),
-                reverse: true,
-                ..Default::default()
-            },
-            limit,
-        )
-    }
-
-    pub(in crate::cells) fn oldest_before<T: DeserializeOwned>(
-        &self,
-        prefix: &str,
-        end: String,
-        limit: usize,
-    ) -> Result<Vec<(String, T)>> {
-        self.document_page(
-            prefix,
-            cellule::sdk::storage::ListOptions {
-                end: Some(end),
-                ..Default::default()
-            },
-            limit,
-        )
-    }
-
-    pub(crate) fn documents_after<T: DeserializeOwned>(
-        &self,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(String, T)>> {
-        self.document_page(
-            prefix,
-            cellule::sdk::storage::ListOptions {
-                start_after: after.map(str::to_owned),
-                ..Default::default()
-            },
-            limit,
-        )
-    }
-
-    fn document_page<T: DeserializeOwned>(
-        &self,
-        prefix: &str,
-        mut options: cellule::sdk::storage::ListOptions,
-        limit: usize,
-    ) -> Result<Vec<(String, T)>> {
-        if !(1..=51).contains(&limit) {
-            return Err(Error::Invalid("Cell document page size is invalid"));
-        }
-        options.prefix = Some(prefix.to_owned());
-        options.limit = Some(limit);
-        let mut bytes = 0usize;
-        #[cfg(test)]
-        READ_CALLS.set(READ_CALLS.get() + 1);
-        self.storage
-            .list(&options)
-            .map_err(Error::sdk)?
-            .into_iter()
-            .map(|(key, value)| {
-                if let cellule::storage::StoredValue::Json(json) = &value {
-                    bytes = bytes.saturating_add(json.len());
-                }
-                if bytes > MAX_RESULT_BYTES {
-                    return Err(Error::Invalid("Cell document page exceeds its byte limit"));
-                }
-                decode_document(value).map(|value| (key, value))
-            })
-            .collect()
-    }
-
-    pub(crate) fn install_schema(&self, schema: &str) -> Result<()> {
-        let (remaining, _, _) = self.storage.sql_ingest(schema).map_err(Error::sdk)?;
-        if !remaining.trim().is_empty() {
-            return Err(Error::Invalid("Cell schema contains incomplete SQL"));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn sql(&self, batch: &SqlBatch) -> Result<Vec<SqlResultSet>> {
-        batch
-            .statements
-            .iter()
-            .map(|statement| self.query(&statement.sql, &statement.parameters))
-            .collect()
-    }
-
-    pub(crate) fn query(&self, sql: &str, parameters: &[SqlValue]) -> Result<SqlResultSet> {
-        #[cfg(test)]
-        READ_CALLS.set(READ_CALLS.get() + 1);
-        let mut cursor = self
-            .storage
-            .sql_cursor(sql, parameters)
-            .map_err(Error::sdk)?;
-        let mut rows = Vec::new();
-        let mut bytes = 0usize;
-        while let Some(row) = cursor.next_raw().map_err(Error::sdk)? {
-            bytes += row
-                .iter()
-                .map(|value| match value {
-                    SqlValue::Text(value) => value.len(),
-                    SqlValue::Blob(value) => value.len(),
-                    _ => 8,
-                })
-                .sum::<usize>();
-            if bytes > MAX_RESULT_BYTES {
-                return Err(Error::Invalid("Cell SQL result exceeds its byte limit"));
-            }
-            rows.push(row);
-        }
-        let rows_affected = if cursor.rows_written() == 0 {
-            0
-        } else {
-            drop(cursor);
-            // Cellar reports total writes, including triggers. CAS callers
-            // need SQLite's direct statement count on this same turn.
-            let mut changes = self
-                .storage
-                .sql_cursor("SELECT changes()", &[])
-                .map_err(Error::sdk)?;
-            match changes.next_raw().map_err(Error::sdk)?.as_deref() {
-                Some([SqlValue::Integer(count)]) => u64::try_from(*count)
-                    .map_err(|_| Error::Invalid("SQL affected-row count is negative"))?,
-                _ => return Err(Error::Invalid("SQL affected-row count is invalid")),
-            }
-        };
-        Ok(SqlResultSet {
-            rows,
-            rows_affected,
-        })
-    }
-}
-
-fn decode_document<T: DeserializeOwned>(value: cellule::storage::StoredValue) -> Result<T> {
-    let cellule::storage::StoredValue::Json(json) = value else {
-        return Err(Error::Invalid("Cell document is not JSON"));
-    };
-    if json.len() > MAX_DOCUMENT_BYTES {
-        return Err(Error::Invalid("Cell document exceeds its byte limit"));
-    }
-    serde_json::from_str(&json).map_err(Error::sdk)
-}
-
-fn decode_bytes(value: cellule::storage::StoredValue) -> Result<Vec<u8>> {
-    let cellule::storage::StoredValue::Structured(value) = value else {
-        return Err(Error::Invalid("Cell value is a document"));
-    };
-    let mut value = clone::decode(&value).map_err(|_| Error::Invalid("Cell value is damaged"))?;
-    match value.objects.pop() {
-        Some(Object::ArrayBuffer { bytes, .. }) => Ok(bytes),
-        _ => Err(Error::Invalid("Cell value holds no bytes")),
-    }
-}
+pub(super) use transaction::READ_CALLS;
+pub(crate) use transaction::{SqlBatch, SqlResultSet, SqlStatement, SqlValue, Transaction};
 
 pub(crate) trait Mutation: super::operation::Registered<true> {
     const CLASS: &'static str;
@@ -786,20 +429,17 @@ impl Cell for ApplicationCell {
             let measured = measured || self.class == billing::CLASS && request.mutation.is_some();
             let started = measured.then(timing::mark);
             let reply = storage.transaction_sync(|storage| {
-                let mut transaction = Transaction {
-                    storage,
-                    now_ms,
-                    owner_epoch: Some(epoch),
-                    result_bytes: if self.raft_activation.is_some() {
-                        super::quorum::RESULT_BYTES
-                    } else {
-                        MAX_RESULT_BYTES
-                    },
-                    executor: self
-                        .owner
-                        .as_deref()
-                        .and_then(RepositoryHost::execution_policy),
+                let result_bytes = if self.raft_activation.is_some() {
+                    super::quorum::RESULT_BYTES
+                } else {
+                    MAX_RESULT_BYTES
                 };
+                let executor = self
+                    .owner
+                    .as_deref()
+                    .and_then(RepositoryHost::execution_policy);
+                let mut transaction =
+                    Transaction::request(storage, now_ms, epoch, result_bytes, executor);
                 let create = request.operation == INITIALIZE && request.mutation.is_none();
                 match request.target {
                     Address::ActionRun(key) => actions::initialize(
@@ -1019,7 +659,7 @@ fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> 
     };
     if identity.expires_at_ms <= identity.issued_at_ms
         || identity.expires_at_ms.saturating_sub(identity.issued_at_ms) > MAX_RETRY_WINDOW_MS
-        || identity.issued_at_ms > context.now_ms.saturating_add(30_000)
+        || identity.issued_at_ms > context.now_ms().saturating_add(30_000)
     {
         return Err(Error::Invalid("Cell command lifetime is invalid"));
     }
@@ -1046,7 +686,7 @@ fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> 
         None => None,
     };
     // Replay precedes expiry and archive checks; fresh expired IDs never execute.
-    if identity.expires_at_ms <= context.now_ms {
+    if identity.expires_at_ms <= context.now_ms() {
         return Err(Error::Expired);
     }
     let result = context.apply(|application| match request.target {
@@ -1139,7 +779,7 @@ fn replay(
     if prune {
         context.storage.sql_cursor(
             &format!("DELETE FROM {receipts} WHERE request_id IN (SELECT request_id FROM {receipts} WHERE expires_at_ms <= ? ORDER BY expires_at_ms LIMIT 128)"),
-            &[SqlValue::Integer(context.now_ms.saturating_sub(MAX_RETRY_WINDOW_MS))],
+            &[SqlValue::Integer(context.now_ms().saturating_sub(MAX_RETRY_WINDOW_MS))],
         ).map_err(Error::sdk)?;
     }
     let mut existing = context

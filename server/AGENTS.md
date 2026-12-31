@@ -114,7 +114,8 @@ One line per owner. Rules that span owners are in [Invariants](#invariants).
 | `src/cells/network.rs`, `src/cells/network.cjs` | Carries connections of Actions jobs to the servers named in their approval, over a container exec. The host checks the name and opens every connection. |
 | `src/cells/turns.rs` | Shares the sandboxes of a server between the Actions runs of all its repositories, in the order of their requests. |
 | `src/cells/recent.rs` | Access answers that pushes and fetches of the same moment share, and the time that each may still rely on one. |
-| `src/cells/application/mod.rs` | Shared `Transaction`, replay dispatch, and the output gate. |
+| `src/cells/application/mod.rs` | Replay dispatch and the output gate. |
+| `src/cells/application/transaction/` | Synchronous savepoints, bounded documents and SQL on the same native storage handle. |
 | `server/crates/cell-records/` | Bounded encoding and decoding. Repository types own their stored representations. |
 | `crates/cell-protocol/src/lib.rs` | Identifies native targets. Commands and reads declare their native class. |
 | `src/cells/billing/` | Billing ledger, lifecycle audit, Stripe receipts, capacity and sealed usage. Keep repository baseline headers and custody changes in the same Cell. Run `tests/qualify_billing_capacity.py` for egress and upload performance. |
