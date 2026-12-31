@@ -15,7 +15,8 @@ jobs:
   cancel:
     if: github.event.deleted == false
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # Leave room for GitHub's five-minute cancellation timeout after a large sweep.
+    timeout-minutes: 12
     permissions:
       actions: write
       contents: read
