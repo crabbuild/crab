@@ -389,16 +389,6 @@ fn diagnostic_tracks_the_actual_mapping_not_script_or_comment_text() {
     assert_eq!(problem.line, Some(8));
     assert_eq!(problem.reason, "action revision absent from catalog");
     assert!(fixture(&source.replace("@v9", "@v4")).is_ok());
-    for invalid in [
-        "on: push\non: push",
-        "jobs: *a",
-        "jobs: &a [*a]",
-        "jobs: !tag {}",
-        "jobs: {}\n---\non: push",
-        &format!("x: {}{}", "[".repeat(40), "]".repeat(40)),
-    ] {
-        assert!(source::parse(invalid, &mut None).is_err(), "{invalid}");
-    }
 }
 
 #[test]
@@ -420,34 +410,6 @@ fn an_alias_repeats_a_value_within_the_limits_of_a_workflow() {
     // A problem in a copy belongs to the line of its original.
     let text = "  a: {runs-on: ubuntu-latest, steps: [{run: x}], env: &env\n    {X: [1]}}\n  b: {runs-on: ubuntu-latest, steps: [{run: x}], env: *env}";
     assert!(fixture(&source(text)).is_err());
-
-    // Ten levels of nine aliases each would be a billion values.
-    let mut bomb = "a0: &a0 [x, x, x, x, x, x, x, x, x]\n".to_owned();
-    for level in 1..10 {
-        let copies = vec![format!("*a{}", level - 1); 9].join(", ");
-        bomb.push_str(&format!("a{level}: &a{level} [{copies}]\n"));
-    }
-    assert_eq!(
-        source::parse(&bomb, &mut None).err(),
-        Some("too many YAML tokens")
-    );
-    let mut deep = "a0: &a0 [x]\n".to_owned();
-    for level in 1..40 {
-        deep.push_str(&format!("a{level}: &a{level} [*a{}]\n", level - 1));
-    }
-    assert_eq!(
-        source::parse(&deep, &mut None).err(),
-        Some("workflow YAML exceeds 32 levels")
-    );
-    let long = format!(
-        "a: &a {}\nb: [{}]",
-        "x".repeat(32 * 1024),
-        vec!["*a"; 100].join(", ")
-    );
-    assert_eq!(
-        source::parse(&long, &mut None).err(),
-        Some("too many YAML tokens")
-    );
 }
 
 #[test]

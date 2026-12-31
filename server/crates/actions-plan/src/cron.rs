@@ -9,7 +9,7 @@ const MONTHS: [&str; 12] = [
 const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 
 /// The minutes that a cron line selects. Each field has a bit for each value.
-pub(crate) struct Cron {
+pub struct Cron {
     minutes: u64,
     hours: u64,
     days: u64,
@@ -20,7 +20,7 @@ pub(crate) struct Cron {
 }
 
 impl Cron {
-    pub(crate) fn parse(line: &str) -> Option<Self> {
+    pub fn parse(line: &str) -> Option<Self> {
         let fields: Vec<_> = line.split_whitespace().collect();
         let &[minutes, hours, days, months, weekdays] = fields.as_slice() else {
             return None;
@@ -38,7 +38,7 @@ impl Cron {
     }
 
     /// The first selected minute after this time, both in milliseconds.
-    pub(crate) fn after(&self, ms: i64) -> Option<i64> {
+    pub fn after(&self, ms: i64) -> Option<i64> {
         let first = ms.div_euclid(60_000) + 1;
         let today = first.div_euclid(DAY);
         // The 29th of February can be eight years away.
@@ -106,7 +106,7 @@ fn set(field: &str, first: u64, last: u64, names: &[&str]) -> Option<u64> {
 }
 
 /// The lines of `on.schedule` as written. Each of them starts its own runs.
-pub(super) fn lines(on: &Value) -> Check<Vec<&str>> {
+pub fn lines(on: &Value) -> Check<Vec<&str>> {
     const INVALID: &str = "invalid workflow schedule";
     let Some(entries) = on.get("schedule") else {
         // Only a list of times can start a workflow.

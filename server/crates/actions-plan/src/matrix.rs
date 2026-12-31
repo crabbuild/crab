@@ -1,25 +1,7 @@
-use super::{Check, Fields, Value, condition::Context, fields, scalar};
+use super::{Check, Fields, Value, fields, scalar};
 
-/// Evaluates every expression in a definition that must be known before the
-/// run, such as a matrix.
-pub(super) fn known(value: &Value, scope: &Context<'_>) -> Check<Value> {
-    Ok(match value {
-        Value::Array(items) => {
-            let items = items.iter().map(|item| known(item, scope));
-            items.collect::<Check<Vec<_>>>()?.into()
-        }
-        Value::Object(map) => {
-            let entries = map.iter();
-            let entries = entries.map(|(key, value)| Ok((key.clone(), known(value, scope)?)));
-            entries.collect::<Check<Fields>>()?.into()
-        }
-        _ => scope
-            .template(value)?
-            .ok_or("expected a known planning value")?,
-    })
-}
-
-pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
+/// Expands a strategy after its expressions have been evaluated.
+pub fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
     let Some(strategy) = strategy else {
         return Ok(vec![Fields::new()]);
     };
@@ -129,4 +111,32 @@ pub(super) fn expand(strategy: Option<&Value>) -> Check<Vec<Fields>> {
         row.extend(absent.into_values().map(|key| (key, Value::Null)));
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn excludes_before_including_and_keeps_standalone_rows_separate() {
+        let strategy = json!({"matrix": {
+            "os": ["linux", "mac"], "exclude": [{"os":"mac"}],
+            "include": [{"os":"mac","tool":"a"},{"tool":"b"}]
+        }});
+        let rows = expand(Some(&strategy)).unwrap();
+        assert_eq!(
+            json!(rows),
+            json!([{"os":"linux","tool":"b"},{"os":"mac","tool":"a"}])
+        );
+    }
+
+    #[test]
+    fn rejects_a_product_above_the_job_limit() {
+        let strategy = json!({"matrix":{"a":[1,2,3,4,5,6],"b":[1,2,3,4,5,6]}});
+        assert_eq!(
+            expand(Some(&strategy)).unwrap_err(),
+            "invalid or oversized matrix"
+        );
+    }
 }

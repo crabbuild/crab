@@ -10,7 +10,7 @@ use yaml_rust2::{
 const MAX_LEVELS: usize = 32;
 
 #[derive(Clone, Default)]
-pub(super) struct Location {
+pub struct Location {
     pub line: usize,
     children: BTreeMap<String, Location>,
 }
@@ -30,7 +30,7 @@ struct Reader<'a, 'b> {
 
 const FLOW: &str = "invalid indentation in brackets";
 
-pub(super) fn parse(source: &str, line: &mut Option<usize>) -> Check<(Value, Location)> {
+pub fn parse(source: &str, line: &mut Option<usize>) -> Check<(Value, Location)> {
     // Unlike other parsers, this one refuses a line inside of brackets that
     // starts at its key or before it, such as the last bracket of a list.
     // Spaces have no meaning there, so move the line. Each pass finds a later one.
@@ -199,3 +199,7 @@ impl Reader<'_, '_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod tests;

@@ -6,6 +6,25 @@ use github_actions_expressions::{
 };
 use std::collections::BTreeSet;
 
+/// Evaluates every expression in a definition that must be known before the
+/// run, such as a matrix.
+pub(super) fn known(value: &Value, scope: &Context<'_>) -> Check<Value> {
+    Ok(match value {
+        Value::Array(items) => {
+            let items = items.iter().map(|item| known(item, scope));
+            items.collect::<Check<Vec<_>>>()?.into()
+        }
+        Value::Object(map) => {
+            let entries = map.iter();
+            let entries = entries.map(|(key, value)| Ok((key.clone(), known(value, scope)?)));
+            entries.collect::<Check<Fields>>()?.into()
+        }
+        _ => scope
+            .template(value)?
+            .ok_or("expected a known planning value")?,
+    })
+}
+
 const LIMIT: usize = 16 * 1024;
 
 pub(super) struct Context<'a> {
