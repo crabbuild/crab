@@ -53,7 +53,7 @@ macro_rules! dispatch {
         $crate::cells::operation::dispatch!(@table $function, Mutation, invoke_mutation,
             $crate::cells::application::MutationResult<serde_json::Value>, $($table)*);
     };
-    (@table $function:ident, $kind:ident, $invoke:ident, $output:ty, $unknown:literal;
+    (@table $function:ident, $kind:ident, $invoke:ident, $output:ty, $miss:tt;
         $( $(#[$attr:meta])* $handler:ty => $name:literal ),+ $(,)?) => {
         $crate::cells::operation::register!($kind; $( $(#[$attr])* $handler => $name ),+);
         pub(in crate::cells) fn $function(
@@ -69,9 +69,15 @@ macro_rules! dispatch {
                     <$handler as $crate::cells::OperationId<WRITE>>::ID =>
                         $crate::cells::application::$invoke::<$handler>(context, input),
                 )+
-                _ => Err($crate::cells::Error::Invalid($unknown)),
+                _ => $crate::cells::operation::dispatch!(@miss $miss, context, operation, input),
             }
         }
+    };
+    (@miss $message:literal, $context:ident, $id:ident, $input:ident) => {
+        Err($crate::cells::Error::Invalid($message))
+    };
+    (@miss $next:ident, $context:ident, $id:ident, $input:ident) => {
+        $next($context, $id, $input)
     };
 }
 

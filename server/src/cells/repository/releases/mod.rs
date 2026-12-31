@@ -238,6 +238,7 @@ pub(crate) struct ReleaseSubmissionKey {
     pub submission_id: [u8; 16],
 }
 
+pub(super) mod dispatch;
 mod operations;
 pub(crate) mod protection;
 pub(crate) use operations::{

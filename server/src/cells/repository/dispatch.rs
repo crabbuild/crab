@@ -11,6 +11,7 @@ use super::collaboration::{
     },
     mention_settings, mentions, watches,
 };
+use super::releases::dispatch::{release_mutation, release_read};
 use super::*;
 use crate::cells::OperationId;
 
@@ -130,7 +131,7 @@ pub(in crate::cells) fn dispatch_mutation(
 }
 
 crate::cells::operation::dispatch! {
-    Mutation dispatch_command, "unknown repository operation";
+    Mutation dispatch_command, release_mutation;
     agents::ArchiveDeleted => "repository.agents.archive_deleted",
     agents::SetDrain => "repository.agents.set_drain",
     agents::SelectProfiles => "repository.agents.select_profiles",
@@ -390,23 +391,11 @@ crate::cells::operation::dispatch! {
     CaptureMergeEffects => "repository.capture_merge_effects",
     pull_branch::FinishCleanup => "repository.pull_branch.finish_cleanup",
     TransitionPullMerge => "repository.transition_pull_merge",
-    releases::protection::Abort => "repository.releases.protection.abort",
-    releases::protection::SetPolicy => "repository.releases.protection.set_policy",
-    CreateRelease => "repository.create_release",
-    UpdateRelease => "repository.update_release",
-    CompleteReleasePublication => "repository.complete_release_publication",
-    DeleteRelease => "repository.delete_release",
-    #[cfg(test)]
-    releases::asset_state::Historical => "repository.releases.asset_state.historical",
-    releases::asset_state::Prepare => "repository.releases.asset_state.prepare",
-    ReserveReleaseAsset => "repository.reserve_release_asset",
-    AttachReleaseAsset => "repository.attach_release_asset",
-    DeleteReleaseAsset => "repository.delete_release_asset",
     projection::ApplyProjectionBatch => "repository.projection.apply_projection_batch",
 }
 
 crate::cells::operation::dispatch! {
-    Read dispatch_read, "unknown repository operation";
+    Read dispatch_read, release_read;
     asset_retention::VerifyEmpty => "repository.asset_retention.verify_empty",
     agents::InspectAdmission => "repository.agents.inspect_admission",
     agents::GetState => "repository.agents.get_state",
@@ -642,13 +631,5 @@ crate::cells::operation::dispatch! {
     ListPullReviewReplies => "repository.list_pull_review_replies",
     GetPullReviewReplySubmission => "repository.get_pull_review_reply_submission",
     GetPullMergeSubmission => "repository.get_pull_merge_submission",
-    releases::asset_state::GetState => "repository.releases.asset_state.get_state",
-    releases::asset_state::GetWorkspace => "repository.releases.asset_state.get_workspace",
-    releases::protection::GetPolicy => "repository.releases.protection.get_policy",
-    releases::protection::CheckTags => "repository.releases.protection.check_tags",
-    GetRelease => "repository.get_release",
-    GetReleaseByTag => "repository.get_release_by_tag",
-    GetReleaseSubmission => "repository.get_release_submission",
-    ListReleases => "repository.list_releases",
     projection::GetProjectionState => "repository.projection.get_projection_state",
 }
