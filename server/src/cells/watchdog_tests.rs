@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn dedicated_agent_host_keeps_its_compute_profile() {
+    let agent = crate::cells::ActionCapacity::agent().unwrap();
+    let actions = crate::cells::ActionCapacity::new(1).unwrap();
+    let overlay = "--overlay2=root:self,size=134217728";
+    let host =
+        json!({"NCPU":2, "MemTotal":7_u64 << 30, "Runtimes":{"runsc":{"runtimeArgs":[overlay]}}});
+    check_host(&host, agent, 128 << 20).unwrap();
+    assert!(check_host(&host, agent, (128 << 20) - 1).is_err());
+    assert!(check_host(&host, actions, 64 << 30).is_err());
+}
+
+#[test]
 fn enrollment_requires_compute_capacity_and_a_limited_disk() {
     let one = crate::cells::ActionCapacity::new(1).unwrap();
     let two = crate::cells::ActionCapacity::new(2).unwrap();
@@ -49,9 +61,9 @@ fn a_runner_image_has_no_entrypoint_and_an_unprivileged_user() {
 fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
     let id = "a".repeat(64);
     let row = json!({"Id":id,"Labels":{"cellule.cell":"scope","cellule.class":CLASS},"ImageID":"image","State":"running"});
-    assert_eq!(target(&json!([row]), "scope", "image").unwrap(), id);
+    assert_eq!(target(&json!([row]), "scope", "image", CLASS).unwrap(), id);
     for rows in [json!([]), json!([row, row])] {
-        assert!(target(&rows, "scope", "image").is_err());
+        assert!(target(&rows, "scope", "image", CLASS).is_err());
     }
     for path in [
         "/Id",
@@ -63,7 +75,7 @@ fn host_stop_rejects_ambiguous_targets_and_changed_identity() {
         let mut changed = row.clone();
         *changed.pointer_mut(path).unwrap() = json!("wrong");
         assert!(
-            target(&json!([changed]), "scope", "image").is_err(),
+            target(&json!([changed]), "scope", "image", CLASS).is_err(),
             "{path}"
         );
     }
@@ -124,7 +136,7 @@ async fn host_stops_sandbox_without_guest_or_parent_progress() {
     let approvals = Directory::open(dir.path().into(), terms).await.unwrap();
     let approval = approvals.current().ids().next().unwrap().clone();
     let guard = Watchdog::install(
-        Arc::new(approvals),
+        Authority::Actions(Arc::new(approvals)),
         key.verifying_key(),
         &runner,
         &fence,

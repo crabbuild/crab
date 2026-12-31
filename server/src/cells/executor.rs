@@ -81,11 +81,6 @@ pub(super) fn retire(
     })
 }
 
-/// The label that binds a sandbox to the approval of its run.
-pub(super) fn approved(digest: &str) -> Value {
-    json!([["approval", digest]])
-}
-
 pub(super) fn command(first: Value, runner: Value, until: i64) -> Value {
     // The first process of the sandbox still has the variables of its image.
     let image = "/proc/1/environ";
@@ -134,17 +129,18 @@ pub(super) fn open(
     context: &Context,
     name: &str,
     approval: &str,
+    binding: &'static str,
     retry: Option<SandboxAllocation>,
 ) -> HandlerFuture<SandboxAllocation> {
     let context = context.clone();
     let name = name.to_owned();
-    let labels = approved(approval);
+    let labels = super::sandbox::approved(approval);
     Box::pin(async move {
         let catalog = SandboxCatalog::open(&context)?;
         let current = catalog.get(&context, &name)?;
         if let Some(retry) = retry {
             if retry.generation != 1
-                || retry.binding != super::sandbox::BINDING
+                || retry.binding != binding
                 || retry.state != SandboxAllocationState::Reserved
                 || current.as_ref() != Some(&retry)
             {
@@ -160,7 +156,7 @@ pub(super) fn open(
             .start_child(
                 &context,
                 &name,
-                super::sandbox::BINDING,
+                binding,
                 json!({"options":{"enable_internet":false,"entrypoint":idle,"labels":labels}}),
             )
             .await;
@@ -191,6 +187,7 @@ pub(super) fn open(
 pub(super) fn reconcile_open(
     context: &Context,
     reserved: SandboxAllocation,
+    binding: &'static str,
 ) -> HandlerFuture<Option<SandboxAllocation>> {
     let context = context.clone();
     Box::pin(async move {
@@ -200,7 +197,7 @@ pub(super) fn reconcile_open(
         };
         if reserved.state != SandboxAllocationState::Reserved
             || reserved.generation != 1
-            || reserved.binding != super::sandbox::BINDING
+            || reserved.binding != binding
             || !same_child(reserved, &current)
         {
             return Ok(None);
@@ -345,6 +342,8 @@ pub(super) enum Turn {
 pub(super) struct Progress {
     pub index: usize,
     pub observation: Value,
+    // Live previews must close even if a terminated command left queued output.
+    pub running: bool,
     // Why the server failed this step without running it.
     pub error: Option<String>,
     // The exit code, once the process ended and no frame remains.
@@ -549,6 +548,7 @@ pub(super) fn advance(
                 index,
                 observation,
                 error,
+                running: exit.is_none(),
                 exit: exit.filter(|_| cursor == position),
                 remainder,
             }));

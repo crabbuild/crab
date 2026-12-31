@@ -19,7 +19,7 @@ use cellule::{
 use tokio::net::TcpListener;
 
 use super::{
-    CellClient, Error, Result, actions, application, catalog, directory, organization,
+    CellClient, Error, Result, actions, agents, application, catalog, directory, organization,
     package_registry, package_registry_catalog, repository, tenant, xet_index,
 };
 use crate::{CellDurabilityMode, Config};
@@ -30,6 +30,7 @@ pub(crate) const SERVING_LEASE: std::time::Duration = std::time::Duration::from_
 const INGRESS_CAPACITY: usize = 128;
 
 pub(crate) struct RunningCells {
+    pub agent_host: Option<Arc<super::enrollment::AgentHost>>,
     pub executor: Option<Arc<super::enrollment::Enrollment>>,
     pub sql_work: tokio::sync::mpsc::Receiver<repository::iceberg_wakes::Wake>,
     pub source_work: tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
@@ -355,6 +356,12 @@ pub(crate) async fn start_with_buckets(
     let (sql_sender, sql_work) = tokio::sync::mpsc::channel(128);
     let (sender, source_work) = tokio::sync::mpsc::channel(32);
     let publications = Arc::new(super::loaded::Publications::new(max_resident));
+    let agent_host = match &config.cells.agent_executor {
+        Some(options) => Some(Arc::new(
+            super::enrollment::AgentHost::load(options, &config.agent_profiles).await?,
+        )),
+        None => None,
+    };
     let executor = match &config.cells.actions_executor {
         Some(options) => Some(Arc::new(
             super::enrollment::Enrollment::load(options).await?,
@@ -368,10 +375,14 @@ pub(crate) async fn start_with_buckets(
             local: local.clone(),
             sql_work: sql_sender,
             source_work: sender,
+            agent_host: agent_host.clone(),
             executor: executor.clone(),
             publications: publications.clone(),
         })))?,
     };
+    if let Some(host) = &agent_host {
+        application = host.install(&mut services, &mut graph, application).await?;
+    }
     if let Some(enrollment) = &executor {
         application = enrollment
             .install(
@@ -391,6 +402,7 @@ pub(crate) async fn start_with_buckets(
         .await
         .map_err(Error::sdk)?;
     Ok(RunningCells {
+        agent_host,
         executor,
         sql_work,
         source_work,
@@ -405,6 +417,7 @@ pub(crate) async fn start_with_buckets(
 pub(super) const CELL_BINDINGS: &[(&str, &str)] = &[
     (repository::NAMESPACE, repository::CLASS),
     (actions::NAMESPACE, actions::CLASS),
+    (agents::NAMESPACE, agents::CLASS),
     (directory::NAMESPACE, directory::CLASS),
     (organization::NAMESPACE, organization::CLASS),
     (tenant::NAMESPACE, tenant::CLASS),
@@ -465,7 +478,7 @@ pub(crate) async fn test_node(
     directory: &std::path::Path,
     public_address: SocketAddr,
 ) -> RunningCells {
-    start_test_node(directory, public_address, None, None, None, None).await
+    start_test_node(directory, public_address, None, None, None, None, None).await
 }
 
 #[cfg(test)]
@@ -481,6 +494,7 @@ pub(crate) async fn test_node_with_application(
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -491,6 +505,7 @@ pub(super) async fn start_test_node(
     public_address: SocketAddr,
     application: Option<Arc<dyn cellule::sdk::Application>>,
     actions_executor: Option<crate::ActionsExecutorConfig>,
+    agent: Option<(crate::AgentExecutorConfig, crate::AgentProfile)>,
     max_active_cells: Option<usize>,
     truncate_pages: Option<u32>,
 ) -> RunningCells {
@@ -508,6 +523,7 @@ pub(super) async fn start_test_node(
         },
         cells: crate::CellsConfig {
             actions_executor,
+            agent_executor: agent.as_ref().map(|(c, _)| c.clone()),
             data_dir: directory.join("node"),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
             peer_advertise: url::Url::parse(&format!("https://{address}")).unwrap(),
@@ -523,6 +539,7 @@ pub(super) async fn start_test_node(
         downloads: None,
         pipelines: Default::default(),
         notification_email: None,
+        agent_profiles: agent.into_iter().map(|(_, p)| p).collect(),
         outbound_webhooks: vec![],
         s3_gateway: None,
         s3: None,
@@ -532,9 +549,9 @@ pub(super) async fn start_test_node(
     };
     let bucket = Bucket::open_dev(&directory.join("objects.sqlite")).unwrap();
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let mut budget = crate::server::capacity::CellCapacityReport::from_resources(
+    let mut budget = crate::server::capacity::CellCapacityReport::for_cells(
         crate::resources::local_resources(directory, config.cells.local_disk_limit_bytes).unwrap(),
-        config.cells.local_action_slots(),
+        &config.cells,
     )
     .unwrap()
     .admission;
@@ -560,6 +577,7 @@ pub(super) async fn start_test_node(
 
 #[cfg(test)]
 pub(crate) struct TestRuntime {
+    pub agent_host: Option<Arc<super::enrollment::AgentHost>>,
     // Only a local engine leaves host resources to check after shutdown.
     #[cfg(target_os = "linux")]
     engine: bool,
@@ -573,13 +591,15 @@ pub(crate) struct TestRuntime {
 #[cfg(test)]
 impl TestRuntime {
     pub(crate) async fn start(public_address: SocketAddr) -> Arc<Self> {
-        Self::start_with_source_work(public_address, None).await.0
+        Self::start_with_source_work(public_address, None, None)
+            .await
+            .0
     }
 
     /// Starts a node that has to unload Cells to load others.
     pub(crate) async fn start_full(max_active_cells: usize) -> Arc<Self> {
         let address = "127.0.0.1:8788".parse().unwrap();
-        Self::start_limited(address, None, Some(max_active_cells))
+        Self::start_limited(address, None, None, Some(max_active_cells))
             .await
             .0
     }
@@ -587,17 +607,19 @@ impl TestRuntime {
     pub(crate) async fn start_with_source_work(
         public_address: SocketAddr,
         executor: Option<crate::ActionsExecutorConfig>,
+        agent: Option<(crate::AgentExecutorConfig, crate::AgentProfile)>,
     ) -> (
         Arc<Self>,
         tokio::sync::mpsc::Receiver<crate::cells::repository::actions::push::Work>,
         tokio::sync::mpsc::Receiver<repository::iceberg_wakes::Wake>,
     ) {
-        Self::start_limited(public_address, executor, None).await
+        Self::start_limited(public_address, executor, agent, None).await
     }
 
     async fn start_limited(
         public_address: SocketAddr,
         executor: Option<crate::ActionsExecutorConfig>,
+        agent: Option<(crate::AgentExecutorConfig, crate::AgentProfile)>,
         max_active_cells: Option<usize>,
     ) -> (
         Arc<Self>,
@@ -606,14 +628,16 @@ impl TestRuntime {
     ) {
         let directory = tempfile::TempDir::new().unwrap();
         #[cfg(target_os = "linux")]
-        let engine = executor
-            .as_ref()
-            .is_some_and(|executor| executor.placement == crate::ActionsPlacement::Local);
+        let engine = agent.is_some()
+            || executor
+                .as_ref()
+                .is_some_and(|executor| executor.placement == crate::ActionsPlacement::Local);
         let started = start_test_node(
             directory.path(),
             public_address,
             None,
             executor,
+            agent,
             max_active_cells,
             None,
         )
@@ -623,6 +647,7 @@ impl TestRuntime {
                 #[cfg(target_os = "linux")]
                 engine,
                 executor: started.executor,
+                agent_host: started.agent_host,
                 client: started.client,
                 node: tokio::sync::Mutex::new(Some(started.node)),
                 directory: Some(directory),
@@ -639,6 +664,9 @@ impl TestRuntime {
         };
         #[cfg(target_os = "linux")]
         let host = self.engine.then(|| node.info().clone());
+        if let Some(host) = &self.agent_host {
+            host.closing.cancel();
+        }
         if let Some(executor) = &self.executor {
             executor.closing.cancel();
         }

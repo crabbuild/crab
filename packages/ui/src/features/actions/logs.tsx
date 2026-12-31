@@ -96,6 +96,7 @@ async function firstPage(...args: Parameters<typeof request<LogPage>>) {
 }
 
 export function Logs({
+  failureSource,
   repo,
   commit,
   initialCursor,
@@ -110,6 +111,13 @@ export function Logs({
 }: {
   repo: Repository;
   commit: string;
+  failureSource?: {
+    from_branch: string;
+    at: string;
+    failed_pull?: string;
+    review_base?: string;
+    tested?: string;
+  };
   expanded: boolean;
   initialCursor: number;
   selectedLine?: number;
@@ -173,6 +181,31 @@ export function Logs({
           <p>These logs have expired.</p>
         ) : (
           <>
+            {repo.agent_review_context &&
+              failureSource &&
+              page.complete &&
+              !!page.step?.exit && (
+                <Button asChild variant="outline" size="sm">
+                  <Link
+                    href={repoHref(repo, {
+                      view: "agents",
+                      from_run: id,
+                      ...failureSource,
+                      attempt: String(attempt),
+                      job,
+                      cursor: String(page.cursor),
+                      ...(page.cursor === initialCursor && selectedLine
+                        ? {
+                            from_line: String(selectedLine),
+                            through_line: String(selectedLine),
+                          }
+                        : {}),
+                    })}
+                  >
+                    Investigate failure
+                  </Link>
+                </Button>
+              )}
             {Object.entries(page.annotations ?? {}).map(([command, offset]) => {
               const error = sourceError(command);
               if (!error) return null;

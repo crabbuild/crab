@@ -158,6 +158,8 @@ pub(crate) struct Server {
     pub(crate) huggingface: Option<crate::HuggingFaceConfig>,
     pub(crate) package_storage: Option<crate::packages::PackageStorageRoot>,
     pub(crate) oci_token_key: [u8; 32],
+    pub(crate) agent_profiles: Vec<crate::AgentProfile>,
+    pub(crate) agent_events: crate::api::agents::EventSignals,
     pub(crate) pipelines: crate::api::Pipelines,
     /// Changes when an operator replaces an approval.
     pub(crate) actions_approvals: tokio::sync::watch::Receiver<Arc<Approvals>>,
@@ -252,6 +254,8 @@ impl Server {
             huggingface: None,
             package_storage,
             oci_token_key: *blake3::hash(b"crab/test-oci-token-key/v1").as_bytes(),
+            agent_profiles: Vec::new(),
+            agent_events: Default::default(),
             pipelines: Default::default(),
             actions_approvals: tokio::sync::watch::channel(Default::default()).1,
             webhook_sender: None,
@@ -705,6 +709,8 @@ enum Role {
 
 async fn run(config: Config, role: Role) -> Result<()> {
     config.validate()?;
+    // Check optional workers before opening listeners or acquiring Cellar ownership.
+    let agent_profiles = crate::api::agents::checked_profiles(&config.agent_profiles).await;
     let s3_gateway = config.s3_gateway()?;
     let mut root = crate::storage_root::StorageRoot::build(&config.storage)?;
     let lfs_transfers = config
@@ -881,6 +887,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
             if let Some(executor) = &started.executor {
                 executor.closing.cancel();
             }
+            if let Some(host) = &started.agent_host {
+                host.closing.cancel();
+            }
             let stopped = started
                 .node
                 .shutdown(cellule::sdk::ShutdownMode::Preserve)
@@ -987,6 +996,8 @@ async fn run(config: Config, role: Role) -> Result<()> {
         huggingface: config.huggingface.clone(),
         package_storage,
         oci_token_key,
+        agent_profiles,
+        agent_events: Default::default(),
         pipelines,
         actions_approvals: match &started.executor {
             Some(executor) => executor.approvals.subscribe(),
@@ -1008,6 +1019,11 @@ async fn run(config: Config, role: Role) -> Result<()> {
             .server
             .set(Arc::downgrade(&server))
             .map_err(|_| crate::cells::Error::Invalid("Actions server already installed"))?;
+    }
+    if let Some(host) = &started.agent_host {
+        host.server
+            .set(Arc::downgrade(&server))
+            .map_err(|_| crate::cells::Error::Invalid("AgentSandbox server already installed"))?;
     }
     let public_app = http::router(server.clone());
     let s3_app = server
@@ -1087,6 +1103,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
               result = &mut recovery, if !verified => {
                   if let Err(error) = result { break Err(error); }
                   verified = true;
+                  crate::api::agents::listen(&server);
                   server.node_healthy.store(true, Ordering::Release);
                   // Either peer can own Repository and ActionRun Cells. Keep
                   // catalog and Actions outboxes live without starting public
@@ -1315,6 +1332,9 @@ async fn run(config: Config, role: Role) -> Result<()> {
         started.client.close_admission();
         if let Some(executor) = &started.executor {
             executor.closing.cancel();
+        }
+        if let Some(host) = &started.agent_host {
+            host.closing.cancel();
         }
         // Restarts preserve this logical node. Explicit scale-down releases
         // ownership and waits for a successor before the transport closes.

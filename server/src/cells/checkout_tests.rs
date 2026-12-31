@@ -1,6 +1,5 @@
 use super::*;
 use crate::tests::{auth_state::DelayedAuth, git, http::Harness};
-use reqwest::Method;
 use serde_json::Value;
 
 #[test]
@@ -79,21 +78,6 @@ fn a_checkout_selects_the_branch_unless_it_asks_for_the_commit() {
     }
 }
 
-async fn pushed(h: &Harness, path: &std::path::Path, refs: &[&str]) {
-    let alice = h.login().await;
-    let body = json!({"owner":"team","repository":"private","access":"write"});
-    let token = h
-        .write(Method::POST, "/api/git-token", &alice, body)
-        .await
-        .json::<Value>()
-        .await
-        .unwrap();
-    let remote = format!("{}/git/team/private.git", h.origin);
-    let push = [&["push", &remote], refs].concat();
-    let token = token["token"].as_str().unwrap();
-    assert!(git::with_http_token(path, token, &push).await);
-}
-
 // As in a job, where Git can ask nobody for a missing object.
 async fn checked_out(checkout: &Checkout) -> tempfile::TempDir {
     let job = tempfile::tempdir().unwrap();
@@ -137,7 +121,7 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     }
     git::success(path, &["commit", "-m", "versions", "packages"]).await;
     let commit = git::success(path, &["rev-parse", "HEAD"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
 
     let repo = h.server.repositories.values()[0].clone();
     let mut source = Source {
@@ -179,6 +163,54 @@ async fn a_commit_with_many_folders_becomes_one_pack_with_few_requests() {
     assert!(matches!(transferred, Some(Error::AccessDenied)));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "exports the committed Crab tree to a fresh CRAB_AGENT_CHECKOUT directory for the offline guest trial"]
+async fn agent_checkout_exports_the_crab_tree_for_the_guest() {
+    let export = std::path::PathBuf::from(std::env::var_os("CRAB_AGENT_CHECKOUT").unwrap());
+    assert!(export.is_absolute());
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+    directory.create(&export).unwrap();
+    let pin = git::crab_revision().await;
+    let store = Arc::new(DelayedAuth::default());
+    let h = Harness::new_with_store(false, false, crab_storage::Store::new(store.clone())).await;
+    let (commit, tree) = git::push_crab_tree(&h, &pin).await;
+    let repo = h.server.repositories.values()[0].clone();
+    // Join the push's background index writes before measuring checkout.
+    repo.finish_maintenance().await.unwrap();
+    let source = Source {
+        repository: repo.id,
+        owner_epoch: Some(repo.ownership_epoch),
+        reference: Some(commit.clone()),
+        commit: commit.clone(),
+        depth: 1,
+        comparison: None,
+    };
+    let counts = || std::mem::take(&mut *store.requests.lock().unwrap());
+    let _ = counts();
+    let started = std::time::Instant::now();
+    let checkout = source
+        .prepare(&h.server, &[], &CancellationToken::new())
+        .await;
+    let used = counts();
+    eprintln!("checkout at {pin} in {:?}: {used:?}", started.elapsed());
+    h.close().await;
+    let checkout = checkout.unwrap();
+    assert!(used.gets + used.heads + used.lists <= 8192 && used.read_bytes <= 1 << 30);
+    assert_eq!((used.puts, used.deletes), (0, 0));
+    let bytes = tokio::fs::copy(checkout.pack.path(), export.join("source.pack"))
+        .await
+        .unwrap();
+    assert_eq!(bytes, checkout.pack.size());
+    eprintln!("tree {tree}, {bytes} pack bytes");
+    std::fs::write(
+        export.join("source.json"),
+        json!({"commit":commit,"tree":tree}).to_string(),
+    )
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     let h = Harness::new(false).await;
@@ -199,7 +231,7 @@ async fn a_checkout_brings_the_history_that_its_depth_asks_for() {
     // The run belongs to a commit that its branch has left behind since.
     git::success(path, &["branch", "-f", "next", "main"]).await;
     git::success(path, &["branch", "-f", "main", "main~1"]).await;
-    pushed(&h, path, &["main", "topic", "next", "v1"]).await;
+    git::pushed(&h, path, &["main", "topic", "next", "v1"]).await;
 
     let repo = h.server.repositories.values()[0].clone();
     let mut found = Vec::new();
@@ -249,7 +281,7 @@ async fn the_repository_of_a_shared_action_must_let_the_job_read_it() {
     std::fs::write(path.join("action.yml"), "runs:").unwrap();
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "action"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
     let repo = h.server.repositories.values()[0].clone();
     let source = Source {
         repository: repo.id,
@@ -312,7 +344,7 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     std::fs::write(path.join("noise"), noise.collect::<Vec<_>>()).unwrap();
     git::success(path, &["add", "."]).await;
     git::success(path, &["commit", "-m", "noise"]).await;
-    pushed(&h, path, &["main"]).await;
+    git::pushed(&h, path, &["main"]).await;
     let repo = h.server.repositories.values()[0].clone();
     let source = Source {
         repository: repo.id,
@@ -363,4 +395,51 @@ async fn a_commit_reaches_the_disk_of_a_job_unless_it_does_not_fit() {
     let named = format!("source-{0}.json\nsource-{0}.pack", source.commit);
     assert_eq!(names, format!("{named}\nsource.json\nsource.pack"));
     assert_eq!(copied, format!("{sent:x}  -\n{files}"));
+}
+
+#[test]
+fn agent_ticket_is_bound_to_attempt_generation_command_and_expiry() {
+    let key = SigningKey::from_bytes(&rand::random());
+    let scope = "AgentSandbox:1";
+    let grant = AgentGrant {
+        key: crate::cells::agents::Key {
+            repository: Uuid::now_v7(),
+            session: Uuid::now_v7(),
+        },
+        epoch: 7,
+        attempt: Uuid::now_v7(),
+        commit: "a".repeat(40),
+        manifest: "b".repeat(64),
+        click: None,
+        until: 16000,
+    };
+    let ticket = grant.sign(scope, &key).unwrap();
+    let verify = |bytes: &[u8], scope: &str, now| {
+        AgentGrant::verify(bytes, scope, &key.verifying_key(), now)
+    };
+    assert_eq!(verify(&ticket, scope, 1000).unwrap().key, grant.key);
+    assert!(verify(&ticket, scope, 999).is_err());
+    assert!(verify(&ticket, scope, 16000).is_err());
+    assert!(verify(&ticket, "AgentSandbox:2", 1000).is_err());
+    assert!(Source::verify(&ticket, scope, &key.verifying_key()).is_err());
+    let actions = Source::ticket(&[], scope, &key).unwrap();
+    assert!(verify(&actions, scope, 1000).is_err());
+    for field in [
+        "attempt", "key", "epoch", "manifest", "commit", "until", "click",
+    ] {
+        let mut altered: Value = serde_json::from_slice(&ticket).unwrap();
+        altered[0][field] = match field {
+            "attempt" => json!(Uuid::now_v7()),
+            "key" => json!({"repository":grant.key.repository,"session":Uuid::now_v7()}),
+            "epoch" => json!(8),
+            "until" => json!(15500),
+            "click" => json!([1, 100, 100]),
+            "commit" => json!("b".repeat(40)),
+            _ => json!("c".repeat(64)),
+        };
+        assert!(
+            verify(&serde_json::to_vec(&altered).unwrap(), scope, 1000).is_err(),
+            "{field}"
+        );
+    }
 }

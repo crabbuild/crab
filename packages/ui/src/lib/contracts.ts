@@ -2,6 +2,54 @@
 // Run npm run contracts:generate to update.
 
 // prettier-ignore
+export type AgentUsage = { input: number, output: number, microusd: number, };
+
+// prettier-ignore
+export type AgentFailure = "budget" | "context_limit" | "source_unavailable" | "payload_unavailable" | "reservation_unconfirmed" | "unconfirmed_charge" | "settlement_unconfirmed" | "worker" | "queue_timeout" | "access_changed" | "command_unknown";
+
+// prettier-ignore
+export type AgentLimits = { input_tokens: number, output_tokens: number, spend_microusd: number, organization_spend_microusd: number | null, organization_actor_spend_microusd: number | null, tool_calls: number, prompt_bytes: number, page_bytes: number, queued_seconds: number, session_minutes: number, command_seconds: number | null, };
+
+// prettier-ignore
+export type AgentProfileView = { id: string, model: string, destination: string, retention: string, tools: Array<string>, model_execution: boolean, limits: AgentLimits, };
+
+// prettier-ignore
+export type AgentProfileSelection = { revision: string | null, catalog: string, profiles: Array<AgentProfileView>, selected: Array<string>, };
+
+// prettier-ignore
+export type AgentCapabilities = { profiles: Array<AgentProfileView>, source_preview: boolean, model_execution: boolean, disabled_reason: string | null, };
+
+// prettier-ignore
+export type AgentIssue = { number: number, version: number, title: string, body: string, truncated: boolean, };
+
+// prettier-ignore
+export type AgentSource = { develop: boolean, branch: string, commit: string, issue: number | null, issue_version: number | null, };
+
+// prettier-ignore
+export type AgentSessionView = { session_id: string, profile: string, model_execution: boolean, title: string, status: string, revision: number, last_seq: number, resumable: boolean, usage: AgentUsage, tool_calls: number, remaining_turns: number, source: AgentSource, updated_ms: number, expires_ms: number, };
+
+// prettier-ignore
+export type AgentCitation = { label: string, url: string, };
+
+// prettier-ignore
+export type AgentEvent = { "type": "user", seq: number, request_id: string, text: string, } | { "type": "reserved", seq: number, maximum: AgentUsage, } | { "type": "assistant", seq: number, text: string, usage: AgentUsage, } | { "type": "answer_context", seq: number, text: string, } | { "type": "file_context", seq: number, source: AgentCitation, text: string, truncated: boolean, } | { "type": "tool_call", seq: number, tool: string, usage: AgentUsage, } | { "type": "command_call", seq: number, revision: number, command: string, usage: AgentUsage, } | { "type": "command_result", seq: number, revision: number, exit: number | null, output: string | null, timeout: boolean, truncated: boolean, omitted: string | null, outputs: Array<string>, } | { "type": "workspace", seq: number, revision: number, file_count: number, edited: Array<string>, imported: Array<string>, } | { "type": "workspace_read", seq: number, revision: number, path: string, version: string, text: string | null, offset: number | null, next: number | null, } | { "type": "file_list", seq: number, revision: number, directory: string, files: Array<string>, truncated: boolean, } | { "type": "tool_result", seq: number, sources: Array<AgentCitation>, omitted: string | null, truncated: boolean, } | { "type": "waiting", seq: number, question: string, choices: Array<string>, } | { "type": "answered", seq: number, request_id: string, text: string, } | { "type": "resumed", seq: number, request_id: string, } | { "type": "completed", seq: number, } | { "type": "interrupted", seq: number, reason: AgentFailure, };
+
+// prettier-ignore
+export type AgentProposal = { revision: number, message: string, title: string, body: string, };
+
+// prettier-ignore
+export type AgentText = string | { bytes: number, zlib: string, };
+
+// prettier-ignore
+export type AgentFile = { path: string, expected_blob: string | null, mode: number, before: AgentText | null, after: AgentText | null, };
+
+// prettier-ignore
+export type AgentChanges = { revision: number, workspace_revision: number, browser_preview: boolean, digest: string, branch: string, branch_exists: boolean, current_head: string | null, file_count: number, files: Array<AgentFile>, partial_file: AgentFile | null, proposal: AgentProposal | null, request_id: string | null, commit: string | null, pull: number | null, };
+
+// prettier-ignore
+export type AgentPreviewFrame = { step: number, expires_ms: number, jpeg: string | null, };
+
+// prettier-ignore
 export type CredentialRequestState = "absent" | "pending" | "active" | "revoked" | "cancelled";
 
 // prettier-ignore

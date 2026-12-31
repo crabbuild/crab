@@ -2,6 +2,7 @@ use super::{management_body, management_request};
 use crab_server::{Config, LifecycleStatus, Result};
 
 pub(super) enum Scope {
+    Agent,
     Issue,
     File,
     Pull,
@@ -20,6 +21,7 @@ pub(super) async fn prepare(
     let owner = url::form_urlencoded::byte_serialize(owner.as_bytes()).collect::<String>();
     let name = url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>();
     let (state, submissions): (&str, &[&str]) = match scope {
+        Scope::Agent => ("agent-state", &[]),
         Scope::File => ("file-command-state", &[]),
         Scope::Issue => ("issue-state", &["issue", "bulk", "pins"]),
         Scope::Pull => ("pull-state", &["pull", "bulk"]),

@@ -36,6 +36,8 @@ to see what stays fixed during a read. Then compare
 | [Crab CLI implementation plan](crab-server-cli-implementation.md) | Hosted and direct Git routing, credentials, end-to-end tests and rollout |
 | [Crab CLI](system-overview.md) | Direct object storage, Git remote helper, and filter driver |
 | [Native Cellar runtime](../../server/CELLAR.md) | Repository Cells, native storage and peer boundaries, lifecycle, and outstanding release gates |
+| [Crab Actions runner](crab-actions-runner.md) | Native workflow execution, sandbox isolation, check provenance and qualification evidence |
+| [Crab Agent](crab-agent.md) | Proposed Pi and Cellar coding sessions, isolated workspaces, reviewed Git publication and delivery gates |
 | [Server/UI enterprise contract](enterprise-server-ui.md) | Shared wire models, existing enterprise infrastructure, authority boundaries, coverage gaps, and delivery gates |
 | [Rust SDK architecture](crab-sdk.md) | Public remote/local API, publication recovery, Git compatibility, executable phases and acceptance criteria |
 | [Crab SDK API](crab-sdk-api.md) | Unified repository facade, remote/local interfaces, task namespaces, feature boundaries, and qualification gates |

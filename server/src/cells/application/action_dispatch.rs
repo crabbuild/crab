@@ -476,7 +476,14 @@ async fn advance(
                 return Ok(Look::Done);
             }
             let approval = run.enrollment.as_deref().ok_or(Error::RequestConflict)?;
-            let result = executor::open(context, &name, approval, retry).await;
+            let result = executor::open(
+                context,
+                &name,
+                approval,
+                crate::cells::sandbox::BINDING,
+                retry,
+            )
+            .await;
             drop(guard);
             let child = match result {
                 Ok(child) => child,
@@ -508,9 +515,10 @@ async fn advance(
             child
         }
         Evidence::Catalog(child) if child.state == SandboxAllocationState::Reserved => {
-            let Some(ready) = executor::reconcile_open(context, child)
-                .await
-                .map_err(Error::sdk)?
+            let Some(ready) =
+                executor::reconcile_open(context, child, crate::cells::sandbox::BINDING)
+                    .await
+                    .map_err(Error::sdk)?
             else {
                 return Ok(Look::Quiet);
             };

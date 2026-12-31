@@ -304,6 +304,22 @@ pub(crate) fn actions_root(event: uuid::Uuid, kind: &str) -> String {
     format!("{ACTIONS_EVENTS}/{event}/{kind}")
 }
 
+// Ordinary pushes already reject this entire parent. Merge candidates
+// use decimal PR numbers, so no existing user or candidate ref can collide.
+pub(crate) const AGENT_SESSIONS: &str = "refs/crab/merge-queue/agent-sessions";
+pub(crate) const PRIVATE_ROOTS: &[&str] = &[ACTIONS_EVENTS, AGENT_SESSIONS];
+
+pub(crate) fn agent_root(session: uuid::Uuid) -> String {
+    format!("{AGENT_SESSIONS}/{session}/source")
+}
+
+pub(crate) fn retention_ref(name: &str) -> bool {
+    PRIVATE_ROOTS.iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+    })
+}
+
 pub(crate) fn actions_event_ref(name: &str) -> bool {
     name.strip_prefix(ACTIONS_EVENTS)
         .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
@@ -312,7 +328,7 @@ pub(crate) fn actions_event_ref(name: &str) -> bool {
 fn advertised_refs(refs: &RepositoryRefs) -> impl Iterator<Item = &crab_remote_git::RepositoryRef> {
     refs.entries
         .iter()
-        .filter(|entry| !actions_event_ref(&entry.name))
+        .filter(|entry| !retention_ref(&entry.name))
 }
 
 /// Read a request body, and hold a slot for a large one until the caller drops it.
@@ -801,7 +817,7 @@ fn scoped(
     };
     let reference = refs
         .find(name)
-        .filter(|reference| reference.target == *target && !actions_event_ref(&reference.name))
+        .filter(|reference| reference.target == *target && !retention_ref(&reference.name))
         .ok_or(GitError::NotFound)?;
     Ok(Some(RepositoryRefs {
         entries: vec![reference.clone()],
@@ -1058,7 +1074,7 @@ async fn write_refs<W: AsyncWrite + Unpin>(
                 .any(|prefix| name.starts_with(prefix))
     };
     if let Some(head) = &refs.head {
-        if matches("HEAD") && !actions_event_ref(&head.name) {
+        if matches("HEAD") && !retention_ref(&head.name) {
             let suffix = if request.symrefs {
                 format!(" symref-target:{}", head.name)
             } else {
@@ -1075,7 +1091,7 @@ async fn write_refs<W: AsyncWrite + Unpin>(
     } else if request.unborn
         && matches("HEAD")
         && let Some(target) = &refs.unborn_head
-        && !actions_event_ref(target)
+        && !retention_ref(target)
     {
         wire::write_packet(
             writer,
@@ -1256,44 +1272,49 @@ mod tests {
 
     #[tokio::test]
     async fn retention_roots_are_neither_advertised_nor_fetch_roots() {
-        let hidden = "refs/crab/actions/events/attempt/source";
-        let sibling = "refs/crab/actions/events-other";
-        let target =
-            gix_hash::ObjectId::from_hex(b"0123456789012345678901234567890123456789").unwrap();
-        let refs = RepositoryRefs {
-            head: Some(crab_remote_git::HeadReference {
-                name: hidden.into(),
-                target,
-            }),
-            entries: [sibling, hidden]
-                .map(|name| crab_remote_git::RepositoryRef {
-                    name: name.into(),
+        for hidden in [
+            "refs/crab/actions/events/attempt/source",
+            AGENT_SESSIONS,
+            "refs/crab/merge-queue/agent-sessions/attempt/source",
+        ] {
+            let sibling = "refs/crab/actions/events-other";
+            let target =
+                gix_hash::ObjectId::from_hex(b"0123456789012345678901234567890123456789").unwrap();
+            let refs = RepositoryRefs {
+                head: Some(crab_remote_git::HeadReference {
+                    name: hidden.into(),
                     target,
-                    peeled: None,
-                })
-                .into(),
-            ..RepositoryRefs::default()
-        };
-        assert_eq!(
-            advertised_refs(&refs)
-                .map(|r| r.name.as_str())
-                .collect::<Vec<_>>(),
-            [sibling]
-        );
-        let mut request = wire::LsRefsRequest {
-            symrefs: true,
-            ..Default::default()
-        };
-        for prefix in ["", hidden] {
-            request.prefixes = vec![prefix.to_owned()];
-            let mut bytes = Vec::new();
-            write_refs(&mut bytes, &refs, &request, &CancellationToken::new())
-                .await
-                .unwrap();
-            let listing = String::from_utf8(bytes).unwrap();
-            assert!(!listing.contains(hidden));
-            assert!(!listing.contains("HEAD"));
-            assert_eq!(listing.contains(sibling), prefix.is_empty());
+                }),
+                entries: [sibling, hidden]
+                    .map(|name| crab_remote_git::RepositoryRef {
+                        name: name.into(),
+                        target,
+                        peeled: None,
+                    })
+                    .into(),
+                ..RepositoryRefs::default()
+            };
+            assert_eq!(
+                advertised_refs(&refs)
+                    .map(|r| r.name.as_str())
+                    .collect::<Vec<_>>(),
+                [sibling]
+            );
+            let mut request = wire::LsRefsRequest {
+                symrefs: true,
+                ..Default::default()
+            };
+            for prefix in ["", hidden] {
+                request.prefixes = vec![prefix.to_owned()];
+                let mut bytes = Vec::new();
+                write_refs(&mut bytes, &refs, &request, &CancellationToken::new())
+                    .await
+                    .unwrap();
+                let listing = String::from_utf8(bytes).unwrap();
+                assert!(!listing.contains(hidden));
+                assert!(!listing.contains("HEAD"));
+                assert_eq!(listing.contains(sibling), prefix.is_empty());
+            }
         }
     }
 

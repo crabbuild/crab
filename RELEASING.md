@@ -80,6 +80,44 @@ release publication disabled during qualification. Choose the matching platform.
    The signed catalog expires 14 days after the CI build. Drain, replace
    the media and reapprove plans before expiry.
 
+## Crab Agent staging media
+
+The [manual workflow](.github/workflows/agent-media.yml) stages the Linux
+ARM64 Pi worker separately from the server and sandbox images. It does
+not publish a release. Keep production signing keys off builders and
+serving hosts.
+
+1. Run **Crab Agent staging media** on the reviewed server commit.
+   The workflow verifies the pinned Node archive, tests Pi, compares two
+   offline builds and rehearses signing and installation with a disposable
+   key. Download the unsigned `worker.json` and `worker.tar` within seven days.
+2. Review the source, tool schemas, Node and locked dependencies. Independently
+   [prepare the worker](server/CELLAR.md#install-the-agent-worker-offline)
+   from the same commit and toolchain. Compare both files byte for byte.
+   Record the approved `worker.json` SHA-256 separately. A hash supplied by
+   the candidate alone cannot establish approval.
+3. On the offline signer use a trusted checkout of that commit, Git,
+   Python 3.9+ and OpenSSL 3. Set `CANDIDATE` to the unsigned directory,
+   `DIGEST` to the approved manifest SHA-256, `RELEASE_KEY` to the offline
+   Ed25519 private key path and `PUBLIC_KEY` to the independently trusted
+   PEM public key path. Use a fresh distribution directory and receipt.
+
+   ```sh
+   python3 -IB scripts/release/agent_worker.py sign \
+     --media "$CANDIDATE" --source "$(git rev-parse HEAD)" --sha256 "$DIGEST" \
+     --release-key "$RELEASE_KEY" --key "$PUBLIC_KEY" \
+     --output dist-agent > agent-receipt.json
+   ```
+
+4. Retain the receipt with the source, platform, protocol and SHA-256
+   digests of the manifest, archive and DER public key. The signer
+   checks the staged archive and reconstructs the
+   manifest from Git before using the signing key. It verifies the new
+   signature before exposing the directory. Deliver only `worker.json`,
+   `worker.tar` and `worker.sig` from `dist-agent`. Supply the public key
+   separately and [verify the installation](server/CELLAR.md#install-the-agent-worker-offline)
+   as the serving account before enabling execution.
+
 The steps below apply to the CLI. Local release tooling only builds artifacts.
 
 ## CLI release contract

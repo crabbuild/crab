@@ -298,7 +298,7 @@ pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, S
     } else {
         provider
     };
-    let app = sandbox::application(Arc::new(registry), executor);
+    let app = sandbox::application(Arc::new(registry), executor, sandbox::ACTIONS);
     let mut host = native::prepare_named(
         path,
         app,
@@ -315,7 +315,7 @@ pub(super) async fn workspace(path: &Path, lose_reply: bool) -> (Node, String, S
             &mut host.graph,
             profile.image.clone(),
             profile.fence,
-            profile.resources,
+            profile.resources, sandbox::ACTIONS,
         )
         .unwrap(),
     );

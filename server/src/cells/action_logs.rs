@@ -20,10 +20,7 @@ const OPEN: &str = "actions/v1/log-open/";
 const JOB_PAGES: usize = 64;
 const JOB_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_BYTES: u32 = 4 * 1024 * 1024;
-#[cfg(not(test))]
 const RETENTION_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-#[cfg(test)]
-const RETENTION_MS: i64 = 12_000;
 
 /// What a log shows of the output of a workflow.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -750,9 +747,16 @@ pub(super) fn schedule(ctx: &Transaction<'_>) -> Result<()> {
     if run.enrollment.is_none() {
         return ctx.set_alarm(None);
     }
+    // Accelerate the branch log expiry fixtures only. PR investigations
+    // exercise the production deadline across a complete AgentSession.
+    let retention = if cfg!(test) && run.pull.is_none() {
+        12_000
+    } else {
+        RETENTION_MS
+    };
     let until = ctx
         .document::<i64>(EXPIRY)?
-        .unwrap_or_else(|| ctx.now_ms().saturating_add(RETENTION_MS));
+        .unwrap_or_else(|| ctx.now_ms().saturating_add(retention));
     ctx.put_document(EXPIRY, &until)?;
     // An unfinished upload can be collected now. Sealed artifacts can
     // expire before or after the log deadline on the same ActionRun alarm.

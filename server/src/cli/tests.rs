@@ -373,6 +373,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
             region: None,
         },
         cells: crab_server::CellsConfig {
+            agent_executor: None,
             actions_executor: None,
             data_dir: "/var/lib/crab/cells".into(),
             local_disk_limit_bytes: 32 * 1024 * 1024 * 1024,
@@ -389,6 +390,7 @@ fn healthcheck_uses_the_stable_tls_name_against_the_local_listener() {
         downloads: None,
         pipelines: Default::default(),
         notification_email: None,
+        agent_profiles: vec![],
         outbound_webhooks: vec![],
         s3_gateway: None,
         s3: None,

@@ -648,6 +648,23 @@ async fn released_manifest_graph_remains_usable_for_metadata_membership() {
     runtime.shutdown().await;
 }
 
+#[test]
+fn hidden_namespaces_match_exact_roots_and_descendants_only() {
+    let options = RepositoryOptions::default()
+        .without_ref_namespace("refs/private")
+        .without_ref_namespaces(&["refs/crab/actions/events", "refs/crab/agents/sessions"]);
+    for name in [
+        "refs/private",
+        "refs/crab/actions/events",
+        "refs/crab/agents/sessions",
+    ] {
+        assert!(!options.visible_ref(name));
+        assert!(!options.visible_ref(&format!("{name}/one/source")));
+        assert!(options.visible_ref(&format!("{name}-other")));
+    }
+    assert!(options.visible_ref("refs/heads/agents/topic"));
+}
+
 #[tokio::test]
 async fn hidden_namespace_excludes_symbolic_head_and_indexed_revision_roots() {
     let fixture = open_fixture(1, None).await;
@@ -660,7 +677,11 @@ async fn hidden_namespace_excludes_symbolic_head_and_indexed_revision_roots() {
             &snapshot,
             RepositoryIdentity::new("memory", "org/repo", 1).unwrap(),
             runtime.clone(),
-            RepositoryOptions::default().without_ref_namespace("refs/heads"),
+            if paged {
+                RepositoryOptions::default().without_ref_namespaces(&["refs/other", "refs/heads"])
+            } else {
+                RepositoryOptions::default().without_ref_namespace("refs/heads")
+            },
             &cancel,
         )
         .await

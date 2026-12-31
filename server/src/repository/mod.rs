@@ -1080,7 +1080,7 @@ impl Repository {
         // indexes or pay their origin requests on the foreground push path.
         self.open_capsule_repository(
             server,
-            options.without_ref_namespace(crate::git::ACTIONS_EVENTS),
+            options.without_ref_namespaces(crate::git::PRIVATE_ROOTS),
             cancellation,
         )
         .await
@@ -1104,7 +1104,7 @@ impl Repository {
                 Arc::clone(&server.runtime),
                 server
                     .options
-                    .without_ref_namespace(crate::git::ACTIONS_EVENTS),
+                    .without_ref_namespaces(crate::git::PRIVATE_ROOTS),
                 2 * 1024 * 1024 * 1024,
                 cancellation,
                 None,

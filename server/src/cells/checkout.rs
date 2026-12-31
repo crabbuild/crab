@@ -95,6 +95,70 @@ struct Checkout {
     files: Vec<u8>,
 }
 
+/// A short-lived authorization for exactly one AgentSandbox execution.
+/// Sign the allocation as well as the immutable inputs. A grant for a lost
+/// worker must not authorize a new generation of the same session.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AgentGrant {
+    pub key: super::agents::Key,
+    pub epoch: u32,
+    pub attempt: Uuid,
+    pub commit: String,
+    pub manifest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub click: Option<(u8, u16, u16)>,
+    pub until: i64,
+}
+
+impl AgentGrant {
+    fn message(&self, scope: &str) -> Result<Vec<u8>> {
+        Ok(serde_json::to_vec(&("crab/agent/source/v1", scope, self))?)
+    }
+
+    pub(super) fn sign(&self, scope: &str, key: &SigningKey) -> Result<Vec<u8>> {
+        let signature = key.sign(&self.message(scope)?);
+        Ok(serde_json::to_vec(&(self, signature.to_bytes().to_vec()))?)
+    }
+
+    pub(super) fn verify(ticket: &[u8], scope: &str, key: &VerifyingKey, now: i64) -> Result<Self> {
+        let (grant, signature): (Self, Vec<u8>) = serde_json::from_slice(ticket)?;
+        let signature = Signature::from_slice(&signature).map_err(Error::sdk)?;
+        key.verify_strict(&grant.message(scope)?, &signature)
+            .map_err(Error::sdk)?;
+        if grant.attempt.is_nil()
+            || grant.key.session.is_nil()
+            || grant.key.repository.is_nil()
+            || !super::approvals::hex(&grant.commit, 40)
+            || !super::approvals::hex(&grant.manifest, 64)
+            || grant
+                .click
+                .is_some_and(|(n, x, y)| !(1..=12).contains(&n) || x >= 768 || y >= 480)
+            || !(1..=15000).contains(&grant.until.saturating_sub(now))
+        {
+            return Err(Error::AccessDenied);
+        }
+        Ok(grant)
+    }
+
+    pub(super) async fn source(&self, server: &Server) -> Result<Source> {
+        let source = Source {
+            repository: self.key.repository,
+            owner_epoch: Some(self.epoch),
+            reference: Some(self.commit.clone()),
+            commit: self.commit.clone(),
+            depth: 1,
+            comparison: None,
+        };
+        let repo = source.repository(server, &[]).await?;
+        let root = crate::git::agent_root(self.key.session);
+        if repo.ref_oid(&root).await.map_err(Error::sdk)?.as_ref() != Some(&self.commit) {
+            return Err(Error::AccessDenied);
+        }
+        Ok(source)
+    }
+}
+
 impl Source {
     /// The commits that a job needs before its first step.
     pub(super) fn all(run: &Run, first: &Instruction) -> Result<Vec<Self>> {

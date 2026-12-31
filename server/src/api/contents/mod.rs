@@ -96,24 +96,24 @@ struct DeleteInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UploadInput {
-    request_id: uuid::Uuid,
-    branch: String,
-    expected_head: String,
+pub(super) struct UploadInput {
+    pub(super) request_id: uuid::Uuid,
+    pub(super) branch: String,
+    pub(super) expected_head: String,
     #[serde(default)]
-    new_branch: Option<String>,
-    files: Vec<UploadFileInput>,
-    message: String,
+    pub(super) new_branch: Option<String>,
+    pub(super) files: Vec<UploadFileInput>,
+    pub(super) message: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct UploadFileInput {
-    path_hex: String,
-    content_base64: Option<String>,
-    lfs: Option<LfsInput>,
-    content: Option<String>,
-    expected_blob: Option<String>,
+pub(super) struct UploadFileInput {
+    pub(super) path_hex: String,
+    pub(super) content_base64: Option<String>,
+    pub(super) lfs: Option<LfsInput>,
+    pub(super) content: Option<String>,
+    pub(super) expected_blob: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -565,13 +565,123 @@ fn command_record(outcome: commands::Outcome) -> Result<commands::Record, Error>
     }
 }
 
+// Recovery and writes must hash the same validated bytes, placement and actor.
+// Only the write path may reserve a UUID or construct a Git commit.
+async fn command_binding(
+    server: &Server,
+    repo: &crate::repository::Repository,
+    actor: &crate::auth::Identity,
+    input: &ChangeInput,
+    publication_branch: &str,
+    upload: Option<&validation::ValidatedUpload>,
+    snapshot: Option<&lance::Entry>,
+) -> Result<commands::Binding, Error> {
+    let catalog = server.catalog().ok_or(app::Error::NotFound)?;
+    let (catalog_document, _) = catalog
+        .load_snapshot()
+        .await
+        .map_err(app::repository_access_error)?;
+    let placement = catalog_document
+        .repository_by_id(repo.id)
+        .ok_or(app::Error::NotFound)?;
+    // Capture catalog-relative placement, not a bucket/root-qualified path.
+    // Full-root restore must not change this application's command identity.
+    if placement.ownership_epoch != repo.ownership_epoch
+        || placement.placement_generation != repo.identity.placement_generation()
+    {
+        return Err(Error::App(app::Error::RepositoryChanged));
+    }
+    if let Some(entry) = snapshot {
+        return Ok(entry.binding(placement.prefix.clone()));
+    }
+    // Byte-bearing input is hashed here, never sent through the Cell envelope.
+    Ok(commands::Binding {
+        id: input.request_id(),
+        repository: repo.id,
+        reference: publication_branch.to_owned(),
+        actor: crate::cells::directory::IdentityKey {
+            issuer: actor.issuer.clone(),
+            subject: actor.subject.clone(),
+        },
+        digest: *blake3::hash(
+            &serde_json::to_vec(&(
+                input.kind(),
+                input.branch(),
+                input.expected_head().to_ascii_lowercase(),
+                publication_branch,
+                input.expected_blob().map(|s| s.to_ascii_lowercase()),
+                upload
+                    .is_none()
+                    .then(|| input.path_hex().to_ascii_lowercase()),
+                input.message().trim(),
+                input
+                    .content()
+                    .map(|s| *blake3::hash(s.as_bytes()).as_bytes()),
+                upload.map(|u| &u.identities),
+            ))
+            .map_err(crate::Error::from)?,
+        )
+        .as_bytes(),
+        kind: input.kind(),
+        target: commands::Target {
+            ownership_epoch: repo.ownership_epoch,
+            placement_generation: repo.identity.placement_generation(),
+            prefix: placement.prefix.clone(),
+        },
+    })
+}
+
+pub(super) async fn reviewed_commit(
+    server: &Server,
+    principal: &Principal,
+    repo: &crate::repository::Repository,
+    input: UploadInput,
+) -> Result<Option<String>, Error> {
+    let actor = app::actor(principal)?;
+    let branch = publication_branch(&input.branch, input.new_branch.as_deref())?;
+    let upload = validate_upload(&input.files, &repo.store)?;
+    let input = ChangeInput::Upload(input);
+    let binding =
+        command_binding(server, repo, &actor, &input, &branch, Some(&upload), None).await?;
+    let cell = app::repository_cell(server, repo)?;
+    let record = match app::query_output(
+        cell.client
+            .query::<commands::Get>(&cell.target, None, binding)
+            .await,
+    )? {
+        commands::Outcome::Saved(record) => record,
+        // Get conceals both a missing and a mismatched binding. Neither proves
+        // the command failed, even if the intended branch is currently absent.
+        commands::Outcome::Conflict => return Ok(None),
+        commands::Outcome::PreparationRequired => return Err(Error::Preparation),
+    };
+    let Some(intended) = record.intended else {
+        return Ok(None);
+    };
+    let confirmed =
+        receive::file_command_committed(server, principal, repo, &record.binding, &intended)
+            .await?;
+    Ok(confirmed.then_some(intended.new))
+}
+
+pub(super) async fn publish_reviewed(
+    server: Arc<Server>,
+    principal: Principal,
+    key: (String, String),
+    input: UploadInput,
+) -> Result<String, Error> {
+    change(server, principal, key.0, key.1, ChangeInput::Upload(input))
+        .await
+        .map(|(_, Json(output))| output.commit)
+}
+
 async fn change(
     server: Arc<Server>,
     principal: Principal,
     owner: String,
     name: String,
     input: ChangeInput,
-) -> Result<impl IntoResponse, Error> {
+) -> Result<(StatusCode, Json<ChangeOutput>), Error> {
     let repo = app::repository(&server, &principal, &(owner, name))?;
     publish(server, principal, repo, input, None).await
 }
@@ -699,58 +809,16 @@ async fn publish(
         _ => (Some(validate_input(&input)?), None),
     };
     let actor = app::actor(&principal)?;
-    let catalog = server.catalog().ok_or(app::Error::NotFound)?;
-    let (catalog_document, _) = catalog
-        .load_snapshot()
-        .await
-        .map_err(app::repository_access_error)?;
-    let placement = catalog_document
-        .repository_by_id(repo.id)
-        .ok_or(app::Error::NotFound)?;
-    // Capture catalog-relative placement, not a bucket/root-qualified path.
-    // Full-root restore must not change this application's command identity.
-    if placement.ownership_epoch != repo.ownership_epoch
-        || placement.placement_generation != repo.identity.placement_generation()
-    {
-        return Err(Error::App(app::Error::RepositoryChanged));
-    }
-    // Byte-bearing input is hashed here, never sent through the Cell envelope.
-    let binding = if let Some(entry) = snapshot {
-        entry.binding(placement.prefix.clone())
-    } else {
-        commands::Binding {
-            id: input.request_id(),
-            repository: repo.id,
-            reference: publication_branch.clone(),
-            actor: crate::cells::directory::IdentityKey {
-                issuer: actor.issuer.clone(),
-                subject: actor.subject.clone(),
-            },
-            digest: *blake3::hash(
-                &serde_json::to_vec(&(
-                    input.kind(),
-                    input.branch(),
-                    input.expected_head().to_ascii_lowercase(),
-                    &publication_branch,
-                    input.expected_blob().map(|s| s.to_ascii_lowercase()),
-                    path.as_ref().map(|_| input.path_hex().to_ascii_lowercase()),
-                    input.message().trim(),
-                    input
-                        .content()
-                        .map(|s| *blake3::hash(s.as_bytes()).as_bytes()),
-                    upload.as_ref().map(|u| &u.identities),
-                ))
-                .map_err(crate::Error::from)?,
-            )
-            .as_bytes(),
-            kind: input.kind(),
-            target: commands::Target {
-                ownership_epoch: repo.ownership_epoch,
-                placement_generation: repo.identity.placement_generation(),
-                prefix: placement.prefix.clone(),
-            },
-        }
-    };
+    let binding = command_binding(
+        &server,
+        &repo,
+        &actor,
+        &input,
+        &publication_branch,
+        upload.as_ref(),
+        snapshot,
+    )
+    .await?;
     let (author_name, email) = crate::git::objects::commit_identity(&actor);
     let cell = app::repository_cell(&server, &repo)?;
     let record = command_record(app::command_output(

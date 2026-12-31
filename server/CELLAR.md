@@ -86,6 +86,7 @@ The compiled application binds these Cell classes:
 |---|---|---|
 | `REPOSITORIES` | One native `Repository` Cell per catalog UUID | Repository collaboration records |
 | `ACTION_RUNS` | One native `ActionRun` per repository UUID, run UUID and attempt | Frozen manual, push or pull request plan, job states, cancellation and queue expiry |
+| `AGENT_SESSIONS` | One native `AgentSession` per repository UUID and session UUID | Private journal, worker lease, approval, start receipt and expiry |
 | `DIRECTORY` | One shared native `Directory` Cell | Private qualified account keys and chosen public actor profiles |
 | `ORGANIZATIONS` | Independent native `Organization` Cells | Explicit membership, invitation and team authority |
 | `CATALOG_PARTITIONS` | Name, UUID, prefix, decision, and audit partitions | Repository placement, lifecycle, grants and audit state |
@@ -103,8 +104,9 @@ atomically. Lost replies reuse the original intent. A different actor,
 payload, commit or conflicting confirmed transaction cannot replace it.
 A pending capture remains charged until confirmed.
 
-The single Repository alarm selects the earlier of the
-next issue-transfer and Actions deadlines. Each delivery writes a retry
+The single Repository alarm selects the earliest issue-transfer, Actions,
+SQL or Agent deadline. Each wake rotates the first domain and gives each one
+a bounded turn. Each delivery writes a retry
 before contacting another Cell. An identical start can recover a lost
 reply without replacing the original plan or resetting its deadlines.
 The receiving ActionRun initializes its own schema only on a start command.
@@ -890,7 +892,8 @@ deletion receipt. Retry a deleting run by its original ID to reconcile
 the Capsule plan.
 
 Terminal delivery writes an ordered expiry key in the Repository. The
-shared alarm picks the earliest transfer, delivery or source deadline.
+shared alarm compares that deadline with pending Actions deliveries,
+issue transfers, SQL and Agent work.
 It rearms one due cleanup for an hour later before sending its run key
 to the server's bounded channel. A single worker starts after repository
 verification, rechecks the current owner and runs the same publication
@@ -909,6 +912,1015 @@ Deploy the class and namespace together on all peers before dispatch.
 Use fresh development Cells for this revision. The unreleased Repository
 ledger and run entries now include capacity state. Frozen plans include
 ready matrix ranges and their digest changes with that representation.
+
+### Crab Agent qualification matrix
+
+Crab Agent is an opt-in development pilot. Omit `agent_profiles` to
+disable new use. Keep the signed sandbox executor separate from CI.
+
+| Operation | Local evidence | Remaining release gate |
+| --- | --- | --- |
+| [Ask](docs/repository-apis.md#run-a-private-ask-conversation) | macOS and Linux ARM64 with Node 24, one [live synthetic DeepSeek conversation](../packages/agent-worker/README.md#verify-a-server-conversation-in-chromium) on macOS | Approved live task corpus, retention and rates |
+| [Develop from an Ask answer](docs/repository-apis.md#develop-from-an-ask-answer) | macOS ARM64 with Pi and a loopback provider, one archived answer, separate admission, deletion and draft recovery in Chromium | Live provider and cross-host recovery |
+| [Edit and publish](docs/repository-apis.md#review-private-text-changes) | Git and PR receipt checks after lost replies on macOS ARM64, independent required Actions runs on Linux ARM64 | Representative changes on signed release media |
+| [Implement an issue](#verify-a-rust-and-react-fix) | Rust and React form with [live DeepSeek recovery and streamed Markdown](../docs/architecture/crab-agent.md#streaming-answers-and-checkpoints), cold recovery and independent checks. [Complete Crab tree](#repair-a-committed-crab-checkout) with embedded Chromium and lost branch and draft replies | Signed offline repair build and live Develop on a representative repository |
+| [Ask about changes](docs/repository-apis.md#attach-a-source) | [Chromium and Pi](../docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews), 98 changed paths and 2,400 unchanged files, base movement during preview rejected | Representative production repositories and fleet load |
+| [Investigate failure](../docs/architecture/crab-agent.md#phase-4--pr-feedback-failed-checks-and-ui-previews) | Rendered page, wrong merge rejected, separate repair and recheck. Chromium with fixture responses for selected lines | Selected lines through the signed Actions runner, live provider and fleet contention |
+| [Run commands](#agent-command-qualification) | Linux ARM64, signed offline image, one slot, synthetic repository | Non-root installation, concurrent CI, runner host failure |
+| [Check out Crab](#check-the-committed-crab-tree) | Server pack, 128 MiB refusal and 512 MiB offline checkout with Python tests on Linux ARM64 | Full Rust and UI build through signed dispatch |
+| [Worker installation](#install-the-agent-worker-offline) | Signed fixtures, offline install, non-root Pi check and side-by-side restore on Debian 13 ARM64 | Approved release and coordinated server upgrade |
+| [Source preview restore](#restore-a-private-source-preview) | Versioned RustFS root, cold caches, two writers, one process with object durability and three with fleet durability on macOS ARM64 | Independent failure domains |
+| [Develop restore](#restore-a-waiting-develop-conversation) | Same topologies, encrypted history, saved edit, browser approval, [unconfirmed branch and draft at backup](#restore-an-unconfirmed-publication), cold replay, cleanup and a [stopped build change](#restore-develop-on-a-different-build) with a waiting session on one or three local processes | Active guest, release upgrades and independent hosts |
+| [Profile change](#recover-after-a-profile-change) | One or three local peers refused old grants, reported pending work and recovered a fresh copy with the original build | Signed upgrades, active sandbox and independent hosts |
+| [Process death during inference](#lose-a-model-response-during-develop) | One and three local processes killed after a saved edit, loopback provider, Chromium and a cold restore | Live provider, independent hosts and active sandbox |
+| [Conversation recovery](../docs/architecture/crab-agent.md#phase-1--repository-questions-and-durable-conversations) | Local peer handoff, interrupted tool read, damaged history, clarification across restart and a lost reply | Independent hosts and partitions |
+| [Browser tests](#offline-agent-browser-trial) | Signed Linux ARM64 fixture, Rust, React, Chromium and a guest-local screenshot | Representative Crab build, approved production image |
+| [Interactive previews](docs/repository-apis.md#inspect-a-running-html-change) | [Saved HTML](../packages/ui/docs/previews.md#preview-agent-changes), opt-in offline Chromium, click, close and 404 on Linux ARM64 | Representative app, guest loss during viewing and fleet revocation |
+
+**Private Agent state.** Deploy the class and binding on every peer.
+New Repository Cells have an empty queue. For an existing repository,
+run `crab-server cells prepare-agent-state --owner OWNER --name NAME` on
+the private management network. Replace `OWNER` and `NAME` with its owner
+and name. The command reads `/internal/repositories/{owner}/{name}/agent-state`
+and prepares the queue only if needed. Expect `{"state":"ready"}`.
+Preparation alone allows no Agent submissions. The
+[Ask source preview](docs/repository-apis.md#preview-crab-agent-sources)
+also requires an explicit operator profile. Enabling it sends no model
+traffic and allocates no sandbox.
+
+Before enabling [repository profile selection](docs/repository-apis.md#restrict-agent-profiles),
+[drain existing sessions](#drain-the-agent-pilot) and update every peer.
+The first selection moves the queue to format 2. A format 1 peer cannot
+operate that queue safely. Rollback requires restoring a matching complete
+backup and reconciling publication and spending. Sessions predating the
+per-session profile digest lose their grants on the first selection.
+The Repository retains a private receipt for each accepted selection
+with the administrator, time, ownership epoch, previous revision, request
+ID and allowed profile digests. Profile selection never lifts a drain.
+
+The [Repository queue](src/cells/repository/agents.rs) holds up to four
+submissions. Only a start can initialize an [AgentSession](src/cells/agents/mod.rs).
+The sender records a 30-second retry before delivery and drops the temporary
+input on a matching acknowledgement within ten minutes. Only then
+does the slot last through the configured [conversation lifetime](docs/repository-apis.md#run-a-private-ask-conversation),
+measured from the original submission. A late acknowledgement cannot
+extend a slot. Ownership reports discard older pending starts. Expiry removes the
+turn content and the [private journal](src/cells/agents/journal.rs), leaving
+digests for replay and scope checks. Repository spend survives expiry and
+cancellation. The journal fences worker attempts and saves complete decisions
+and observations before Pi receives them. See the
+[native tests](src/cells/agent_session_tests.rs).
+
+Each Pi claim has a 60-second lease. The worker normally renews every
+16 seconds. The session arms one check halfway through the lease so
+Cellar's minute-based discovery can find a cold session before expiry.
+Renewal moves the check forward. If the check fires while the lease
+remains valid, it rearms for the original expiry without dispatching work.
+Only an expired lease allows another worker to claim an abandoned turn.
+The replacement has ten minutes from lease expiry to claim work. The
+alarm and claim check the same limit. An overdue turn stops waking
+workers until explicit resume. A pending provider debit without a
+decision still blocks resume.
+See [worker recovery metrics](deploy/operations.md#monitor-crab-agent).
+
+The [page index](src/cells/agents/archive.rs) reserves an exact sequence
+range and digest before a private object write. The [reader](src/api/agents/payload.rs)
+authenticates each page against the session, actor, ownership epoch,
+deadline and index entry. Keep `agents/private/v1/` under each repository
+storage root in backups alongside the corresponding Cellar state. Restoring
+history requires the same `auth.state_key_file` on every peer.
+
+Deletion and expiry retain a private list of object keys in the Cell.
+Cleanup waits for command retirement and removal of the Develop source ref.
+An unsealed upload gets a one-minute grace period from reservation. Each
+alarm attempts up to eight exact deletes and schedules a 30-second retry
+before storage I/O. A missing object counts as deleted. The Repository
+retains one of four slots from the first upload until the session confirms
+cleanup. Revocation alone cannot release that slot. Keep the repository
+storage reachable until cleanup completes, including after profile removal.
+
+For paid organization profiles, the [Organization ledger](src/cells/organization/agent_budget.rs)
+serializes the organization and actor balances across repositories. A hold
+and its settlement add two Organization commands per confirmed decision,
+with no idle polling. The ledger keeps one total, one counter per actor and
+one small receipt per session. Preserve these records in backups. A policy
+change cannot reset spend. The [concurrency test](src/cells/organization/agent_budget_tests.rs)
+covers conflicting policy versions and exact settlement. A
+[settlement interruption](docs/repository-apis.md#run-a-private-ask-conversation)
+allows the author to resume within the attempt limit. Replay sends the
+same decision number and recorded cost to each applicable ledger before
+releasing the saved response to Pi.
+
+Older peers cannot decode the new `reservation_unconfirmed` and
+`settlement_unconfirmed` journal entries. Update all peers together
+before admitting work. Before rolling back to a build without these
+reasons, [drain the pilot](#drain-the-agent-pilot) on the current build.
+
+The optional [text editing trial](docs/repository-apis.md#review-private-text-changes)
+uses `refs/crab/merge-queue/agent-sessions/<session>/source`. This nonnumeric
+child is inside an existing server-only hierarchy. Ordinary pushes cannot
+create it. Decimal merge candidates remain visible. Keep all hidden refs
+and publication plans in full-root backups. Agent retirement uses the
+Repository alarm and maintenance queue even after profile removal. An
+unconfirmed cleanup retains one of four capture slots until reconciled.
+
+### Install the Agent worker offline
+
+The [packager](../scripts/release/agent_worker.py) targets Linux
+ARM64 and Node 24.15.0. The builder needs Git, Python 3.9 or later,
+npm and the pinned Node archive. The serving host needs Python, OpenSSL 3
+and `/usr/bin/bwrap` with namespace creation available to the service
+account. Keep the installer and release public key independent of the
+media. Never place signing keys on a serving host.
+
+The server image build copies the embedded script and lock into its
+Rust builder. The operator supplies the signed runtime separately.
+Keep Agent execution disabled on hosts without the required isolation.
+
+1. From the reviewed server source revision on the builder, populate the
+   npm cache and stage the media. Set `NODE_ARCHIVE` to the verified
+   `node-v24.15.0-linux-arm64.tar.xz` archive and `MEDIA` to a new directory
+   outside the checkout.
+
+   ```sh
+   npm ci --prefix packages/agent-worker --ignore-scripts
+   python3 -IB scripts/release/agent_worker.py prepare \
+     --source "$(git rev-parse HEAD)" --node "$NODE_ARCHIVE" --output "$MEDIA"
+   ```
+
+   Preparation reads the four input blobs directly from the named Git
+   commit. It ignores uncommitted changes. A missing file or a tree ID
+   in place of a commit stops preparation.
+2. Compare this build with the candidate and follow the
+   [offline signing procedure](../RELEASING.md#crab-agent-staging-media).
+   Set `MEDIA` on the destination to the signed distribution directory
+   containing `worker.json`, `worker.tar` and the detached `worker.sig`.
+3. On each Linux ARM64 host set `SOURCE` to the independently approved
+   40-character server revision, `PUBLIC_KEY` to its trusted PEM public
+   key and `WORKER` to a new path in an operator-owned directory.
+   Run the trusted installer from the matching release source.
+
+   ```sh
+   python3 -IB scripts/release/agent_worker.py install \
+     --source "$SOURCE" --media "$MEDIA" --key "$PUBLIC_KEY" --output "$WORKER"
+   ```
+
+4. Keep the worker and its parents under operator ownership. Mount the
+   worker read-only. Run this preflight **as the non-root serving account**
+   in the same service environment before enabling an execution profile.
+   Use the absolute versioned path, without symlinks. The account needs
+   read access to the trusted public key, installer, `worker.json` and
+   `worker.sig`. The archive can remain offline.
+
+   ```sh
+   python3 -IB scripts/release/agent_worker.py check \
+     --source "$SOURCE" --media "$MEDIA" --key "$PUBLIC_KEY" --worker "$WORKER"
+   ```
+
+5. Expect `"isolated_pi": "passed"` and compare the reported source, protocol
+   and archive SHA-256 across peers. Use the checked `$WORKER/node` and
+   `$WORKER` as `node` and `worker_directory`. The preflight reads the
+   installed files once to reproduce the signed archive digest in memory,
+   then runs a synthetic tool exchange in Bubblewrap. It makes no model,
+   repository or storage request. Run it after installation or restore,
+   outside the request path. The server does not run the installer.
+
+A failure blocks rollout of that worker. Check service ownership, parent
+permissions and namespace policy. For a digest mismatch, reinstall from
+trusted media in a new directory. Keep the previous server and its matching
+worker available until [drain](#drain-the-agent-pilot) completes. A passing
+worker check alone cannot establish that a previous server binary may
+reopen a changed Cellar root.
+
+### Agent worker startup check
+
+Before opening listeners, [Crab Server](src/server/mod.rs) checks each
+distinct pair of `node` and `worker_directory` paths configured for
+execution. The [probe](src/api/agents/worker.rs) uses the production
+launcher and embedded worker, verifies a synthetic request and answer
+and requires a clean exit. It reads no credential or repository data
+and sends no provider request. Source-only and disabled deployments
+skip the probe. At most four probes run at a time with a shared
+20-second deadline.
+
+A failed or unfinished probe excludes every execution profile using that
+installation for the lifetime of this process. The server logs the count
+of affected installations. An author with no available execution profile
+loses the Agents tab. An explicitly configured source-only profile can
+still serve bounded reads. Check the launcher, read-only mount, Node
+permissions and lockfile, repeat the [signed installation check](#install-the-agent-worker-offline)
+and restart the affected peers before opening admission. The server
+probe does not verify release signatures or approve provider rates.
+
+### Agent command qualification
+
+Use a dedicated Linux node and disposable daemon. Keep commands off in
+production pending runner loss, revocation and fleet qualification. The optional
+`AGENT_SANDBOXES` binding targets `AgentSandbox`. A node with
+`cells.agent_executor` rejects `cells.actions_executor`. Use one homogeneous
+test deployment with its own assignment key. Do not share a daemon or
+placement pool with CI.
+
+The local pool reserves one compute-2 slot, two CPUs and 4 GiB of memory.
+Apply the Actions runsc overlay and capacity checks. The signed runner image
+must have user `65534:65534`, no entrypoint, a writable `/tmp/job` in its
+root overlay, Python 3, Git, prlimit, env, sleep and standard shell tools.
+Create `/tmp/job` when building the image. An empty `/tmp` can become a
+separate tmpfs under runsc. The guest refuses that layout.
+The guest is part of each sandbox-enabled profile digest. The model gateway
+is part of every execution profile digest, including Ask. Drain affected
+sessions before upgrading either component and reapprove the new digests
+in repositories that restrict profiles.
+Use a separate approved Cellar fence image. Include no credentials or
+network helpers. The operator approves the contents of both local image IDs.
+
+The release authority signs the complete UTF-8 JSON file with Ed25519.
+Use these exact fields, replacing each example with the approved value.
+Use `linux/amd64` or `linux/arm64` for the local platform, Unix seconds for
+expiry and the full 40-character build commit for source.
+
+```json
+{"schema":"crab.agent.v1","source":"COMMIT","platform":"linux/arm64","expires":0,"image":"sha256:RUNNER","fence_image":"sha256:FENCE"}
+```
+
+Add the following table to the server configuration. Supply a lowercase
+hex release verification key, the raw detached signature and an independent
+PKCS#8 DER executor signing key. Pin the same catalog in the
+[execution profile](docs/repository-apis.md#run-an-offline-command).
+
+```toml
+[cells.agent_executor]
+server_source = "COMMIT"
+release_key = "PUBLIC_KEY_HEX"
+catalog = "/etc/crab/agent.json"
+catalog_signature = "/etc/crab/agent.sig"
+signing_key = "/etc/crab/agent-executor.der"
+```
+
+The [session alarm](src/cells/agents/command.rs) persists the command
+identity before opening a generation. It checks the current login, grant,
+policy, ownership and deadline before signing a source lease for at most
+15 seconds. The [host](src/cells/watchdog.rs) checks the lease, exact
+container, image, catalog and private source. The guest receives a
+depth-one pack and a copy of the acknowledged manifest. Cellar retains
+the execution ID and output cursor. A lost reply triggers observation.
+Retirement consumes the original allocation and requires its tombstone
+before the worker can read the saved result. An ambiguous execution after
+retirement records `command_unknown` and pauses the turn in the same
+transaction. Only the author can explicitly resume. A missing execution
+host before dispatch returns `command_interrupted` without a local launch.
+
+Budget one fresh checkout per command. Each tree and pack operation has
+an 8,192-request and 1 GiB fetched-byte ceiling. A failed transfer can
+require a new pack. Count separate source-root and authorization reads,
+one active alarm roughly per second, a worker poll every two seconds,
+frame acknowledgments and cleanup retries. Idle sessions do not poll
+the daemon. Actual store request counts and host pressure under load
+remain qualification gates.
+
+The optional [command limit](docs/repository-apis.md#run-an-offline-command)
+changes slot occupancy. At the default 30 seconds, budget roughly 90
+alarm passes and 45 receipt polls including checkout and observation.
+At 480 seconds, budget 540 passes and 270 polls. These estimates exclude
+retirement retries. Long commands share the session deadline and short
+renewable source leases. The worker attempt still ends after ten minutes. A replay cannot extend the saved deadline.
+
+The guest checks free space before Git copies the pack, then again with
+Git's objects and index in place. It charges 4 KiB per entry plus each
+blob rounded up to 4 KiB, counting repeats. The estimate plus 8 MiB of
+headroom must fit both free space and a 256 MiB ceiling. Reserve extra
+[disk for build output](#disk-space-for-jobs). A larger overlay cannot
+raise the expansion ceiling.
+
+To test the [guest](src/cells/agents/guest.py) alone, use a disposable
+daemon configured with a 128 or 512 MiB runsc root overlay. From the
+repository root substitute a local runner image ID with a writable
+`/tmp/job`. The default trial supplies only synthetic packs.
+
+```sh
+python3 server/tests/qualify_agent_guest.py sha256:IMAGE_ID
+```
+
+Add `--long-command` to include a 31-second sleep under a 90-second
+limit. Expect a failing test, a successful 20 KiB plain replacement, refusal
+one byte over that limit, a byte-verified 64 KiB compressed replacement,
+refused length, stream and UTF-8 errors, two successful reconstructions, the original failure
+on a clean base, refused checkouts, selective capture, refused links and
+oversized outputs, timeout, truncated output and zero
+remaining trial containers. This probe bypasses enrollment and exercises
+no model or server requests.
+
+#### Check the committed Crab tree
+
+**This trial copies the entire committed tree into a private pack.**
+Use a fresh, private output path on a trusted machine and a disposable
+daemon. Only run the guest on a reviewed checkout. Keep the pack out
+of logs and release media. Remove it after the trial.
+
+1. From the repository root, build the embedded UI. Set
+   `CRAB_AGENT_CHECKOUT` to an absolute output path that does not yet
+   exist. Run the [export test](src/cells/checkout_tests.rs).
+
+   ```sh
+   cargo test -p crab-server --lib --locked agent_checkout_exports_the_crab_tree_for_the_guest -- --ignored --nocapture
+   ```
+
+2. The test pushes a parentless commit with the current HEAD tree through
+   local Crab Server Git receive. Check the reported tree ID against
+   `git rev-parse HEAD^{tree}`. Transfer only `source.pack` and `source.json`
+   to a private directory on the trial host if it differs.
+3. With the same guest script and runner image, run the following command
+   on each overlay size. Substitute the directory holding both files.
+
+   ```sh
+   python3 server/tests/qualify_agent_guest.py sha256:IMAGE_ID --checkout DIRECTORY
+   ```
+
+4. Expect a disk refusal at 128 MiB for the current Crab tree. At 512 MiB
+   expect the guest to verify the Git bytes and modes, run the Agent
+   session qualification unit tests and leave no trial containers.
+
+#### Build the committed UI and check Crab Server offline
+
+Use the [private export](#check-the-committed-crab-tree) above on a
+disposable Linux daemon with a [16 GiB root overlay](#disk-space-for-jobs).
+Use a tree containing the reviewed [guest program](tests/agent_build.py).
+The build gets two CPUs, 4 GiB of memory, no swap and no network. Both
+passes share a 480-second command limit. The checkout probe runs first
+in its own guest. Each build verifies the index and raw working files
+against its own committed tree before installation. The checkout probe
+cannot attest to files in the next guest. This measures the image and
+command budget independently of signed enrollment, model calls and the
+live session deadline.
+
+1. On a trusted staging host, use a reviewed checkout at the exported
+   revision. Set `BASE` to a locally approved Rust Bookworm image with
+   rustup, Git, Python 3 and prlimit. Set `NODE` to the verified Node
+   24.15.0 Linux archive for the runner architecture. Use fresh caches.
+   **Never copy a developer home, npm settings, Cargo credentials or
+   workspace sources into the image context.** Use only locked public
+   registry dependencies and the approved public Cellar Git revision.
+   Fetch anonymously in a fresh account without URL rewrites or secrets.
+2. From the repository root, prepare separate dependency inputs. Use the
+   runner OS and architecture for npm. These commands require registry
+   access on the staging host.
+
+   ```sh
+   stage=$(mktemp -d)
+   mkdir -p "$stage/node" "$stage/npm" "$stage/cargo/registry" "$stage/cargo/git" "$stage/input"
+   tar -xJf "$NODE" -C "$stage/node" --strip-components=1
+   cp packages/ui/{package.json,package-lock.json,.npmrc} "$stage/input/"
+   PATH="$stage/node/bin:$PATH" npm ci --prefix "$stage/input" --ignore-scripts \
+     --cache "$stage/npm-cache" --no-audit --no-fund
+   CARGO_HOME="$stage/cargo-home" cargo fetch --locked
+   mv "$stage/npm-cache/_cacache" "$stage/npm/"
+   mv "$stage/cargo-home/registry/"{cache,index} "$stage/cargo/registry/"
+   mv "$stage/cargo-home/git/db" "$stage/cargo/git/"
+   ```
+
+3. Send only the three selected directories to the isolated builder.
+   The [recipe](tests/AgentBuild.Dockerfile) exposes native tools on
+   the guest path. Each container writes to a disposable copy of the
+   image caches.
+
+   ```sh
+   cp server/tests/AgentBuild.Dockerfile "$stage/Dockerfile"
+   tar -C "$stage" -cf - Dockerfile node npm cargo | docker build --network=none \
+     --pull=false --build-arg BASE="$BASE" -t crab-agent-build -
+   image=$(docker image inspect --format '{{.Id}}' crab-agent-build)
+   python3 server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build ui
+   python3 server/tests/qualify_agent_guest.py "$image" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   ```
+
+4. For a prepared server image, run the [dependency build](tests/prepare_agent_build.py)
+   from the same reviewed checkout. This step requires Python 3.11+
+   and the local runsc daemon. Allow up to 90 minutes and 5 GiB of
+   additional swap **only on the disposable image builder**. The builder
+   substitutes empty local Rust targets, runs a locked offline check
+   and removes local packages before exporting the dependency layer.
+   Rebuild it for a new toolchain, architecture or dependency graph.
+
+   ```sh
+   mkdir "$stage/check"
+   python3 server/tests/prepare_agent_build.py "$image" "$stage/check/target.tar"
+   cp server/tests/AgentCheck.Dockerfile "$stage/check/Dockerfile"
+   docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
+     -t crab-agent-check "$stage/check"
+   prepared=$(docker image inspect --format '{{.Id}}' crab-agent-check)
+   python3 server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build server
+   ```
+
+5. Check the reported tree ID, exit and stage timings in seconds.
+   `ui` performs an offline install and two builds, validating every
+   emitted asset against the new manifest each time. `server` starts
+   from a new checkout, builds the UI once and runs
+   `cargo check --offline --locked -j1 -p crab-server` twice with debug
+   information and incremental compilation disabled. Both checks require
+   the server build script's digest of this run's UI manifest. Only the
+   second check can reuse local crate outputs. A timeout, missing step,
+   failed process or incomplete receipt fails the trial. Verify zero
+   remaining containers before removing the private export and staging area.
+
+#### Verify the linked server
+
+Use the same private staging area and base toolchain. Prepare compiled
+dependencies in a separate layer. The builder needs enough time and disk
+to link all dependencies. Keep the 480-second limit for the guest.
+From the repository root on the disposable host, run
+
+```sh
+mkdir "$stage/binary"
+python3 server/tests/prepare_agent_build.py "$image" "$stage/binary/target.tar" --binary
+cp server/tests/AgentCheck.Dockerfile "$stage/binary/Dockerfile"
+docker build --network=none --pull=false --build-arg BASE=crab-agent-build \
+  -t crab-agent-build-probe "$stage/binary"
+prepared=$(docker image inspect --format '{{.Id}}' crab-agent-build-probe)
+python3 server/tests/qualify_agent_guest.py "$prepared" --checkout "$CRAB_AGENT_CHECKOUT" --build binary
+```
+
+The guest rejects a preinstalled server, installs the locked UI packages
+offline, verifies the assets and runs a single locked offline Cargo build.
+It runs the new server with the example config and `cells runtime` to
+compare the embedded manifest digest and the parentless checkout commit.
+Expect five receipts in order, `install`, `cold`, `assets`, `build` and
+`runtime`. Only counts, timings and exit codes enter the report.
+This direct check isolates failures before signed dispatch.
+
+#### Exercise the signed command path
+
+For the full signed trial on a disposable Linux host, build the embedded
+UI and install the [worker dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
+Use a local base image ID in `BASE`. Provide the approved Cellar nftables
+image under the local tag `crab-agent-probe-fence`. The test generates
+disposable keys, signs both image IDs, and uses a loopback model. The
+test host needs the Docker socket and permission to create namespaces with
+`/usr/bin/bwrap`. Verify the service account can traverse every parent
+directory of Node and the worker dependencies after dropping capabilities.
+A private home directory can prevent startup even when the server itself
+can read the files. Keep the provider credential outside those directories.
+Use one reliable time source. Competing hypervisor and guest clock corrections
+can break lease continuity. If a status read returns 503, check for
+`node_lease_watchdog_fence` and compare wall time with monotonic time.
+Restore stable clock synchronization and verify ownership before recovery.
+Preserve the lease deadline and inspect existing allocations before retrying.
+Run from the repository root with an empty daemon.
+
+```sh
+docker build --network=none --pull=false --build-arg BASE="$BASE" -t crab-agent-probe - < server/tests/Agent.Dockerfile
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib -- signed_agent_sandbox_reconstructs_after_each_command --ignored --test-threads=1 --nocapture
+```
+
+Expect exits 7, 0 and 0 at revisions 0, 1 and 1, the original branch tip,
+the request totals and an empty host inventory after shutdown.
+
+For lifecycle and resource measurements, run the same test through the
+[monitor](tests/qualify_agent_session.py). Replace `BINARY` with the
+library test executable printed by Cargo. Use a Linux host with Docker's
+systemd cgroup v2 driver and readable CPU, peak memory and I/O counters.
+
+```sh
+python3 server/tests/qualify_agent_session.py BINARY
+python3 server/tests/qualify_agent_session.py BINARY --scenario import
+python3 server/tests/qualify_agent_session.py BINARY --scenario revoke
+python3 server/tests/qualify_agent_session.py BINARY --scenario loss
+python3 server/tests/qualify_agent_session.py BINARY --scenario browser
+python3 server/tests/qualify_agent_session.py BINARY --scenario required
+```
+
+For the full build, use the [prepared binary layer](#verify-the-linked-server)
+and a clean, reviewed Git checkout of the revision used to compile
+`BINARY`. This trial pushes the entire committed tree to a private local
+repository, without its history. Keep the 16 GiB runsc overlay. Run from
+the repository root after the other trials have released the daemon.
+
+```sh
+python3 server/tests/qualify_agent_session.py BINARY --scenario build
+```
+
+Expect one signed guest, a matching tree ID before the build, the same
+five validated receipts at revision zero, two loopback model calls and
+no branch change. This trial uses a 30-minute conversation so a completed
+build remains available for review. The guest still has 480 seconds.
+The 750-second monitor includes native receive, startup, command execution
+and cleanup. It never extends the guest command limit.
+To exercise the refusal path without Docker, run the following with the
+same UI and Pi dependencies. Expect an interrupted command without an
+exit code, an unchanged main branch and no Agent branch.
+
+```sh
+cargo test -p crab-server --locked --lib qualify_committed_build_without_executor -- --ignored --test-threads=1
+```
+
+Run these trials serially. The repair trial requires three distinct guests.
+The first repair sleeps for 31 seconds under a 90-second profile to exercise
+lease renewal and the timeout in the signed command.
+The import trial seals the initial prompt before either command and uses
+`tr`, `cp` and `cmp` in two guests. Expect two captured
+paths, one [imported file](docs/repository-apis.md#import-generated-text)
+in the next checkout and a draft PR containing only that file after approval.
+The revocation trial waits for a command to start, cancels the session and
+then repeats with a fresh session and a Write grant downgrade. The loss
+trial kills the exact guest running the synthetic command. Expect one
+model call, one guest and a resumable interruption.
+
+Allow the full 90-second observation window after loss. A stopped guest
+can remain in the daemon until the allocation is retired. Only the
+author can resume the interrupted turn after retirement.
+
+For `browser`, first build the [offline browser image](#offline-agent-browser-trial).
+Expect two command guests with exits 7 and 0, four files in review, a
+third interactive guest and a recovered draft after approval.
+
+Use a fresh Actions host for `required`. Install the [Linux probe images](../docs/architecture/crab-actions-runner.md#live-linux-cellar-probe)
+and the [Pi and Chromium test dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
+The fixture signs its own workflow approval and leaves Agent commands off.
+Expect three `ActionSandbox` guests. The advisory run registers the
+workflow. Requiring it starts a fresh run whose failure blocks merge.
+Chromium opens the rendered failure, approves a separate repair and
+recovers both publication replies. Only the successful run on the
+updated PR allows the original merge.
+
+The monitor checks nonoverlapping start-to-destroy intervals and compares
+container, network and volume inventories. It samples counters
+every 100 ms. These are lower bounds. Block counters do not measure guest
+filesystem usage. See the [observed limits](../docs/architecture/crab-agent.md#phase-2--isolated-coding-and-test-execution).
+
+### Offline Agent browser trial
+
+This fixture tests a small Rust program and a React component inside
+gVisor. It compiles and executes repository code. Only run it on the
+disposable Agent host. Never run [render.cjs](tests/agent_browser/render.cjs)
+on the host. The browser has no external network, incoming port, Crab
+cookies or host storage. The regression test keeps PNGs inside the guest.
+The separate review guest sends bounded JPEGs to the session author.
+
+For [interactive review](docs/repository-apis.md#inspect-a-running-html-change)
+add `"browser_preview":true` to the Agent catalog **before signing**. Set
+`browser_preview = true` on the execution profile and pin the new digest.
+Both flags default to false. Drain the old profile before replacing the
+bundle. The guest needs Node at `/usr/local/bin/node`, Playwright Core at
+`/opt/node_modules/playwright-core` and Chromium at `/opt/chrome/headless_shell`.
+Use the same locked Playwright build with its installed browser on the
+test host for the embedded UI driver.
+
+1. Use the Linux test setup above with its own fence image. Set `BASE`
+   to an approved local Rust 1.98.1 Bookworm image ID and `STAGE` to an
+   empty absolute staging directory. Keep the build context separate
+   from the checkout.
+2. Stage only these reviewed, platform-matched inputs. Use the Chromium
+   headless shell installed by the locked UI Playwright version.
+
+   | Path under `STAGE` | Input |
+   | --- | --- |
+   | `node` | Linux Node 24 executable |
+   | `chrome/` | Headless shell distribution with `headless_shell` at its root |
+   | `playwright-core/` | Installed UI package of that name |
+   | `debs/` | Signed distribution's offline dependency set for Chromium on the base |
+
+   The ARM64 run staged the dependency closure of `libnspr4 libnss3 libatk1.0-0 libdbus-1-3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libxkbcommon0 libasound2 libatspi2.0-0`
+   from a clean matching base using `apt-get install --download-only --no-install-recommends`.
+3. Bundle the locked React runtime from the repository root and build offline.
+
+   ```sh
+   cp server/tests/agent_browser/{Dockerfile,render.cjs} "$STAGE/"
+   (cd packages/ui && node_modules/.bin/esbuild --bundle --minify --outfile="$STAGE/react.js" <<'JS'
+   import React from "react";
+   import {createRoot} from "react-dom/client";
+   import {flushSync} from "react-dom";
+   Object.assign(window,{React,createRoot,flushSync});
+   JS
+   )
+   docker build --network=none --pull=false --build-arg BASE="$BASE" -t crab-agent-browser-probe "$STAGE"
+   ```
+
+4. Check the local image ID before the [monitored trial](#agent-command-qualification)
+   signs its temporary catalog. The first render must show two failures.
+   The repaired view must show one failure and pass separate zero, one
+   and two checks. A third guest opens the edited HTML with the saved
+   script. The UI checks the blue image, clicks, checks the green image,
+   closes the preview and expects 404. After losing the publication reply,
+   reload and verify the same draft and the unchanged original branch.
+
+For a synthetic check of the [offline resource policy](src/cells/agents/preview.cjs)
+without Docker, run `node --test server/tests/agent_browser/preview.test.cjs`
+from the repository root with the UI Playwright browser installed.
+
+The offline browser profile digest includes the entry page policy. Drain
+browser-enabled sessions and reapprove changed digests before upgrading.
+To check selection after a branch move, build the UI and install the
+[worker dependencies](../packages/agent-worker/README.md#run-the-server-integration-tests).
+From the repository root run the following test. It uses a loopback model
+and stops at admission without a runner.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib pi_preview_admits_an_unchanged_page_only_from_the_retained_workspace -- --ignored --nocapture
+```
+
+Expect Chromium to see a refusal for the new tip's page, then a 202 for
+the original page. The approved files and review digest stay unchanged.
+
+### Restore a private source preview
+
+Use the [process trial](tests/qualify_agent_restore.py) to check the
+[complete-root procedure](deploy/operations.md#replace-a-version-or-restore-a-deployment)
+on a disposable local RustFS instance. It uses an OIDC fixture, a private
+repository and a source-only profile. No API key, model call or sandbox is
+required. Use a scratch directory with at least 8 GiB free for the backup
+check. Set `TMPDIR` to that directory.
+
+1. Install the Crab CLI, Git, RustFS, Caddy, OpenSSL 3 and Node. Use a Python
+   3.11 or later virtual environment. From the repository root, set
+   `PLAYWRIGHT_BROWSERS_PATH` to an absolute directory for Chromium and run
+
+   ```sh
+   python -m pip install -r server/tests/process-requirements.txt
+   npm ci --prefix packages/ui
+   (cd packages/ui && npx playwright install chromium)
+   npm run build --prefix packages/ui
+   cargo build --locked -p crab-server --bin crab-server
+   python server/tests/qualify_agent_restore.py \
+     --crab "$(command -v crab)" --binary target/debug/crab-server
+   ```
+
+   The default uses one process with object durability. Repeat the last
+   command with `--fleet` for three processes with fleet durability on the
+   same host. Each peer uses a separate local data directory.
+
+2. Check the JSON output for the one-file and 1,200-folder repositories.
+   It records verified object counts, bytes, copy time, storage requests
+   and time from shutdown request to the first verified Agent read. The trial
+   closes admission, stops every peer, copies current object versions and
+   restarts each peer with an empty cache. Their storage endpoint permits
+   only the copied bucket. The trial reuses the same signing and state keys.
+3. Expect the original submission, expiry, drain version and tool limit to
+   survive. The first read uses one of two attempts. After restore the next
+   read uses the second. A third returns 429 and leaves `tool_calls` at two.
+   Every peer must report the same admission state. A second
+   writer cannot read the submission or the session.
+   Chromium opens the pinned citation and the newer branch tip.
+   The trial cancels the old session, resumes admission, then drains and
+   disables the profile while checking that Git remains readable.
+
+This deliberately preserves an active session across downtime. For an
+upgrade that changes execution profiles, follow the drain procedure below.
+
+### Restore a waiting Develop conversation
+
+Use the [source preview setup](#restore-a-private-source-preview) with
+Node 24 and the [worker launcher](src/api/agents/worker.rs). The launcher
+uses `sandbox-exec` on macOS or Bubblewrap on Linux.
+For a single-build restore, use the same revision for the CLI, server and
+test peer. From the repository root, prepare the worker and build the test peer.
+
+```sh
+npm ci --prefix packages/agent-worker --ignore-scripts
+RUST_MIN_STACK=8388608 cargo test --locked -p crab-server --lib --no-run
+```
+
+Set `TEST_PEER` to the executable printed for `src/lib.rs`. Only this
+[test entry point](src/api/agents/tests.rs) accepts the loopback model
+fixture. It requires the disposable profile and synthetic credential.
+Never supply a provider key. Use `--fleet` to repeat with three local peers.
+
+```sh
+python server/tests/qualify_agent_restore.py \
+  --crab "$(command -v crab)" --binary target/debug/crab-server \
+  --develop-peer "$TEST_PEER"
+```
+
+1. The regular binary starts with a non-worker executable, then with the
+   local Node installation. Verify Git access throughout and the Agents
+   tab only on the healthy installation. The test peer takes over before
+   any model request. Pi reads a file larger than the 4 KiB argument
+   limit and replaces one passage using `find` in `edit_files`. Expect the
+   prompt and workspace read on separate sealed pages. Pi asks the
+   author to choose. The trial drains admission and restores a stopped
+   root. Expect the original history, usage, deadline, source pin and
+   edit to survive. Compare the author's saved read with the tool result,
+   including its path, text, workspace revision and file version. Verify
+   the saved edit paths and count. The read, edit and clarification cost
+   three tool attempts. Another writer must receive
+   404 for the transcript and changes.
+2. [Chromium](tests/agent_develop.mjs) answers the question and approves
+   publication. The browser loses the successful reply. All peers restart
+   with empty caches before a fresh browser reads the commit and draft.
+   Expect four attempts in **Limits**, including the proposal. Repeating
+   the approval must return the same results. Only five requests should
+   reach the [scripted model](tests/agent_develop.py) in total.
+3. Deleting the conversation must retire the pin and private history on
+   the restored root. The original backup still contains private data.
+   After disablement, expect an unchanged main branch, the reviewed file
+   on one new branch and the original draft PR.
+
+### Repair a committed Crab checkout
+
+Use a reviewed checkout on a trusted machine. This [local trial](src/api/agents/qualification_tests.rs)
+copies the committed tree to a disposable private Git remote without
+history. No working files are published. The model is always a loopback
+fixture. No provider key or external repository is needed.
+
+Build the embedded UI and install the [pinned worker](../packages/agent-worker/README.md)
+and Playwright Chromium. Run from the repository root.
+
+```sh
+RUST_MIN_STACK=8388608 cargo test -p crab-server --lib --locked -- \
+  --ignored --exact api::agents::tests::qualification::qualify_committed_crab_change_in_chromium \
+  --test-threads=1 --nocapture
+```
+
+The disposable base marks a complete 4096-byte body as truncated and
+omits the regression tests. Chromium opens the issue, selects **Implement
+with Agent**, reviews both files and approves one digest. The test runs
+three independent repositories with five tool calls each. No model output
+runs on the host.
+
+| Publication reply | Expected after clearing browser storage and checking the receipt |
+| --- | --- |
+| Normal delivery | The draft link survives reload without a receipt check. |
+| Lost after branch creation | The original commit appears. Only explicit approval with the same ID can open the draft. |
+| Lost after draft creation | The existing draft appears without another publication request. |
+
+Each trial must leave one draft after session deletion and a fetched
+commit whose only parent is the disposable base. Compare each reported
+tree with `git rev-parse HEAD^{tree}`. The original branch stays unchanged.
+
+#### Require a signed build before review
+
+Use the same reviewed checkout, Pi worker and Chromium on the dedicated
+Linux host from the [signed build trial](#exercise-the-signed-command-path).
+Prepare its binary image and empty daemon first. Replace `BINARY` with the
+Linux library test executable for this revision. From the repository root run
+
+```sh
+python3 server/tests/qualify_agent_session.py BINARY --scenario issue
+```
+
+This trial uses normal publication delivery. Expect seven tool calls and
+two distinct guests. The first must report
+`excerpt clipped` and exit 7 at revision zero. A compiler failure stops the
+trial. The second [checks the guest files](tests/verify_agent_tree.py)
+against the original Git tree before running any build tools. Unexpected
+files, changed bytes, modes or link targets stop the trial even when the
+index matches. It then runs the excerpt tests and UI suite, builds the
+embedded UI and links Crab Server. Its runtime must report the pinned
+source and built UI digest.
+Each command has 480 seconds within the same ten-minute worker turn.
+
+Chromium checks both command receipts before approving the change. The
+monitor requires the two guests to run sequentially and the original
+daemon inventory to be restored. The loopback model never receives
+provider credentials. A passing guest build cannot satisfy a required PR
+check. Run the independent Actions trial separately.
+
+### Verify a Rust and React fix
+
+For a single session without a restore, start with the
+[synthetic Develop trial](../packages/agent-worker/README.md#verify-a-synthetic-develop-change).
+It checks the metered decisions, browser approval and Git tree. The
+restore procedure below always uses a loopback model.
+
+Use the [Develop setup](#restore-a-waiting-develop-conversation) and
+a Rust 2024 compiler available through `rustup which rustc`. Run from the
+repository root. Allow about 25 minutes for two real session expiries.
+
+```sh
+python server/tests/qualify_agent_restore.py \
+  --crab "$(command -v crab)" --binary target/debug/crab-server \
+  --develop-peer "$TEST_PEER" --validation
+```
+
+The [driver](tests/agent_validation.py) checks every file name and byte
+against the fixed synthetic fixture before compiling. It copies only
+those inputs into a fresh temporary directory with a separate home
+and no Git or provider credentials. Never use this local runner for
+unverified model output. Repository commands require the
+[signed guest](#agent-command-qualification).
+
+1. Expect `validation` at `base` to report Rust exit 101 and no alert.
+   The [browser](tests/agent_validation.mjs) submits a blank name to a
+   loopback server that invokes the Rust validator. The form hides the
+   HTTP 422 response.
+2. Chromium opens **Implement with Agent** on issue 1 and sends exactly
+   16 KiB of text that fills the 30 KiB JSON string limit. Verify the
+   original prompt on replay before and after recovery. Expect `streamed_tool`
+   with elapsed milliseconds from releasing the first decision to seeing
+   one tool call through the HTTPS proxy. The fixture holds back the next
+   decision until the activity appears without a second event request.
+   The local model reads the pinned Rust and React files and the selected issue. It
+   submits both changes and a regression test in one edit. Expect
+   `review` to report Rust exit 0, an alert and a successful valid save.
+3. Restore the stopped root, answer the question and approve the three
+   reviewed files. Recover the lost reply in a fresh browser. Expect
+   seven calls to the loopback provider in total. Leave the session idle
+   until `expired`. Verify that the private pages, source pin and slot are
+   gone and that the draft survives profile removal.
+4. The owner requires the validation check and marks the draft ready.
+   A separate writer reports an injected failure on the PR head and
+   success on the base. The owner checks that merge returns 409.
+   After testing the fetched bytes at `published`, the writer reports
+   success on that head. Expect `ready` with `can_merge` true. The trial
+   leaves the PR open and the original branch unchanged.
+
+Repeat with each [publication interruption](#restore-an-unconfirmed-publication).
+These variants use explicit deletion after recovery. Add `--fleet` for three
+local peers. The trial uses ordinary commit statuses. See the separate
+[Actions trial](../docs/architecture/crab-agent.md#phase-3--reviewed-publication-and-issue-implementation)
+for a required workflow in a Linux guest.
+
+### Restore Develop on a different build
+
+1. Before rebuilding, save the earlier test executable outside the build
+   directory. Set `PREVIOUS_PEER` to its absolute path. Keep both test
+   executables unchanged throughout the trial. Each must support
+   `api::agents::tests::restore_peer` and the same worker and execution profile.
+   Check the [profile digest](src/api/agents/profile.rs) inputs first.
+   Even a formatting change to a file included in the digest changes
+   the profile. Replaying the original submission then returns 409.
+   Both peers must use the same workspace rules. The changes for targeted
+   edits, [paged reviews](docs/repository-apis.md#load-the-complete-review),
+   [workspace path paging](docs/repository-apis.md#inspect-workspace-paths)
+   and [compressed workspace edits](docs/repository-apis.md#edit-a-passage)
+   each changed the digest. Before crossing any of these changes,
+   [drain the pilot](#drain-the-agent-pilot) and retire existing Ask and
+   Develop sessions on the old build. Repositories with an explicit
+   [profile selection](docs/repository-apis.md#restrict-agent-profiles)
+   require administrator approval of the updated profiles.
+2. Repeat the [waiting conversation](#restore-a-waiting-develop-conversation)
+   with `--upgrade-from-peer "$PREVIOUS_PEER"` and the new
+   `--develop-peer "$TEST_PEER"`. The earlier build runs until every
+   writer stops for backup. The new build opens the copied root and
+   handles publication recovery. Both share one local model call counter.
+3. Check `upgrade_preparation` for storage traffic. If the restored
+   discussion index is outdated, the drill runs the private
+   [search rebuild](#preparation-commands) on the copy and checks
+   the ready generation through every listener. A saved proposal can
+   be readable while draft creation still returns
+   `503 discussion_index_unavailable`.
+4. Record both revisions and the two SHA-256 values in `peer_builds`.
+   Identical executables fail before setup. Expect `changed_peer` to be
+   true for both repository sizes. Repeat with `--fleet` for three peers
+   and with [interrupted publication](#restore-an-unconfirmed-publication)
+   for each outstanding receipt.
+
+This checks the Agent state across a coordinated stop. The setup and
+disablement binary, CLI and worker stay fixed. A successful trial does
+not qualify a rolling deployment, a profile change or signed release media.
+
+### Recover after a profile change
+
+Use this rehearsal only on the disposable local fixture. For a deployment,
+[drain the pilot](#drain-the-agent-pilot) before changing an execution
+profile. An old grant cannot authorize a new tool set under the same ID.
+
+1. Follow [the stopped upgrade setup](#restore-develop-on-a-different-build)
+   with two builds that have different execution profile digests. Both must
+   support the fixture worker and the same local command protocol. Use
+   a setup `--binary` with the same discussion index format as the original
+   peer. It must still handle PR updates after profile removal.
+2. Add `--expect-profile-change` to the command with `--upgrade-from-peer`.
+   Repeat with `--interrupt-after branch` and `--interrupt-after draft` to
+   exercise an approval missing a receipt. Use `--crash-during-model`
+   separately to test a lost response and outstanding charge. Add
+   `--fleet` for three local peers.
+3. Check `profile_refused`. The new build must offer the fixture profile
+   under a different catalog fingerprint. The author can look up the
+   original submission ID. Resubmission returns 409. Private history,
+   workspace reads and further actions return 404. Chromium must show
+   lost access. The model count and public Git and PR state stay fixed.
+   Despite the empty conversation list, the [drain check](#drain-the-agent-pilot)
+   must report pending resources on every listener and exit 1.
+4. Check `rollback_backup` and `restored_original`. The drill stops the
+   replacement, copies the original versions into another bucket, and
+   verifies both inventories agree. The original build opens this fresh
+   copy with empty caches. It must recover the original question or approval,
+   verify one published branch and draft, then retire the session. After
+   process loss, expect no publication, no repeat request and the original
+   unconfirmed charge.
+
+Budget for two complete root copies plus the source. Each copy has its
+own storage request counters. The previous build never opens the root
+that the replacement wrote.
+
+### Lose a model response during Develop
+
+Add `--crash-during-model` to the [Develop drill](#restore-a-waiting-develop-conversation).
+Use its disposable local processes and synthetic provider. The fixture
+sends SIGKILL to its serving processes when the provider receives the
+third request, after the read and edit. It checks that the old process
+groups disappear and the provider sees the connection close. This does
+not test an active sandbox.
+
+After restart, expect an interrupted turn with the saved edit and no
+automatic retry. The fixture also restores the stopped root into empty
+caches. In Chromium, verify that **Limits** shows two tool attempts,
+four microdollars recorded and up to 239 unconfirmed. A resume attempt
+must return 409.
+The repository debit stays at 243 microdollars after deletion and
+profile removal. No Agent branch or pull request should exist.
+
+### Restore an unconfirmed publication
+
+Repeat the [Develop drill](#restore-a-waiting-develop-conversation)
+with each option below. The test peer interrupts delivery of one receipt
+after its owner commits. The backup starts after every peer has stopped.
+Use the same profile, signing keys and state keys on the replacement.
+
+| Option | Expected public state at backup | Expected result of **Check publication** |
+| --- | --- | --- |
+| `--interrupt-after branch` | One commit on the Agent branch, no draft | The original commit. The author can review again and select **Retry draft PR**. |
+| `--interrupt-after draft` | One commit and one draft | The original commit and draft. No retry required. |
+
+The management count `publishing` must stay at one while the outcome
+is unresolved. Cancellation must fail with 409. Have the author check
+the approved publication before deleting the conversation or retiring
+the profile. Checking cannot create a missing draft. After recovery,
+verify `publishing` is zero and check the branch tip and draft number
+again after a cold restart.
+
+In a same-build drill, expect the first `publication_metrics` report to
+show one missing receipt for the interrupted operation across all peers.
+After restart the [local counters](deploy/operations.md#monitor-crab-agent)
+return to zero while `publishing` remains one. Checking and recovering the
+original approval should keep the counters at zero.
+
+This test uses a stopped backup and local peers. It does not simulate
+a failed physical host or interrupt a live guest or provider request.
+
+### Drain the agent pilot
+
+Keep the original profile and bundle on every peer until recovery finishes.
+Use the private management listener to close admission on the Repository
+Cell. The decision applies across ingress hosts and survives restarts.
+
+1. Read `GET /internal/repositories/{owner}/{name}/agent-admission`.
+   A null `admission` means the queue needs preparation. Otherwise copy
+   `repository`, `owner_epoch` and `admission.version` into a `PUT` to the
+   same path. Replace all three example values.
+
+   ```json
+   {"repository":"01941d40-a8b2-74ee-b639-8d0671d97033","owner_epoch":1,"version":0,"draining":true}
+   ```
+
+2. Expect 204. After a lost response or 409, read again and verify the
+   target UUID, epoch and `admission.draining`. New submissions return 503.
+   Existing conversations retain their original permissions and expiry.
+   Exact submission retries still resolve to their original session.
+3. Ask authors to recover approved publications and verify the branch
+   commit and draft PR number. Delete finished conversations. Cancel
+   outstanding turns and check for unconfirmed usage before rotating keys.
+
+   Compare `admission.spend_epoch` with `owner_epoch` before interpreting
+   costs. The report reads one repository counter for the reported epoch
+   and the existing queue of up to four entries. `debited_microusd`
+   includes recorded charges and reservations. `open_reservations_microusd`
+   counts only holds still attached to queue entries. Expiry and deletion
+   remove those entries without refunding uncertain charges. Reconcile
+   with provider records before deleting a session. These values exclude
+   other repositories sharing an organization budget.
+
+4. Allow the longest configured session lifetime from the last admission
+   (ten minutes by default), plus cleanup time. Recheck `last_expiry_ms`
+   after pending starts settle. Allow the maintenance queue to retire private source refs
+   and the session alarms to delete archived pages. Check that
+   `occupied_slots`, `source_pins` and `private_histories` reach zero.
+   The report counts sessions and outstanding work without revealing
+   authors or conversation contents.
+
+   Run the [drain check](deploy/check_agent_drain.py) from the repository
+   root for each affected repository. Use Python 3.11 or newer and an
+   authorized management client certificate. Replace the example UUID,
+   ownership epoch and **post-drain** version with the values confirmed
+   in step 2. Supply every private API listener directly using a name
+   covered by its TLS certificate. A load balancer can hide a stale peer.
+
+   ```sh
+   python3 server/deploy/check_agent_drain.py team/project \
+     --repository 01941d40-a8b2-74ee-b639-8d0671d97033 --owner-epoch 1 --version 1 \
+     --peer api-a.internal:8789 --peer api-b.internal:8789 \
+     --ca peer-ca.crt --cert operator.crt --key operator.key
+   ```
+
+   The check sends one GET per listener without retries or background
+   polling. Expect exit 0 and `queue_drained: true` only when the supplied
+   listeners agree on the closed version, identity, spend epoch and debit,
+   with no queue, publication, retention or reservation work outstanding.
+   Inspect the per-peer report on failure. A retained debit can be nonzero
+   even after the queue empties. Reconcile charges separately.
+
+   A missing session alone does not prove retirement. Keep the cleanup
+   service running and preserve its source plans and receipts. Keep the
+   same sandbox deployment and executor available through retirement.
+   Confirm the daemon has no remaining AgentSandbox children before removal.
+5. Back up the complete storage root. Remove the profile on all peers
+   together. Verify the private repository no longer advertises Agents
+   and a new submission cannot start. Keep ordinary branch and PR history.
+   To resume admission after maintenance, repeat the read and update with
+   the current version and `draining` set to false.
+
+The private readiness query confirms the queue format only. The drain
+check observes the supplied listeners sequentially. It cannot discover
+missing peers, prevent a subsequent reopen or prove that provider charges
+and sandbox allocations are settled. The pilot has no supported rolling upgrade.
 
 `cells/schema.sql` owns the canonical repository domain tables.
 `cells/repository/search/index/schema.sql` owns the derived discussion index.
@@ -2677,6 +3689,7 @@ domain data.
 | `cells prepare-organization-projects` | Organization project relations and item revisions | Item revision format 2, frames of 64 | Prepare teams first. |
 | `cells organization-projects-status --organization UUID --actor OWNER_UUID` | Status only | outdated, migrating, ready | Migrating reports copied count and revision. |
 | `cells prepare-projects` | Repository project and parent relations and item revisions | Item revision format 2, frames of 64 | |
+| `cells prepare-agent-state --owner OWNER --name NAME` | Private Agent queue | Format 1 | Private route `agent-state`. Run before enabling a profile. |
 | `cells prepare-issue-state` | Issue lifecycle rows, plus issue state, bulk and pin decisions | Decision format 2, frames of eight | Private route `issue-state`. |
 | `cells prepare-pull-state` | Pull lifecycle rows, plus pull state and bulk decisions | Decision format 2, frames of eight | Private route `pull-state`. |
 | `cells prepare-review-state` | Empty review dismissal relation | Version zero | Private route `review-state`. |
@@ -3355,6 +4368,8 @@ one.
 
 - Native event metrics and process resource samples are exported next to Crab
   HTTP metrics.
+- [Crab Agent metrics](deploy/operations.md#monitor-crab-agent) count new
+  gateway requests and worker checkpoints locally. A restart resets them.
 - Native owned, resident and restoring Cell counts, ownership confirmation,
   memory pressure, shedding and native drain state come from the SDK's live
   load.

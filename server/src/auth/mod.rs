@@ -347,6 +347,7 @@ pub(crate) struct Authentication {
     state: AuthState,
     cursor_key: [u8; 32],
     webhook_key: Option<[u8; 32]>,
+    agent_key: Option<[u8; 32]>,
     mirror_key: Option<[u8; 32]>,
     s3_key: Option<[u8; 32]>,
     /// Signs the Xet access tokens and fetch URLs of the Hugging Face listener.
@@ -410,36 +411,20 @@ impl Authentication {
                 Ok(ClientSecret::new(text.to_owned()))
             })
             .transpose()?;
-        let (cursor_key, webhook_key, mirror_key, s3_key, credential_key, xet_key) =
-            match &config.state_key_file {
-                Some(path) => {
-                    let secret = std::fs::read(path).map_err(AuthError::provider)?;
-                    if secret.len() < 32 {
-                        return Err(AuthError::Invalid);
-                    }
-                    (
-                        blake3::derive_key("crab http server state key v1", &secret),
-                        Some(blake3::derive_key(
-                            "crab github actions webhook key v1",
-                            &secret,
-                        )),
-                        Some(blake3::derive_key(
-                            "crab git mirror credential key v1",
-                            &secret,
-                        )),
-                        Some(blake3::derive_key("crab s3 access key secret v1", &secret)),
-                        Some(blake3::derive_key(
-                            "crab account credential identifiers v2",
-                            &secret,
-                        )),
-                        Some(blake3::derive_key(
-                            "crab hugging face xet token v1",
-                            &secret,
-                        )),
-                    )
-                }
-                None => (rand::random(), None, None, None, None, None),
-            };
+        let shared = config
+            .state_key_file
+            .as_ref()
+            .map(std::fs::read)
+            .transpose()
+            .map_err(AuthError::provider)?;
+        if shared.as_ref().is_some_and(|secret| secret.len() < 32) {
+            return Err(AuthError::Invalid);
+        }
+        let derive = |purpose: &str| {
+            shared
+                .as_deref()
+                .map(|secret| blake3::derive_key(purpose, secret))
+        };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
@@ -454,12 +439,13 @@ impl Authentication {
             git_tokens: Mutex::default(),
             personal_checks: Mutex::default(),
             state,
-            cursor_key,
-            webhook_key,
-            mirror_key,
-            s3_key,
-            credential_key,
-            xet_key,
+            cursor_key: derive("crab http server state key v1").unwrap_or_else(rand::random),
+            webhook_key: derive("crab github actions webhook key v1"),
+            agent_key: derive("crab private AgentSession journal v1"),
+            mirror_key: derive("crab git mirror credential key v1"),
+            s3_key: derive("crab s3 access key secret v1"),
+            credential_key: derive("crab account credential identifiers v2"),
+            xet_key: derive("crab hugging face xet token v1"),
             scim_key,
             device_admission: Mutex::default(),
             scim_admission: Semaphore::new(4),
@@ -499,6 +485,10 @@ impl Authentication {
 
     pub(crate) fn webhook_key(&self) -> Option<&[u8; 32]> {
         self.webhook_key.as_ref()
+    }
+
+    pub(crate) fn agent_key(&self) -> Option<&[u8; 32]> {
+        self.agent_key.as_ref()
     }
 
     /// Key sealing pull-mirror source credentials; shared by every replica.

@@ -37,6 +37,51 @@ fn sql_phase_duration_includes_failed_attempts() {
 }
 
 #[test]
+fn missed_agent_wakes_count_notifications_by_local_reason() {
+    let metrics = Metrics::new().unwrap();
+    metrics.missed_agent_wakes(AgentWakeMiss::Lagged, 3);
+    metrics.missed_agent_wakes(AgentWakeMiss::Capacity, 1);
+    let report = metrics.render(snapshot());
+    for (reason, count) in [
+        ("lagged", 3),
+        ("capacity", 1),
+        ("repository", 0),
+        ("admission", 0),
+    ] {
+        let sample = format!("crab_agent_missed_wakes_total{{reason=\"{reason}\"}} {count}");
+        assert!(report.lines().any(|line| line == sample), "{sample}");
+    }
+}
+
+#[test]
+fn only_dropped_agent_writes_need_reconciliation() {
+    let metrics = Metrics::new().unwrap();
+    let write = metrics.agent_write(AgentWrite::Draft);
+    metrics.agent_write(AgentWrite::Draft).confirmed();
+    let sample = r#"crab_agent_unconfirmed_writes_total{operation="draft"}"#;
+    assert!(metrics.render(snapshot()).contains(&format!("{sample} 0")));
+    drop(write);
+    assert!(metrics.render(snapshot()).contains(&format!("{sample} 1")));
+}
+
+#[test]
+fn cancelled_agent_attempt_releases_capacity_and_counts_uncertain_gateway_work() {
+    let metrics = Metrics::new().unwrap();
+    let attempt = metrics.agent_attempt(Some(Duration::from_millis(5)), false);
+    let call = metrics.agent_call(25);
+    let active = metrics.render(snapshot());
+    assert!(active.contains("crab_agent_active_attempts 1"));
+    assert!(active.contains("crab_agent_unconfirmed_calls_total 0"));
+    drop(call);
+    drop(attempt);
+    let finished = metrics.render(snapshot());
+    assert!(finished.contains("crab_agent_active_attempts 0"));
+    assert!(finished.contains("crab_agent_attempt_seconds_count 1"));
+    assert!(finished.contains("crab_agent_unconfirmed_calls_total 1"));
+    assert!(finished.contains("crab_agent_decision_microusd_total 0"));
+}
+
+#[test]
 fn git_cache_counts_misses_and_shared_fills_by_operation() {
     use crab_remote_git::{CacheAccess, CacheOutcome, RemoteGitMetrics};
     let metrics = Metrics::new().unwrap();

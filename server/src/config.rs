@@ -24,6 +24,8 @@ pub struct Config {
     pub downloads: Option<DownloadConfig>,
     #[serde(default)]
     pub pipelines: Vec<PipelineBinding>,
+    #[serde(default)]
+    pub agent_profiles: Vec<AgentProfile>,
     pub notification_email: Option<NotificationEmailConfig>,
     #[serde(default)]
     pub outbound_webhooks: Vec<WebhookDestination>,
@@ -36,6 +38,80 @@ pub struct Config {
     /// Per-replica background dataset slots. Zero leaves all dataset work to peers.
     pub dataset_workers: Option<usize>,
     pub billing: Option<crate::BillingConfig>,
+}
+
+/// Operator approval for a single private repository and ownership epoch.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentProfile {
+    pub id: String,
+    pub repository: uuid::Uuid,
+    pub owner_epoch: u32,
+    pub provider: AgentProvider,
+    pub credential_file: PathBuf,
+    pub retention: String,
+    pub max_input_tokens: u32,
+    pub max_output_tokens: u32,
+    pub max_spend_microusd: u64,
+    pub max_tool_calls: u8,
+    pub execution: Option<AgentExecution>,
+}
+
+/// Shared spending policy for all approved repositories in one organization.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentOrganizationBudget {
+    pub id: uuid::Uuid,
+    pub version: u64,
+    pub spend_microusd: u64,
+    pub actor_spend_microusd: u64,
+}
+
+/// Explicit paid execution approval. Rates bound all billable input and output.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExecution {
+    /// Allow private text edits and a separately reviewed branch and draft PR.
+    #[serde(default)]
+    pub review_edits: bool,
+    /// Allow author-controlled Chromium previews in a browser-approved offline image.
+    #[serde(default)]
+    pub browser_preview: bool,
+    /// SHA-256 of the approved offline catalog. Allows command output in model requests.
+    pub sandbox_catalog: Option<String>,
+    /// Lifetime from admission, including human review. Defaults to ten minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_minutes: Option<u16>,
+    /// Wall time per offline command. Requires an approved sandbox catalog.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_seconds: Option<u16>,
+    /// Permit explicit selection of published review feedback and failed job logs.
+    #[serde(default)]
+    pub review_context: bool,
+    pub node: PathBuf,
+    pub worker_directory: PathBuf,
+    pub rate_version: String,
+    pub input_microusd_per_million: u64,
+    pub output_microusd_per_million: u64,
+    pub actor_spend_microusd: u64,
+    pub repository_spend_microusd: u64,
+    /// Required only for an organization-owned repository.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organization_budget: Option<AgentOrganizationBudget>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) fixture_port: Option<u16>,
+}
+
+/// Fixed API and model pairs. The browser can select only an approved profile.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum AgentProvider {
+    #[serde(rename = "deepseek-flash")]
+    DeepSeekFlash,
+    #[serde(rename = "gpt-5.3-codex")]
+    Gpt53Codex,
+    #[serde(rename = "claude-sonnet-4-6")]
+    ClaudeSonnet46,
 }
 
 /// Viewer origin for the CDN-fronted logical-file download service.
@@ -297,6 +373,8 @@ pub struct StorageConfig {
 pub struct CellsConfig {
     /// Optional signed approval for the dedicated Actions sandbox.
     pub actions_executor: Option<ActionsExecutorConfig>,
+    /// A dedicated, single-slot offline AgentSandbox host.
+    pub agent_executor: Option<AgentExecutorConfig>,
     pub data_dir: PathBuf,
     pub local_disk_limit_bytes: u64,
     pub peer_advertise: Url,
@@ -309,6 +387,17 @@ pub struct CellsConfig {
     pub peer_ca: PathBuf,
     #[serde(default)]
     pub durability: CellDurabilityMode,
+}
+
+/// Signed offline image pair and the local executor signing identity.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentExecutorConfig {
+    pub release_key: String,
+    pub catalog: PathBuf,
+    pub catalog_signature: PathBuf,
+    pub server_source: String,
+    pub signing_key: PathBuf,
 }
 
 impl CellsConfig {
@@ -528,6 +617,25 @@ impl Config {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
+        if !self.agent_profiles.is_empty() {
+            if self.auth.is_none() {
+                return Err(Error::Config(
+                    "agent profiles require browser authentication",
+                ));
+            }
+            crate::api::agents::validate(&self.agent_profiles)?;
+            if self.cells.agent_executor.is_none()
+                && self.agent_profiles.iter().any(|p| {
+                    p.execution
+                        .as_ref()
+                        .is_some_and(|e| e.sandbox_catalog.is_some())
+                })
+            {
+                return Err(Error::Config(
+                    "sandbox_catalog requires cells.agent_executor",
+                ));
+            }
+        }
         if self.dataset_workers.is_some_and(|n| n > 4)
             || (self.dataset_workers == Some(0)
                 && self.cells.durability != crate::CellDurabilityMode::Fleet)
@@ -843,6 +951,18 @@ fn validate_cells(
 ) -> Result<()> {
     // Enrollment independently matches the signed catalog to this pin. A
     // controller without Docker must run the same revision as its runners.
+    if let Some(agent) = &cells.agent_executor
+        && (cells.actions_executor.is_some()
+            || build_source.len() != 40
+            || agent.server_source != build_source
+            || !agent.signing_key.is_absolute()
+            || !agent.catalog.is_absolute()
+            || !agent.catalog_signature.is_absolute())
+    {
+        return Err(Error::Config(
+            "AgentSandbox needs a dedicated host, absolute paths and the full server build revision",
+        ));
+    }
     if let Some(executor) = &cells.actions_executor {
         if !executor.valid_slots() {
             return Err(Error::Config("cells.actions_executor.slots must be 1 or 2"));

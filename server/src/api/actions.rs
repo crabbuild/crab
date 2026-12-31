@@ -426,7 +426,7 @@ async fn capture(
     let capture = Capture::observe(&server, &repo.layout)
         .await
         .map_err(crate::Error::from)?;
-    let options = RepositoryOptions::default().without_ref_namespace(crate::git::ACTIONS_EVENTS);
+    let options = RepositoryOptions::default().without_ref_namespaces(crate::git::PRIVATE_ROOTS);
     let (view, git) = repo
         .open_capsule_repository(&server, options, &cancel)
         .await?;
@@ -879,7 +879,7 @@ async fn reauthorize(
     app::membership(server, principal, &current).await
 }
 
-async fn load_attempt(
+pub(super) async fn load_attempt(
     cell: &crate::cells::RepositoryCell,
     repo: &Repository,
     id: Uuid,
@@ -929,13 +929,30 @@ pub(super) struct LogCursor {
     cursor: usize,
 }
 
+pub(super) async fn log_page(
+    cell: &crate::cells::RepositoryCell,
+    repo: &Repository,
+    run: crate::cells::actions::Run,
+    job: String,
+    cursor: usize,
+) -> Result<Value> {
+    use crate::cells::action_logs::Page;
+    let key = run.key;
+    let target = Address::ActionRun(key);
+    let page = Page { run, job, cursor };
+    app::query_output(cell.client.query::<Page>(target, None, page).await)?
+        .ok_or(Error::NotFound)?
+        .read(repo, key)
+        .await
+        .map_err(Error::Cell)
+}
+
 pub(super) async fn logs(
     State(server): State<Arc<Server>>,
     Extension(principal): Extension<Principal>,
     Path((owner, name, id, job)): Path<(String, String, Uuid, String)>,
     axum::extract::Query(query): axum::extract::Query<LogCursor>,
 ) -> Result<Response> {
-    use crate::cells::action_logs::Page;
     let path = (owner, name);
     let repo = app::repository(&server, &principal, &path)?;
     let member = app::membership(&server, &principal, &repo).await?;
@@ -947,18 +964,7 @@ pub(super) async fn logs(
     if entry.pending || entry.run.enrollment.is_none() {
         return Err(Error::NotFound);
     }
-    let key = entry.run.key;
-    let target = Address::ActionRun(key);
-    let page = Page {
-        run: entry.run,
-        job,
-        cursor: query.cursor,
-    };
-    let value = app::query_output(cell.client.query::<Page>(target, None, page).await)?
-        .ok_or(Error::NotFound)?
-        .read(&repo, key)
-        .await
-        .map_err(Error::Cell)?;
+    let value = log_page(&cell, &repo, entry.run, job, query.cursor).await?;
     let member = reauthorize(&server, &principal, &path, &repo).await?;
     if !member.principal.can_write(repo.id) {
         return Err(Error::Forbidden);

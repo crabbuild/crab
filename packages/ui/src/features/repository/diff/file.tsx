@@ -12,7 +12,8 @@ import {
 } from "@/lib/api";
 import {
   diffColors,
-  enableCodeKeyboardScroll,
+  diffContrast,
+  enableDiffKeyboard,
   type CodeThemes,
 } from "@/lib/code-theme";
 import { repoHref } from "@/lib/repository-route";
@@ -45,39 +46,6 @@ import { diffIgnoringWhitespace } from "./whitespace";
 type DiffAnnotation =
   | { kind: "thread"; thread: InlineDiffThread }
   | { kind: "selection"; selection: DiffSelection };
-
-// The syntax palettes assume plain backgrounds. Highlighted edits need
-// darker tokens in light mode and lighter tokens on dark word highlights.
-const lightChangeContrast = `
-[data-line-type^="change-"] span[style*="--diffs-token-light"] {
-  color: color-mix(in srgb, var(--diffs-token-light) 80%, black);
-}`;
-
-const darkChangeContrast = `
-[data-diff-span] span[style*="--diffs-token-dark"] {
-  color: color-mix(in srgb, var(--diffs-token-dark) 70%, white);
-}`;
-
-function enableContextButtons(container: HTMLElement) {
-  // Pierre renders clickable divs inside the shadow root for hidden lines.
-  container.shadowRoot
-    ?.querySelectorAll<HTMLElement>("[data-expand-button]")
-    .forEach((button) => {
-      if (!button.textContent?.trim()) {
-        button.ariaLabel = button.hasAttribute("data-expand-up")
-          ? "Show first hidden lines"
-          : button.hasAttribute("data-expand-down")
-            ? "Show last hidden lines"
-            : "Expand unchanged lines";
-      }
-      button.tabIndex = 0;
-      button.onkeydown = (event) => {
-        if (event.key !== "Enter" && event.key !== " ") return;
-        event.preventDefault();
-        button.click();
-      };
-    });
-}
 
 function isMarkdownPath(path: string) {
   return /\.(?:md|markdown)$/i.test(path);
@@ -248,14 +216,10 @@ export function DiffView({
       onPostRender: (node, _instance, phase) => {
         if (phase === "unmount") return;
         container.current = node;
-        enableCodeKeyboardScroll(node);
-        enableContextButtons(node);
+        enableDiffKeyboard(node);
         completeReviewJump.current?.();
       },
-      unsafeCSS:
-        "[data-no-newline] > span { opacity: 0.8; }" +
-        (theme === "light" ? lightChangeContrast : darkChangeContrast) +
-        (commentHighlightCss ?? ""),
+      unsafeCSS: diffContrast(theme) + (commentHighlightCss ?? ""),
       ...(review
         ? {
             enableLineSelection: true,

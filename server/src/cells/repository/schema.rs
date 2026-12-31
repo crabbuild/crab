@@ -26,6 +26,7 @@ pub(in crate::cells) fn identify(
         deploy_tokens::initialize(context)?;
         file_commands::initialize(context)?;
         actions::initialize(context)?;
+        agents::initialize(context)?;
         releases::asset_state::initialize(context)?;
         projection::preparation::initialize(context)?;
         super::issues::lifecycle::initialize(context)?;
@@ -81,6 +82,10 @@ pub(in crate::cells) fn ensure_ready(
             | (projects::preparation::Prepare::ID, true)
             | (projection::preparation::GetState::ID, false)
             | (projection::preparation::Prepare::ID, true)
+            | (agents::GetState::ID, false)
+            | (agents::InspectAdmission::ID, false)
+            | (agents::ArchiveDeleted::ID, true)
+            | (agents::Prepare::ID, true)
             | (actions::GetState::ID, false)
             | (actions::Prepare::ID, true)
             | (actions::Finish::ID, true)

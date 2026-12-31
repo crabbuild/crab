@@ -15,6 +15,22 @@ fn typescript() -> String {
     // integer bound. Export only types present in public HTTP payloads.
     let config = Config::default().with_large_int("number");
     let declarations = [
+        crate::cells::agents::Usage::decl(&config),
+        crate::cells::agents::Failure::decl(&config),
+        super::agents::views::AgentLimits::decl(&config),
+        super::agents::views::AgentProfileView::decl(&config),
+        super::agents::views::AgentProfileSelection::decl(&config),
+        super::agents::views::AgentCapabilities::decl(&config),
+        super::agents::views::AgentIssue::decl(&config),
+        super::agents::views::AgentSource::decl(&config),
+        super::agents::views::AgentSessionView::decl(&config),
+        super::agents::views::AgentCitation::decl(&config),
+        super::agents::views::AgentEvent::decl(&config),
+        super::agents::workspace::Proposal::decl(&config),
+        super::agents::workspace::AgentText::decl(&config),
+        super::agents::review::AgentFile::decl(&config),
+        super::agents::review::AgentChanges::decl(&config),
+        crate::cells::agents::PreviewFrame::decl(&config),
         crate::auth::account_credentials::CredentialRequestState::decl(&config),
         crate::auth::account_credentials::AccountCredentialRequestStatus::decl(&config),
         crate::auth::personal_tokens::Scope::decl(&config),

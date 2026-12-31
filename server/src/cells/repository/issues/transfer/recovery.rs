@@ -61,6 +61,18 @@ pub(super) fn finish(context: &Transaction<'_>, work: Work) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(in crate::cells::repository) fn schedule_test_transfer(
+    ctx: &Transaction<'_>,
+    delay: Option<i64>,
+) -> Result<()> {
+    let work = Work::Publish(1);
+    match delay {
+        Some(ms) => arm(ctx, work, ms),
+        None => finish(ctx, work),
+    }
+}
+
 pub(super) fn due(context: &Transaction<'_>) -> Result<Option<Work>> {
     let Some((at, work)) = next(context)? else {
         schedule(context)?;

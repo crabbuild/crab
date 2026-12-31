@@ -196,6 +196,20 @@ class Browser:
         return result["credential"]
 
 
+def destination_proxy(recovered_endpoint, endpoint, bucket):
+    """Only the replacement bucket may satisfy requests after a root copy."""
+    return f"""{recovered_endpoint} {{
+ bind 127.0.0.1
+ @destination path /{bucket} /{bucket}/*
+ handle @destination {{
+  reverse_proxy {endpoint}
+ }}
+ handle {{
+  respond 403
+ }}
+}}"""
+
+
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
                       benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1,
                       disk_gib=32, durability=None):
@@ -206,8 +220,9 @@ def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess
             return runner(args, cwd=cwd, env=env, input=data, capture_output=True,
                           timeout=120, check=True).stdout
 
-        def start(*args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
-            child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout, stderr=stderr)
+        def start(*args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, isolate=False):
+            child = subprocess.Popen(args, cwd=root, env=env, stdout=stdout, stderr=stderr,
+                                     start_new_session=isolate)
 
             def stop():
                 if child.poll() is None:
@@ -324,7 +339,8 @@ public_url = "{origin}"
 state_key_file = "{root}/state"
 ''')
 
-        configure(root / "server.toml", public, private, root / "cells")
+        primary = root / "server.toml"
+        configure(primary, public, private, root / "cells")
         # A restarted node keeps its addresses, because they are its identity.
         peers = [(root / f"node-{number}.toml", port()) for number in range(1, nodes)]
         for config, api in peers:
@@ -359,16 +375,8 @@ state_key_file = "{root}/state"
             import hosted_interop
             # A fresh clone must never satisfy a pointer from the original bucket.
             recovered_endpoint = f"http://127.0.0.1:{port()}"
-            recovery_proxy = f"""{recovered_endpoint} {{
- bind 127.0.0.1
- @destination path /{hosted_interop.RECOVERED_BUCKET} /{hosted_interop.RECOVERED_BUCKET}/*
- handle @destination {{
-  reverse_proxy {env["AWS_ENDPOINT_URL"]}
- }}
- handle {{
-  respond 403
- }}
-}}"""
+            recovery_proxy = destination_proxy(recovered_endpoint, env["AWS_ENDPOINT_URL"],
+                                               hosted_interop.RECOVERED_BUCKET)
         access_log = "log {\n  output stdout\n  format json\n }" if observe else ""
         (root / "Caddyfile").write_text(f'''{{
  admin off
@@ -383,15 +391,18 @@ state_key_file = "{root}/state"
 {recovery_proxy}
 ''')
         env.update(SSL_CERT_FILE=str(root / "public-ca.crt"), AWS_VIRTUAL_HOSTED_STYLE_REQUEST="false")
-        server = [binary, "--config", root / "server.toml"]
+        server = [binary, "--config", primary]
         proxy = start("caddy", "run", "--config", root / "Caddyfile",
                       stdout=subprocess.PIPE if observe else subprocess.DEVNULL)
         if observe:
             observe(proxy.stdout)
         browser = Browser(root, host)
 
+        def launch(config, executable):
+            return start(executable, "--config", config, "serve", stderr=server_stderr, isolate=bool(benchmark))
+
         def serve(executable=binary):
-            app = start(executable, *server[1:], "serve", stderr=server_stderr)
+            app = launch(primary, executable)
             deadline = time.monotonic() + 60
             while True:
                 if app.poll() is not None or proxy.poll() is not None:
@@ -415,11 +426,6 @@ state_key_file = "{root}/state"
         run(*server, "accounts", "prepare-security-audit")
         run(*server, "accounts", "prepare-credentials")
 
-        def join(config, api, executable=binary):
-            """Add a distinct Cellar node with the same public URL and isolated bucket."""
-            peer = start(executable, "--config", config, "serve", stderr=server_stderr)
-            return ready(peer, api)
-
         def ready(peer, api):
             deadline = time.monotonic() + 60
             while peer.poll() is None and time.monotonic() < deadline:
@@ -431,7 +437,11 @@ state_key_file = "{root}/state"
                 except OSError:
                     pass
                 time.sleep(0.3)
-            raise RuntimeError("Another Crab Server did not become ready")
+            raise RuntimeError("Crab Server did not become ready")
+
+        def join(config, api, executable=binary):
+            """Add a distinct Cellar node with the same public URL and isolated bucket."""
+            return ready(launch(config, executable), api)
 
         fleet = [join(*peer) for peer in peers]
 
@@ -443,7 +453,7 @@ state_key_file = "{root}/state"
             if number:
                 fleet[number - 1] = join(*peers[number - 1])
             else:
-                app = join(root / "server.toml", public)
+                app = join(primary, public)
 
         def failover():
             # The first node has to own the repository before the second one starts.
@@ -476,16 +486,62 @@ state_key_file = "{root}/state"
                         scenario.kill()
             return
         if benchmark:
-            def restart(executable, *, after_crash=None, keep_disks=False):
+            # Each restored root gets its own bucket-only proxy. A second
+            # restore must never route through the first bucket's guard.
+            storage_endpoint = env["AWS_ENDPOINT_URL"]
+
+            def restrict_storage(destination):
+                address = f"127.0.0.1:{port()}"
+                endpoint = "http://" + address
+                route = destination_proxy(endpoint, storage_endpoint,
+                                          urllib.parse.urlsplit(destination).netloc)
+                proxy_file = root / "Restorefile"
+                proxy_file.write_text("{\n admin off\n auto_https off\n}\n" + route)
+                guard = start("caddy", "run", "--config", proxy_file, "--adapter", "caddyfile")
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        with contextlib.closing(http.client.HTTPConnection(address, timeout=2)) as probe:
+                            probe.request("GET", "/crab-test")
+                            assert probe.getresponse().status == 403
+                        break
+                    except OSError:
+                        if guard.poll() is not None or time.monotonic() > deadline:
+                            raise
+                        time.sleep(0.1)
+                env.update(AWS_ENDPOINT_URL=endpoint, AWS_ENDPOINT_URL_S3=endpoint)
+
+            def restart(executable, *, offline=None, crash=False, after_crash=None, keep_disks=False):
                 nonlocal app, fleet
-                for node in (app, *fleet):
-                    if after_crash:
-                        node.kill()
-                    else:
-                        node.terminate()
-                exits = [node.wait(timeout=120) for node in (app, *fleet)]
+                servers = (app, *fleet)
+
+                def group_members():
+                    # Read only process group IDs. A signal probe can report
+                    # EPERM for a sandboxed child even as it is exiting.
+                    groups = subprocess.check_output(["ps", "-axo", "pgid="], timeout=5)
+                    owned = {node.pid for node in servers}
+                    return sum(int(group) in owned for group in groups.split())
+
+                if crash and group_members() <= len(servers):
+                    raise RuntimeError("Expected a live worker before process loss")
+                abrupt = crash or after_crash is not None
+                for node in servers:
+                    node.send_signal(signal.SIGKILL if abrupt else signal.SIGTERM)
+                # A fresh process can recover even when its predecessor failed
+                # to drain. Check every shutdown before accepting a restart.
+                exits = [node.wait(timeout=120) for node in servers]
+                expected = -signal.SIGKILL if abrupt else 0
+                if any(code != expected for code in exits):
+                    raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
+                if crash:
+                    # Only the server received SIGKILL. Probe each private
+                    # process group to catch workers that ignored parent loss.
+                    deadline = time.monotonic() + 10
+                    while group_members():
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Server process group still occupied after crash")
+                        time.sleep(0.1)
                 if after_crash:
-                    assert exits == [-signal.SIGKILL] * nodes, exits
                     if not keep_disks:
                         # No surviving follower disk may help a bucket-only restore.
                         for directory in [root / "cells", *(path.with_suffix("") for path, _ in peers)]:
@@ -494,16 +550,20 @@ state_key_file = "{root}/state"
                     expires = time.monotonic() + 10
                     after_crash()
                     time.sleep(max(0, expires - time.monotonic()))
-                elif any(exits):
-                    raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
+                # A full-root copy needs a stopped writer set. Keep this
+                # interval outside the measured time to process readiness.
+                if offline and (destination := offline()):
+                    restrict_storage(destination)
                 started = time.perf_counter()
-                if after_crash:
-                    # Recovery can ask a follower for its log before the owner serves HTTP.
-                    configs = [(root / "server.toml", public), *peers]
-                    app, *fleet = [start(executable, "--config", config, "serve", stderr=server_stderr)
-                                   for config, _ in configs]
-                    for peer, (_, api) in zip((app, *fleet), configs, strict=True):
-                        ready(peer, api)
+                if abrupt and peers:
+                    # Recovery can need a peer's log before any public
+                    # listener is ready. Start all peer transports first.
+                    app = launch(primary, executable)
+                    fleet = [launch(config, executable) for config, _ in peers]
+                    ready(app, public)
+                    for node, (_, api) in zip(fleet, peers, strict=True):
+                        ready(node, api)
+                    browser.request("/api/session")
                 else:
                     app = serve(executable)
                     fleet = [join(*peer, executable) for peer in peers]
@@ -528,7 +588,7 @@ state_key_file = "{root}/state"
                 time.sleep(max(0, expires - time.monotonic()))
                 hosted_interop.rebuild(run, server, env["AWS_ENDPOINT_URL"], original)
                 # Restore the catalog and Cells from the same object root on an empty disk.
-                configure(root / "server.toml", public, private, root / "replacement")
+                configure(primary, public, private, root / "replacement")
                 serve()
 
             return exercise(root, env, browser, credential, scenario=scenario,

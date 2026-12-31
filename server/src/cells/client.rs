@@ -144,6 +144,15 @@ enum Delivery {
 }
 
 impl CellClient {
+    pub(crate) fn agent_wakes(
+        &self,
+        server: &Arc<crate::server::Server>,
+    ) -> tokio::sync::broadcast::Receiver<super::agents::Wake> {
+        // Cleanup must outlive profile removal and must not keep the server alive.
+        let _ = self.owner.agent_server.set(Arc::downgrade(server));
+        self.owner.agent_wakes.subscribe()
+    }
+
     pub(crate) fn new(
         ingress: IngressHandle,
         owner: Arc<application::LocalOwner>,

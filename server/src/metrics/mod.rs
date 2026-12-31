@@ -14,6 +14,8 @@ use http_body::{Body as _, Frame, SizeHint};
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder, Unit};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 
+mod agents;
+pub(crate) use agents::{AgentAttempt, AgentWakeMiss, AgentWrite};
 mod billing;
 mod datasets;
 pub(crate) use datasets::DatasetMetrics;
@@ -111,6 +113,7 @@ struct MetricsInner {
     handle: PrometheusHandle,
     git: git::GitReadMetrics,
     webhooks: webhooks::WebhookMetrics,
+    agents: agents::AgentMetrics,
     billing: BillingMetrics,
     datasets: DatasetMetrics,
     methods: [MethodMetrics; METHOD_COUNT],
@@ -184,6 +187,7 @@ impl Metrics {
                 }),
                 git: git::GitReadMetrics::new(&recorder),
                 webhooks: webhooks::WebhookMetrics::new(&recorder),
+                agents: agents::AgentMetrics::new(&recorder),
                 billing: BillingMetrics::new(&recorder),
                 datasets: DatasetMetrics::new(&recorder),
                 methods,

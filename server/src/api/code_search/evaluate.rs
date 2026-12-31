@@ -73,10 +73,15 @@ impl Pattern {
         let syntax = self.has_symbols.then(|| Syntax::for_path(path)).flatten();
         let cancel = operation.cancellation().clone();
         let query = self.query.clone();
-        let result =
-            tokio::task::spawn_blocking(move || verify(&query, facts, syntax, &text, &cancel))
-                .await
-                .map_err(|source| Error::DecodeTask { source })?;
+        let allow_text = self.allow_text;
+        let result = tokio::task::spawn_blocking(move || {
+            if allow_text.is_some_and(|check| !check(&text)) {
+                return None;
+            }
+            verify(&query, facts, syntax, &text, &cancel)
+        })
+        .await
+        .map_err(|source| Error::DecodeTask { source })?;
         Ok((
             match result {
                 Some((Truth::Yes, lines, more_lines)) => matched(lines, more_lines),

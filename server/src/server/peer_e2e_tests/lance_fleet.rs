@@ -38,6 +38,7 @@ pub(crate) async fn run(
         first.cells.client.clone(),
         fleet,
         store(&bucket, prefix.clone()),
+        None,
     )
     .await;
     let repo = h.server.repositories.values()[0].id;

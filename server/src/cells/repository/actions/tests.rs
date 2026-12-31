@@ -2179,6 +2179,7 @@ pub(in crate::cells::repository) enum Case {
     Undecided,
     Continued,
     Shared,
+    AgentSession,
 }
 
 impl Case {
@@ -2253,6 +2254,12 @@ impl Mutation for Exercise {
             Case::Undecided => undecided(ctx, repository)?,
             Case::Continued => continued(ctx, repository, workflow)?,
             Case::Shared => shared(ctx, repository, workflow)?,
+            Case::AgentSession => {
+                let at = ctx.now_ms() + 15_000;
+                let action = wake(workflow, at);
+                ctx.put_document(&action, &(at, workflow))?;
+                super::super::agents::exercise(ctx, repository, &action)?;
+            }
         }
         // Discard the runs before their alarm can deliver them.
         Ok(MutationResult::Rejected(()))
@@ -2352,6 +2359,7 @@ async fn exercise(case: Case) {
     options.slots = 2;
     let host = application::RepositoryHost {
         sql_work: tokio::sync::mpsc::channel(1).0,
+        agent_host: None,
         publications: Default::default(),
         executor: Some(Arc::new(Enrollment::load(&options).await.unwrap())),
         local: application::LocalOwner::new(application::OwnerNode {
@@ -2530,6 +2538,11 @@ async fn an_undecided_push_event_already_holds_its_branch() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_publication_that_keeps_the_workflows_needs_no_look_at_its_commit() {
     exercise(Case::Continued).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_session_retry_preserves_action_sql_and_transfer_deadlines() {
+    exercise(Case::AgentSession).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

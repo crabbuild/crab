@@ -163,6 +163,16 @@ pub(super) async fn list(
             "created_at_ms": repository.created_at_ms,
             "metadata_updated_at_ms": metadata_updated_at_ms,
         });
+        if !visibility.is_public()
+            && !lifecycle.archived
+            && repository.forked_from.is_none()
+            && principal.download_session().is_some()
+            && current.can_write(repository.id)
+            && let Some(execution) = super::agents::execution(&server, &repository)
+        {
+            view["agent_enabled"] = json!(true);
+            view["agent_review_context"] = json!(execution.review_context);
+        }
         if let Some(endpoint) = huggingface_endpoint {
             view["huggingface_endpoint"] = json!(endpoint);
         }

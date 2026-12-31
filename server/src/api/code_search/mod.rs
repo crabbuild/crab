@@ -204,6 +204,7 @@ struct Pattern {
     uses_text: bool,
     has_symbols: bool,
     uses_archive: bool,
+    allow_text: Option<fn(&str) -> bool>,
 }
 
 impl Pattern {
@@ -216,6 +217,7 @@ impl Pattern {
             return Err(ApiError::Input("Enter a repository directory path"));
         }
         Ok(Self {
+            allow_text: None,
             uses_text: query.leaves.iter().any(qualifiers::Predicate::uses_text),
             has_symbols: query.leaves.iter().any(qualifiers::Predicate::uses_symbols),
             uses_archive: query
@@ -354,6 +356,75 @@ async fn scan_repository(
     }
     .await;
     Ok(operation.finish(found).await?)
+}
+
+pub(super) struct Literal(Pattern);
+
+pub(super) struct Matches {
+    pub lines: Vec<(String, usize, String)>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+impl Literal {
+    pub(super) fn new(
+        term: &str,
+        directory: &str,
+        allow_text: fn(&str) -> bool,
+    ) -> app::Result<Self> {
+        if term.trim().is_empty() || term.len() > 240 || term.chars().any(char::is_control) {
+            return Err(app::Error::Invalid("Invalid literal search"));
+        }
+        let quoted = serde_json::to_string(term)?;
+        Pattern::new(&quoted, directory, false, Kind::Content)
+            .map(|mut pattern| {
+                pattern.allow_text = Some(allow_text);
+                Self(pattern)
+            })
+            .map_err(|_| app::Error::Invalid("Invalid search or directory"))
+    }
+
+    pub(super) async fn scan(
+        &self,
+        repo: &Repository,
+        snapshot: &RemoteGitSnapshot,
+        operation: &OperationContext,
+    ) -> crab_remote_git::Result<Matches> {
+        // Use the verified Git scanner directly. A default-branch projection
+        // may describe a different commit from the session's pinned source.
+        let window = Window {
+            scope: self.0.repository_facts(repo, None),
+            rev: None,
+            resume: None,
+            paths: 32,
+            results: 8,
+            duration: Duration::from_secs(10),
+        };
+        let scan = inspect(snapshot, &self.0, &window, operation).await?;
+        let mut matches = Matches {
+            lines: Vec::new(),
+            skipped: scan.result.skipped,
+            truncated: scan.after.is_some(),
+        };
+        for file in scan.result.items {
+            let Some(path) = super::representation::decode_hex(&file.path_hex)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+            else {
+                matches.skipped += 1;
+                continue;
+            };
+            matches.truncated |= file.more_lines;
+            for line in file.lines {
+                matches.lines.push((
+                    path.clone(),
+                    line.line,
+                    line.before + &line.matched + &line.after,
+                ));
+            }
+        }
+        Ok(matches)
+    }
 }
 
 enum Inspection {

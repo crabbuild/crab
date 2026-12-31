@@ -119,6 +119,7 @@ pub(in crate::auth) fn unprepared_auth(store: Store) -> Authentication {
         },
         cursor_key: [7; 32],
         webhook_key: None,
+        agent_key: None,
         mirror_key: None,
         s3_key: None,
         xet_key: None,

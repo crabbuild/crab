@@ -149,3 +149,51 @@ decoded data. Leaving during loading or conversion can interrupt that work
 and require a new read on return.
 
 [Back to the UI README](../README.md)
+
+## Preview Agent changes
+
+1. In **Agents**, open a completed Develop session. The conversation and
+   [review pane](../src/features/agents/review.tsx) scroll separately on
+   wide screens. On smaller screens choose **Review changes**. Return to
+   **Conversation** to keep typing the same draft.
+2. Choose **Preview app**. For a saved HTML change, select the file, try
+   its native controls, switch to phone width or reset the view.
+3. With offline browser access, you can also preview changes to scripts
+   or styles using an existing page. Choose **Other page in checkout**
+   if the file selector appears. Enter a repository-relative HTML path
+   such as `public/index.html`. Crab checks the page at the session's
+   original commit and applies the reviewed changes.
+4. Choose **Run in offline browser** to run JavaScript on a disposable
+   guest. Click the image or move the marker with the arrow keys and press
+   Enter. Shift moves one pixel at a time. Each click requests a fresh
+   screenshot. **Close live preview** returns to the page selection.
+5. Choose **Back to changes**. Check the exact contents, command exits and
+   draft PR text before approving publication. Opening a preview clears
+   the approval checkbox.
+
+The [preview](../src/features/agents/preview.tsx) uses the saved HTML text
+in an opaque sandbox. Inline CSS, disclosures, checkboxes and selectors
+can respond to input. Scripts, external assets, navigation and submissions
+are disabled. This view cannot build a React app or connect to a server.
+
+The frame closes when the tab is hidden or after one minute at most.
+Opening checks session access and revision. An open preview rechecks every
+15 seconds, up to four session reads per minute including the initial check.
+Changing the viewport or resetting the frame makes no model or Git request.
+
+The [offline browser](../src/features/agents/live-preview.tsx) runs the chosen
+page and its local assets without a build or a backend. It can read files in
+the captured checkout. Use only the approved synthetic repository. Avoid
+entering secrets. Only pixels cross back to the review pane. The preview
+shares the pane's minute, allows 12 clicks and uses one of three starts per
+session. If the server gives an earlier deadline, the screenshot disappears
+at that deadline even while waiting for another frame.
+A follow-up or publication closes the live view. After losing
+access, leave the preview and check the session before trying again.
+
+In a conversation, expand **Limits** for usage and provider details.
+Collapse **Tool activity** to focus on the answer. The follow-up box stays
+below the transcript. Send with Ctrl+Enter or Command+Enter.
+
+Run the [browser scenarios](../tests/browser/agents.e2e.ts) from `packages/ui/`
+with `npm run test:browser -- tests/browser/agents.e2e.ts`.

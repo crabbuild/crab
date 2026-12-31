@@ -254,6 +254,834 @@ line. Definitions follow the grammar's tag queries and exclude references
 and plain text mentions. Unsupported file extensions are outside this mode's
 scope. [GitHub symbol search](https://docs.github.com/en/search-github/github-code-search/understanding-github-code-search-syntax#symbol-qualifier)
 
+## Preview Crab Agent sources
+
+This opt-in Ask preview exercises private session admission and source tools.
+It cannot generate an answer, contact a provider, start a sandbox or write Git
+objects. The operator selects a repository UUID and its current catalog
+ownership epoch. Transfers require fresh approval. Only signed-in writers on
+private repositories that are not forks can use it.
+
+### Operator configuration
+
+Leave `agent_profiles` absent to disable admission. After
+[preparing the Agent queue](../CELLAR.md#preparation), install the same
+profile on each peer and restart them together. Replace the sample UUID,
+epoch, absolute secret file path, retention statement and limits with the
+approved deployment values. Never put the key in TOML.
+
+```toml
+[[agent_profiles]]
+id = "team"
+repository = "00000000-0000-4000-8000-000000000001"
+owner_epoch = 1
+provider = "deepseek-flash"
+credential_file = "/run/secrets/deepseek"
+retention = "Replace with the approved provider data retention policy"
+max_input_tokens = 16000
+max_output_tokens = 2048
+max_spend_microusd = 1000
+max_tool_calls = 16
+```
+
+The provider selects a fixed model and HTTPS endpoint. The preview checks
+that the credential reference names a nonempty regular file up to 4096 bytes. It
+does not read or authenticate its contents. Without an execution table this profile stays in source preview mode.
+Tool charges are enforced immediately and shared across all tabs.
+
+### Choose models for a repository
+
+| `provider` and model | Destination | Qualification |
+| --- | --- | --- |
+| `deepseek-flash` | `https://api.deepseek.com/chat/completions` | Prior live synthetic Ask and Develop |
+| `gpt-5.3-codex` | `https://api.openai.com/v1/responses` | Local protocol fixture only |
+| `claude-sonnet-4-6` | `https://api.anthropic.com/v1/messages` | Local protocol fixture only |
+
+These are API models running through Pi. Each requires its own approved
+provider API credential. A desktop subscription or CLI login cannot authorize
+the server. Qualify each integration with synthetic data before allowing
+repository content. Review retention, provider terms and peak rates first.
+
+1. Repeat `[[agent_profiles]]` and its [execution table](#run-a-private-ask-conversation)
+   for each model with a unique profile ID, a separate credential file per
+   endpoint, provider-specific rates and a retention statement. Use the same
+   repository, ownership epoch, actor and repository spending limits, organization
+   budget and `review_context` across those profiles. Session caps, edit permissions
+   and tool limits can differ. Switching models never resets shared spend.
+2. Drain existing sessions before deploying a new gateway or worker. After
+   restart, [review the repository selection](#restrict-agent-profiles).
+   Reapprove changed profiles. Check the returned capabilities on every peer.
+3. In **Agents**, choose an approved model and **Ask** or **Develop**.
+   A read-only profile cannot edit. Switch back to Ask to see read-only
+   choices. Check the destination, source and budget. Prompt starters only
+   populate a local draft. Sending starts a private conversation pinned to
+   that profile. To switch providers, start a new conversation.
+
+Model changes never cause automatic retries or fallback. Unsupported response
+shapes, missing usage or an interrupted paid call can leave a reservation
+unconfirmed. Check the session and billing records before starting another.
+
+### Restrict Agent profiles
+
+The operator approves profiles for a repository and ownership epoch.
+Until an administrator saves a selection, all matching profiles are
+eligible. Readiness, budgets and operator drain still apply.
+
+**Removing a profile revokes its sessions.** Authors lose access to
+those conversations. Restoring the profile cannot reopen them, refund
+usage or recall data already sent. Existing branches and PRs remain.
+
+1. As a repository admin, open **Agents** and select **Agent profiles**.
+   Check each model, destination, retention statement, limit and tool list.
+2. Keep the profiles writers may use. Clear all to disable Agent.
+   Choose **Save profiles** and confirm any removal.
+3. Reopen the settings to verify the saved selection. If the response
+   was lost, choose **Check saved profiles**. This only reads the policy.
+
+Use the [repository mutation headers](architecture.md#bind-browser-mutations-to-repository-identity)
+with the `/api/repos/{owner}/{name}/agents` prefix. Both endpoints
+require a signed-in administrator. Neither returns session identities.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /admin/profiles` | Operator options, selected IDs, opaque `catalog` and current `revision`. The first revision is null. |
+| `POST /admin/profiles` | Send a fresh UUID `request_id`, the observed `catalog` and `revision`, and `selected` with up to 64 distinct IDs. A 204 sets the revision to the request ID. |
+
+An identical retry succeeds while that revision is current. A stale
+selection, changed catalog or pending publication on a removed profile
+returns 409. Check the latest selection and reconcile outstanding
+[publication receipts](#review-private-text-changes) before trying again.
+New and changed profiles require fresh selection after the first save.
+When no ready profile is selected, `GET /capabilities` can return
+`repository_policy`. A saved selection cannot enable a missing worker.
+
+### Browser request sequence
+
+Use `/api/repos/{owner}/{name}/agents` as the prefix. Use the
+[repository mutation headers](architecture.md#bind-browser-mutations-to-repository-identity)
+and the signed-in browser session for POST requests. All reads are private
+to the submitting account.
+
+1. Read `GET /capabilities`. Verify `source_preview`, the approved profile,
+   destination, retention and limits. The response sets `model_execution`
+   to false.
+2. For an issue, read `GET /issues/{number}?version={issue_version}` using
+   the version shown on the issue page. Check the returned number, version,
+   title, body and `truncated` flag. Crab screens the full title and body
+   before returning up to 100 body lines or 4096 UTF-8 bytes. A JSON `null`
+   means the disclosure check withheld the issue. A 409 means the version
+   changed. Reopen the issue to select the updated text. This preview
+   consumes no session, tool slot or model request.
+3. Send `POST /sessions` with a fresh request UUID, `mode` set to `ask`,
+   `profile` set to the selected ID, `expected_model` copied from the profile's
+   `model`, `branch` set to a full branch ref,
+   `expected_head` set to its exact 40-digit commit and a nonblank `prompt`
+   up to 16 KiB of UTF-8 text. The JSON string, including quotes and escapes,
+   must also fit in 30 KiB so the prompt can replay in one event. To attach
+   an issue, include both `issue` and the displayed `issue_version`. An edit
+   before admission returns 409. A model mismatch also returns 409 before
+   disclosure. Omitting `expected_model` permits only `deepseek-flash`.
+   A 202 response returns `session_id`.
+4. Recover a lost response with `GET /submissions/{request_id}`. Reusing
+   an ID with changed input returns 409. Check `GET /sessions/{id}` for
+   the transition from `starting` to `queued`.
+5. Send one of the following bodies to `POST /sessions/{id}/context`.
+   Verify the returned commit, source links and omissions. Stop early with
+   `POST /sessions/{id}/cancel`.
+
+| Tool request | Read boundary |
+| --- | --- |
+| `{"tool":"search_code","query":"publish","directory":"src"}` | Case-insensitive literal. Optional directory. Scans up to 32 files, returns up to eight matching files with up to six excerpts each. |
+| `{"tool":"read_file","path":"src/main.rs","start":1,"end":40}` | One-based inclusive range of up to 100 lines from an ordinary UTF-8 Git blob up to 256 KiB. |
+| `{"tool":"read_issue","number":42}` | Only the issue selected at creation. Returns 409 after an edit. No comments or attachments. |
+
+Treat excerpts as untrusted data. File and issue excerpts use at most
+4096 bytes each. A complete 4096-byte excerpt has `truncated: false`.
+The issue preview distinguishes the full body from an excerpt. Comments
+and attachments stay excluded in either case.
+Pages are capped at 32 KiB. Check `omitted`, `skipped`
+and `truncated` before interpreting a result. A missing reachable commit
+returns `source_unavailable`. Each attempt consumes a slot before reading,
+including a failed read. Once queued, `GET /sessions/{id}` returns the
+number of attempts charged in `tool_calls`. Exceeding the tool limit
+returns 429 without increasing the count. The preview expires after ten
+minutes.
+
+Cancel removes the Repository permission and any pending start. A delivered
+session erases its prompt on the original expiry alarm. Losing the original
+login, Write grant or current profile prevents tool release, including for
+reads already in progress. A new browser login cannot renew the original
+delegation. The [HTTP tests](../src/api/agents/tests.rs) cover these paths.
+
+A repository administrator can use **Stop a session by ID** on the Agents
+page or send `POST /admin/sessions/{id}/cancel` under the same API prefix.
+Use the UUID from the end of the author's session URL. This revokes access
+to that conversation. The response is an empty 202 even when the ID is
+absent. Administrators gain no access to another author's list, prompts,
+tool results or deletion route. An in-progress publication can return 409.
+Recover it with the original approval before retrying cancellation.
+
+## Run a private Ask conversation
+
+**This sends prompts and selected repository content to the chosen provider and can incur
+charges.** Only enable it on a trusted host with an approved retention policy
+and rate schedule. Use [approved profiles](#choose-models-for-a-repository)
+on a private, non-fork repository.
+Organization repositories require an additional shared budget.
+
+Configure the same `auth.state_key_file` on all peers before enabling
+execution. Crab derives the private history key from this secret. Protect
+the Cellar database and backups with encryption at rest. Preserve the key
+until [drain and cleanup](../CELLAR.md#drain-the-agent-pilot) finish.
+
+1. On Linux ARM64, [install and check the signed worker](../CELLAR.md#install-the-agent-worker-offline).
+   For a local development fixture, install Node 24 and run
+   `npm ci --prefix packages/agent-worker --ignore-scripts` from the repository
+   root. Use the same read-only installation on each server.
+   Keep credentials outside the worker directory. The server embeds the script,
+   checks the package lock and starts Node with an empty environment and read
+   permission for dependencies. Linux needs `/usr/bin/bwrap` with namespace
+   creation enabled. The local macOS trial needs `/usr/bin/sandbox-exec`.
+   Both launchers deny direct networking. Install trusted dependencies and
+   enforce per-process resource limits on the host. These launchers only run
+   Pi. They provide no authority to run user commands. A failed
+   [worker startup check](../CELLAR.md#agent-worker-startup-check)
+   disables execution on that installation until a successful restart.
+2. Add the following table directly below the approved profile. Supply absolute
+   paths and **replace all example accounting values**. These are fixture rates,
+   not provider pricing. Set upper bounds covering all billable input and output.
+   Use a distinct profile ID when switching from source preview to paid execution.
+
+   ```toml
+   [agent_profiles.execution]
+   node = "/opt/crab/agent-worker/RELEASE/node"
+   worker_directory = "/opt/crab/agent-worker/RELEASE"
+   review_edits = false
+   review_context = false
+   rate_version = "fixture-only"
+   input_microusd_per_million = 10000
+   output_microusd_per_million = 20000
+   actor_spend_microusd = 10000
+   repository_spend_microusd = 50000
+   ```
+
+   A longer conversation retains private history, any Develop source pin
+   and one of four repository slots until deletion or expiry. To allow
+   more time for review, set `session_minutes = 90` in the execution table.
+   The default is 10 minutes. Accepted values are whole minutes from 10
+   through 10,080 (seven days). This applies to both Ask and Develop.
+   Source preview alone always expires after ten minutes.
+   [Drain active sessions](../CELLAR.md#drain-the-agent-pilot) before
+   changing this setting. It changes the approved profile digest.
+
+   For organization repositories only, add the following table after
+   `[agent_profiles.execution]`. Replace the example UUID with the catalog
+   organization ID. Choose cumulative limits in microdollars. Repeat the
+   identical table on every approved repository and peer for this organization.
+
+   ```toml
+   [agent_profiles.execution.organization_budget]
+   id = "01941d40-a8b2-74ee-b639-8d0671d97033"
+   version = 1
+   spend_microusd = 25000000
+   actor_spend_microusd = 5000000
+   ```
+
+3. Check `model_execution` on the selected profile before submitting the
+   same Ask request described above. A 202 records acceptance. Execution
+   continues after a disconnect. The manual context endpoint is disabled
+   for these sessions.
+4. Read session detail for the revision, source, status and recorded usage.
+   Once delivery leaves `starting`, read `GET /sessions/{id}/events?after=0`.
+   JSON returns `events`, `next` and `last_seq`. Request `Accept: text/event-stream`
+   for committed events with sequence IDs. Confirm a sequence only after the
+   blank line terminating its frame. Resume from the last confirmed ID
+   using `after` or `Last-Event-ID`. Streams close when a turn finishes,
+   pauses for input or reaches 60 seconds. A future cursor returns 409.
+   Disable proxy buffering for this route. An open stream uses a bulk
+   read slot. If capacity is exhausted, honor `Retry-After` on HTTP 429.
+
+   To see provisional answer text, add `&preview=true` to the SSE request.
+   After a saved `reserved` event at sequence 2, a frame can look like this
+
+   ```text
+   data: {"type":"preview","after":2,"text":"The parser reads"}
+
+   ```
+
+   A preview has no `id` or `seq`. Replace the previous preview with the
+   full prefix only while `after` matches the latest reservation. Keep the
+   saved cursor unchanged. Discard the preview on the next committed event,
+   disconnect, expiry or loss of access. Never use it to resume, bill, copy
+   an answer into Develop or authorize a tool. Only the worker's process
+   can provide previews. JSON history and default SSE carry saved events only.
+
+5. If the last event is `waiting`, show its `question` and `choices` as
+   plain text. Wait for the author to choose. Send `POST /sessions/{id}/resume`
+   with a fresh `request_id`, the event's `seq` as `revision`, and the
+   zero-based `choice` index. For example, to select the second option at
+   revision 4, send the following body with a new UUID.
+
+   ```json
+   {"request_id":"01941d40-a8b2-74ee-b639-8d0671d97033","revision":4,"choice":1}
+   ```
+
+   Reconnect after that revision. The `answered` event contains the request
+   ID and selected text. If the response was lost, check for that event or
+   retry the identical body. A stale revision, conflicting answer, missing
+   choice or index outside the list returns 409. Reload before choosing again.
+6. After `completed`, send `POST /sessions/{id}/turns` with a new
+   `request_id`, the observed integer `revision` and a nonblank `prompt`.
+   The same prompt limits apply as for a new session. A 413 with
+   `x-crab-write-outcome: rejected` lets you edit and send with a new ID.
+   Retry the exact same body after a lost reply. Verify the next assistant
+   event and the cumulative usage. Stale turns and conflicting retries return 409.
+
+The server fixes `expires_ms` at admission. It includes time spent waiting
+for clarification, testing and reviewing changes. Check **Limits** for
+the session lifetime before sending and the exact local expiry afterward.
+The profile returns `limits.session_minutes` and `limits.queued_seconds`.
+The latter stays at 600 even when the session lasts longer. A start without
+a timely delivery acknowledgement expires after ten minutes. A delivered
+turn that outwaits the worker queue can stop earlier than the session.
+
+Each conversation accepts up to 20 turns. After a completed turn or while waiting for your answer, the UI shows
+the unused turn, input, output, tool and spend allowances for this conversation.
+A shared budget may still prevent a new request.
+
+The session list and detail return `remaining_turns`. The opening prompt and
+each accepted follow-up use one turn. Clarifications, resumes and retries of
+the same submission use none. At zero, finish the current turn and review
+or publish its changes as usual. A fresh follow-up returns 409. The UI
+shows **Turn limit reached** when the last turn completes.
+
+Token, tool and spend ceilings apply cumulatively across turns.
+Each turn allows 32 decisions.
+A decision can request one tool or return text. Crab reserves remaining input
+capacity and up to 2048 output tokens, rounding each charge up to a microdollar.
+The Repository serializes actor and repository spend for the ownership epoch.
+For an organization, the Organization Cell additionally reserves the same
+maximum against the organization and the actor across all its repositories.
+The browser shows these two shared ceilings before submission. A refusal
+releases the unused repository hold and ends the turn before dispatch.
+
+Shared spend counters have no automatic reset. Drain old sessions and increase
+`version` when changing a shared ceiling. The first new reservation attempt
+installs the higher version even if the new limit refuses it. Older versions
+and conflicting limits at the same version then fail closed. Settling an
+older decision uses its original reservation and preserves the new policy.
+
+The session's `usage` sums saved decisions. Check the interruption reason
+before interpreting a `reserved` event. Its `maximum.microusd` is an
+upper bound. A budget refusal can follow it without any model request.
+
+| Interruption | What Crab knows | Recovery |
+| --- | --- | --- |
+| `queue_timeout` | The worker queue deadline elapsed. This wait consumed an attempt without a new model call. | Choose **Resume from checkpoint** if available. Expiry stays fixed. |
+| `reservation_unconfirmed` | The budget hold could not be confirmed before dispatch. This step sent no model request. | No resume. Check the [debit](../CELLAR.md#drain-the-agent-pilot) and any shared hold. |
+| `unconfirmed_charge` | The provider may have processed the request. Crab has no saved decision. | No resume. Keep the maximum separate from recorded usage. Check provider records before starting another session. |
+| `settlement_unconfirmed` | The decision and its usage are saved. One or both budget updates could lack confirmation. | When `resumable` is true, resume to settle that decision again using its original identity. The provider does not receive the same request twice. |
+
+The UI reads **Tool attempts** from `tool_calls` in the session list and
+detail responses. The Repository charges each admitted attempt before the
+tool runs. A selected attachment uses one slot. Retrying a read after a
+lost result can use another. Replaying a saved result or answering a
+clarification uses none. The agent can still respond with text when no
+tool attempts remain.
+
+In Ask and Develop, `ask_user` consumes one tool call. It permits a question
+of up to 512 UTF-8 bytes and two to five distinct options of up to 160 bytes
+each. Waiting releases the worker and keeps the original expiry. The answer
+goes to the model and grants no permissions. Publication still requires
+separate review.
+
+If an interrupted session reports `resumable`, send `POST /sessions/{id}/resume`
+with a fresh `request_id` and the observed `revision`. Omit `choice`. A resume
+retains the existing tool receipts and spending limits. Three failed attempts
+exhaust the turn. Waiting for clarification does not count as a failure.
+An unconfirmed charge cannot resume.
+
+Crab seals committed history in encrypted repository objects at decision
+boundaries once the inline records reach 12 KiB. Each session can store
+64 pages. The active journal, including its index and the next record,
+must fit in 63 KiB. A single large observation can still exhaust this limit.
+Each JSON response can contain events from one sealed page. After
+the final sealed page it also includes newer inline events that fit
+the 32 KiB response limit. Always use the returned `next` cursor until
+it reaches `last_seq`, even after a short page.
+
+After a stream break, read the session again. For the same authorized
+session, resume with `after` equal to the last consecutive sequence you
+received. Discard the transcript on access loss or expiry. If the new
+revision is behind your cursor, reload the history before taking action.
+The [browser recovery guide](../../packages/ui/docs/recovery.md#crab-agent-conversations)
+describes the separate steps for an unconfirmed write.
+
+If a page is unavailable or fails verification, the events request can
+return 503 and the worker can interrupt with `payload_unavailable`. Restore
+the original object and key before reconnecting and resuming. A retry
+cannot reconstruct missing content from the branch.
+
+During an [operator drain](../CELLAR.md#drain-the-agent-pilot), capabilities
+include `disabled_reason` set to `draining` alongside existing profiles.
+New submissions return 503 with `X-Crab-Write-Outcome: rejected`.
+Existing submission IDs, authorized follow-ups, reviews, cancellation and
+deletion remain available. A cancelled or expired session with archived
+history occupies a slot until its private objects are confirmed gone.
+
+Use `GET /sessions` to list the current author's conversations. Sessions
+that expire while Crab reads their private history drop out of the list.
+A successful
+`POST /sessions/{id}/cancel` returns 202 once revocation is accepted. An
+in-flight child can still be draining. `DELETE /sessions/{id}` revokes the
+permit, removes access to the history and schedules deletion of private
+objects. Neither operation refunds
+uncertain model charges. Reloading with a different login cannot extend
+the original delegation.
+
+Keep secrets out of prompts and approved repositories. The disclosure
+filter skips credential paths and files containing recognizable credentials
+before extracting lines. It cannot identify every possible secret.
+
+### Develop from an Ask answer
+
+Use **Develop from this answer** to start a separate private task. The
+repository must allow [reviewed edits](#review-private-text-changes).
+The original Ask stays read-only. The new conversation has its own limits
+and expiry. Both count against the same shared budgets.
+
+1. Open a completed Ask and choose the action under one answer. Review the
+   exact text, provider, spending limit and commit. If the branch moved,
+   start a new conversation at the current tip.
+2. Confirm the copy and enter the change you want. Only this answer is
+   copied. It can contain source excerpts. Deleting the original Ask later
+   does not erase the copy.
+3. Choose **Send request**. Verify a new session URL and open **Answer
+   copied from Ask** to check the text. Review any proposed changes before
+   publishing.
+
+For the API, submit a new `POST /sessions` in `develop` mode with a fresh
+request ID, the original profile, branch and commit, and no issue. Set
+`selection` to the Ask session ID and the sequence of an `assistant` event.
+
+```json
+{"kind":"answer","session":"01941d40-a8b2-74ee-b639-8d0671d97033","seq":3}
+```
+
+Crab checks the original author's access before admission and again before
+copying the answer. The copy consumes one tool call and appears as an
+`answer_context` event. It goes to the model as untrusted context. A deleted
+or revoked source cannot supply a new copy. After a lost admission reply,
+check the original request ID even if the Ask has expired.
+
+### Attach a source
+
+To include repository guidance when starting Ask or Develop, choose
+**Attach file** beside the branch in **Agents**. This also works from an
+issue. Enter a repository-relative path such as `AGENTS.md` or
+`server/AGENTS.md` and choose **Preview file**. Crab reads the
+first 100 lines or fewer at the displayed commit. Adjust the range and
+review the preview before sending. **Remove attachment** unlocks the
+branch and keeps the draft prompt. Other entry points with a selection
+already use the single attachment slot.
+
+Use an ordinary UTF-8 file up to 256 KiB. To start from the code viewer
+instead, open the file on a branch.
+
+1. In **Code**, click a line number. Shift-click a second number to extend
+   the range. A permalink such as `#L7-L9` also selects those lines.
+2. Choose **Ask about lines 7–9** for that selection. With no selection,
+   **Ask about file** starts with the first 100 lines or fewer.
+3. Review or edit **From line** and **Through line**. Select 1–100 lines.
+4. Read **Attachment the model can read** and check the commit and provider.
+   Expand **Exact attachment data** to inspect the full page, including
+   metadata. Reopen the source if the branch moved.
+
+The browser sends the path, range and revision without copying the source
+text into the request. Crab attaches up to 4 KiB and reports truncation.
+Crab supplies guidance as untrusted data. It cannot change tool permissions.
+The agent can still request other authorized reads at the same commit.
+
+In JSON and live events, `file_context` contains the saved `text`,
+`truncated` flag and a `source` citation with `label` and `url`.
+It uses the original event sequence. The excerpt reflects the line
+endings and byte limit of the model input. Replaying it reads the private
+journal even if the branch moves. A later `read_file` uses `tool_result`
+and shows only the citation. Both require current access to the session.
+
+**Additional disclosure.** Set `review_context = true` only for a disposable
+repository approved for sharing PR comparisons, reviews and job logs.
+The default is false. Paths, comments and output can contain sensitive data.
+
+| Entry point | Required source |
+| --- | --- |
+| **Ask about changes** | Files changed tab on an open same-repository PR. Both branch tips must match. The comparison includes up to 64 paths and change types since the merge base. |
+| **Ask about review** | Published, unresolved, visible comment on an open same-repository PR. Both branch tips and the comment version must match. Excludes suggestions, replies and pending reviews. |
+| **Investigate failure** | One completed nonzero-exit log page from a failed branch or PR attempt. Only rendered lines and up to four matching annotations. The log must outlive the entire agent session. |
+
+To share just the error, click its line number in Actions before choosing
+**Investigate failure**. You can also check **Share selected log lines only**
+in the composer. Adjust **From line** and **Through line** and check the
+preview. Numbering starts at 1 on each page and includes redacted lines.
+Crab checks the entire rendered page for sensitive content before sharing
+the selected output. Ranges exclude page annotations.
+
+For the API, supply both inclusive endpoints in `range`. Crab rejects a
+null, incomplete or out-of-page range and selections over 100 lines or
+4 KiB. Omit `range` for the page excerpt, which puts stderr first and
+can truncate output at either limit. Preview and initial attachment each
+read at most one stored log chunk (32 KiB), independent of job length.
+
+To preview any of these four sources, send `POST /selection` with
+`profile`, `branch`, `expected_head` and `selection`. Use the same writer
+session, CSRF token and repository ID as for `POST /sessions`. Preview
+reads the source without starting a session, spending a tool call or
+contacting the provider. The composer waits for edits to settle, refreshes
+on return to the tab and blocks sending if Crab withholds the source or
+cannot verify it. It does no background polling for the attachment.
+
+Check the returned `commit`, `truncated` and `omitted` fields. The excerpt
+is in `item.text`, `changes`, `body` or `lines` with `annotations`. A 409
+requires a fresh selection. Submit the same selection coordinates with
+`POST /sessions`. Crab checks access and reads the source again when the
+agent needs it. Preview grants no continuing access.
+
+Supply one optional `selection` in the execution request. Replace IDs and
+versions in these examples with the values from the source.
+
+```json
+[
+  {"kind":"file","path":"src/main.rs","start":1,"end":20},
+  {"kind":"comparison","pull":3,"base":"1111111111111111111111111111111111111111"},
+  {"kind":"review","pull":3,"thread":2,"version":1,"base":"1111111111111111111111111111111111111111"},
+  {"kind":"failure","run":"00000000-0000-4000-8000-000000000002","attempt":1,"job":"test","cursor":0},
+  {"kind":"failure","run":"00000000-0000-4000-8000-000000000003","attempt":1,"job":"verify","cursor":1,
+   "range":{"start":7,"end":9},
+   "comparison":{"pull":3,"base":"1111111111111111111111111111111111111111","tested":"2222222222222222222222222222222222222222"}}
+]
+```
+
+For a comparison or comment, use the PR head ref as `branch`, its commit
+as `expected_head` and the base branch tip as `base`. Crab computes the
+merge base. For **Ask about changes**, Crab checks both tips before and
+after reading the comparison. The encoded `changes` array fits in 8 KiB,
+including brackets, commas and escaped filenames. Entries contain only a
+path and change type. Crab marks the list truncated when it omits paths
+and stops if no eligible paths remain. The agent can request files at the
+head under the regular read policy.
+
+For a branch failure, select the exact branch and commit of the run and
+omit `comparison`. For a PR failure, select the PR head as above. Set
+`comparison.tested` to the private merge commit tested by Actions.
+Crab matches the attempt, PR number, base, head and tested commit. The
+PR must still be open in the same repository. Both tips must still match
+before inference and approval. Fork and merge queue runs are excluded.
+Develop proposes a separate draft against the head branch. The failed
+attempt keeps its result.
+
+The initial attachment consumes one tool call. Crab saves the excerpt
+before inference. A changed review or unavailable source interrupts the
+turn. The model has no tool for requesting other threads or log pages.
+
+## Review private text changes
+
+**Experimental.** Keep `review_edits` off outside disposable qualification
+repositories. For optional offline commands see [the isolated trial](#run-an-offline-command).
+Do not interpret model text as a test result. Ordinary publication can notify users and
+trigger workflows.
+
+1. Set `review_edits = true` on the execution profile before creating a new
+   session. Check for `edit_files` in capabilities. Select **Develop** in
+   **Agents** or send `mode` set to `develop`. Crab captures the exact
+   selected commit. Only the session can use that hidden root. From an
+   issue, choose **Implement with Agent** to pin the issue version and
+   include its reference in the draft text before approval.
+2. Review `GET /sessions/{id}/changes?revision=R` after completion. Set `R`
+   to the `revision` from `GET /sessions/{id}`. The response includes
+   the workspace revision, original and replacement contents, target branch,
+   commit message and PR text. `current_head` and `branch_exists` report
+   the base tip and whether the destination exists in the same Git view.
+   Load [every page](#load-the-complete-review) before approval. A follow-up
+   invalidates the previous proposal.
+3. Confirm the reviewed digest with `POST /sessions/{id}/publish`. Supply
+   only `request_id`, `revision` and `digest`. A successful response contains
+   `commit` and `pull`. The branch name is `agents/<session-uuid>`. Before
+   saving a new approval, Crab returns 409 if the base moved or disappeared
+   or the destination already exists. Start a new session for a fresh diff.
+4. After a lost reply, choose **Check publication**. For API clients, send
+   the original approval body to `POST /sessions/{id}/publish/check`.
+   This can record a confirmed result in private history. It cannot approve
+   a proposal, publish a branch or create a PR. Reload changes for the
+   saved state. Check again if the original request could still be running.
+
+| Check result | Next action |
+| --- | --- |
+| Both fields null | No confirmed Git receipt yet. Only retry after review if the base is current and the destination is free. |
+| Commit, null pull | Open the published commit. If the comparison is current, choose **Retry draft PR** after review. |
+| Commit and pull number | Open the PR. The original submission is still recoverable after branch movement. |
+| `comparison_changed` | The PR owner rejected this comparison. Keep the published branch. Choose **Review current branch comparison** to inspect both tips before creating a PR manually. |
+| `open_pull_exists` | Inspect the existing pull request for these branches. |
+
+A branch name alone never proves publication. Even when the destination
+exists, use the original approval to check for a receipt. A check before
+approval returns two null fields even if the base moved.
+
+A null field means the effect is unconfirmed. Retry with the **same**
+approval body at `POST /sessions/{id}/publish` and a current login.
+Crab keeps the original file-command and draft submission IDs. A confirmed
+draft rejection releases the publication hold so the author can delete the
+conversation. Neither deletion nor recovery rewrites the published branch.
+
+### Inspect workspace paths
+
+In Develop, Pi can call `list_files` with a repository-relative directory
+or `""` for the root. Each call counts as one tool attempt. Crab seeks
+through up to 64 Git blobs plus one lookahead without reading file bodies,
+then merges private additions and deletions in path order. Each `files`
+array contains at most 64 paths and fits in 8 KiB encoded.
+
+When a result has `next`, Pi can pass that number as `cursor` for the same
+directory and workspace revision. A page can be empty and still have
+more entries. The private receipt holds the raw seek path, including when
+the last entry was filtered. A boundary over 4 KiB stops the listing with
+`listing_limit`. An unknown cursor, another directory or a changed workspace
+returns `stale_listing`. Restart by omitting the cursor.
+
+The author's `file_list` event shows the directory, workspace revision,
+returned paths and `truncated` flag. Expanding it in **Tool activity**
+reads the saved page without another request. A path listing cannot verify
+content or provide an edit version. Pi must use `read_workspace` for that.
+
+### Check what Pi read
+
+In **Tool activity**, expand the path and revision under **Reading workspace
+file**. A successful `read_workspace` result includes `workspace_path`.
+The author's `workspace_read` event contains that `path`, the workspace
+`revision`, the full-file `version` and the exact `text` returned to Pi.
+An empty string is an empty file. A missing file has null text and version
+`absent`. Refusals remain `tool_result` events with an omission reason.
+
+An excerpt has a zero-based byte `offset` and a nullable `next` offset.
+Full reads have neither offset set. The browser shows inclusive byte
+positions starting at one. **Show escaped text** reveals line endings.
+Reopening a saved excerpt reads no Git data and never retrieves the
+private full-file snapshot.
+
+After an accepted batch, the `workspace` event names the distinct paths
+in `edited` or `imported`. Its `file_count` counts all paths still different
+from the pinned commit. A restored path appears in the batch even when
+that count falls to zero.
+
+### Load the complete review
+
+Each response includes `file_count` for the entire review and a sorted
+`files` array of complete before/after pairs. If the first page returns
+one of three files, request `GET /sessions/{id}/changes?revision=R&offset=1`.
+Keep the same revision and set `offset` to the number of files already
+received. Stop at `file_count`. An empty workspace returns zero files.
+
+When a pair exceeds the page budget, `files` is empty and `partial_file`
+contains the original in `before`. Fetch the same revision and offset
+with `&after=true` for the replacement in `partial_file.after`. Both
+responses must name the same path, expected blob and mode. The other
+side is null in each response. **Neither response represents a deletion
+or addition.** Count one file only after receiving both sides.
+
+A non-null side is a UTF-8 string or an object with `bytes` and `zlib`.
+For the latter, decode standard base64 and inflate a single zlib stream
+within the declared byte count (maximum 64 KiB). Require an exact length,
+a valid checksum, no trailing input and valid UTF-8. Preserve any byte
+order mark and line endings. Discard the review on a decoding error.
+
+All pages share one approval digest. Discard the partial review if a path
+repeats or if the digest, current head, `branch_exists`, publication
+receipts or file count change. Start again from the session detail.
+A stale revision, an invalid
+page boundary, `after=true` on an ordinary page or an unversioned request
+for a multi-page diff returns 409.
+The UI waits for the complete set before showing previews or approval.
+Publication rechecks every original against the pinned tree.
+
+### Edit a passage
+
+To change part of a file, ask Develop to replace a unique passage. After
+`read_workspace`, Pi can use `edit_files` with the same path, revision and
+file version. It sets `find` to the exact passage, `text` to its replacement
+and `delete` to false. An empty replacement removes only the passage.
+Omit `find` for creation or to replace or delete a file read in full.
+
+Larger or heavily escaped files return `truncated: true` with a full-file
+version and an excerpt of up to 4096 bytes. The response gives the zero-based
+byte `offset` and, when more remains, `next`. Pass `next` as `offset` to
+continue or set `start` to a one-based line number. Use only one selector.
+Crab saves the original privately. Pi receives only the requested excerpts.
+Each `find` must fit inside a single excerpt read at this revision and
+match exactly once in the entire file. Otherwise Crab refuses the batch.
+Whole-file replacements, imports and deletions cannot overwrite a file
+read in excerpts.
+
+Pi can change several passages in one file with a single read. Each
+operation uses the same file version. Crab finds all passages in the
+original text, so a replacement cannot create a match for another edit.
+Passages can touch but cannot overlap. A whole-file operation must be the
+only operation on that path.
+
+Crab refuses the entire batch if a passage is empty, unchanged, missing
+or matches more than once, including overlapping matches. Conflicting
+edits, stale versions and passage edits that leave a file unchanged also
+stop the batch. **Tool activity** shows the reason. A successful batch
+advances the workspace by one revision. Pi must read that revision before
+another partial replacement. Expand **Exact contents** to verify line
+endings and surrounding text before approval.
+
+Repeated reads of a path at the same revision give Pi one stable edit
+reference. If an edit or import fails a version check, Pi can correct the
+batch using references from its current reads. A stale revision requires
+fresh reads. The third refused batch in a turn stops inference with
+`budget`. The tool, token and spending limits can stop it earlier.
+
+Each accepted edit or import reports `file_count`, the number of paths
+that still differ from the pinned commit. Restoring the exact original
+bytes or deleting a newly added file removes that path from the diff
+and frees its review space. A batch that leaves the workspace unchanged
+returns `unchanged_files` without advancing the revision. As with other
+refusals, the tool attempt still counts. A zero-file workspace cannot
+be proposed or published.
+
+The pilot limits ordinary UTF-8 files to 64 KiB each, eight operations per
+edit and 24 changed files. Files over 20 KiB or over 23 KiB as JSON strings
+must fit in 23 KiB of base64 after zlib compression. Poorly compressible
+files can reach this limit sooner. The encoded workspace manifest has a 24 KiB
+limit. Original and replacement text, paths and file metadata have a
+separate 48 KiB review budget. Each side must fit within 24 KiB after
+JSON encoding with the file metadata. Command captures still share 8 KiB.
+Each response reserves 8 KiB of its 32 KiB for the proposal and other
+metadata. At most four pages are needed. The 4 KiB model
+argument limit applies to the request. File and review limits apply to
+the complete result. Shared history limits can bind first. Secret paths,
+workflow and policy files, pointers, symlinks and submodules are excluded.
+Each acknowledged edit records the manifest digest against immutable
+decisions and private tool results. Review reads
+the retained tree again and checks original blob IDs and modes. Expiry
+retires the hidden root independently of the published branch.
+
+## Run an offline command
+
+**Qualification only.** Use synthetic repositories. A command can read
+the entire captured checkout, including files omitted by the excerpt tools.
+Up to 4 KiB of combined stdout and stderr can go to the model. Recognizable
+credentials and terminal controls cause withholding of the output. This
+screen cannot detect arbitrary encodings or fragments. Keep real secrets,
+private datasets and unrelated code out of the trial repository.
+
+1. Prepare the [dedicated execution host](../CELLAR.md#agent-command-qualification).
+   Set `review_edits = true` and `sandbox_catalog` to the lowercase SHA-256
+   of the exact signed JSON bytes on the same `[agent_profiles.execution]`
+   table. Omitting the pin disables commands. For longer builds, set
+   `command_seconds = 90` on that table, for example. Only pinned profiles
+   accept this option. Choose an integer from 1 to 480. The default is 30.
+   Reapprove changed profiles and start a new conversation.
+2. Check that the profile advertises `run_command` and `import_files`. Choose
+   **Develop** and expand **Limits** to confirm the per-command budget.
+   Ask the agent to reproduce a failing test, fix the file with `edit_files`
+   and repeat the test. Ask mode never exposes the command tool.
+3. In **Review changes**, expand **Offline commands** to compare each
+   command with its exit, timeout, output and omissions for this workspace
+   revision. The review counts outdated results separately. Choose **View
+   last outdated result** to focus the latest one in the conversation.
+   **Skipped** means validation or checkout refused the command. If Pi
+   requested the wrong revision, the refusal appears on the revision
+   that was current when Crab rejected it.
+   **Unavailable** indicates a capacity limit. A profile without command
+   support shows a separate notice.
+4. If Crab reports `command_unknown`, inspect the saved command before
+   choosing **Resume from checkpoint**. The command may have run. Crab pauses the session
+   and records the missing outcome. Resuming lets Pi make another decision,
+   which could include requesting another command.
+5. After publication, choose **View pull request checks**. A guest exit
+   is advisory and does not satisfy branch checks.
+
+API clients can compare `command_call` and `command_result` by workspace
+revision. A null exit means no confirmed exit. A validation refusal before
+dispatch appears as a `tool_result` with an omission reason.
+
+With `checkout_space`, the guest skipped the command because the pack
+or expanded checkout exceeded its disk budget. Retrying the same tree on
+the same runner will not free space. Ask the operator to check the
+[runner overlay and expansion limit](../CELLAR.md#agent-command-qualification).
+
+Commands accept one shell line of up to 2,048 bytes. A fresh offline
+guest receives the pinned commit and acknowledged edits for each command.
+The model cannot change the timeout. Allocation and observation have
+60 seconds of additional time, giving the default command a 90-second
+window. The session deadline can shorten both. Crab discards the guest
+after every command. Stop or delete the session to revoke access and
+request cleanup.
+
+### Import generated text
+
+1. Ask the agent to name up to eight distinct repository paths in
+   `run_command.outputs`. After a successful exit Crab saves all requested
+   files together or refuses the entire capture. The timeline lists captured
+   paths. The workspace and its revision stay unchanged.
+2. The agent can call `read_workspace` for each destination, then
+   `import_files` with the current `revision`, the returned `capture` digest
+   and a `files` array of `path` and `expected` version pairs. Use `absent`
+   for a new file. The next command or accepted edit invalidates the capture.
+3. Check the imported paths in the timeline and review the actual contents
+   before publishing. Run tests again at the new revision. Only imported
+   files persist in the workspace.
+
+The capture limit is 8 KiB of UTF-8 text in total and 12 KiB encoded.
+The ordinary edit rules apply. Existing modes must match and new files
+must be non-executable. A missing, linked, unsafe or oversized file gives
+`capture_refused`. Insufficient journal space gives `capture_limit`.
+The private journal holds the captured bytes until cleanup, including
+unselected files. The capture receipt sends paths and a digest to Pi.
+Command output and subsequent reads can still disclose content to the model.
+
+### Inspect a running HTML change
+
+Use the [signed browser image](../CELLAR.md#offline-agent-browser-trial)
+and set `browser_preview = true` under `[agent_profiles.execution]`. Both
+the catalog and the pinned profile must opt in. A new conversation is
+required. For the session author, `GET /changes` reports `browser_preview`
+on a completed, unapproved Develop session. The [review pane](../../packages/ui/docs/previews.md#preview-agent-changes)
+offers this action for a nonempty set of changes. Scripts run inside the guest.
+
+Choose a changed HTML file or an existing page such as `public/index.html`
+for a script or stylesheet change. On open, a saved edit takes precedence.
+A deletion blocks the page. An unchanged page must pass the same bounded
+text and disclosure checks as `read_workspace` at the retained commit.
+Use an ordinary UTF-8 `.html` or `.htm` file within the
+[workspace limits](#edit-a-passage), with no hidden
+path components. The check neither sends the page to Pi nor adds a tool
+call. A rejected path does not spend a view. The UI keeps the path in
+memory so the author can correct it.
+
+Use a fresh UUID for `{view}` under
+`/api/repos/{owner}/{name}/agents/sessions/{id}/previews/{view}`.
+Send the repository UUID and CSRF token as for publication. Each POST
+uses the unchanged conversation revision and an action object, for example
+
+```json
+{"revision":18,"action":{"type":"open","path":"index.html","workspace_revision":1}}
+```
+
+| Action | Required fields | Behavior |
+| --- | --- | --- |
+| `open` | `path`, `workspace_revision` | Start one offline guest for the selected HTML page at the reviewed revision. At most three views per conversation. |
+| `click` | `step`, `x`, `y` | Use the next step from 1 to 12 and zero-based coordinates in the 768 × 480 image. Repeat only the same coordinates for a retry. |
+| `close` | None | Disable this view and schedule retirement of its allocation. |
+
+A 202 accepts a control. Poll GET on the same path until `jpeg` holds a
+base64 JPEG for the requested `step` (initially zero). With `?after=N`
+the server omits unchanged pixels. A null image can also mean pending.
+Discard the image on a failed read or at `expires_ms`, whichever comes
+first. Reads require the original delegation and current author access.
+The URL alone grants no access. A closed view returns 404. Pixels and
+clicks stay outside model history, Git and the proposal digest.
+
 ## Search across repositories
 
 Open **Search code** from the global header, or **Search organization code**

@@ -133,6 +133,63 @@ ID with the same payload to recover its decision. A new ID represents a new
 mutation. Preserve request IDs and diagnostic logs when investigating uncertain
 writes; keep credentials and raw identity tokens out of logs.
 
+### Monitor Crab Agent
+
+Scrape `/metrics` on each server. The following process-local series use
+the `crab_agent_` prefix. No repository, actor, prompt or command labels
+are exported. Counters reset on restart.
+
+| Suffix | What to watch |
+| --- | --- |
+| `active_attempts`, `attempt_seconds` | Local claimed work and its duration, including cancelled attempts |
+| `missed_wakes_total{reason}` | Local notifications lost to listener lag, full worker capacity, unavailable repository routing or failed admission |
+| `retry_attempts_total` | Claims after an abandoned or failed attempt in the same turn, including explicit retries |
+| `claim_delay_seconds` | Age of the last journal update at claim time, including waits for a lost lease |
+| `first_decision_seconds` | Time after claim to the first new saved decision. Replay alone adds no sample |
+| `model_seconds`, `checkpoint_seconds` | Gateway through checkpoint or interruption, and successful worker writes including history sealing |
+| `tool_seconds`, `tool_output_bytes_total` | New tool observations through checkpoint and JSON bytes excluding captured files |
+| `reserved_microusd_total`, `decision_microusd_total` | Maximum charge entering the gateway and cost of newly acknowledged decisions before settlement |
+| `unconfirmed_calls_total` | Gateway calls that ended locally without an acknowledged decision, including cancellation |
+| `unconfirmed_writes_total{operation}` | Publish attempts without a receipt or budget writes that need reconciliation. See the operation labels below. |
+
+If claim delays rise, compare missed wakes on each peer. Check listener
+backlog for `lagged`, active slots for `capacity`, catalog readiness for
+`repository` and access, profile or claim conflicts for `admission`. A
+queued session schedules another wake before local delivery. A retry can
+replay saved decisions without another provider request. Correlate it
+with `model_seconds_count` before estimating new calls.
+
+The optional [Helm rules](helm/crab-server/README.md#install-baseline-alert-rules)
+aggregate samples per namespace and release. They add no repository reads.
+
+| Warning | Trigger | Response |
+| --- | --- | --- |
+| `CrabAgentWorkerPressure` | Every evaluation for five minutes finds a rise in `capacity` or `lagged` misses for the same reason over the preceding five minutes | Compare claim delays with available slots and listener backlog. An isolated miss can recover on the next wake. |
+| `CrabAgentUnconfirmedModelCall` | A rise in `unconfirmed_calls_total` over 15 minutes, including interrupted requests | Compare the original session and repository debit with provider usage before retrying. The warning clears when the rise leaves the window, even if a debit remains unresolved. |
+| `CrabAgentUnconfirmedPublication` | A rise over 15 minutes for `branch` or `draft` | Check [publication recovery](../CELLAR.md#restore-an-unconfirmed-publication) with the original approval. A receipt check cannot create a new effect. |
+| `CrabAgentBudgetReconciliation` | A rise over 15 minutes for `reservation` or `settlement` | Check the active hold, saved decision and both repository and organization debits against provider usage. |
+
+A publication attempt can lose its reply during the owner call or while
+saving the receipt. Server errors and cancellation count even if the write
+never committed. A client rejection, a known draft rejection and **Check
+publication** do not increment the counter.
+
+A `reservation` warning covers the interval from the first debit attempt
+until gateway entry. An ordinary budget denial with a confirmed release of
+any local hold raises no warning. A `settlement` warning follows a saved
+model decision when the worker cannot confirm all applicable ledgers.
+A later successful retry leaves the original observation in the counter.
+Warnings count attempts, so use the durable records to identify work
+still pending.
+
+Abrupt process death can prevent the local counter from advancing. After a crash check
+the [repository debit](../CELLAR.md#drain-the-agent-pilot), provider and
+saved session status before authorizing further spend. The
+maximum reservation normally exceeds the final charge. Subtracting these
+counters cannot establish outstanding debt. Only the durable ledgers govern
+admission. Check [drain status](../CELLAR.md#drain-the-agent-pilot) separately
+for waiting sessions, publication and cleanup.
+
 ## Manage membership and sessions
 
 Use **Settings → Members** or `repository set-members` to update

@@ -572,6 +572,27 @@ export function PullDetail({
               tab={tab}
               onJumpToMerge={jumpToMerge}
             >
+              {canShowDescriptionDrawer &&
+                repo.agent_review_context &&
+                data.state === "open" &&
+                !data.head_repository &&
+                data.head_ref &&
+                data.head_oid &&
+                data.base_oid && (
+                  <Button asChild size="sm" variant="outline">
+                    <Link
+                      href={repoHref(repo, {
+                        view: "agents",
+                        from_comparison: String(data.number),
+                        from_branch: data.head_ref,
+                        at: data.head_oid,
+                        review_base: data.base_oid,
+                      })}
+                    >
+                      Ask about changes
+                    </Link>
+                  </Button>
+                )}
               {canShowDescriptionDrawer && (
                 <Button
                   type="button"

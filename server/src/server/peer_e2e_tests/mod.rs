@@ -159,6 +159,7 @@ impl Host {
             downloads: None,
             pipelines: Default::default(),
             notification_email: None,
+            agent_profiles: vec![],
             outbound_webhooks: vec![],
             s3_gateway: None,
             s3: None,
@@ -230,6 +231,7 @@ impl Host {
             server.auth = auth;
             if let Some((h, Some(memory_bytes))) = fixture {
                 server.query_memory(memory_bytes);
+                server.agent_profiles = h.server.agent_profiles.clone();
                 server.s3 = h.server.s3.clone();
             }
             server.catalog = Some(catalog);
@@ -254,6 +256,7 @@ impl Host {
                 ));
             }
             let server = Arc::new(server);
+            crate::api::agents::listen(&server);
             {
                 let lose = lose_partial.clone();
                 peers = peers.merge(
@@ -685,6 +688,23 @@ pub(crate) async fn query_cluster_on(
     rustfs: bool,
     run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>),
 ) {
+    http_cluster(
+        peer_memory,
+        store,
+        rustfs,
+        None,
+        async move |h, hosts, _| run(h, hosts).await,
+    )
+    .await
+}
+
+pub(crate) async fn http_cluster(
+    peer_memory: &[u64],
+    store: crab_storage::Store,
+    rustfs: bool,
+    agent: Option<crate::AgentProfile>,
+    run: impl AsyncFnOnce(crate::tests::http::Harness, &mut Vec<Host>, &mut Option<Host>),
+) {
     let local = tempfile::tempdir().unwrap();
     let buckets: Box<dyn Fn() -> (Bucket, Bucket) + Send + Sync> = if rustfs {
         Box::new(rustfs_buckets())
@@ -704,9 +724,13 @@ pub(crate) async fn query_cluster_on(
         first.cells.owner.clone(),
         first.transport.stream_http.clone(),
     );
-    let mut harness =
-        crate::tests::http::Harness::with_query_fleet(first.cells.client.clone(), fleet, store)
-            .await;
+    let mut harness = crate::tests::http::Harness::with_query_fleet(
+        first.cells.client.clone(),
+        fleet,
+        store,
+        agent,
+    )
+    .await;
     // The coordinator borrows the owner's Cell client. Give it the matching
     // alarm receiver too so load tests can run the real queue dispatcher.
     harness.sql_work = Some(std::mem::replace(
@@ -736,16 +760,24 @@ pub(crate) async fn query_cluster_on(
     // cannot obscure the original request failure.
     use futures_util::FutureExt;
     let server = harness.server.clone();
-    let result = std::panic::AssertUnwindSafe(run(harness, &mut hosts))
+    let mut owner = Some(first);
+    let result = std::panic::AssertUnwindSafe(run(harness, &mut hosts, &mut owner))
         .catch_unwind()
         .await;
     server.cancellation.cancel();
     server.receives.close();
     server.receives.wait().await;
     for peer in hosts {
+        if let Some(server) = &peer.server {
+            server.cancellation.cancel();
+            server.receives.close();
+            server.receives.wait().await;
+        }
         peer.stop(ShutdownMode::Preserve).await;
     }
-    first.stop(ShutdownMode::Preserve).await;
+    if let Some(first) = owner {
+        first.stop(ShutdownMode::Preserve).await;
+    }
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
     }

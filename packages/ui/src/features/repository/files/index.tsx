@@ -32,7 +32,11 @@ import { storedContent } from "./content";
 import { enableCodeKeyboardScroll, type CodeThemes } from "@/lib/code-theme";
 import { short } from "@/lib/format";
 import { repoHref } from "@/lib/repository-route";
-import type { PostRenderPhase, TokenEventBase } from "@pierre/diffs";
+import type {
+  OnLineClickProps,
+  PostRenderPhase,
+  TokenEventBase,
+} from "@pierre/diffs";
 import { File } from "@pierre/diffs/react";
 import {
   CodeIcon,
@@ -71,6 +75,37 @@ type Props = {
   reviewCsrf?: string;
   write?: { branch: string };
 };
+
+function agentFile(name: string) {
+  try {
+    // The file view escapes percent signs and represents non-UTF-8 bytes
+    // as %XX. Agent readers require a lossless UTF-8 path.
+    return decodeURIComponent(name);
+  } catch {
+    return undefined;
+  }
+}
+
+function sourceLines() {
+  const match = window.location.hash.match(/^#L(\d+)(?:-L(\d+))?$/);
+  if (!match) return;
+  const start = Number(match[1]);
+  const end = Number(match[2] ?? start);
+  if (
+    Number.isSafeInteger(start) &&
+    Number.isSafeInteger(end) &&
+    start > 0 &&
+    end >= start
+  )
+    return { start, end };
+}
+
+function linkLines(start: number, end: number) {
+  const hash = start === end ? `#L${start}` : `#L${start}-L${end}`;
+  window.history.replaceState(null, "", hash);
+  // replaceState alone leaves the repository tabs on the previous line.
+  window.dispatchEvent(new HashChangeEvent("hashchange"));
+}
 
 const DEFAULT_BLAME_PANE_WIDTH = 48;
 
@@ -133,13 +168,22 @@ export function FileView({
   const previewState = state.data?.preview.state;
   const text =
     state.data?.preview.state === "inline" ? state.data.preview.text : null;
+  const lineCount = useMemo(
+    () => (text ? text.split("\n").length - Number(text.endsWith("\n")) : 0),
+    [text],
+  );
+  const agentPath =
+    repo.agent_enabled &&
+    write &&
+    text &&
+    state.data?.classification === "OrdinaryGit" &&
+    state.data.size <= 256 * 1024
+      ? agentFile(name)
+      : undefined;
+  const lines = sourceLines();
   const [presentation, setView] = useState<"code" | "preview">(() =>
     // A line permalink targets the source even when the file opens in a rich preview.
-    previewFirst &&
-    !position?.current?.source &&
-    !/^#L\d+$/.test(window.location.hash)
-      ? "preview"
-      : "code",
+    previewFirst && !position?.current?.source && !lines ? "preview" : "code",
   );
   const [storedPreviewUrl, setStoredPreviewUrl] = useState<string | null>(null);
   const view = storedFile
@@ -219,22 +263,30 @@ export function FileView({
     return sourceHost.current?.shadowRoot ?? sourceHost.current;
   }
 
-  function clearSourceTarget() {
-    sourceRoot()
-      ?.querySelectorAll("[data-code-symbol-target]")
+  function markLines(start: number, end: number) {
+    const root = sourceRoot();
+    if (!root) return;
+    root
+      .querySelectorAll("[data-code-symbol-target]")
       .forEach((element) => element.removeAttribute("data-code-symbol-target"));
+    // Never expand an overlong URL range or silently attach its first 100 lines.
+    if (end - start >= 100) return;
+    for (let n = start; n <= end; n++)
+      root
+        .querySelector(`[data-line="${n}"]`)
+        ?.setAttribute("data-code-symbol-target", "true");
   }
 
   function revealSourceLine(
     lineNumber: number,
+    end: number,
     behavior: ScrollBehavior = "instant",
   ) {
     const line = sourceRoot()?.querySelector<HTMLElement>(
       `[data-line="${lineNumber}"]`,
     );
     if (!line) return;
-    clearSourceTarget();
-    line.setAttribute("data-code-symbol-target", "true");
+    markLines(lineNumber, end);
     // The document owns vertical scrolling; Pierre owns horizontal source scroll.
     // scrollIntoView also moves that inner scrollport and clips line beginnings.
     const bounds = line.getBoundingClientRect();
@@ -250,13 +302,12 @@ export function FileView({
     setSymbolsOpen(true);
     revealSourceLine(
       symbol.line,
+      symbol.line,
       matchMedia("(prefers-reduced-motion: reduce)").matches
         ? "instant"
         : "smooth",
     );
-    window.history.replaceState(null, "", `#L${symbol.line}`);
-    // replaceState alone leaves the repository tabs on the previous line.
-    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    linkLines(symbol.line, symbol.line);
   }
 
   const options = useMemo(
@@ -286,10 +337,20 @@ export function FileView({
           if (code) code.scrollLeft = saved.left;
           return;
         }
-        const match = window.location.hash.match(/^#L(\d+)$/);
-        if (!match) return;
-        revealSourceLine(Number(match[1]));
+        const range = sourceLines();
+        if (range) revealSourceLine(range.start, range.end);
       },
+      onLineNumberClick: agentPath
+        ? ({ lineNumber, event }: OnLineClickProps) => {
+            const anchor = event.shiftKey
+              ? (sourceLines()?.start ?? lineNumber)
+              : lineNumber;
+            const start = Math.min(anchor, lineNumber);
+            const end = Math.max(anchor, lineNumber);
+            markLines(start, end);
+            linkLines(start, end);
+          }
+        : undefined,
       unsafeCSS: `
         [data-code-symbol-hover] { background: color-mix(in srgb, var(--warning) 10%, transparent); border-radius: 3px; cursor: pointer; }
         [data-code-symbol-target] {
@@ -317,7 +378,7 @@ export function FileView({
           }
         : {}),
     }),
-    [codeThemes, symbolLanguage, theme, position],
+    [codeThemes, symbolLanguage, theme, position, agentPath],
   );
   const activePreview: PreviewDescriptor | null =
     payloadSize === undefined
@@ -412,7 +473,7 @@ export function FileView({
                   {storedFile?.label ??
                     (content.preview.state !== "inline"
                       ? unavailablePreview[content.preview.state].title
-                      : `${content.preview.text === "" ? 0 : content.preview.text.split("\n").length - Number(content.preview.text.endsWith("\n"))} lines`)}
+                      : `${lineCount} lines`)}
                   {payloadSize !== undefined && (
                     <>
                       {" "}
@@ -442,6 +503,28 @@ export function FileView({
                       <CodeIcon data-icon="inline-start" />
                     </Button>
                   )}
+                {write && agentPath && (
+                  <Button asChild variant="outline" size="sm">
+                    <Link
+                      href={repoHref(repo, {
+                        view: "agents",
+                        from_file: agentPath,
+                        at: content.commit,
+                        from_branch: write.branch,
+                        from_line: String(lines?.start ?? 1),
+                        through_line: String(
+                          lines?.end ?? Math.min(100, lineCount),
+                        ),
+                      })}
+                    >
+                      {!lines
+                        ? "Ask about file"
+                        : lines.start === lines.end
+                          ? `Ask about line ${lines.start}`
+                          : `Ask about lines ${lines.start}–${lines.end}`}
+                    </Link>
+                  </Button>
+                )}
                 <Button asChild variant="outline" size="sm">
                   <a href={rawUrl}>{storedFile ? "Raw pointer" : "Raw"}</a>
                 </Button>

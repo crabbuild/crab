@@ -5,7 +5,7 @@ use super::{
     checkout::{self, Delivery, Source},
     loaded,
     network::{self, Endpoint},
-    sandbox::CLASS,
+    sandbox::{CLASS, approved},
     unix_now_ms,
 };
 use crate::server::Server;
@@ -159,15 +159,30 @@ struct Timer {
     id: String,
     pipe: ChildStdin,
     monitor: AbortHandle,
+    manifest: Option<String>,
     until: i64,
     deadline: Instant,
     // The connections of a job end with its lease.
     _network: Option<AbortOnDropHandle<()>>,
 }
 
+pub(super) enum Authority {
+    Actions(Arc<Directory>),
+    Agent { digest: String, expires_ms: i64 },
+}
+
+impl Authority {
+    fn class(&self) -> &'static str {
+        match self {
+            Self::Actions(_) => CLASS,
+            Self::Agent { .. } => super::agents::POOL.class,
+        }
+    }
+}
+
 pub(super) struct Watchdog {
     inner: Arc<dyn SandboxExecutor>,
-    approvals: Arc<Directory>,
+    authority: Authority,
     docker: reqwest::Client,
     key: VerifyingKey,
     image: String,
@@ -187,16 +202,14 @@ fn check_host(info: &Value, capacity: super::ActionCapacity, free: u64) -> Resul
         .as_u64()
         .is_none_or(|count| count < capacity.cpus)
     {
-        return Err(Error::Invalid(
-            "Actions requires four Docker CPUs per memory-4 slot",
-        ));
+        return Err(Error::Invalid("Insufficient Docker CPUs for sandbox slots"));
     }
     if info["MemTotal"]
         .as_u64()
         .is_none_or(|bytes| !capacity.fits_memory(bytes))
     {
         return Err(Error::Invalid(
-            "Insufficient Docker memory for Actions slots",
+            "Insufficient Docker memory for sandbox slots",
         ));
     }
     let args = info["Runtimes"]["runsc"]["runtimeArgs"].as_array();
@@ -215,11 +228,11 @@ fn check_host(info: &Value, capacity: super::ActionCapacity, free: u64) -> Resul
         .filter(|bytes| *bytes >= capacity.overlay_bytes_per_slot && overlays.next().is_none())
         .and_then(|bytes| bytes.checked_mul(u64::from(capacity.slots)))
         .ok_or(Error::Invalid(
-            "Actions requires one runsc root overlay of at least 64 GiB per slot",
+            "Sandbox slots require one runsc root overlay meeting the instance disk limit",
         ))?;
     if free < required {
         return Err(Error::Invalid(
-            "Insufficient free Docker disk for Actions slots",
+            "Insufficient free Docker disk for sandbox slots",
         ));
     }
     Ok(())
@@ -239,7 +252,7 @@ fn check_image(info: &Value) -> Result<()> {
 
 impl Watchdog {
     pub(super) async fn install(
-        approvals: Arc<Directory>,
+        authority: Authority,
         key: VerifyingKey,
         image: &str,
         fence: &str,
@@ -248,12 +261,18 @@ impl Watchdog {
         server: Arc<OnceLock<Weak<Server>>>,
         closing: CancellationToken,
     ) -> Result<Arc<Self>> {
-        let digest = super::sandbox::configuration();
+        let digest = match authority {
+            Authority::Actions(_) => super::sandbox::configuration(),
+            Authority::Agent { .. } => {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest("crab/agent/sandbox/v1"))
+            }
+        };
         let inner =
             cellule_container::ChildExecutor::native_with_executions(digest).map_err(Error::sdk)?;
         let host = Arc::new(Self {
             inner: Arc::new(inner),
-            approvals,
+            authority,
             docker: engine()?,
             key,
             image: image.to_owned(),
@@ -273,11 +292,19 @@ impl Watchdog {
     // Each server reads its approvals on its own. This one can still miss a new
     // approval that another one has used already.
     async fn check_start(&self, labels: &Value) -> Result<()> {
-        let approvals = self.approvals.current();
-        let earliest = unix_now_ms()?.saturating_add(1);
-        if !approvals.ids().any(|id| {
-            *labels == super::executor::approved(id) && approvals.covers_ticket(id, earliest)
-        }) {
+        let allowed = match &self.authority {
+            Authority::Actions(directory) => {
+                let approvals = directory.current();
+                let earliest = unix_now_ms()?.saturating_add(1);
+                approvals
+                    .ids()
+                    .any(|id| *labels == approved(id) && approvals.covers_ticket(id, earliest))
+            }
+            Authority::Agent { digest, expires_ms } => {
+                *expires_ms > unix_now_ms()? && *labels == approved(digest)
+            }
+        };
+        if !allowed {
             return Err(Error::Invalid(
                 "This server does not have the approval of the run",
             ));
@@ -308,6 +335,13 @@ impl Watchdog {
             .map_err(Error::sdk)?;
         check_host(&host, self.capacity, free)?;
         check_image(&runner)?;
+        if matches!(self.authority, Authority::Agent { .. })
+            && runner["Config"]["WorkingDir"] != "/tmp/job"
+        {
+            return Err(Error::Invalid(
+                "AgentSandbox needs a writable /tmp/job working directory",
+            ));
+        }
         for (info, id) in [(runner, &self.image), (fence, &self.fence)] {
             if info["Id"] != *id || info["Os"] != "linux" || info["Architecture"] != self.platform {
                 return Err(Error::Invalid(
@@ -328,8 +362,7 @@ impl Watchdog {
     }
 
     async fn containers(&self, scope: &str, all: bool) -> Result<Value> {
-        let filters =
-            json!({"label":[format!("cellule.cell={scope}"),format!("cellule.class={CLASS}")]});
+        let filters = json!({"label":[format!("cellule.cell={scope}"),format!("cellule.class={}",self.authority.class())]});
         let request = self
             .docker
             .get("http://localhost/containers/json")
@@ -350,8 +383,7 @@ impl Watchdog {
     }
 
     // A large commit takes longer than one request, so the job asks again.
-    async fn source(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<Delivery> {
-        let sources = Source::verify(ticket, scope, &self.key)?;
+    async fn source(self: &Arc<Self>, scope: &str, sources: Vec<Source>) -> Result<Delivery> {
         let start = || {
             let (host, scope) = (self.clone(), scope.to_owned());
             let work = AbortOnDropHandle::new(tokio::spawn(async move {
@@ -383,12 +415,23 @@ impl Watchdog {
         let server = self.server.get().and_then(Weak::upgrade);
         let server = server.ok_or(Error::Unavailable)?;
         let rows = self.containers(scope, false).await?;
-        let id = target(&rows, scope, &self.image)?;
+        let id = target(&rows, scope, &self.image, self.authority.class())?;
         let approval = rows[0]["Labels"]["cellule.user.approval"].as_str();
-        let approvals = self.approvals.current();
-        let private = approval.and_then(|approval| approvals.actions(approval));
-        let private = private.ok_or(Error::RequestConflict)?;
-        checkout::deliver(&server, &self.docker, &id, sources, private).await
+        match &self.authority {
+            Authority::Actions(directory) => {
+                let approvals = directory.current();
+                let private = approval
+                    .and_then(|a| approvals.actions(a))
+                    .ok_or(Error::RequestConflict)?;
+                checkout::deliver(&server, &self.docker, &id, sources, private).await
+            }
+            Authority::Agent { digest, expires_ms }
+                if approval == Some(digest) && *expires_ms > unix_now_ms()? =>
+            {
+                checkout::deliver(&server, &self.docker, &id, sources, &[]).await
+            }
+            _ => Err(Error::AccessDenied),
+        }
     }
 
     async fn arm(self: &Arc<Self>, scope: &str, ticket: &[u8]) -> Result<()> {
@@ -398,6 +441,15 @@ impl Watchdog {
         self.key
             .verify_strict(message.as_bytes(), &signature)
             .map_err(Error::sdk)?;
+        self.arm_until(scope, until, None).await
+    }
+
+    async fn arm_until(
+        self: &Arc<Self>,
+        scope: &str,
+        until: i64,
+        manifest: Option<String>,
+    ) -> Result<()> {
         let now = Instant::now();
         let remaining = until.saturating_sub(unix_now_ms()?);
         if !(1..=super::repository::actions::reports::LEASE_MS).contains(&remaining) {
@@ -405,20 +457,32 @@ impl Watchdog {
         }
         let deadline = now + Duration::from_millis(remaining as u64);
         let rows = self.containers(scope, false).await?;
-        let id = target(&rows, scope, &self.image)?;
+        let id = target(&rows, scope, &self.image, self.authority.class())?;
         let approval = rows[0]["Labels"]["cellule.user.approval"].as_str();
-        let approvals = self.approvals.current();
-        // A delayed ticket may reach a runner whose approval has expired.
-        let endpoints = approval
-            .filter(|id| approvals.covers_ticket(id, until))
-            .and_then(|id| approvals.network(id));
-        let endpoints: Arc<[Endpoint]> = endpoints.ok_or(Error::RequestConflict)?.into();
+        let endpoints: Arc<[Endpoint]> = match &self.authority {
+            Authority::Actions(directory) => {
+                let approvals = directory.current();
+                // A delayed ticket may reach a runner whose approval has expired.
+                approval
+                    .filter(|id| approvals.covers_ticket(id, until))
+                    .and_then(|id| approvals.network(id))
+                    .map(Arc::from)
+                    .ok_or(Error::RequestConflict)?
+            }
+            Authority::Agent { digest, expires_ms }
+                if approval == Some(digest) && until <= *expires_ms =>
+            {
+                Arc::from([])
+            }
+            _ => return Err(Error::AccessDenied),
+        };
         let mut timers = self.timers.lock().await;
         if Instant::now() >= deadline {
             return Err(Error::Expired);
         }
         if let Some(timer) = timers.get_mut(scope) {
             if timer.id != id
+                || timer.manifest != manifest
                 || timer.monitor.is_finished()
                 || timer.until <= unix_now_ms()?
                 || timer.deadline <= Instant::now()
@@ -452,6 +516,7 @@ impl Watchdog {
                 monitor: monitor.abort_handle(),
                 id,
                 until,
+                manifest,
                 deadline,
                 _network: network,
             },
@@ -589,12 +654,12 @@ pub(super) async fn attach(
     })
 }
 
-fn target(rows: &Value, scope: &str, image: &str) -> Result<String> {
+fn target(rows: &Value, scope: &str, image: &str, class: &str) -> Result<String> {
     let Some([row]) = rows.as_array().map(Vec::as_slice) else {
         return Err(Error::RequestConflict);
     };
     if row["Labels"]["cellule.cell"] != scope
-        || row["Labels"]["cellule.class"] != CLASS
+        || row["Labels"]["cellule.class"] != class
         || row["ImageID"] != image
         || row["State"] != "running"
     {
@@ -645,9 +710,63 @@ impl SandboxExecutor for Watchdog {
                     .transpose()
             };
             let scope = context.identity().map(|identity| identity.scope.as_str());
+            if matches!(self.authority, Authority::Agent { .. }) {
+                if start && input["options"]["enable_internet"] != false {
+                    return Err(Error::AccessDenied.into());
+                }
+                if operation == "container.exec_output" {
+                    let scope = scope.ok_or(Error::AccessDenied)?;
+                    let bytes = ticket("agent")?.ok_or(Error::AccessDenied)?;
+                    let grant =
+                        checkout::AgentGrant::verify(&bytes, scope, &self.key, unix_now_ms()?)?;
+                    self.arm_until(scope, grant.until, Some(grant.manifest.clone()))
+                        .await?;
+                    if let Some((step, x, y)) = grant.click {
+                        // Only a signed coordinate reaches the guest. Rebuild the
+                        // fixed writer here so the caller cannot select an argv.
+                        let slot = super::executor::slot(&format!("preview-{step}"));
+                        let writer = "import os,sys; p=sys.argv[1]; t=p+'.'+str(os.getpid()); open(t,'x').write(sys.argv[2]); os.replace(t,p)";
+                        let cmd = json!([
+                            "/usr/bin/python3",
+                            "-I",
+                            "-S",
+                            "-c",
+                            writer,
+                            slot,
+                            json!([x, y]).to_string()
+                        ]);
+                        let request = json!({"options":{"cmd":cmd},"max_bytes":1024});
+                        let output = self
+                            .inner
+                            .clone()
+                            .execute(context, operation, request)
+                            .await?;
+                        if output["exit_code"] != 0 {
+                            return Err(Error::Unavailable.into());
+                        }
+                        return Ok(json!({"exit_code":0,"source":Delivery::Ready}));
+                    }
+                    if self
+                        .sources()
+                        .get(scope)
+                        .is_some_and(|work| matches!(work.peek(), Some(Some(Delivery::Ready))))
+                    {
+                        return Ok(json!({"exit_code":0,"source":Delivery::Ready}));
+                    }
+                    let server = self
+                        .server
+                        .get()
+                        .and_then(Weak::upgrade)
+                        .ok_or(Error::Unavailable)?;
+                    let source = grant.source(&server).await?;
+                    let delivery = self.source(scope, vec![source]).await?;
+                    return Ok(json!({"exit_code":0,"source":delivery}));
+                }
+            }
             if let Some(ticket) = ticket("source")? {
                 let scope = scope.ok_or(Error::RequestConflict)?;
-                let source = self.source(scope, &ticket).await?;
+                let sources = Source::verify(&ticket, scope, &self.key)?;
+                let source = self.source(scope, sources).await?;
                 return Ok(json!({"exit_code":0,"source":source}));
             }
             let ticket = ticket("lease")?;

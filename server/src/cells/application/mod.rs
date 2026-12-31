@@ -17,14 +17,15 @@ use uuid::Uuid;
 
 use super::billing;
 use super::{
-    Address, Error, Result, actions, catalog, directory, organization, package_registry,
+    Address, Error, Result, actions, agents, catalog, directory, organization, package_registry,
     package_registry_catalog, repository, tenant, timing, xet_index,
 };
 
 mod action_dispatch;
 #[cfg(test)]
-mod action_output_tests;
+pub(in crate::cells) mod action_output_tests;
 mod action_recovery;
+mod agent_recovery;
 mod artifact_transfer;
 mod catalog_recovery;
 mod dataset_recovery;
@@ -73,7 +74,7 @@ pub(crate) struct Transaction<'a> {
 }
 
 impl<'a> Transaction<'a> {
-    fn alarm(storage: &'a Storage, now_ms: i64) -> Self {
+    pub(in crate::cells) fn alarm(storage: &'a Storage, now_ms: i64) -> Self {
         Self {
             storage,
             now_ms,
@@ -89,6 +90,11 @@ impl<'a> Transaction<'a> {
     #[cfg(test)]
     pub(super) fn wait(&mut self, ms: i64) {
         self.now_ms += ms;
+    }
+
+    #[cfg(test)]
+    pub(super) fn alarm_deadline(&self) -> Result<Option<i64>> {
+        self.storage.get_alarm().map_err(Error::sdk)
     }
 
     pub(crate) fn owner_epoch(&self) -> Result<u64> {
@@ -452,7 +458,7 @@ pub(crate) struct Reply {
     pub output: Value,
 }
 
-async fn command_from_alarm<C: Mutation>(
+pub(super) async fn command_from_alarm<C: Mutation>(
     context: &Context,
     target: Address,
     input: C::Input,
@@ -537,6 +543,7 @@ async fn request_bytes(
 }
 
 pub(crate) struct RepositoryHost {
+    pub(super) agent_host: Option<Arc<super::enrollment::AgentHost>>,
     pub(super) executor: Option<Arc<super::enrollment::Enrollment>>,
     pub(super) publications: Arc<super::loaded::Publications>,
     pub(super) local: Arc<LocalOwner>,
@@ -551,6 +558,7 @@ struct ApplicationCell {
     opening: Vec<tokio::sync::Mutex<()>>,
     // Keeps an ActionRun loaded while its jobs run.
     running: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    alarm_cursor: std::sync::atomic::AtomicUsize,
     class: &'static str,
     owner: Option<Arc<RepositoryHost>>,
     database_budget: Option<u64>,
@@ -581,6 +589,8 @@ pub(crate) struct OwnerProof {
 /// to learn its owner, which reveals none of them. A Cell in the process that
 /// asks hands its proof over here instead.
 pub(crate) struct LocalOwner {
+    pub(super) agent_server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
+    pub(super) agent_wakes: tokio::sync::broadcast::Sender<agents::Wake>,
     node: OwnerNode,
     lookups: Mutex<HashMap<Uuid, oneshot::Sender<OwnerProof>>>,
     pub(super) loaded: Arc<super::loaded::LoadedCells>,
@@ -590,6 +600,8 @@ impl LocalOwner {
     pub(crate) fn new(node: OwnerNode) -> Arc<Self> {
         Arc::new(Self {
             node,
+            agent_server: Default::default(),
+            agent_wakes: tokio::sync::broadcast::channel(32).0,
             lookups: Mutex::default(),
             loaded: Arc::default(),
         })
@@ -661,11 +673,47 @@ impl Cell for ApplicationCell {
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == repository::CLASS => {
-                    let sql = sql_alarm(&context, self.owner.as_deref()).await;
-                    let transfers = issue_transfer_recovery::alarm(&context).await;
-                    action_recovery::repository(&context, self.owner.as_deref()).await?;
-                    transfers?;
-                    sql?;
+                    // Attempt each domain even if a peer fails. Rotate the first
+                    // slot while resident. Only the deadlines need to survive eviction.
+                    const DOMAINS: usize = 4;
+                    let first = self
+                        .alarm_cursor
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        % DOMAINS;
+                    let mut result = Ok(());
+                    for offset in 0..DOMAINS {
+                        let next = match (first + offset) % DOMAINS {
+                            0 => issue_transfer_recovery::alarm(&context).await,
+                            1 => agent_recovery::repository(&context, self.owner.as_deref()).await,
+                            2 => action_recovery::repository(&context, self.owner.as_deref()).await,
+                            _ => sql_alarm(&context, self.owner.as_deref()).await,
+                        };
+                        result = result.and(next);
+                    }
+                    result?;
+                    return Ok(Output::Done);
+                }
+                Invocation::Alarm { .. } if self.class == agents::CLASS => {
+                    let host = self.owner.as_ref().and_then(|h| h.agent_host.as_deref());
+                    if agents::drive(&context, host).await? {
+                        return Ok(Output::Done);
+                    }
+                    let server = self
+                        .owner
+                        .as_ref()
+                        .and_then(|h| h.local.agent_server.get())
+                        .and_then(std::sync::Weak::upgrade);
+                    if agents::collect(&context, server.as_deref()).await? {
+                        return Ok(Output::Done);
+                    }
+                    let now = super::unix_now_ms()?;
+                    let storage = context.storage()?;
+                    let wake = storage
+                        .transaction_sync(|s| Ok(agents::alarm(&Transaction::alarm(s, now))?))?;
+                    if let (Some(wake), Some(host)) = (wake, &self.owner) {
+                        storage.sync().await?;
+                        let _ = host.local.agent_wakes.send(wake);
+                    }
                     return Ok(Output::Done);
                 }
                 Invocation::Alarm { .. } if self.class == actions::CLASS => {
@@ -759,6 +807,11 @@ impl Cell for ApplicationCell {
                         &transaction,
                         key,
                         request.operation == actions::Start::ID && request.mutation.is_some(),
+                    )?,
+                    Address::AgentSession(key) => agents::initialize(
+                        &transaction,
+                        key,
+                        request.operation == agents::Start::ID && request.mutation.is_some(),
                     )?,
                     Address::Repository(id) => {
                         if !self.identified.load(Ordering::Relaxed)
@@ -937,6 +990,9 @@ fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> 
             Address::PackageRegistryCatalog => {
                 package_registry_catalog::dispatch_read(context, request.operation, request.input)?
             }
+            Address::AgentSession(key) => {
+                agents::read(context, key, request.operation, request.input)?
+            }
             Address::ActionRun(key) => {
                 actions::read(context, key, request.operation, request.input)?
             }
@@ -1009,6 +1065,9 @@ fn execute_one(context: &mut Transaction<'_>, request: Request, prune: bool) -> 
             request.operation,
             request.input,
         ),
+        Address::AgentSession(key) => {
+            agents::write(application, key, request.operation, request.input)
+        }
         Address::ActionRun(key) => {
             actions::write(application, key, request.operation, request.input)
         }
@@ -1044,6 +1103,7 @@ fn command_receipts(target: Address) -> &'static str {
     match target {
         Address::Repository(_) => "repository_command_receipts",
         Address::ActionRun(_) => "action_run_receipts",
+        Address::AgentSession(_) => "agent_session_receipts",
         Address::Directory => "directory_command_receipts",
         Address::Organization(_) => "organization_command_receipts",
         Address::Tenant(_) => "tenant_command_receipts",
@@ -1095,6 +1155,9 @@ fn revision(context: &Transaction<'_>, target: Address) -> Result<u64> {
         Address::Repository(_) => {
             "SELECT app_revision FROM repository_identity WHERE singleton = 1"
         }
+        Address::AgentSession(_) => {
+            "SELECT app_revision FROM agent_session_identity WHERE singleton = 1"
+        }
         Address::ActionRun(_) => "SELECT app_revision FROM action_run_identity WHERE singleton = 1",
         Address::Directory => "SELECT app_revision FROM directory_identity WHERE singleton = 1",
         Address::Organization(_) => {
@@ -1137,6 +1200,7 @@ pub(crate) fn compiled_with_xet_limit(
     owner: Option<Arc<RepositoryHost>>,
     xet_limit: u64,
 ) -> Result<Arc<dyn Application>> {
+    let agent_owner = owner.clone();
     let run_owner = owner.clone();
     let registry = Registry::new(|context, event| {
         Box::pin(async move {
@@ -1214,6 +1278,14 @@ pub(crate) fn compiled_with_xet_limit(
         .cell(package_registry_catalog::CLASS, |_, _| {
             Ok(Arc::new(ApplicationCell {
                 class: package_registry_catalog::CLASS,
+                ..Default::default()
+            }))
+        })
+        .map_err(Error::sdk)?
+        .cell(agents::CLASS, move |_, _| {
+            Ok(Arc::new(ApplicationCell {
+                class: agents::CLASS,
+                owner: agent_owner.clone(),
                 ..Default::default()
             }))
         })
