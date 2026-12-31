@@ -11,7 +11,8 @@ use super::{
     },
     unix_now_ms,
 };
-use crate::actions::plan::{Cron, TagPattern, runner_label};
+use crate::actions::plan::{TagPattern, runner_label};
+use crab_server_actions_plan::cron::Cron;
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
