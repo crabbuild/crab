@@ -6,7 +6,10 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,7 +23,7 @@ use tokio::{sync::OnceCell, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use super::GitError;
-use crate::metrics::Metrics;
+use crate::metrics::{FetchMetrics, FetchPhase, Metrics};
 
 /// How long a pack stays for later clients.
 const KEPT: Duration = Duration::from_secs(5 * 60);
@@ -29,10 +32,13 @@ const MAX_KEPT: usize = 64;
 
 /// All that decides which objects a pack holds.
 ///
-/// What a commit reaches never changes, so the pack stays right when refs move. Each
-/// request still has to prove that it may see its wants.
+/// Clones can reuse an immutable tip across ref movements. Updates also
+/// depend on which haves the captured view can prove. Every client must
+/// still prove it may see its wants before joining.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
+    #[cfg(feature = "git-assembly-qualification")]
+    binding: Option<super::assembly::Binding>,
     repository: RepositoryIdentity,
     wants: Vec<ObjectId>,
     /// All that the clients of an update named as theirs, known here or not.
@@ -47,6 +53,12 @@ pub(super) struct Key {
 }
 
 impl Key {
+    #[cfg(feature = "git-assembly-qualification")]
+    pub(super) fn bind(mut self, binding: Option<super::assembly::Binding>) -> Self {
+        self.binding = binding;
+        self
+    }
+
     /// Name the pack of a clone.
     ///
     /// Returns `None` if anything else decides about the pack, such as history that
@@ -65,15 +77,14 @@ impl Key {
         if request.wants.is_empty() || !is_clone || is_relative || names_objects {
             return None;
         }
-        if request.deepen.is_none() && request.deepen_since.is_none() {
-            // Partial clones fetch files one by one when they need them.
-            let tips = refs.entries.iter().map(|reference| reference.target);
-            let tips = tips.collect::<HashSet<_>>();
-            if !request.wants.iter().all(|want| tips.contains(want)) {
-                return None;
-            }
+        // Partial clones fetch files one by one when they need them.
+        if request.deepen.is_none()
+            && request.deepen_since.is_none()
+            && !wants_tips(refs, &request.wants)
+        {
+            return None;
         }
-        Some(Self::new(repository, refs, request))
+        Some(Self::new(repository.identity().placement(), refs, request))
     }
 
     /// Name the pack of an ordinary request with haves.
@@ -85,15 +96,11 @@ impl Key {
         Self {
             haves: sorted(&request.haves),
             is_thin: request.thin_pack,
-            ..Self::new(repository, refs, request)
+            ..Self::new(repository.identity().clone(), refs, request)
         }
     }
 
-    fn new(
-        repository: &RemoteGitRepository,
-        refs: &RepositoryRefs,
-        request: &FetchRequest,
-    ) -> Self {
+    fn new(repository: RepositoryIdentity, refs: &RepositoryRefs, request: &FetchRequest) -> Self {
         let tags = request.include_tags.then(|| {
             let mut digest = blake3::Hasher::new();
             for tag in refs.entries.iter().filter(|tag| tag.peeled.is_some()) {
@@ -102,9 +109,11 @@ impl Key {
             digest.finalize()
         });
         Self {
-            repository: repository.identity().placement(),
+            repository,
             wants: sorted(&request.wants),
             haves: Vec::new(),
+            #[cfg(feature = "git-assembly-qualification")]
+            binding: None,
             is_thin: false,
             deepen: request.deepen,
             deepen_since: request.deepen_since,
@@ -112,6 +121,25 @@ impl Key {
             tags,
         }
     }
+}
+
+/// Only a cache admission check. Visibility is still proved by the caller.
+fn wants_tips(refs: &RepositoryRefs, wants: &[ObjectId]) -> bool {
+    if let [want] = wants {
+        return refs.entries.iter().any(|entry| entry.target == *want);
+    }
+    // Bound temporary storage by the smaller side, including duplicate wants.
+    if wants.len() > refs.entries.len() {
+        let tips: HashSet<_> = refs.entries.iter().map(|entry| entry.target).collect();
+        return wants.iter().all(|want| tips.contains(want));
+    }
+    let mut missing = wants.iter().copied().collect::<HashSet<_>>();
+    for entry in &refs.entries {
+        if missing.remove(&entry.target) && missing.is_empty() {
+            return true;
+        }
+    }
+    false
 }
 
 fn sorted(oids: &[ObjectId]) -> Vec<ObjectId> {
@@ -229,9 +257,13 @@ impl Joined {
     /// Wait for the pack of another client, but no longer than `time`.
     ///
     /// Returns whether [`Self::pack`] now answers at once.
-    pub(super) async fn is_built_within(&self, time: Duration) -> bool {
+    pub(super) async fn is_built_within(&self, time: Duration, metrics: &FetchMetrics) -> bool {
+        if self.is_first {
+            return false;
+        }
+        let _waiting = (!self.shared.pack.initialized()).then(|| metrics.start(FetchPhase::Wait));
         let built = self.shared.built.cancelled();
-        !self.is_first && tokio::time::timeout(time, built).await.is_ok()
+        tokio::time::timeout(time, built).await.is_ok()
     }
 
     /// Wait for the pack, or run `build` if no other client builds it.
@@ -239,27 +271,51 @@ impl Joined {
         &self,
         cancel: &CancellationToken,
         build: impl Future<Output = Result<GeneratedPack, GitError>>,
+        metrics: &FetchMetrics,
     ) -> Result<GeneratedPack, GitError> {
-        if !self.is_first {
-            // The first client holds the transfer slot that building takes. Whoever
-            // built before it would wait for another slot, and it for that build.
-            self.shared.first.cancelled().await;
-        }
-        let built = self.shared.pack.get_or_try_init(|| async {
-            self.shared.first.cancel();
-            match build.await {
-                Ok(pack) => {
-                    self.expire();
-                    Ok(Ok(pack))
-                }
-                // Only this client fails. The next one that waits starts over.
-                Err(error) if cancel.is_cancelled() || matches!(error, GitError::Busy) => {
-                    Err(error)
-                }
-                Err(error) => Ok(Err(Arc::new(error))),
+        let mut waiting = (!self.is_first && !self.shared.pack.initialized())
+            .then(|| metrics.start(FetchPhase::Wait));
+        let elected = AtomicBool::new(self.is_first);
+        let built = async {
+            if !self.is_first {
+                // The first client holds the transfer slot that building takes. Whoever
+                // built before it would wait for another slot, and it for that build.
+                self.shared.first.cancelled().await;
             }
-        });
-        let built = built.await?;
+            self.shared
+                .pack
+                .get_or_try_init(|| async {
+                    // A follower can take over a cancelled build. Its wait ends at election.
+                    elected.store(true, Ordering::Relaxed);
+                    drop(waiting.take());
+                    self.shared.first.cancel();
+                    match build.await {
+                        Ok(pack) => {
+                            self.expire();
+                            Ok(Ok(pack))
+                        }
+                        // Only this client fails. The next one that waits starts over.
+                        Err(error) if cancel.is_cancelled() || matches!(error, GitError::Busy) => {
+                            Err(error)
+                        }
+                        Err(error) => Ok(Err(Arc::new(error))),
+                    }
+                })
+                .await
+        };
+        tokio::pin!(built);
+        let built = tokio::select! {
+            biased;
+            () = cancel.cancelled(), if !self.is_first => {
+                // Only this task polls the initializer. A waiter may leave immediately,
+                // but an elected producer must drain its own cancellable storage work.
+                if !elected.load(Ordering::Relaxed) {
+                    return Err(GitError::Cancelled);
+                }
+                built.await?
+            }
+            result = &mut built => result?,
+        };
         self.shared.built.cancel();
         built.clone().map_err(|error| {
             // Clients that come later try again.

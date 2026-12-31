@@ -72,7 +72,7 @@ async fn identical_clones_share_one_pack() {
     let server = fixtures::fixture().await;
     let tip = large_history(&server).await;
     let disk = server.local_staging.available_bytes();
-    for kind in [SIDEBAND_ALL, ""] {
+    for (round, kind) in [SIDEBAND_ALL, ""].into_iter().enumerate() {
         let replies = join_all((0..16).map(|_| plain_clone(&server, &tip, kind))).await;
         let packs = join_all(replies.into_iter().map(pack)).await;
         let first = &packs[0];
@@ -84,6 +84,19 @@ async fn identical_clones_share_one_pack() {
         assert_eq!(server.local_staging.available_bytes(), disk - shared);
         assert_eq!(&pack(plain_clone(&server, &tip, kind).await).await, first);
         assert_eq!(server.local_staging.available_bytes(), disk - shared);
+        let report = server.metrics.render(Default::default());
+        let producers: u64 = report
+            .lines()
+            .filter(|line| line.starts_with("crab_git_pack_producers_total{"))
+            .map(|line| {
+                line.split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(producers, round as u64 + 1);
         eventually(|| {
             server.clones.drop_oldest();
             server.local_staging.available_bytes() == disk
@@ -532,6 +545,8 @@ fn key() -> Key {
         repository: RepositoryIdentity::new("provider", "repository", 1).unwrap(),
         wants: Vec::new(),
         haves: Vec::new(),
+        #[cfg(feature = "git-assembly-qualification")]
+        binding: None,
         is_thin: false,
         deepen: None,
         deepen_since: None,
@@ -540,16 +555,134 @@ fn key() -> Key {
     }
 }
 
+#[cfg(feature = "git-assembly-qualification")]
+#[test]
+fn a_qualified_clone_cannot_share_across_captures_or_cell_epochs() {
+    let binding = crate::git::assembly::Binding {
+        repository: uuid::Uuid::nil(),
+        placement: 1,
+        epoch: 2,
+        capture: [3; 32],
+    };
+    let bound = key().bind(Some(binding));
+    assert!(bound != key());
+    assert!(bound == key().bind(Some(binding)));
+    for changed in [
+        crate::git::assembly::Binding {
+            epoch: 3,
+            ..binding
+        },
+        crate::git::assembly::Binding {
+            capture: [4; 32],
+            ..binding
+        },
+    ] {
+        assert!(bound != key().bind(Some(changed)));
+    }
+}
+
+#[test]
+fn clone_admission_requires_every_distinct_tip_and_ignores_peeled_targets() {
+    let [branch, tag, peeled] = (*b"abc").map(|byte| ObjectId::from_hex(&[byte; 40]).unwrap());
+    let refs = RepositoryRefs {
+        entries: vec![
+            crab_remote_git::RepositoryRef {
+                name: "refs/heads/main".into(),
+                target: branch,
+                peeled: None,
+            },
+            crab_remote_git::RepositoryRef {
+                name: "refs/tags/v1".into(),
+                target: tag,
+                peeled: Some(peeled),
+            },
+        ],
+        ..Default::default()
+    };
+    for (wants, expected) in [
+        (vec![], false),
+        (vec![branch], true),
+        (vec![tag, branch, tag], true),
+        (vec![peeled], false),
+        (vec![branch, peeled], false),
+    ] {
+        assert_eq!(wants_tips(&refs, &wants), expected, "{wants:?}");
+    }
+}
+
 #[tokio::test]
 async fn others_wait_until_the_first_client_builds_or_leaves() {
     let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
     let [first, second] = std::array::from_fn(|_| clones.join(key(), &metrics));
     let open = CancellationToken::new();
-    let build = second.pack(&open, async { Err(GitError::Busy) });
+    let build = second.pack(&open, async { Err(GitError::Busy) }, metrics.fetch(false));
     tokio::pin!(build);
     assert!(futures_util::poll!(&mut build).is_pending());
     drop(first);
     assert!(matches!(build.await, Err(GitError::Busy)));
+}
+
+#[tokio::test]
+async fn a_cancelled_waiter_leaves_before_and_during_generation() {
+    let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
+    let [first, second, third] = std::array::from_fn(|_| clones.join(key(), &metrics));
+    let wait = async |joined: &Joined| {
+        let client = CancellationToken::new();
+        let never = async { panic!("a waiter must not take over") };
+        let waiting = joined.pack(&client, never, metrics.fetch(false));
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        client.cancel();
+        assert!(matches!(
+            futures_util::poll!(&mut waiting),
+            std::task::Poll::Ready(Err(GitError::Cancelled))
+        ));
+    };
+    wait(&second).await;
+    let owner = CancellationToken::new();
+    let release = CancellationToken::new();
+    let building = first.pack(
+        &owner,
+        async {
+            release.cancelled().await;
+            Err(GitError::Busy)
+        },
+        metrics.fetch(false),
+    );
+    tokio::pin!(building);
+    assert!(futures_util::poll!(&mut building).is_pending());
+    wait(&third).await;
+    release.cancel();
+    assert!(matches!(building.await, Err(GitError::Busy)));
+}
+
+#[tokio::test]
+async fn a_replacement_producer_finishes_cleanup_after_cancellation() {
+    let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
+    let [first, second, third] = std::array::from_fn(|_| clones.join(key(), &metrics));
+    drop(first);
+    let client = CancellationToken::new();
+    let finished = CancellationToken::new();
+    let replacement = second.pack(
+        &client,
+        async {
+            client.cancelled().await;
+            finished.cancelled().await;
+            Err(GitError::Cancelled)
+        },
+        metrics.fetch(false),
+    );
+    tokio::pin!(replacement);
+    assert!(futures_util::poll!(&mut replacement).is_pending());
+    client.cancel();
+    assert!(futures_util::poll!(&mut replacement).is_pending());
+    finished.cancel();
+    assert!(matches!(replacement.await, Err(GitError::Cancelled)));
+    let open = CancellationToken::new();
+    let retry = third
+        .pack(&open, async { Err(GitError::Busy) }, metrics.fetch(false))
+        .await;
+    assert!(matches!(retry, Err(GitError::Busy)));
 }
 
 #[tokio::test]
@@ -560,13 +693,29 @@ async fn clients_share_a_failure_unless_it_is_one_of_their_own() {
     let left = CancellationToken::new();
     left.cancel();
 
-    let result = first.pack(&left, async { Err(GitError::NotFound) }).await;
+    let result = first
+        .pack(
+            &left,
+            async { Err(GitError::NotFound) },
+            metrics.fetch(false),
+        )
+        .await;
     assert!(matches!(result, Err(GitError::NotFound)));
-    let result = second.pack(&open, async { Err(GitError::Busy) }).await;
+    let result = second
+        .pack(&open, async { Err(GitError::Busy) }, metrics.fetch(false))
+        .await;
     assert!(matches!(result, Err(GitError::Busy)));
-    let result = third.pack(&open, async { Err(GitError::NotFound) }).await;
+    let result = third
+        .pack(
+            &open,
+            async { Err(GitError::NotFound) },
+            metrics.fetch(false),
+        )
+        .await;
     assert!(matches!(result, Err(GitError::Shared(_))));
-    let result = fourth.pack(&open, async { Err(GitError::Busy) }).await;
+    let result = fourth
+        .pack(&open, async { Err(GitError::Busy) }, metrics.fetch(false))
+        .await;
     let Err(GitError::Shared(error)) = result else {
         panic!("a waiting client takes the third one's failure");
     };
@@ -597,7 +746,7 @@ async fn a_clone_waits_only_briefly_before_its_reply_starts() {
     let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
     let [first, second] = std::array::from_fn(|_| clones.join(key(), &metrics));
     let began = Instant::now();
-    assert!(!second.is_built_within(SILENCE).await);
+    assert!(!second.is_built_within(SILENCE, metrics.fetch(false)).await);
     assert_eq!(began.elapsed(), SILENCE);
 
     let build = async {
@@ -605,7 +754,9 @@ async fn a_clone_waits_only_briefly_before_its_reply_starts() {
         Err(GitError::NotFound)
     };
     let open = CancellationToken::new();
-    let (result, is_built) =
-        tokio::join!(first.pack(&open, build), second.is_built_within(SILENCE),);
+    let (result, is_built) = tokio::join!(
+        first.pack(&open, build, metrics.fetch(false)),
+        second.is_built_within(SILENCE, metrics.fetch(false)),
+    );
     assert!(matches!(result, Err(GitError::Shared(_))) && is_built);
 }

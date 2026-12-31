@@ -242,3 +242,47 @@ fn registry_pressure_uses_bounded_status_labels() {
     assert!(rendered.contains("crab_registry_retention_failures_total 1"));
     assert!(rendered.contains("crab_registry_cell_retries_total 2"));
 }
+
+#[test]
+fn fetch_metrics_separate_producers_and_phases_by_route() {
+    let metrics = Metrics::new().unwrap();
+    metrics.fetch(true).producer(PackClass::Candidate);
+    metrics.fetch(false).producer(PackClass::Native);
+    drop(metrics.fetch(true).start(FetchPhase::Generate));
+    drop(metrics.fetch(false).start(FetchPhase::Wait));
+    let rendered = metrics.render(snapshot());
+    for expected in [
+        r#"crab_git_pack_producers_total{route="forwarded",selection="planned",class="candidate"} 1"#,
+        r#"crab_git_pack_producers_total{route="local",selection="native",class="native"} 1"#,
+        r#"crab_git_fetch_phase_seconds_count{route="forwarded",phase="generate"} 1"#,
+        r#"crab_git_fetch_phase_seconds_count{route="local",phase="shared_wait"} 1"#,
+    ] {
+        assert!(rendered.lines().any(|line| line == expected), "{expected}");
+    }
+}
+
+#[cfg(feature = "git-assembly-qualification")]
+#[test]
+fn delegated_assembly_counts_completion_separately_from_admission_and_retry() {
+    let metrics = Metrics::new().unwrap();
+    for event in [
+        AssemblyEvent::Offered,
+        AssemblyEvent::Accepted,
+        AssemblyEvent::Completed,
+        AssemblyEvent::Rebuilt,
+        AssemblyEvent::Refused,
+    ] {
+        metrics.assembly(event);
+    }
+    let rendered = metrics.render(snapshot());
+    for event in [
+        "offered",
+        "accepted",
+        "completed_remote",
+        "rebuilt_local",
+        "refused",
+    ] {
+        let expected = format!(r#"crab_git_assembly_events_total{{event="{event}"}} 1"#);
+        assert!(rendered.lines().any(|line| line == expected), "{expected}");
+    }
+}

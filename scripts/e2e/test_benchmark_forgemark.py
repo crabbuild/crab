@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import qualify_forgemark
 from benchmark_forgemark import (
-    accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
+    accepted_groups, backend, benchmark, failure_counts, fetch_trace, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
     receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
@@ -31,7 +31,7 @@ class PushCostsTest(unittest.TestCase):
         self.assertEqual(env["AWS_ENDPOINT_URL_S3"], upstream)
 
     def test_bucket_durability_reaches_a_three_node_fixture(self):
-        args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
+        args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False, trace_fetch=False,
                                nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
@@ -39,6 +39,85 @@ class PushCostsTest(unittest.TestCase):
         ):
             hosted(None, {}, None, scenario=None, run_client=None, args=args)
         self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
+    def test_fetch_trace_counts_only_producers_and_omits_private_fields(self):
+        result = fetch_trace([
+            b'Git pack producer route="local" pack_class="native" repo="private"',
+            b'Git pack producer route="local" pack_class="candidate"',
+            b'Git pack generated forwarded=false objects=3 bytes=1024',
+            b'Git relay reply reused=false bytes=1072',
+            b'Git relay reply reused=true bytes=1072',
+            b'Git fetch phase completed route="local" phase="generate" elapsed_us=5100',
+            b'Git fetch phase completed route="local" phase="generate" elapsed_us=1600',
+            b'Git fetch phase completed route="forwarded" phase="shared_wait" elapsed_us=630',
+        ])
+        self.assertEqual(result["local"]["candidate_fraction"], 0.5)
+        self.assertEqual(result["local"]["generated"], dict(packs=1, objects=3, pack_bytes=1024))
+        self.assertEqual(result["forwarded"]["small_replies"],
+                         dict(staged_bytes=1072, staged_replies=1, reused_bytes=1072, reused_replies=1))
+        self.assertEqual(result["local"]["phases"]["generate"], dict(count=2, ms=[1.6, 5.1, 5.1]))
+        self.assertEqual(result["forwarded"]["producers"], 0)
+        self.assertIsNone(result["forwarded"]["candidate_fraction"])
+        self.assertNotIn("private", json.dumps(result))
+
+    def test_selection_cost_pairs_only_completed_packs_with_a_measured_plan(self):
+        result = fetch_trace([
+            b'Git fetch phase completed route="local" phase="open" elapsed_us=5',
+            b'Git selection preflight forwarded=false outcome="capture" elapsed_us=1',
+            b'Git selection preflight forwarded=true outcome="encoded" elapsed_us=50',
+            b'Git selection preflight forwarded=true outcome="encoded" elapsed_us=80',
+            b'Git pack generated forwarded=true objects=1 bytes=500',
+            b'Git pack generated forwarded=true objects=2 bytes=1200 selection_bytes=84',
+        ])
+        self.assertEqual(result["local"]["preflight"], {"capture": 1})
+        self.assertNotIn("selection_cost", result["local"])
+        self.assertEqual(result["forwarded"]["preflight"], {"encoded": 2})
+        self.assertEqual(result["forwarded"]["phases"]["preflight"]["count"], 2)
+        self.assertEqual(result["forwarded"]["selection_cost"],
+                         dict(packs=1, selection_bytes=84, pack_bytes=1200))
+
+    def test_invalid_selection_traces_do_not_count_as_measurements(self):
+        for event in [
+            b'Git selection preflight forwarded=false outcome="private" elapsed_us=1',
+            b'Git pack generated forwarded=false objects=2 bytes=99 selection_bytes=524289',
+        ]:
+            with self.assertRaises(ValueError):
+                fetch_trace([event])
+        with self.assertRaises(RuntimeError):
+            fetch_trace([b'Git selection preflight forwarded=false outcome="encoded" elapsed_us=1'])
+
+    def test_relay_waits_are_distinct_from_owner_confirmations(self):
+        report = fetch_trace([
+            b'Git relay wait outcome="found" elapsed_us=125',
+            b'Git relay wait outcome="timeout" elapsed_us=10000',
+            b'Git relay wait outcome="miss" elapsed_us=250',
+            b'Git fetch phase completed route="forwarded" phase="open" elapsed_us=600',
+        ])["forwarded"]
+        self.assertEqual(report["small_replies"], dict(wait_found=1, wait_timeout=1, wait_miss=1))
+        self.assertEqual(report["phases"]["relay_wait"], dict(count=3, ms=[0.25, 10, 10]))
+
+    def test_append_group_fill_and_fallback_reasons_are_separate(self):
+        report = server_events([
+            b"Git push log append committed count=2 submitted=3 queue_ms=1 command_ms=5",
+            b'Git log requires direct publication reason="busy" repository=private',
+            b'Git log requires direct publication reason="leaf_memory"',
+        ])
+        self.assertEqual(report["committed_group_sizes"], {3: 1})
+        self.assertEqual(report["log_appends"], {2: 1})
+        self.assertEqual(report["log_fallbacks"], {"busy": 1, "leaf_memory": 1})
+        self.assertNotIn("private", json.dumps(report))
+        with self.assertRaises(ValueError):
+            server_events([b"Git push log append committed count=3 submitted=2"])
+        with self.assertRaises(ValueError):
+            server_events([b'Git log requires direct publication reason="private"'])
+
+    def test_fetch_trace_rejects_unknown_labels_or_missing_instrumentation(self):
+        with self.assertRaises(ValueError):
+            fetch_trace([b'Git pack producer route="local" pack_class="private"'])
+        with self.assertRaises(RuntimeError):
+            fetch_trace([b"nothing recorded"])
+        with self.assertRaises(RuntimeError):
+            fetch_trace([b'Git relay wait outcome="found" elapsed_us=3'])
 
     def test_push_intervals_keep_idle_time_and_exclude_warmup_and_partial_windows(self):
         requests = [("git-receive-pack", 3, end, 200) for end in (4.99, 5, 14.99, 25, 35)]
@@ -106,7 +185,7 @@ class PushCostsTest(unittest.TestCase):
         def round_trip(*args, server_stderr, **kwargs):
             server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
 
-        args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False,
+        args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False, trace_fetch=False,
                                nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
@@ -119,6 +198,18 @@ class PushCostsTest(unittest.TestCase):
         level = dict(ok=8, pushes=8, cancelled=0)
         self.assertTrue(successful_level(level))
         self.assertFalse(successful_level(dict(level, clone_errors=1)))
+
+    def test_installation_waits_separate_uncertainty_from_success_and_append_costs(self):
+        events = server_events([
+            b"Git push log append committed count=2 queue_ms=1.5 command_ms=7",
+            b'Git receive phase completed phase="durability_wait" confirmed=true elapsed_ms=15',
+            b'Git receive phase completed phase="durability_wait" confirmed=false elapsed_ms=300',
+            b"accepted Git pushes reached the origin entries=2 elapsed_ms=20",
+        ])
+        self.assertEqual(events["phase_ms"], {
+            "append_sender_queue": [1.5] * 3, "append_command": [7] * 3, "origin": [20] * 3,
+            "durability_wait": [15] * 3, "durability_unconfirmed": [300] * 3,
+        })
 
     def test_skipped_queue_members_are_not_committed_appends(self):
         events = server_events([
@@ -259,17 +350,21 @@ class ReadLevelTest(unittest.TestCase):
     def test_upload_pack_timings_exclude_warmup_writes_and_rejected_requests(self):
         traffic = Traffic()
         samples = iter([900, 2, 5])
+        trace = tempfile.TemporaryFile()
+        self.addCleanup(trace.close)
 
         def git(*args):
             result = self.git(*args)
             if args[2:3] == ("fetch",):
+                os.write(trace.fileno(), b'Git fetch phase completed route="local" phase="open" elapsed_us=10\n')
                 end = time.time()
                 traffic.git_ms.extend([("refs", 700, end, 200), ("git-receive-pack", 800, end, 200),
                                        ("git-upload-pack", 600, end, 401),
                                        ("git-upload-pack", next(samples), end, 200)])
             return result
 
-        row = read_level(git, self.home, self.url, "fetch", 1, 2, traffic)
+        row = read_level(git, self.home, self.url, "fetch", 1, 2, traffic, trace=trace)
+        self.assertEqual(row["fetch_trace"]["local"]["phases"]["open"]["count"], 2)
         self.assertEqual((row["upload_pack_http_200"], row["upload_pack_ms"]), (2, [2, 5, 5]))
 
     def test_sessions_delete_only_after_verifying_every_push(self):

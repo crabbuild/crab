@@ -86,7 +86,7 @@ impl Host {
         Self::start_with_catalog(directory, name, files, buckets, durability, None).await
     }
 
-    async fn start_with_catalog(
+    pub(crate) async fn start_with_catalog(
         directory: &std::path::Path,
         name: &str,
         files: &crate::tests::tls::IdentityFiles,
@@ -103,7 +103,7 @@ impl Host {
     }
 
     /// Create `team/{name}`. Other hosts learn of it when they refresh.
-    async fn create_repository(&self, name: &str) -> crate::catalog::CatalogRecord {
+    pub(crate) async fn create_repository(&self, name: &str) -> crate::catalog::CatalogRecord {
         let server = self.server.as_ref().unwrap();
         let catalog = server.catalog().unwrap();
         let record = catalog
@@ -281,6 +281,10 @@ impl Host {
                         )),
                 );
             }
+            #[cfg(feature = "git-assembly-qualification")]
+            {
+                peers = peers.merge(crate::git::dispatch::router(server.clone()));
+            }
             let app = super::http::router(server.clone());
             let received = owner_requests.clone();
             let owners = super::http::owner::router(server.clone(), app.clone(), None, None);
@@ -374,7 +378,7 @@ fn rustfs_buckets() -> impl Fn() -> (Bucket, Bucket) {
     named_buckets(Uuid::now_v7())
 }
 
-fn named_buckets(id: Uuid) -> impl Fn() -> (Bucket, Bucket) {
+pub(crate) fn named_buckets(id: Uuid) -> impl Fn() -> (Bucket, Bucket) {
     let bucket = std::env::var("CRAB_HTTP_CELL_TEST_BUCKET").unwrap();
     let endpoint = std::env::var("CRAB_HTTP_CELL_TEST_ENDPOINT").unwrap();
     let prefix = std::env::var("CRAB_HTTP_CELL_TEST_PREFIX").unwrap();

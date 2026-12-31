@@ -8,6 +8,7 @@ publish = false
 default-run = "crab-server"
 
 [features]
+git-assembly-qualification = ["tokio-util/io-util"]
 provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab-cache", "dep:crab-cache-store", "crab-cache-store/lfs", "crab-s3-gateway/provider-cdn"]
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 

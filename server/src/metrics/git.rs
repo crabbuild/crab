@@ -1,8 +1,150 @@
+use std::time::Instant;
+
 use crab_remote_git::{CacheAccess, CacheOutcome, MetricKind, MetricObservation, RemoteGitMetrics};
 
 use super::{Counter, Gauge, Histogram, Key, KeyName, METADATA, Metrics, Recorder, Unit, key};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PackClass {
+    Native,
+    Scoped,
+    Import,
+    NoOwner,
+    Overlay,
+    Negotiating,
+    Shallow,
+    Filtered,
+    ExternalBases,
+    Empty,
+    Oversized,
+    Candidate,
+}
+
+const PACK_CLASSES: [&str; 12] = [
+    "native",
+    "scoped",
+    "import",
+    "no_owner",
+    "overlay",
+    "negotiating",
+    "shallow",
+    "filtered",
+    "external_bases",
+    "empty",
+    "oversized",
+    "candidate",
+];
+
+#[derive(Clone, Copy)]
+pub(crate) enum FetchPhase {
+    Open,
+    Negotiate,
+    Select,
+    Wait,
+    Generate,
+    Write,
+}
+
+const FETCH_PHASES: [&str; 6] = [
+    "open",
+    "negotiate",
+    "select",
+    "shared_wait",
+    "generate",
+    "write",
+];
+
+pub(crate) struct FetchMetrics {
+    route: &'static str,
+    producers: [Counter; PACK_CLASSES.len()],
+    phases: [Histogram; FETCH_PHASES.len()],
+}
+
+impl FetchMetrics {
+    fn new(recorder: &impl Recorder, route: &'static str) -> Self {
+        Self {
+            route,
+            producers: PACK_CLASSES.map(|class| {
+                let selection = if class == "native" {
+                    "native"
+                } else {
+                    "planned"
+                };
+                recorder.register_counter(
+                    &key(
+                        "crab_git_pack_producers_total",
+                        &[("route", route), ("selection", selection), ("class", class)],
+                    ),
+                    &METADATA,
+                )
+            }),
+            phases: FETCH_PHASES.map(|phase| {
+                recorder.register_histogram(
+                    &key(
+                        "crab_git_fetch_phase_seconds",
+                        &[("route", route), ("phase", phase)],
+                    ),
+                    &METADATA,
+                )
+            }),
+        }
+    }
+
+    pub(crate) fn producer(&self, class: PackClass) {
+        self.producers[class as usize].increment(1);
+        tracing::debug!(target: "crab_server::git::assembly",
+            route = self.route, pack_class = PACK_CLASSES[class as usize], "Git pack producer");
+    }
+
+    pub(crate) fn start(&self, phase: FetchPhase) -> FetchTimer<'_> {
+        FetchTimer {
+            metrics: self,
+            phase,
+            start: Instant::now(),
+        }
+    }
+}
+
+#[must_use]
+pub(crate) struct FetchTimer<'a> {
+    metrics: &'a FetchMetrics,
+    phase: FetchPhase,
+    start: Instant,
+}
+
+impl Drop for FetchTimer<'_> {
+    fn drop(&mut self) {
+        let elapsed = self.start.elapsed();
+        let index = self.phase as usize;
+        self.metrics.phases[index].record(elapsed.as_secs_f64());
+        tracing::debug!(target: "crab_server::git::assembly",
+            route = self.metrics.route, phase = FETCH_PHASES[index],
+            elapsed_us = elapsed.as_micros(), "Git fetch phase completed");
+    }
+}
+
+#[cfg(feature = "git-assembly-qualification")]
+pub(crate) enum AssemblyEvent {
+    Offered,
+    Accepted,
+    Completed,
+    Rebuilt,
+    Refused,
+}
+
+#[cfg(feature = "git-assembly-qualification")]
+const ASSEMBLY_EVENTS: [&str; 5] = [
+    "offered",
+    "accepted",
+    "completed_remote",
+    "rebuilt_local",
+    "refused",
+];
+
 pub(super) struct GitReadMetrics {
+    #[cfg(feature = "git-assembly-qualification")]
+    assembly: [Counter; ASSEMBLY_EVENTS.len()],
+    fetch: [FetchMetrics; 2],
     cache_events: [[Counter; 4]; 6],
     checksum_bytes: Counter,
     checksum_seconds: Histogram,
@@ -19,6 +161,11 @@ pub(super) struct GitReadMetrics {
 
 impl GitReadMetrics {
     pub(super) fn new(recorder: &impl Recorder) -> Self {
+        super::describe_counter(
+            recorder,
+            "crab_git_pack_producers_total",
+            "Pack generation attempts by owner request route, selection and candidate class. Shared consumers are excluded.",
+        );
         super::describe_counter(
             recorder,
             "crab_git_cache_events_total",
@@ -71,6 +218,10 @@ impl GitReadMetrics {
         );
         for (name, description) in [
             (
+                "crab_git_fetch_phase_seconds",
+                "Owner fetch phase elapsed time, including interrupted attempts. Streaming writes can overlap generation.",
+            ),
+            (
                 "crab_git_cache_verification_seconds",
                 "Elapsed full-checksum verification time on cache hits.",
             ),
@@ -85,7 +236,21 @@ impl GitReadMetrics {
                 description.into(),
             );
         }
+        #[cfg(feature = "git-assembly-qualification")]
+        super::describe_counter(
+            recorder,
+            "crab_git_assembly_events_total",
+            "Owner observations of delegated Git pack jobs.",
+        );
         Self {
+            #[cfg(feature = "git-assembly-qualification")]
+            assembly: ASSEMBLY_EVENTS.map(|event| {
+                recorder.register_counter(
+                    &key("crab_git_assembly_events_total", &[("event", event)]),
+                    &METADATA,
+                )
+            }),
+            fetch: ["local", "forwarded"].map(|route| FetchMetrics::new(recorder, route)),
             cache_events: [
                 ("tree", "blob_metadata"),
                 ("read", "object"),
@@ -199,6 +364,15 @@ impl RemoteGitMetrics for Metrics {
 }
 
 impl Metrics {
+    #[cfg(feature = "git-assembly-qualification")]
+    pub(crate) fn assembly(&self, event: AssemblyEvent) {
+        self.inner.git.assembly[event as usize].increment(1);
+    }
+
+    pub(crate) fn fetch(&self, forwarded: bool) -> &FetchMetrics {
+        &self.inner.git.fetch[usize::from(forwarded)]
+    }
+
     pub(crate) fn update_git_cache_occupancy(&self, snapshot: crab_remote_git::RuntimeSnapshot) {
         self.inner
             .git

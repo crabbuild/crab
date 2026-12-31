@@ -104,6 +104,14 @@ impl CellRuntimeBudget {
 }
 
 impl CellCapacityReport {
+    // A worker also owns an ordinary transfer permit. Leave at least half
+    // the CPU credits for the node's own requests on multi-core hosts.
+    #[cfg(feature = "git-assembly-qualification")]
+    pub(super) fn pack_workers(&self) -> usize {
+        let memory = self.server_memory_bytes / 2 / TRANSFER_MEMORY_BYTES;
+        (self.resources.job_credits / 2).max(1).min(memory as usize)
+    }
+
     pub(crate) fn iceberg_slots(&self) -> usize {
         // Reserve half the node for non-query work. Each extra worker needs
         // the full decode allowance plus its own exchange and transport buffers.

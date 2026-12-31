@@ -20,6 +20,9 @@ mod billing;
 mod datasets;
 pub(crate) use datasets::DatasetMetrics;
 mod git;
+#[cfg(feature = "git-assembly-qualification")]
+pub(crate) use git::AssemblyEvent;
+pub(crate) use git::{FetchMetrics, FetchPhase, PackClass};
 mod webhooks;
 
 pub(crate) use billing::{BillingMetrics, BillingSnapshot, CaptureSource};

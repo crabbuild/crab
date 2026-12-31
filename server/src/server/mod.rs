@@ -138,6 +138,8 @@ pub(crate) struct Server {
     /// Memory budget for buffered Hub writes and package registry uploads.
     pub(crate) hub_writes: crate::huggingface::WriteAdmission,
     pub(crate) local_staging: crate::local_disk::LocalStaging,
+    #[cfg(feature = "git-assembly-qualification")]
+    pub(crate) pack_dispatch: crate::git::dispatch::Dispatch,
     pub(crate) clones: Arc<Clones>,
     pub(crate) replies: Replies,
     #[cfg(feature = "provider-cdn")]
@@ -205,6 +207,8 @@ impl Server {
             runtime: Arc::new(runtime),
             cells: None,
             owner_routing: None,
+            #[cfg(feature = "git-assembly-qualification")]
+            pack_dispatch: crate::git::dispatch::Dispatch::new(capacity::for_test().pack_workers()),
             native_services: None,
             graceful_shutdown: AtomicBool::new(false),
             cell_test_runtime: None,
@@ -936,6 +940,8 @@ async fn run(config: Config, role: Role) -> Result<()> {
         repositories: repositories.into(),
         runtime: runtime.clone(),
         cells: Some(started.client.clone()),
+        #[cfg(feature = "git-assembly-qualification")]
+        pack_dispatch: crate::git::dispatch::Dispatch::new(capacity.pack_workers()),
         owner_routing: Some(http::owner::Routing::new(
             started.owner,
             transport.stream_http.clone(),
@@ -1038,6 +1044,8 @@ async fn run(config: Config, role: Role) -> Result<()> {
     let management = management
         .merge(crate::iceberg::scheduler::router(server.clone()))
         .merge(crate::api::datasets::scoring_router(server.clone()));
+    #[cfg(feature = "git-assembly-qualification")]
+    let management = management.merge(crate::git::dispatch::router(server.clone()));
     management_open
         .set(management)
         .map_err(|_| crate::Error::Config("management listener was opened twice"))?;
