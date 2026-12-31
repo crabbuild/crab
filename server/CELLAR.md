@@ -5,11 +5,11 @@ the project to Cellule in 0.5.0. Crab uses the `cellule` SDK at revision
 [`95b8b82e7`](https://github.com/crabbuild/cellar/commit/95b8b82e7283dbf3a7becde918b23ac7f24891fb)
 with the memory-4 container class. This revision includes the replication and SQLite
 checkpoint changes since [0.4.1](https://github.com/crabbuild/cellar/releases/tag/v0.4.1).
-See the [three-node Git comparison](../crab/docs/benchmarks/forgemark-cellule-f104f938-rustfs.md)
+See the [three-node Git comparison](../docs/benchmarks/forgemark-cellule-f104f938-rustfs.md)
 for throughput, latency and restart checks against Git and replicated Enroute.
 
 The matching `cellule-container` adapter supports
-[native Actions qualification](../crab/docs/architecture/crab-actions-runner.md#cellar-qualification)
+[native Actions qualification](../docs/architecture/crab-actions-runner.md#cellar-qualification)
 and signed executor enrollment. By default the serving node installs
 no container engine or execution class. The CLI and
 management route report the SDK version and revision selected in the workspace
@@ -222,10 +222,10 @@ dispatch, including while revocation is in transit to ActionRun.
 ### Private Actions runners
 
 **Qualification only.** On Cellar 0.2.4, losing a running peer left
-the API holding a sandbox in `deleting`. The [0.3.0 runner restart trial](../crab/docs/architecture/crab-actions-runner.md#private-peer-interruption-and-recovery)
+the API holding a sandbox in `deleting`. The [0.3.0 runner restart trial](../docs/architecture/crab-actions-runner.md#private-peer-interruption-and-recovery)
 recovered on two VMs sharing one physical host. Keep the claim until
 the original deletion is proven. Before deploying separate roles,
-qualify cancellation, cold replay, peer interruption and runner loss on [independent API and runner VMs](../crab/docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
+qualify cancellation, cold replay, peer interruption and runner loss on [independent API and runner VMs](../docs/architecture/crab-actions-runner.md#independent-api-and-runner-vms)
 with `--api-host` and a pinned private SSH alias.
 
 Use only trusted fleet members. The runner is a privileged Cellar peer
@@ -284,11 +284,11 @@ A peer providing capacity needs a local Docker socket, runsc with a
 runner image and the Cellar fence image. To give jobs more tools, use
 [an own runner image](#tools-for-jobs).
 Before enabling the executor, [verify both OCI archives and the action
-inventory](../crab/docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
+inventory](../docs/architecture/crab-actions-runner.md#offline-release-catalog-verification)
 with the independent Ed25519 release key. Use `--install-socket /var/run/docker.sock`
 on a drained host to import the selected images and check their Docker IDs.
 Hosts without a source checkout can use the
-[standalone offline installer](../crab/docs/architecture/crab-actions-runner.md#standalone-offline-installation).
+[standalone offline installer](../docs/architecture/crab-actions-runner.md#standalone-offline-installation).
 Keep the verified receipt. The runner image must provide `/usr/bin/env`,
 `/usr/bin/prlimit`, `/bin/bash`, `/bin/sh`, `/bin/sleep`,
 `/probe/runtime/bin/node` and a writable `/tmp/job`. Its user must be
@@ -680,7 +680,7 @@ The job command sets both guest process limits to 400 with
 job and its steps inherit the limit. A missing or failing `prlimit`
 prevents workflow code from starting. Keep the 1,024-task host cgroup
 limit. It also charges gVisor threads and helper processes. See the
-[PID pressure trials](../crab/docs/architecture/crab-actions-runner.md#guest-and-host-process-limits).
+[PID pressure trials](../docs/architecture/crab-actions-runner.md#guest-and-host-process-limits).
 
 Cellar reserves one encrypted output spool per configured host slot.
 Each holds at most 8 MiB of ciphertext and 4,096 frames. An exited
@@ -818,11 +818,11 @@ Stopping the entire service control group can also stop its guards.
 Simultaneous loss of both processes or the host requires external fencing.
 After a worker crash, the Repository lease and normal retirement path
 still decide the job outcome. No command is resubmitted.
-The [process recovery trials](../crab/docs/architecture/crab-actions-runner.md#power-loss-and-storage-isolation)
+The [process recovery trials](../docs/architecture/crab-actions-runner.md#power-loss-and-storage-isolation)
 cover a reboot with intact disks and loss of the storage connection
-on one host. A [separate trial](../crab/docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
+on one host. A [separate trial](../docs/architecture/crab-actions-runner.md#restore-a-completed-run-from-object-storage)
 restores completed jobs, log pages and artifact downloads into an empty
-Cellar directory. [Replacement after disk loss](../crab/docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
+Cellar directory. [Replacement after disk loss](../docs/architecture/crab-actions-runner.md#replacement-after-disk-loss)
 requires external fencing. The probe can preserve the peer address or
 change it with `--new-peer` while retaining the same signed executor
 approval. Automatic takeover remains unqualified.
@@ -850,7 +850,7 @@ in repository storage. Back up and restore both roots together. A
 missing page causes a read error. The log deadline is independent of
 source and artifact retention. Leave deletion to the ActionRun alarm,
 which also releases storage charges. See the
-[request budget](../crab/docs/architecture/crab-actions-runner.md#execution-logs)
+[request budget](../docs/architecture/crab-actions-runner.md#execution-logs)
 for storage operations and limits.
 
 Use [step command files](docs/checks.md#step-command-files) only for

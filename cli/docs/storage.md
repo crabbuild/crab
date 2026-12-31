@@ -126,7 +126,7 @@ authoritative for checkpointing, audit and garbage collection.
 `CRBROOT2` identifies linked format 2. The unreleased flat format 2 and
 experimental format 3 require a fresh prefix and republishing from verified
 source data. A tagged format-1 repository retains its
-[offline upgrade](../../crab/docs/guides/repository-recovery.md).
+[offline upgrade](../../docs/guides/repository-recovery.md).
 Upgrade preview and apply require direct origin access and reject configured
 replicas, including read-only replicas.
 
@@ -360,7 +360,7 @@ If the result is uncertain, run `--live status` before retrying. It reads
 the durable binding. A stale generation cannot switch authority back.
 Preparation and activation each make up to three verification passes when
 refs advance. Each pass can read the full reachable history. See the
-[request budget](../../crab/docs/architecture/crab-server-git-performance.md#live-handoff-cost).
+[request budget](../../docs/architecture/crab-server-git-performance.md#live-handoff-cost).
 
 ### Return to standalone storage
 

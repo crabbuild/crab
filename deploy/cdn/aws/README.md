@@ -76,7 +76,7 @@ aws cloudformation validate-template --profile crab --region us-east-1 \
 
 Retain the outputs and verification evidence for any deployed fixture. Before
 stack deletion, empty only the bucket named in that stack's `Bucket` output.
-Use the read-only [deployment collector](../../../crab/docs/guides/provider-qualification.md#record-the-deployed-policy)
+Use the read-only [deployment collector](../../../docs/guides/provider-qualification.md#record-the-deployed-policy)
 to bind the deployed policy to the qualification fixture and release row.
 
 [Origin Access Control](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/private-content-restricting-access-to-s3.html)

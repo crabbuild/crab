@@ -124,7 +124,7 @@ The server embeds the [Cellar](https://github.com/crabbuild/cellar) native SDK.
 Crab owns HTTP authorization and product policy; Cellar owns Cell execution,
 leases, routing, SQLite/LTX persistence, and output durability.
 
-The [server/UI enterprise contract](../../crab/docs/architecture/enterprise-server-ui.md)
+The [server/UI enterprise contract](../../docs/architecture/enterprise-server-ui.md)
 maps common models, infrastructure, qualification, and remaining enterprise gaps.
 The UI's common identity/access/organization/team types are generated from the
 server's real Serde records; `api/contracts.rs` checks their freshness. HTTP

@@ -2,14 +2,14 @@
 
 This preview attaches one exact Git-backed Lance revision and publishes
 private appends over that parent. Use a disposable private repository.
-Keep production rollout blocked on the [qualification gates](../../crab/docs/architecture/lancedb-enterprise-plan.md#phase-1-prove-review-and-safe-publication).
+Keep production rollout blocked on the [qualification gates](../../docs/architecture/lancedb-enterprise-plan.md#phase-1-prove-review-and-safe-publication).
 Existing Git, LFS and Crab files remain available to repository readers.
 An attachment cannot restrict access to their history.
 
 ## Inventory a trusted local table
 
 1. Quiesce the source writer. Work in a read-only local copy under the
-   source owner's control. Use the [qualification environment](../../crab/docs/architecture/crab-datasets-lance.md#reproduce-the-measurements)
+   source owner's control. Use the [qualification environment](../../docs/architecture/crab-datasets-lance.md#reproduce-the-measurements)
    with the pinned Lance client. Do not open untrusted tables in the
    operator process. The server opens its own copy in the isolated reader.
 2. From the checkout root, set `ROOT` to the selected table directory

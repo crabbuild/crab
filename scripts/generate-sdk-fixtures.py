@@ -19,7 +19,7 @@ def main() -> None:
         parser.error("output must be a directory")
     root = Path(__file__).resolve().parents[1]
     manifest = json.loads(
-        (root / "crab/docs/architecture/sdk-qualification-fixtures.json").read_text()
+        (root / "docs/architecture/sdk-qualification-fixtures.json").read_text()
     )
     if manifest["schema"] != "crab.sdk-qualification-fixtures" or manifest["version"] != 1:
         parser.error("unsupported qualification fixture manifest")

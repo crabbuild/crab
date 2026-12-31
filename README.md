@@ -112,7 +112,7 @@ Open crab/hello in the browser
 | Browser behavior | [UI ownership](packages/ui/README.md#ownership) |
 | Desktop app | [Electron and the Rust sidecar](packages/desktop/README.md) |
 | CLI commands | [Development and local tests](cli/README.md#development) |
-| File storage and reads | [Metadata](crates/crab-metadata/README.md), [reconstruction](crates/crab-read/README.md) and [crate map](crab/docs/architecture/README.md) |
+| File storage and reads | [Metadata](crates/crab-metadata/README.md), [reconstruction](crates/crab-read/README.md) and [crate map](docs/architecture/README.md) |
 | Website or published docs | [Web project](packages/web/README.md) |
 
 ## Contributing
@@ -120,7 +120,7 @@ Open crab/hello in the browser
 Start with the [crate map](crates/AGENTS.md#code-map) to find the code that
 owns the behavior. Include a regression test for a bug fix and update the
 [server guides](server/docs/README.md) or
-[CLI reference](crab/docs/guides/README.md) when a command or API changes.
+[CLI reference](docs/guides/README.md) when a command or API changes.
 
 In the pull request, describe how to reproduce the issue and list the checks
 you ran. For storage or Git protocol changes, include the provider, client

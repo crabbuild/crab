@@ -453,7 +453,7 @@ the current stable release.
 
 - Documented the `crab-sdk` package boundary, pre-1.0 compatibility policy,
   public API inventory, deferred methods, and adoption roadmap in
-  `crab/docs/guides/sdk-platform.md`.
+  `docs/guides/sdk-platform.md`.
 - Clarified that the SDK is the read-first programmatic surface. Repository
   mutation, push locking, GC, and protected publishing remain CLI/Git remote
   helper responsibilities.

@@ -527,7 +527,7 @@ locator-internal reads and graph/path-state decode counts. Backend invocations
 are distinct from provider HTTP retries; the scaling harness meters HTTP and
 process CPU/peak RSS separately. Oracle records verify Git content hashes and
 complete supported blame origins. Archive qualification remains in
-`qualify_browse`. See the [delivery and measurement contract](../../crab/docs/architecture/indexed-remote-reads.md).
+`qualify_browse`. See the [delivery and measurement contract](../../docs/architecture/indexed-remote-reads.md).
 
 ## Browsing correctness against a real repository
 
@@ -540,10 +540,10 @@ The run succeeds only when a final `complete` record is emitted.
 A fresh push can precede object-catalog publication.
 Run the explicit `qualify_remote ... build-indexes` operation after publishing
 the capsule fixture to construct complete browse indexes. The direct reader
-does not perform this write-side work; incomplete attribution remains indexing. See [metadata ownership](../../crab/docs/guides/metadb.md).
+does not perform this write-side work; incomplete attribution remains indexing. See [metadata ownership](../../docs/guides/metadb.md).
 
 Run the built example from an empty directory with the local RustFS environment
-configured as described in the [local development guide](../../crab/docs/guides/local-dev-rustfs.md):
+configured as described in the [local development guide](../../docs/guides/local-dev-rustfs.md):
 
 ```console
 /path/to/qualify_browse <bucket> <repository-prefix> <text-path> > browse.jsonl

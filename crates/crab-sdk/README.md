@@ -243,7 +243,7 @@ obtaining a grant. They run without ambient cloud credential variables or
 the SDK's explicit storage credentials. Delegated commands skip dotenv
 imports. Local tool invocations clear inherited checkout bindings.
 
-See [CDN release evidence](../../crab/docs/guides/provider-qualification.md#cdn-release-evidence)
+See [CDN release evidence](../../docs/guides/provider-qualification.md#cdn-release-evidence)
 for the required provider and platform checks.
 
 ### Prepare a remote write
@@ -479,8 +479,8 @@ For a whole tree, [stream a remote archive](examples/remote_archive.rs).
 ## Documentation
 
 - [SDK guide](https://crab.build/docs/sdk)
-- [Public API specification](../../crab/docs/architecture/crab-sdk-api.md)
-- [Delivery and qualification plan](../../crab/docs/architecture/crab-sdk.md)
+- [Public API specification](../../docs/architecture/crab-sdk-api.md)
+- [Delivery and qualification plan](../../docs/architecture/crab-sdk.md)
 
 ## License
 

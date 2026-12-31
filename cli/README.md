@@ -225,7 +225,7 @@ The repository includes a RustFS-based local object-storage workflow that
 exercises initialization, pointer conversion, push, fetch, hydration, and
 conditional manifest/ref updates:
 
-[Local RustFS development guide](../crab/docs/guides/local-dev-rustfs.md)
+[Local RustFS development guide](../docs/guides/local-dev-rustfs.md)
 
 The test suite also contains in-memory and no-cloud integration coverage for
 the shared crates. Provider-specific credentials and live tests should be run
@@ -237,9 +237,9 @@ When changing a user-visible command, configuration key, serialized format,
 storage layout, or error contract, update the matching guide and architecture
 note. The local documentation indexes are:
 
-- [Guides](../crab/docs/guides/README.md)
-- [Architecture](../crab/docs/architecture/README.md)
-- [Design notes](../crab/docs/design/overview.md)
+- [Guides](../docs/guides/README.md)
+- [Architecture](../docs/architecture/README.md)
+- [Design notes](../docs/design/overview.md)
 - [Published CLI docs](https://crab.build/docs/cli)
 
 ## Troubleshooting
@@ -270,5 +270,5 @@ Common problems:
   logs, run `crab fsck`, and collect `crab env --json` without secrets.
 
 For detailed command-specific troubleshooting, see
-[the guide index](../crab/docs/guides/README.md) or the
+[the guide index](../docs/guides/README.md) or the
 [online CLI documentation](https://crab.build/docs/cli).

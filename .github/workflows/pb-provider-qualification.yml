@@ -109,7 +109,7 @@ on:
       - "packages/desktop/agent/Cargo.toml"
       - "crates/crab-metadata/src/pack_origin.rs"
       - "crates/crab-metadata/src/receipts.rs"
-      - "crab/docs/guides/provider-qualification.md"
+      - "docs/guides/provider-qualification.md"
   push:
     branches: [main]
     paths:
@@ -219,7 +219,7 @@ on:
       - "packages/desktop/agent/Cargo.toml"
       - "crates/crab-metadata/src/pack_origin.rs"
       - "crates/crab-metadata/src/receipts.rs"
-      - "crab/docs/guides/provider-qualification.md"
+      - "docs/guides/provider-qualification.md"
   schedule:
     - cron: "17 6 * * 0"
   workflow_dispatch:

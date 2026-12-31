@@ -94,7 +94,7 @@ cargo test -p crab-server --locked --lib \
 
 The [Rust generator](../../server/src/api/contracts.rs) maps JSON
 numbers to `number` and UUIDs to `string`. The server still checks input,
-permissions, versions and retries. See [enterprise coverage](../../crab/docs/architecture/enterprise-server-ui.md).
+permissions, versions and retries. See [enterprise coverage](../../docs/architecture/enterprise-server-ui.md).
 
 ## Design system
 

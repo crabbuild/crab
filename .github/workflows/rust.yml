@@ -73,8 +73,8 @@ jobs:
             while IFS= read -r file; do
               case "${file}" in
                 .cargo/config.toml|Cargo.toml|Cargo.lock|crates/*|server/*|cli/*|packages/desktop/agent/*|packages/ui/*|.github/workflows/*) rust=true ;;
-                crab/docs/*|docs/*) repo_docs=true ;;
-                crab/*|scripts/*|deploy/*|Makefile) rust=true ;;
+                docs/*) repo_docs=true ;;
+                scripts/*|deploy/*|Makefile) rust=true ;;
                 packages/web/content/*) docs=true ;;
                 packages/web/*) web=true ;;
               esac
@@ -97,7 +97,6 @@ jobs:
             fi
           }
 
-          assert_classification 'crab/docs/design/layout.md' 'false false false true'
           assert_classification 'docs/design/layout.md' 'false false false true'
           # Mixed changes exercise explicit matches even when the Rust fallback is off.
           for path in server/src/lib.rs cli/src/main.rs scripts/ci-test.py deploy/cli/Dockerfile Makefile; do
@@ -107,7 +106,7 @@ jobs:
           assert_classification 'packages/web/content/docs/index.mdx' 'false false true false'
           assert_classification 'packages/web/app/page.tsx' 'false true false false'
           assert_classification 'packages/ui/src/App.tsx' 'true false false false'
-          assert_classification $'crab/docs/design/layout.md\ncli/src/main.rs' 'true false false true'
+          assert_classification $'docs/design/layout.md\ncli/src/main.rs' 'true false false true'
           assert_classification $'packages/web/content/docs/index.mdx\npackages/web/app/page.tsx' 'false true true false'
           assert_classification 'README.md' 'true false false false'
 
@@ -160,10 +159,10 @@ jobs:
             echo "Unable to determine documentation diff base" >&2
             exit 1
           fi
-          git diff --check "${DIFF_BASE}" "${GITHUB_SHA}" -- crab/docs/ docs/
+          git diff --check "${DIFF_BASE}" "${GITHUB_SHA}" -- docs/
           while IFS= read -r -d '' file; do
             python3 -m json.tool "${file}" >/dev/null
-          done < <(git ls-files -z -- 'crab/docs/*.json' 'docs/*.json')
+          done < <(git ls-files -z -- 'docs/*.json')
 
   rust:
     name: Rust quality and tests

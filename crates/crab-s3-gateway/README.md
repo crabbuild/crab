@@ -34,7 +34,7 @@ ranges, checksums, conditional writes, or multipart uploads.
 The gateway is not an AWS control-plane emulator. It intentionally does not
 create buckets, manage IAM or bucket policies, issue STS credentials, or expose
 AWS bucket version IDs. Git history remains the version model. See the
-[protocol contract](../../crab/docs/architecture/s3-gateway-contract.md) for
+[protocol contract](../../docs/architecture/s3-gateway-contract.md) for
 the exact supported and excluded surface.
 
 ## Run your own Docker container
@@ -140,9 +140,9 @@ and [background maintenance](docs/configuration.md#background-maintenance).
 
 ## Further reading
 
-- [Protocol contract](../../crab/docs/architecture/s3-gateway-contract.md) —
+- [Protocol contract](../../docs/architecture/s3-gateway-contract.md) —
   canonical S3 behavior and exclusions
-- [Architecture and implementation record](../../crab/docs/architecture/crab-s3-gateway.md) —
+- [Architecture and implementation record](../../docs/architecture/crab-s3-gateway.md) —
   ownership, data flow, and phased qualification
 - [Compose qualification](deploy/README.md) — local packaged-image smoke and
   retained evidence

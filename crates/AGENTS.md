@@ -61,7 +61,7 @@ Scoped rules for `crates/`, `cli/` and `server/`. Root `AGENTS.md` also applies.
 - `crab-sdk` — unpublished public client under construction. Owns validated
   application-facing values and outcomes; shared crates retain Git, storage,
   reconstruction and publication mechanics. Follow the phased contract in
-  `crab/docs/architecture/crab-sdk.md`; an unqualified capability is not public
+  `docs/architecture/crab-sdk.md`; an unqualified capability is not public
   support.
 
 ## Dependency and Ownership Rules

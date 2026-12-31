@@ -211,7 +211,7 @@ export default function HomePage() {
             </p>
             <a
               className="mt-auto inline-flex items-center gap-2 text-sm font-semibold hover:underline"
-              href="https://github.com/crabbuild/crab/blob/main/crab/docs/benchmarks/capsule-v2-xet-100g-rustfs-ga.md"
+              href="https://github.com/crabbuild/crab/blob/main/docs/benchmarks/capsule-v2-xet-100g-rustfs-ga.md"
             >
               Read both test runs <ArrowUpRight size={16} />
             </a>
@@ -229,7 +229,7 @@ export default function HomePage() {
             </p>
             <a
               className="mt-auto inline-flex items-center gap-2 text-sm font-semibold hover:underline"
-              href="https://github.com/crabbuild/crab/blob/main/crab/docs/architecture/iceberg-scale-qualification.md#wide-shuffle-and-physical-scan-qualification"
+              href="https://github.com/crabbuild/crab/blob/main/docs/architecture/iceberg-scale-qualification.md#wide-shuffle-and-physical-scan-qualification"
             >
               Inspect the SQL trial <ArrowUpRight size={16} />
             </a>

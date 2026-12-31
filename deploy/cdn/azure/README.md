@@ -54,7 +54,7 @@ compilation and cache behavior require an Azure deployment.
 For timing evidence, archive the profile's `FrontDoorAccessLog` and the
 fixture Blob service's `StorageRead` category to dedicated diagnostic
 storage. The qualification collector can discover these archives and read
-them using `--azure-monitor`. [Provider qualification guide](../../../crab/docs/guides/provider-qualification.md#pair-regional-cli-fetch-measurements)
+them using `--azure-monitor`. [Provider qualification guide](../../../docs/guides/provider-qualification.md#pair-regional-cli-fetch-measurements)
 
 ## Deploy and qualify
 
@@ -82,7 +82,7 @@ them using `--azure-monitor`. [Provider qualification guide](../../../crab/docs/
    repository-local fixture, approve `allow_unfiltered`. The issuer and
    the client's private `[[cdn]]` binding use the APIM URL ending in `/crab`
    and the logical repository prefix.
-   [Crab Auth setup](../../auth-service/README.md) · [Crab storage configuration](../../../crab/docs/architecture/storage-layer.md)
+   [Crab Auth setup](../../auth-service/README.md) · [Crab storage configuration](../../../docs/architecture/storage-layer.md)
 4. Reapply with `enableViewerRoute=true` after the APIM policy, WAF association
    and Blob role assignment have propagated. Test native write and control
    reads, then clone and download LFS from a fresh Crab client. Verify byte
@@ -98,7 +98,7 @@ them using `--azure-monitor`. [Provider qualification guide](../../../crab/docs/
    For the protected fixture, hydrate projected Xet content and require
    denial for keys from a different scope or generation, the source
    repository, and the bucket-global namespace.
-6. Run the [deployment collector](../../../crab/docs/guides/provider-qualification.md#record-the-deployed-policy)
+6. Run the [deployment collector](../../../docs/guides/provider-qualification.md#record-the-deployed-policy)
    to bind the active APIM policy, WAF socket rule, and Blob role assignment
    to the release row.
 

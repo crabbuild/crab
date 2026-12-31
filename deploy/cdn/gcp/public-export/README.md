@@ -68,7 +68,7 @@ All other requests are denied. The distribution preserves raw bytes.
    anonymous listing denial, and the absence of retired generations. Include
    the exposed object metadata in the public approval. The repository's
    native bucket must keep its own access policy.
-   Run the [deployment collector](../../../../crab/docs/guides/provider-qualification.md#record-the-deployed-policy)
+   Run the [deployment collector](../../../../docs/guides/provider-qualification.md#record-the-deployed-policy)
    to record the live export route and verify the permissions of both custom
    bucket roles.
 4. Configure `access = "public"` with `origin` set to `source_origin`,

@@ -10,8 +10,8 @@ on:
       - "cli/Cargo.toml"
       - "scripts/*sdk*"
       - "scripts/tests/test_*sdk*"
-      - "crab/docs/architecture/crab-sdk*"
-      - "crab/docs/architecture/sdk-*"
+      - "docs/architecture/crab-sdk*"
+      - "docs/architecture/sdk-*"
       - "cli/src/cmd/gc/**"
       - "cli/src/cmd/mirror/**"
       - "cli/src/cmd/push.rs"
@@ -35,8 +35,8 @@ on:
       - "cli/Cargo.toml"
       - "scripts/*sdk*"
       - "scripts/tests/test_*sdk*"
-      - "crab/docs/architecture/crab-sdk*"
-      - "crab/docs/architecture/sdk-*"
+      - "docs/architecture/crab-sdk*"
+      - "docs/architecture/sdk-*"
       - "cli/src/cmd/gc/**"
       - "cli/src/cmd/mirror/**"
       - "cli/src/cmd/push.rs"
@@ -136,7 +136,7 @@ jobs:
         run: |
           cargo "+${SDK_MSRV}" install cargo-public-api --version 0.52.0 --locked
           cargo "+${SDK_RUSTDOC_NIGHTLY}" public-api -p crab-sdk --all-features -sss > "$RUNNER_TEMP/sdk-public-api.txt"
-          diff -u crab/docs/architecture/sdk-public-api.txt "$RUNNER_TEMP/sdk-public-api.txt"
+          diff -u docs/architecture/sdk-public-api.txt "$RUNNER_TEMP/sdk-public-api.txt"
 
       - name: Detect published SDK semver baseline
         id: semver-baseline

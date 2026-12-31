@@ -11,8 +11,8 @@ also apply.
   publications. Reusable Git, storage, Xet, cache, metadata, coordination, and
   publication mechanics remain in their owner crates.
 - The canonical wire contract is
-  `crab/docs/architecture/s3-gateway-contract.md`. The architecture and
-  qualification record is `crab/docs/architecture/crab-s3-gateway.md`.
+  `docs/architecture/s3-gateway-contract.md`. The architecture and
+  qualification record is `docs/architecture/crab-s3-gateway.md`.
 
 ## Code Map
 
