@@ -398,9 +398,9 @@ function Review(
             </summary>
             <p>
               Run from a checkout containing this commit with{" "}
-              <code>scripts</code> on PYTHONPATH. Install lancedb 0.38.0
-              and requests. Use a matching Parquet schema and keep the saved
-              file private.
+              <code>scripts</code> on PYTHONPATH. Install lancedb 0.38.0 and
+              requests. Use a matching Parquet schema and keep the saved file
+              private.
             </p>
             <Example code={staging(view, branch)} />
           </details>
