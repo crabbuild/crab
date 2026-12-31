@@ -7,7 +7,6 @@ pub(in crate::cells::repository) struct Exercise;
 
 impl Mutation for Exercise {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_525;
     type Input = ();
     type Output = Vec<Skip>;
 

@@ -45,7 +45,6 @@ pub(crate) struct Bill {
 
 impl Mutation for Bill {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 396;
     type Input = Self;
     type Output = bool;
 

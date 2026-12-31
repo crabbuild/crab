@@ -179,7 +179,6 @@ pub(crate) struct GetEffectiveMergeMethods;
 
 impl Read for GetEffectiveMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 423;
     type Input = String;
     type Output = MergeMethods;
 
@@ -195,7 +194,6 @@ pub(crate) struct GetMergeMethods;
 
 impl Read for GetMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 408;
     type Input = ();
     type Output = MergeMethods;
 
@@ -208,7 +206,6 @@ pub(crate) struct ReplaceMergeMethods;
 
 impl Mutation for ReplaceMergeMethods {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 408;
     type Input = ReplaceMergeMethodsInput;
     type Output = ReplaceMergeMethodsOutcome;
 

@@ -9,7 +9,6 @@ pub(crate) struct CreatePullComment;
 
 impl Mutation for CreatePullComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 18;
     type Input = CreatePullCommentInput;
     type Output = CreatePullCommentOutcome;
 
@@ -137,7 +136,6 @@ pub(crate) struct UpdatePullComment;
 
 impl Mutation for UpdatePullComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 19;
     type Input = UpdatePullCommentInput;
     type Output = UpdatePullCommentOutcome;
 
@@ -213,7 +211,6 @@ pub(crate) struct GetPullComment;
 
 impl Read for GetPullComment {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 18;
     type Input = PullChildKey;
     type Output = Option<PullCommentRecord>;
 
@@ -229,7 +226,6 @@ pub(crate) struct ListPullComments;
 
 impl Read for ListPullComments {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 19;
     type Input = PullChildListInput;
     type Output = Option<PullCommentPage>;
 

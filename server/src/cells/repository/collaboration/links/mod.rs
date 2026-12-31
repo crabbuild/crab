@@ -132,7 +132,6 @@ pub(crate) struct SetLink;
 
 impl Mutation for SetLink {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 230;
     type Input = Selection;
     type Output = Outcome;
 
@@ -230,7 +229,6 @@ pub(crate) struct GetLink;
 
 impl Read for GetLink {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 230;
     type Input = Pair;
     type Output = Option<Link>;
 
@@ -270,7 +268,6 @@ pub(crate) struct ListLinks;
 
 impl Read for ListLinks {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 231;
     type Input = Query;
     type Output = Option<Page<LinkedWork>>;
 

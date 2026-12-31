@@ -48,7 +48,6 @@ pub(crate) struct InboxVisibility;
 
 impl Read for InboxVisibility {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 424;
     type Input = InboxVisibilityInput;
     type Output = Vec<bool>;
 
@@ -96,7 +95,6 @@ pub(crate) struct Dismiss;
 
 impl Mutation for Dismiss {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 424;
     type Input = DismissSelection;
     type Output = Vec<bool>;
 

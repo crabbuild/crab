@@ -174,7 +174,6 @@ pub(crate) struct GetAssignmentBatch;
 
 impl Read for GetAssignmentBatch {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 280;
     type Input = Option<Subject>;
     type Output = AssignmentBatch;
 
@@ -194,7 +193,6 @@ pub(crate) struct MigrateAssignments;
 
 impl Mutation for MigrateAssignments {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 280;
     type Input = MigrateAssignmentsInput;
     type Output = MigrateAssignmentsOutcome;
 

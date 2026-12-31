@@ -1564,7 +1564,7 @@ async fn revoke_during_inference(remove_grant: bool) {
     tokio::time::timeout(Duration::from_secs(25), started.notified())
         .await
         .unwrap();
-    use crate::cells::{agents::History, application::Read};
+    use crate::cells::{OperationId, agents::History};
     let cells = h.server.cells().unwrap();
     let reads = || {
         cells

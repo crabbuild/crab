@@ -93,7 +93,6 @@ pub(crate) struct ListTimedDiscussions;
 
 impl Read for ListTimedDiscussions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 428;
     type Input = TimedQuery;
     type Output = TimedPage;
 

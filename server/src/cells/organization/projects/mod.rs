@@ -196,7 +196,6 @@ pub(crate) struct GetPreparation;
 
 impl Read for GetPreparation {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 30;
     type Input = Caller;
     type Output = crate::cells::repository::collaboration::lifecycle::LifecycleStatus;
 
@@ -207,7 +206,6 @@ impl Read for GetPreparation {
 
 impl Mutation for Prepare {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 30;
     type Input = PrepareInput;
     type Output = crate::cells::repository::collaboration::lifecycle::LifecycleStatus;
 

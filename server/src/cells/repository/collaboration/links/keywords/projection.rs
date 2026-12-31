@@ -63,7 +63,6 @@ pub(crate) struct View;
 
 impl Read for View {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 470;
     type Input = u64;
     type Output = Option<Snapshot>;
 
@@ -95,7 +94,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 471;
     type Input = ();
     type Output = (bool, Vec<u64>);
 
@@ -114,7 +112,6 @@ pub(crate) struct Acknowledge;
 
 impl Mutation for Acknowledge {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 470;
     type Input = (u64, Version);
     type Output = ();
 
@@ -141,7 +138,6 @@ pub(crate) struct Backfill;
 
 impl Mutation for Backfill {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 471;
     type Input = ();
     type Output = ();
 

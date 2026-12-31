@@ -216,7 +216,6 @@ pub(in crate::cells::repository) struct BeforeCommitSummaries;
 
 impl Mutation for BeforeCommitSummaries {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_534;
     type Input = ();
     type Output = ();
 
@@ -385,7 +384,6 @@ pub(in crate::cells::repository) struct PreviousFormat;
 
 impl Mutation for PreviousFormat {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_518;
     type Input = ();
     type Output = ();
 

@@ -57,7 +57,6 @@ pub(crate) struct Bootstrap;
 
 impl Mutation for Bootstrap {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = BootstrapInput;
     type Output = ChangeOutcome<Organization>;
 
@@ -144,7 +143,6 @@ pub(crate) struct Edit;
 
 impl Mutation for Edit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = EditInput;
     type Output = ChangeOutcome<Organization>;
 
@@ -207,7 +205,6 @@ pub(crate) struct ChangeMember;
 
 impl Mutation for ChangeMember {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = MemberChange;
     type Output = ChangeOutcome<Member>;
 
@@ -343,7 +340,6 @@ pub(crate) struct CheckDeparture;
 
 impl Read for CheckDeparture {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 97;
     type Input = Departure;
     type Output = ChangeOutcome<()>;
 
@@ -359,7 +355,6 @@ pub(crate) struct FinalizeDeparture;
 
 impl Mutation for FinalizeDeparture {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 97;
     type Input = Departure;
     type Output = ChangeOutcome<Vec<Member>>;
 
@@ -565,7 +560,6 @@ pub(crate) struct CheckMemberChange;
 
 impl Read for CheckMemberChange {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 118;
     type Input = MemberChange;
     type Output = ();
 
@@ -588,7 +582,6 @@ pub(crate) struct RecoverMemberChange;
 
 impl Read for RecoverMemberChange {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 120;
     type Input = MemberChange;
     type Output = Option<ChangeOutcome<Member>>;
 

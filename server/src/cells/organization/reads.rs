@@ -82,7 +82,6 @@ pub(crate) struct GetOrganization;
 
 impl Read for GetOrganization {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = Caller;
     type Output = Option<View>;
 
@@ -99,7 +98,6 @@ pub(crate) struct GetMember;
 
 impl Read for GetMember {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = MemberKey;
     type Output = Option<Member>;
 
@@ -112,7 +110,6 @@ pub(crate) struct ListMembers;
 
 impl Read for ListMembers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = PageQuery;
     type Output = Page<Member>;
 
@@ -125,7 +122,6 @@ pub(crate) struct FindMembers;
 
 impl Read for FindMembers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 83;
     type Input = PeopleQuery;
     type Output = Page<Member>;
 
@@ -215,7 +211,6 @@ pub(crate) struct ActiveMembers;
 
 impl Read for ActiveMembers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 96;
     type Input = MemberBatch;
     type Output = Option<Vec<Uuid>>;
 
@@ -257,7 +252,6 @@ pub(crate) struct ListActivity;
 
 impl Read for ListActivity {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = ActivityQuery;
     type Output = ActivityPage;
 

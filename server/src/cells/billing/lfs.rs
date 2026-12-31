@@ -18,7 +18,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 42;
     type Input = Target;
     type Output = Vec<(String, i64)>;
 
@@ -49,7 +48,6 @@ pub(crate) struct Protected;
 
 impl Read for Protected {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 43;
     type Input = (Target, Vec<String>);
     type Output = Vec<String>;
 
@@ -72,7 +70,6 @@ pub(crate) struct Expire;
 
 impl Mutation for Expire {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 58;
     type Input = (Target, String, i64, Step);
     type Output = bool;
 
@@ -115,7 +112,6 @@ pub(crate) struct Age;
 #[cfg(test)]
 impl Mutation for Age {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59;
     type Input = (Target, Option<String>);
     type Output = u64;
 
@@ -140,7 +136,6 @@ pub(crate) struct Status;
 #[cfg(test)]
 impl Read for Status {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 44;
     type Input = (Target, Option<String>);
     type Output = Option<bool>;
 

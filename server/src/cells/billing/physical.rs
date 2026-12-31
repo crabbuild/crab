@@ -45,7 +45,6 @@ pub(crate) struct Balance;
 
 impl Read for Balance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 38;
     type Input = Uuid;
     type Output = Option<(Option<i64>, i64)>;
 
@@ -63,7 +62,6 @@ pub(crate) struct SetLimit;
 
 impl Mutation for SetLimit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 53;
     type Input = (Uuid, i64);
     type Output = Option<i64>;
 
@@ -99,7 +97,6 @@ pub(crate) struct Apply;
 
 impl Mutation for Apply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 54;
     type Input = (Target, Change);
     type Output = Outcome;
 
@@ -244,7 +241,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 39;
     type Input = (Target, String);
     type Output = Vec<String>;
 
@@ -259,7 +255,6 @@ pub(crate) struct Held;
 
 impl Read for Held {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 40;
     type Input = (Target, Vec<String>);
     type Output = Vec<(String, i64)>;
 
@@ -282,7 +277,6 @@ pub(crate) struct Completed;
 
 impl Read for Completed {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 45;
     type Input = Uuid;
     type Output = bool;
 
@@ -301,7 +295,6 @@ pub(crate) struct Transfer;
 
 impl Mutation for Transfer {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 55;
     type Input = (Uuid, Target, Uuid, Phase);
     type Output = Outcome;
 
@@ -386,7 +379,6 @@ pub(crate) struct BlockRelease;
 #[cfg(test)]
 impl Mutation for BlockRelease {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 57;
     type Input = (Target, String, bool);
     type Output = bool;
 

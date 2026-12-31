@@ -168,7 +168,6 @@ pub(crate) struct ReadPreview;
 
 impl Read for ReadPreview {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = (Key, IdentityKey, u32, Uuid, Option<u8>);
     type Output = Option<PreviewFrame>;
 

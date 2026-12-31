@@ -55,7 +55,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 472;
     type Input = u64;
     type Output = Option<Batch>;
 
@@ -68,7 +67,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 474;
     type Input = ();
     type Output = Vec<u64>;
 
@@ -85,7 +83,6 @@ pub(crate) struct Complete;
 
 impl Mutation for Complete {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 472;
     type Input = u64;
     type Output = ();
 
@@ -117,7 +114,6 @@ pub(crate) struct Backfill;
 
 impl Read for Backfill {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 473;
     type Input = Uuid;
     type Output = Option<Page>;
 
@@ -163,7 +159,6 @@ pub(crate) struct Advance;
 
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 473;
     type Input = (Uuid, Position, Position);
     type Output = ();
 

@@ -19,7 +19,6 @@ pub(crate) struct CaptureMergeEffects;
 
 impl Mutation for CaptureMergeEffects {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 232;
     type Input = CaptureMergeEffectsInput;
     type Output = bool;
 
@@ -53,7 +52,6 @@ pub(crate) struct ReservePullMerge;
 
 impl Mutation for ReservePullMerge {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 22;
     type Input = ReservePullMergeInput;
     type Output = ReservePullMergeOutcome;
 
@@ -99,7 +97,6 @@ pub(crate) struct TransitionPullMerge;
 
 impl Mutation for TransitionPullMerge {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 23;
     type Input = TransitionPullMergeInput;
     type Output = TransitionPullMergeOutcome;
 
@@ -257,7 +254,6 @@ pub(crate) struct GetPullMergeSubmission;
 
 impl Read for GetPullMergeSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 23;
     type Input = PullSubmissionKey;
     type Output = Option<PullMerge>;
 

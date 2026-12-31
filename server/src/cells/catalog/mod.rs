@@ -117,6 +117,26 @@ pub(super) fn initialize(
     }
 }
 
+// Snapshot and transaction partitions share a wire class, including the
+// SweepPages command invoked as part of a transaction.
+super::operation::register! {
+    Read;
+    transaction::ReadView => "catalog.transaction.read_view",
+    transaction::ReadDecision => "catalog.transaction.read_decision",
+    snapshot::ReadPages => "catalog.snapshot.read_pages",
+    snapshot::ReadAudit => "catalog.snapshot.read_audit",
+}
+super::operation::register! {
+    Mutation;
+    transaction::Save => "catalog.transaction.save",
+    transaction::Prepare => "catalog.transaction.prepare",
+    transaction::Settle => "catalog.transaction.settle",
+    transaction::Decide => "catalog.transaction.decide",
+    snapshot::PutPages => "catalog.snapshot.put_pages",
+    snapshot::SealAudit => "catalog.snapshot.seal_audit",
+    snapshot::SweepPages => "catalog.snapshot.sweep_pages",
+}
+
 pub(super) fn dispatch_read(
     context: &mut Transaction<'_>,
     partition: Partition,

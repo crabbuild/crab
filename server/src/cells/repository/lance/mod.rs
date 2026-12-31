@@ -251,7 +251,6 @@ pub(crate) struct Ancestors;
 
 impl Read for Ancestors {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 542;
     type Input = (Scope, Plan);
     type Output = Option<Vec<Entry>>;
 
@@ -295,7 +294,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 540;
     type Input = (Scope, Option<Uuid>, u64);
     type Output = (Vec<Publication>, Option<u64>);
 
@@ -350,7 +348,6 @@ pub(crate) struct Reconcile;
 
 impl Mutation for Reconcile {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 540;
     type Input = (Scope, Uuid, String);
     type Output = Option<Entry>;
 
@@ -381,7 +378,6 @@ pub(crate) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 539;
     type Input = (Scope, Uuid);
     type Output = Option<(Entry, bool)>;
 
@@ -402,7 +398,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 537;
     type Input = (Scope, Uuid, IdentityKey, Action);
     type Output = Option<Entry>;
 

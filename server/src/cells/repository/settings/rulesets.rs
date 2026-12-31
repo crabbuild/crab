@@ -491,7 +491,6 @@ pub(crate) struct GetRulesets;
 
 impl Read for GetRulesets {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 409;
     type Input = ();
     type Output = Rulesets;
 
@@ -504,7 +503,6 @@ pub(crate) struct GetRefPolicy;
 
 impl Read for GetRefPolicy {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 410;
     type Input = ();
     type Output = (Option<BranchProtectionSettings>, Rulesets);
 
@@ -524,7 +522,6 @@ pub(crate) struct ReplaceRulesets;
 
 impl Mutation for ReplaceRulesets {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 409;
     type Input = ReplaceRulesetsInput;
     type Output = ReplaceRulesetsOutcome;
 

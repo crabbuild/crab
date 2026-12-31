@@ -43,7 +43,6 @@ pub(crate) struct GetCreatedIssue;
 
 impl Read for GetCreatedIssue {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 461;
     type Input = (Uuid, Uuid);
     type Output = Option<u64>;
 
@@ -119,7 +118,6 @@ pub(crate) struct Fence;
 
 impl Mutation for Fence {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 393;
     type Input = FenceInput;
     type Output = Outcome;
 
@@ -137,7 +135,6 @@ pub(crate) struct Publish;
 
 impl Mutation for Publish {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 392;
     type Input = Request;
     type Output = Outcome;
 

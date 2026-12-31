@@ -53,7 +53,6 @@ pub(crate) struct Stage;
 
 impl Mutation for Stage {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 63;
     type Input = Part;
     type Output = bool;
 
@@ -82,7 +81,6 @@ pub(crate) struct Seal;
 
 impl Mutation for Seal {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 64;
     type Input = Frontier;
     type Output = bool;
 
@@ -111,7 +109,6 @@ pub(crate) struct Manifest;
 
 impl Read for Manifest {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 52;
     type Input = (Uuid, String);
     type Output = Option<Frontier>;
 
@@ -135,7 +132,6 @@ pub(crate) struct Contents;
 
 impl Read for Contents {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 53;
     type Input = (Uuid, String, i64);
     type Output = Vec<u8>;
 
@@ -156,7 +152,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 54;
     type Input = (Uuid, i64);
     type Output = Option<(Receipt, Option<Observation>)>;
 
@@ -182,7 +177,6 @@ pub(crate) struct Record;
 
 impl Mutation for Record {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65;
     type Input = (Receipt, Option<Observation>);
     type Output = bool;
 
@@ -218,7 +212,6 @@ pub(crate) struct Position;
 
 impl Read for Position {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 55;
     type Input = Uuid;
     type Output = (i64, bool);
 
@@ -238,7 +231,6 @@ pub(crate) struct Backdate;
 #[cfg(test)]
 impl Mutation for Backdate {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 66;
     type Input = (Uuid, i64, i64);
     type Output = bool;
 
@@ -257,7 +249,6 @@ pub(crate) struct Imported;
 
 impl Read for Imported {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 57;
     type Input = ();
     type Output = bool;
 
@@ -273,7 +264,6 @@ pub(crate) struct FinishImport;
 
 impl Mutation for FinishImport {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 67;
     type Input = ();
     type Output = ();
 

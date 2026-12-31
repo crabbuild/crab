@@ -104,7 +104,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 407;
     type Input = Input;
     type Output = Snapshot;
 

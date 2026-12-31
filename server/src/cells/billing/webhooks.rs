@@ -54,7 +54,6 @@ pub(crate) struct RecordEvent;
 
 impl Mutation for RecordEvent {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 13;
     type Input = Event;
     type Output = bool;
 
@@ -75,7 +74,6 @@ pub(crate) const PAGE: usize = 128;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 19;
     type Input = Vec<(Event, i64, i64, bool)>;
     type Output = ();
 
@@ -116,7 +114,6 @@ pub(crate) struct InspectQueue;
 
 impl Read for InspectQueue {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = ();
     type Output = Queue;
 
@@ -171,7 +168,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 17;
     type Input = Uuid;
     type Output = Option<Event>;
 
@@ -210,7 +206,6 @@ pub(crate) struct Finish;
 
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 18;
     type Input = (String, Uuid, bool);
     type Output = bool;
 
@@ -238,7 +233,6 @@ pub(crate) struct Receipts;
 #[cfg(test)]
 impl Read for Receipts {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = (String, String, String);
     type Output = Vec<bool>;
 

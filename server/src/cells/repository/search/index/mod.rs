@@ -144,7 +144,6 @@ pub(crate) struct GetSearchIndexStatus;
 
 impl Read for GetSearchIndexStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 270;
     type Input = ();
     type Output = SearchIndexStatus;
 

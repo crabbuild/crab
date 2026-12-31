@@ -47,7 +47,6 @@ pub(crate) struct Stage;
 
 impl Mutation for Stage {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 71;
     type Input = (Uuid, String, i64, Vec<u8>);
     type Output = bool;
 
@@ -71,7 +70,6 @@ pub(crate) struct Part;
 
 impl Read for Part {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 64;
     type Input = (Uuid, String, i64);
     type Output = Vec<u8>;
 
@@ -94,7 +92,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 72;
     type Input = Receipt;
     type Output = bool;
 
@@ -134,7 +131,6 @@ pub(crate) struct Resolve;
 
 impl Mutation for Resolve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 73;
     type Input = (Target, String, String, Option<Observation>);
     type Output = bool;
 
@@ -168,7 +164,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65;
     type Input = (Target, Find);
     type Output = Option<Receipt>;
 

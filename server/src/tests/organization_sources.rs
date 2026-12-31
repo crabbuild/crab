@@ -10,7 +10,6 @@ pub(crate) struct WithoutMembershipSources;
 
 impl Mutation for WithoutMembershipSources {
     const CLASS: &'static str = <Bootstrap as Mutation>::CLASS;
-    const ID: u32 = 65_506;
     type Input = Caller;
     type Output = ();
 
@@ -41,7 +40,6 @@ pub(crate) struct SetInvitationDeadline;
 
 impl Mutation for SetInvitationDeadline {
     const CLASS: &'static str = <Bootstrap as Mutation>::CLASS;
-    const ID: u32 = 65_490;
     type Input = InvitationDeadline;
     type Output = ();
 

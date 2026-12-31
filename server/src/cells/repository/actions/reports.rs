@@ -155,7 +155,6 @@ impl Report {
 
 impl Mutation for Report {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6108;
     type Input = Self;
     type Output = Option<i64>;
 

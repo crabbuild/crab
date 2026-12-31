@@ -11,7 +11,6 @@ pub(crate) struct Outstanding;
 
 impl Read for Outstanding {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 7;
     type Input = (Uuid, Option<Uuid>);
     type Output = Option<Pending>;
 
@@ -58,7 +57,6 @@ pub(crate) struct Recover;
 
 impl Mutation for Recover {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 21;
     type Input = (Uuid, Review);
     type Output = bool;
 
@@ -103,7 +101,6 @@ pub(crate) struct Sessions;
 
 impl Read for Sessions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 8;
     type Input = Vec<Uuid>;
     type Output = Vec<(Uuid, bool)>;
 
@@ -141,7 +138,6 @@ pub(crate) struct Multipart;
 
 impl Mutation for Multipart {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 22;
     type Input = Part;
     type Output = bool;
 
@@ -252,7 +248,6 @@ pub(crate) struct ImportUploads;
 
 impl Mutation for ImportUploads {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 23;
     type Input = Vec<Imported>;
     type Output = ();
 

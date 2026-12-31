@@ -60,7 +60,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 437;
     type Input = Reservation;
     type Output = ();
 
@@ -192,7 +191,6 @@ pub(crate) struct Next;
 
 impl Read for Next {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 437;
     type Input = ();
     type Output = Option<Pending>;
 
@@ -238,7 +236,6 @@ pub(crate) struct Advance;
 
 impl Mutation for Advance {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 438;
     type Input = Step;
     type Output = ();
 

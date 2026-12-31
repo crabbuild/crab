@@ -127,7 +127,6 @@ pub(crate) struct InspectSources;
 
 impl Read for InspectSources {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 111;
     type Input = SourceQuery;
     type Output = SourcePage;
 

@@ -28,7 +28,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 24;
     type Input = Vec<(Setup, Option<i64>)>;
     type Output = ();
 
@@ -57,7 +56,6 @@ pub(crate) struct ByPayer;
 
 impl Read for ByPayer {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 10;
     type Input = Uuid;
     type Output = Option<Setup>;
 
@@ -70,7 +68,6 @@ pub(crate) struct BySession;
 
 impl Read for BySession {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 9;
     type Input = String;
     type Output = Option<Setup>;
 
@@ -136,7 +133,6 @@ pub(crate) struct Apply;
 
 impl Mutation for Apply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 25;
     type Input = (Uuid, Uuid, Change);
     type Output = Option<Setup>;
 
@@ -193,7 +189,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 26;
     type Input = ();
     type Output = Option<String>;
 

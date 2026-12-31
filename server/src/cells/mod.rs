@@ -23,6 +23,8 @@ mod executor;
 mod initializer;
 pub(crate) mod loaded;
 mod network;
+mod operation;
+pub(crate) use operation::OperationId;
 pub(crate) mod organization;
 pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;

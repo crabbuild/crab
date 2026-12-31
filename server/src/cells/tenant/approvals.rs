@@ -47,7 +47,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 20;
     type Input = Input;
     type Output = Change<Approval>;
 
@@ -103,7 +102,6 @@ pub(crate) struct Check;
 
 impl Read for Check {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 20;
     type Input = CheckInput;
     type Output = bool;
 

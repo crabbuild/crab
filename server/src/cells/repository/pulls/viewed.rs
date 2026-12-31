@@ -99,7 +99,6 @@ pub(crate) struct GetViewedFiles;
 
 impl Read for GetViewedFiles {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 401;
     type Input = ViewedQuery;
     type Output = GetViewedOutcome;
 
@@ -182,7 +181,6 @@ pub(crate) struct SetViewedFile;
 
 impl Mutation for SetViewedFile {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 401;
     type Input = SetViewedInput;
     type Output = SetViewedOutcome;
 

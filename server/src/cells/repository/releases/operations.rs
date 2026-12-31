@@ -4,7 +4,6 @@ pub(crate) struct CreateRelease;
 
 impl Mutation for CreateRelease {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 24;
     type Input = CreateReleaseInput;
     type Output = CreateReleaseOutcome;
 
@@ -127,7 +126,6 @@ pub(crate) struct UpdateRelease;
 
 impl Mutation for UpdateRelease {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 25;
     type Input = UpdateReleaseInput;
     type Output = UpdateReleaseOutcome;
 
@@ -225,7 +223,6 @@ pub(crate) struct CompleteReleasePublication;
 
 impl Mutation for CompleteReleasePublication {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 26;
     type Input = CompleteReleasePublicationInput;
     type Output = CompleteReleasePublicationOutcome;
 
@@ -299,7 +296,6 @@ pub(crate) struct DeleteRelease;
 
 impl Mutation for DeleteRelease {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 27;
     type Input = DeleteReleaseInput;
     type Output = DeleteReleaseOutcome;
 
@@ -351,7 +347,6 @@ pub(crate) struct GetRelease;
 
 impl Read for GetRelease {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 24;
     type Input = u64;
     type Output = Option<ReleaseRecord>;
 
@@ -368,7 +363,6 @@ pub(crate) struct GetReleaseByTag;
 
 impl Read for GetReleaseByTag {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 37;
     type Input = String;
     type Output = Option<ReleaseRecord>;
 
@@ -387,7 +381,6 @@ pub(crate) struct GetReleaseSubmission;
 
 impl Read for GetReleaseSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 25;
     type Input = ReleaseSubmissionKey;
     type Output = Option<ReleaseRecord>;
 
@@ -416,7 +409,6 @@ pub(crate) struct ListReleases;
 
 impl Read for ListReleases {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 26;
     type Input = ReleaseListInput;
     type Output = ReleasePage;
 

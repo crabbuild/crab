@@ -71,7 +71,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 435;
     type Input = ();
     type Output = Snapshot;
 
@@ -101,7 +100,6 @@ pub(crate) struct Verify;
 
 impl Read for Verify {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 436;
     type Input = Proof;
     type Output = Option<u64>;
 
@@ -150,7 +148,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 435;
     type Input = Input;
     type Output = Outcome;
 

@@ -119,7 +119,6 @@ pub(crate) struct GetSourceState;
 
 impl Read for GetSourceState {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 327;
     type Input = ();
     type Output = Option<projection::ProjectionStateView>;
 
@@ -200,7 +199,6 @@ fn branch_predicates(expression: &Expression, bindings: &mut Vec<SqlValue>, sql:
 
 impl Read for ListForkRefs {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 476;
     type Input = ForkRefInput;
     type Output = ForkRefPage;
 

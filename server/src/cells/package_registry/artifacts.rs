@@ -229,7 +229,6 @@ pub(crate) struct PublishPackageAsset;
 
 impl Mutation for PublishPackageAsset {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 41;
     type Input = PublishPackageAssetInput;
     type Output = PublishPackageOutcome;
 
@@ -491,7 +490,6 @@ pub(crate) struct SetPackageTag;
 
 impl Mutation for SetPackageTag {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 42;
     type Input = SetPackageTagInput;
     type Output = SetPackageTagOutcome;
 
@@ -574,7 +572,6 @@ pub(crate) struct DeletePackageTag;
 
 impl Mutation for DeletePackageTag {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 43;
     type Input = DeletePackageTagInput;
     type Output = bool;
 
@@ -653,7 +650,6 @@ pub(crate) struct SetPackageYank;
 
 impl Mutation for SetPackageYank {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 44;
     type Input = SetPackageYankInput;
     type Output = SetPackageYankOutcome;
 
@@ -730,7 +726,6 @@ pub(crate) struct SoftDeletePackageVersion;
 
 impl Mutation for SoftDeletePackageVersion {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 45;
     type Input = PackageVersionActionInput;
     type Output = bool;
 
@@ -827,7 +822,6 @@ pub(crate) struct RestorePackageVersion;
 
 impl Mutation for RestorePackageVersion {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 46;
     type Input = PackageVersionActionInput;
     type Output = RestorePackageVersionOutcome;
 
@@ -912,7 +906,6 @@ pub(crate) struct ListPackageSummaries;
 
 impl Read for ListPackageSummaries {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 47;
     type Input = super::ListSummariesInput;
     type Output = PackageSummaryPage;
 
@@ -955,7 +948,6 @@ pub(crate) struct GetPackageUsage;
 
 impl Read for GetPackageUsage {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 60;
     type Input = ();
     type Output = PackageUsage;
 
@@ -1005,7 +997,6 @@ pub(crate) struct ListPackageNames;
 
 impl Read for ListPackageNames {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 61;
     /// The last name of the previous page.
     type Input = Option<String>;
     type Output = PackageNamePage;
@@ -1128,7 +1119,6 @@ pub(crate) struct GetPackageDetail;
 
 impl Read for GetPackageDetail {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 48;
     type Input = GetPackageDetailInput;
     type Output = Option<PackageDetail>;
 
@@ -1232,7 +1222,6 @@ pub(crate) struct ResolvePackageAsset;
 
 impl Read for ResolvePackageAsset {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 49;
     type Input = ResolvePackageAssetInput;
     type Output = Option<ResolvedPackageAsset>;
 
@@ -1362,7 +1351,6 @@ pub(crate) struct ListPackageVersions;
 
 impl Read for ListPackageVersions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 55;
     type Input = ListPackageVersionsInput;
     type Output = PackageVersionPage;
 
@@ -1480,7 +1468,6 @@ pub(crate) struct ListRegistryVersions;
 
 impl Read for ListRegistryVersions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 51;
     type Input = ListRegistryVersionsInput;
     type Output = IndexedVersionPage;
 
@@ -1583,7 +1570,6 @@ pub(crate) struct ListPackageFiles;
 
 impl Read for ListPackageFiles {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 56;
     type Input = ListPackageFilesInput;
     type Output = IndexedFilePage;
 
@@ -1676,7 +1662,6 @@ pub(crate) struct ListPackageTags;
 
 impl Read for ListPackageTags {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 57;
     type Input = ListPackageTagsInput;
     type Output = PackageTagPage;
 
@@ -1765,7 +1750,6 @@ pub(crate) struct ListVersionSummaries;
 
 impl Read for ListVersionSummaries {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 58;
     type Input = ListVersionSummariesInput;
     type Output = VersionSummaryPage;
 
@@ -1883,7 +1867,6 @@ pub(crate) struct ListVersionFiles;
 
 impl Read for ListVersionFiles {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59;
     type Input = ListVersionFilesInput;
     type Output = PackageFilePage;
 

@@ -17,8 +17,8 @@ use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
 use crate::cells::{
-    Address, Error, Result,
-    application::{self, Read, Reply},
+    Address, Error, OperationId, Result,
+    application::{self, Reply},
     catalog::{self, transaction::ReadView},
     organization::{self, rulesets::Applicable, tenant::GetBinding},
 };

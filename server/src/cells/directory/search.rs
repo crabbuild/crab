@@ -4,7 +4,6 @@ pub(crate) struct ResolveHandles;
 
 impl Read for ResolveHandles {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 7;
     type Input = Vec<String>;
     type Output = Vec<Option<IdentityKey>>;
 
@@ -61,7 +60,6 @@ pub(crate) struct CompleteHandles;
 
 impl Read for CompleteHandles {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 8;
     type Input = String;
     type Output = HandleMatches;
 
@@ -107,7 +105,6 @@ pub(crate) struct MentionCandidates;
 
 impl Read for MentionCandidates {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 22;
     type Input = MentionSearch;
     type Output = Vec<MentionCandidate>;
 

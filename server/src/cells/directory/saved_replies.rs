@@ -72,7 +72,6 @@ pub(crate) struct ListSavedReplies;
 
 impl Read for ListSavedReplies {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 15;
     type Input = IdentityKey;
     type Output = Vec<SavedReply>;
 
@@ -103,7 +102,6 @@ pub(crate) struct PutSavedReply;
 
 impl Mutation for PutSavedReply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 16;
     type Input = PutInput;
     type Output = PutOutcome;
 
@@ -184,7 +182,6 @@ pub(crate) struct DeleteSavedReply;
 
 impl Mutation for DeleteSavedReply {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 17;
     type Input = DeleteInput;
     type Output = DeleteOutcome;
 

@@ -426,7 +426,6 @@ pub(crate) struct Append;
 
 impl Mutation for Append {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 517;
     type Input = Group;
     type Output = Vec<Outcome>;
 
@@ -552,7 +551,6 @@ pub(crate) struct Settle;
 
 impl Mutation for Settle {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 518;
     type Input = Mark;
     type Output = Option<State>;
 
@@ -622,7 +620,6 @@ fn page(entries: impl Iterator<Item = Result<Logged>>, result_bytes: usize) -> R
 
 impl Read for Load {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 519;
     type Input = u64;
     type Output = Page;
 
@@ -654,7 +651,6 @@ pub(crate) struct FindRequest;
 
 impl Read for FindRequest {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 527;
     type Input = String;
     type Output = Option<String>;
 

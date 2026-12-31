@@ -1,12 +1,9 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
     Error, Result,
-    application::{
-        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-    },
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
 pub(in crate::cells) const CLASS: &str = "PackageRegistryCatalog";
@@ -68,7 +65,6 @@ pub(crate) struct ReserveRegistry;
 
 impl Mutation for ReserveRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = ReserveRegistryInput;
     type Output = ReserveOutcome;
 
@@ -188,7 +184,6 @@ pub(crate) struct ActivateRegistry;
 
 impl Mutation for ActivateRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = ActivateRegistryInput;
     type Output = RouteTransitionOutcome;
 
@@ -245,7 +240,6 @@ pub(crate) struct BeginRetireRegistry;
 
 impl Mutation for BeginRetireRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = RetireRouteInput;
     type Output = RouteTransitionOutcome;
 
@@ -296,7 +290,6 @@ pub(crate) struct FinishRetireRegistry;
 
 impl Mutation for FinishRetireRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = RetireRouteInput;
     type Output = RouteTransitionOutcome;
 
@@ -357,7 +350,6 @@ pub(crate) struct ResolveRegistry;
 
 impl Read for ResolveRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = ResolveRegistryInput;
     type Output = Option<RegistryRoute>;
 
@@ -374,7 +366,6 @@ pub(crate) struct GetRegistryRoute;
 
 impl Read for GetRegistryRoute {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6;
     type Input = Uuid;
     type Output = Option<RegistryRoute>;
 
@@ -412,7 +403,6 @@ pub(crate) struct ListOwnerRegistries;
 
 impl Read for ListOwnerRegistries {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 7;
     type Input = ListOwnerRegistriesInput;
     type Output = ListOwnerRegistriesOutput;
 
@@ -497,7 +487,6 @@ pub(crate) struct ScheduleRetention;
 
 impl Mutation for ScheduleRetention {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 8;
     type Input = Uuid;
     type Output = ();
 
@@ -525,7 +514,6 @@ pub(crate) struct ClaimDueRetention;
 
 impl Mutation for ClaimDueRetention {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 9;
     type Input = usize;
     type Output = Vec<Uuid>;
 
@@ -570,7 +558,6 @@ pub(crate) struct NextRetentionDue;
 
 impl Read for NextRetentionDue {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 10;
     type Input = ();
     type Output = Option<u64>;
 
@@ -642,34 +629,22 @@ ON package_registry_routes(owner, state, ecosystem, slug);",
     Ok(())
 }
 
-pub(in crate::cells) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<Value> {
-    match operation {
-        ResolveRegistry::ID => invoke_read::<ResolveRegistry>(context, input),
-        GetRegistryRoute::ID => invoke_read::<GetRegistryRoute>(context, input),
-        ListOwnerRegistries::ID => invoke_read::<ListOwnerRegistries>(context, input),
-        NextRetentionDue::ID => invoke_read::<NextRetentionDue>(context, input),
-        _ => Err(Error::Invalid("unknown package registry catalog query")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown package registry catalog query";
+    ResolveRegistry => "package_registry_catalog.resolve_registry",
+    GetRegistryRoute => "package_registry_catalog.get_registry_route",
+    ListOwnerRegistries => "package_registry_catalog.list_owner_registries",
+    NextRetentionDue => "package_registry_catalog.next_retention_due",
 }
 
-pub(in crate::cells) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match operation {
-        ReserveRegistry::ID => invoke_mutation::<ReserveRegistry>(context, input),
-        ActivateRegistry::ID => invoke_mutation::<ActivateRegistry>(context, input),
-        BeginRetireRegistry::ID => invoke_mutation::<BeginRetireRegistry>(context, input),
-        FinishRetireRegistry::ID => invoke_mutation::<FinishRetireRegistry>(context, input),
-        ScheduleRetention::ID => invoke_mutation::<ScheduleRetention>(context, input),
-        ClaimDueRetention::ID => invoke_mutation::<ClaimDueRetention>(context, input),
-        _ => Err(Error::Invalid("unknown package registry catalog command")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown package registry catalog command";
+    ReserveRegistry => "package_registry_catalog.reserve_registry",
+    ActivateRegistry => "package_registry_catalog.activate_registry",
+    BeginRetireRegistry => "package_registry_catalog.begin_retire_registry",
+    FinishRetireRegistry => "package_registry_catalog.finish_retire_registry",
+    ScheduleRetention => "package_registry_catalog.schedule_retention",
+    ClaimDueRetention => "package_registry_catalog.claim_due_retention",
 }
 
 fn load_route_by_owner_slug(

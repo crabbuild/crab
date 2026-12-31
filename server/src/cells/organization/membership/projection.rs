@@ -143,7 +143,6 @@ pub(crate) struct Check;
 
 impl Read for Check {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 112;
     type Input = SyncInput;
     type Output = CheckOutcome;
 
@@ -156,7 +155,6 @@ pub(crate) struct Finalize;
 
 impl Mutation for Finalize {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 113;
     type Input = Decision;
     type Output = Progress;
 
@@ -671,7 +669,6 @@ pub(crate) struct InspectProjection;
 
 impl Read for InspectProjection {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 117;
     type Input = ProjectionKey;
     type Output = ProjectionState;
 

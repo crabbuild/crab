@@ -45,7 +45,6 @@ pub(crate) struct Permissions;
 
 impl Read for Permissions {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 546;
     type Input = (Scope, Uuid);
     type Output = Option<Policy>;
 
@@ -69,7 +68,6 @@ pub(crate) struct ReplaceGrants;
 
 impl Mutation for ReplaceGrants {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 547;
     type Input = (IdentityKey, Policy);
     type Output = Option<Policy>;
 

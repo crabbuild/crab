@@ -230,7 +230,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 31;
     type Input = Request;
     type Output = Outcome;
 

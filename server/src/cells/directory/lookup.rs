@@ -27,7 +27,6 @@ pub(crate) struct LookupActors;
 
 impl Read for LookupActors {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 6;
     type Input = Vec<IdentityKey>;
     type Output = Vec<Option<ActorSummary>>;
 
@@ -51,7 +50,6 @@ pub(crate) struct LookupAccounts;
 
 impl Read for LookupAccounts {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 12;
     type Input = Vec<IdentityKey>;
     type Output = Vec<Option<Uuid>>;
 
@@ -88,7 +86,6 @@ pub(crate) struct LookupProfiles;
 
 impl Read for LookupProfiles {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 13;
     type Input = Vec<Uuid>;
     type Output = Vec<Option<ActorSummary>>;
 
@@ -108,7 +105,6 @@ pub(crate) struct LookupIdentities;
 
 impl Read for LookupIdentities {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 23;
     type Input = Vec<Uuid>;
     type Output = Vec<Option<IdentityKey>>;
 
@@ -165,7 +161,6 @@ pub(crate) struct LookupRoutingIdentities;
 
 impl Read for LookupRoutingIdentities {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 32;
     type Input = RoutingLookup;
     type Output = Vec<Option<RoutingIdentity>>;
 
@@ -187,7 +182,6 @@ pub(crate) struct AccountsExist;
 
 impl Read for AccountsExist {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 14;
     type Input = Vec<Uuid>;
     type Output = Vec<bool>;
 

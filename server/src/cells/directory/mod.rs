@@ -1,11 +1,8 @@
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
-use super::application::{
-    Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-};
-use super::{Error, Result};
+use super::application::{Mutation, MutationResult, Read, SqlValue, Transaction};
+use super::{Error, OperationId, Result};
 
 pub(in crate::cells) const CLASS: &str = "Directory";
 pub(in crate::cells) const NAMESPACE: &str = "DIRECTORY";
@@ -114,7 +111,6 @@ pub(crate) struct GetOwnProfile;
 
 impl Read for GetOwnProfile {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = IdentityKey;
     type Output = Option<ActorProfile>;
 
@@ -128,7 +124,6 @@ pub(crate) struct GetActor;
 
 impl Read for GetActor {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = Uuid;
     type Output = Option<ActorProfile>;
 
@@ -144,7 +139,6 @@ pub(crate) struct GetActorByHandle;
 
 impl Read for GetActorByHandle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 36;
     type Input = String;
     type Output = Option<ActorProfile>;
 
@@ -158,7 +152,6 @@ pub(crate) struct GetDirectoryRevision;
 
 impl Read for GetDirectoryRevision {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 5;
     type Input = ();
     type Output = u64;
 
@@ -269,140 +262,76 @@ fn advance(context: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::cells) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    id: u32,
-    input: Value,
-) -> Result<Value> {
-    match id {
-        security_audit::GetStatus::ID => invoke_read::<security_audit::GetStatus>(context, input),
-        security_audit::Export::ID => invoke_read::<security_audit::Export>(context, input),
-        <AccountsExist as Read>::ID => invoke_read::<AccountsExist>(context, input),
-        <LookupAccounts as Read>::ID => invoke_read::<LookupAccounts>(context, input),
-        <LookupProfiles as Read>::ID => invoke_read::<LookupProfiles>(context, input),
-        <LookupIdentities as Read>::ID => invoke_read::<LookupIdentities>(context, input),
-        LookupRoutingIdentities::ID => invoke_read::<LookupRoutingIdentities>(context, input),
-        review_availability::GetAvailability::ID => {
-            invoke_read::<review_availability::GetAvailability>(context, input)
-        }
-        avatar::Portraits::ID => invoke_read::<avatar::Portraits>(context, input),
-        avatar::GetOwnAvatar::ID => invoke_read::<avatar::GetOwnAvatar>(context, input),
-        #[cfg(test)]
-        migration::InspectSource::ID => invoke_read::<migration::InspectSource>(context, input),
-        GetDirectoryState::ID => invoke_read::<GetDirectoryState>(context, input),
-        GetOwnProfile::ID => invoke_read::<GetOwnProfile>(context, input),
-        GetActor::ID => invoke_read::<GetActor>(context, input),
-        GetActorByHandle::ID => invoke_read::<GetActorByHandle>(context, input),
-        GetDirectoryRevision::ID => invoke_read::<GetDirectoryRevision>(context, input),
-        LookupActors::ID => invoke_read::<LookupActors>(context, input),
-        ResolveHandles::ID => invoke_read::<ResolveHandles>(context, input),
-        CompleteHandles::ID => invoke_read::<CompleteHandles>(context, input),
-        MentionCandidates::ID => invoke_read::<MentionCandidates>(context, input),
-        notifications::List::ID => invoke_read::<notifications::List>(context, input),
-        notifications::filters::ListFilters::ID => {
-            invoke_read::<notifications::filters::ListFilters>(context, input)
-        }
-        notifications::email::ReadEmail::ID => {
-            invoke_read::<notifications::email::ReadEmail>(context, input)
-        }
-        notifications::email::MailPending::ID => {
-            invoke_read::<notifications::email::MailPending>(context, input)
-        }
-        notifications::email::MailDestination::ID => {
-            invoke_read::<notifications::email::MailDestination>(context, input)
-        }
-        #[cfg(test)]
-        notifications::InspectFiled::ID => {
-            invoke_read::<notifications::InspectFiled>(context, input)
-        }
-        notifications::CheckSelection::ID => {
-            invoke_read::<notifications::CheckSelection>(context, input)
-        }
-        notifications::ResolveHandlesAt::ID => {
-            invoke_read::<notifications::ResolveHandlesAt>(context, input)
-        }
-        issue_views::ListViews::ID => invoke_read::<issue_views::ListViews>(context, input),
-        saved_replies::ListSavedReplies::ID => {
-            invoke_read::<saved_replies::ListSavedReplies>(context, input)
-        }
-        organizations::Candidates::ID => invoke_read::<organizations::Candidates>(context, input),
-        organizations::ResolveOrganizationHandle::ID => {
-            invoke_read::<organizations::ResolveOrganizationHandle>(context, input)
-        }
-        organizations::GetOrganizationHandle::ID => {
-            invoke_read::<organizations::GetOrganizationHandle>(context, input)
-        }
-        _ => Err(Error::Invalid("unknown directory query")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown directory query";
+    security_audit::GetStatus => "directory.security_audit.get_status",
+    security_audit::Export => "directory.security_audit.export",
+    AccountsExist => "directory.accounts_exist",
+    LookupAccounts => "directory.lookup_accounts",
+    LookupProfiles => "directory.lookup_profiles",
+    LookupIdentities => "directory.lookup_identities",
+    LookupRoutingIdentities => "directory.lookup_routing_identities",
+    review_availability::GetAvailability => "directory.review_availability.get_availability",
+    avatar::Portraits => "directory.avatar.portraits",
+    avatar::GetOwnAvatar => "directory.avatar.get_own_avatar",
+    #[cfg(test)]
+    migration::InspectSource => "directory.migration.inspect_source",
+    GetDirectoryState => "directory.get_directory_state",
+    GetOwnProfile => "directory.get_own_profile",
+    GetActor => "directory.get_actor",
+    GetActorByHandle => "directory.get_actor_by_handle",
+    GetDirectoryRevision => "directory.get_directory_revision",
+    LookupActors => "directory.lookup_actors",
+    ResolveHandles => "directory.resolve_handles",
+    CompleteHandles => "directory.complete_handles",
+    MentionCandidates => "directory.mention_candidates",
+    notifications::List => "directory.notifications.list",
+    notifications::filters::ListFilters => "directory.notifications.filters.list_filters",
+    notifications::email::ReadEmail => "directory.notifications.email.read_email",
+    notifications::email::MailPending => "directory.notifications.email.mail_pending",
+    notifications::email::MailDestination => "directory.notifications.email.mail_destination",
+    #[cfg(test)]
+    notifications::InspectFiled => "directory.notifications.inspect_filed",
+    notifications::CheckSelection => "directory.notifications.check_selection",
+    notifications::ResolveHandlesAt => "directory.notifications.resolve_handles_at",
+    issue_views::ListViews => "directory.issue_views.list_views",
+    saved_replies::ListSavedReplies => "directory.saved_replies.list_saved_replies",
+    organizations::Candidates => "directory.organizations.candidates",
+    organizations::ResolveOrganizationHandle => "directory.organizations.resolve_organization_handle",
+    organizations::GetOrganizationHandle => "directory.organizations.get_organization_handle",
 }
 
-pub(in crate::cells) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    id: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match id {
-        sql_quota::Change::ID => invoke_mutation::<sql_quota::Change>(context, input),
-        security_audit::Prepare::ID => invoke_mutation::<security_audit::Prepare>(context, input),
-        security_audit::Append::ID => invoke_mutation::<security_audit::Append>(context, input),
-        #[cfg(test)]
-        migration::SeedVersionOne::ID => {
-            invoke_mutation::<migration::SeedVersionOne>(context, input)
-        }
-        MigrateDirectory::ID => invoke_mutation::<MigrateDirectory>(context, input),
-        RegisterAccounts::ID => invoke_mutation::<RegisterAccounts>(context, input),
-        organizations::RecordCandidate::ID => {
-            invoke_mutation::<organizations::RecordCandidate>(context, input)
-        }
-        organizations::ClaimOrganizationHandle::ID => {
-            invoke_mutation::<organizations::ClaimOrganizationHandle>(context, input)
-        }
-        CreateProfile::ID => invoke_mutation::<CreateProfile>(context, input),
-        EditProfile::ID => invoke_mutation::<EditProfile>(context, input),
-        review_availability::SetAvailability::ID => {
-            invoke_mutation::<review_availability::SetAvailability>(context, input)
-        }
-        avatar::SetPhoto::ID => invoke_mutation::<avatar::SetPhoto>(context, input),
-        avatar::SetOwnAvatar::ID => invoke_mutation::<avatar::SetOwnAvatar>(context, input),
-        notifications::Deliver::ID => invoke_mutation::<notifications::Deliver>(context, input),
-        notifications::filters::UpdateFilters::ID => {
-            invoke_mutation::<notifications::filters::UpdateFilters>(context, input)
-        }
-        notifications::email::BindEmail::ID => {
-            invoke_mutation::<notifications::email::BindEmail>(context, input)
-        }
-        notifications::email::SetEmail::ID => {
-            invoke_mutation::<notifications::email::SetEmail>(context, input)
-        }
-        notifications::email::ClaimMail::ID => {
-            invoke_mutation::<notifications::email::ClaimMail>(context, input)
-        }
-        notifications::email::FinishMail::ID => {
-            invoke_mutation::<notifications::email::FinishMail>(context, input)
-        }
-        notifications::email::QueueTransferMail::ID => {
-            invoke_mutation::<notifications::email::QueueTransferMail>(context, input)
-        }
-        notifications::email::QueueInvitationMail::ID => {
-            invoke_mutation::<notifications::email::QueueInvitationMail>(context, input)
-        }
-        notifications::SetState::ID => invoke_mutation::<notifications::SetState>(context, input),
-        notifications::SweepFiling::ID => {
-            invoke_mutation::<notifications::SweepFiling>(context, input)
-        }
-        #[cfg(test)]
-        notifications::AgeFiled::ID => invoke_mutation::<notifications::AgeFiled>(context, input),
-        issue_views::ReplaceViews::ID => {
-            invoke_mutation::<issue_views::ReplaceViews>(context, input)
-        }
-        saved_replies::PutSavedReply::ID => {
-            invoke_mutation::<saved_replies::PutSavedReply>(context, input)
-        }
-        saved_replies::DeleteSavedReply::ID => {
-            invoke_mutation::<saved_replies::DeleteSavedReply>(context, input)
-        }
-        _ => Err(Error::Invalid("unknown directory command")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown directory command";
+    sql_quota::Change => "directory.sql_quota.change",
+    security_audit::Prepare => "directory.security_audit.prepare",
+    security_audit::Append => "directory.security_audit.append",
+    #[cfg(test)]
+    migration::SeedVersionOne => "directory.migration.seed_version_one",
+    MigrateDirectory => "directory.migrate_directory",
+    RegisterAccounts => "directory.register_accounts",
+    organizations::RecordCandidate => "directory.organizations.record_candidate",
+    organizations::ClaimOrganizationHandle => "directory.organizations.claim_organization_handle",
+    CreateProfile => "directory.create_profile",
+    EditProfile => "directory.edit_profile",
+    review_availability::SetAvailability => "directory.review_availability.set_availability",
+    avatar::SetPhoto => "directory.avatar.set_photo",
+    avatar::SetOwnAvatar => "directory.avatar.set_own_avatar",
+    notifications::Deliver => "directory.notifications.deliver",
+    notifications::filters::UpdateFilters => "directory.notifications.filters.update_filters",
+    notifications::email::BindEmail => "directory.notifications.email.bind_email",
+    notifications::email::SetEmail => "directory.notifications.email.set_email",
+    notifications::email::ClaimMail => "directory.notifications.email.claim_mail",
+    notifications::email::FinishMail => "directory.notifications.email.finish_mail",
+    notifications::email::QueueTransferMail => "directory.notifications.email.queue_transfer_mail",
+    notifications::email::QueueInvitationMail => "directory.notifications.email.queue_invitation_mail",
+    notifications::SetState => "directory.notifications.set_state",
+    notifications::SweepFiling => "directory.notifications.sweep_filing",
+    #[cfg(test)]
+    notifications::AgeFiled => "directory.notifications.age_filed",
+    issue_views::ReplaceViews => "directory.issue_views.replace_views",
+    saved_replies::PutSavedReply => "directory.saved_replies.put_saved_reply",
+    saved_replies::DeleteSavedReply => "directory.saved_replies.delete_saved_reply",
 }
 
 #[cfg(test)]

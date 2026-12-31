@@ -157,7 +157,6 @@ pub(crate) struct PublishedReleases;
 
 impl Read for PublishedReleases {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 426;
     type Input = PublishedReleaseQuery;
     type Output = Vec<Option<ReleaseSource>>;
 
@@ -180,7 +179,6 @@ pub(crate) struct ReleaseWatchers;
 
 impl Read for ReleaseWatchers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 425;
     type Input = ReleaseCursor;
     type Output = Option<super::WatchPage>;
 
@@ -234,7 +232,6 @@ pub(crate) struct AcknowledgeRelease;
 
 impl Mutation for AcknowledgeRelease {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 425;
     type Input = AcknowledgeReleaseInput;
     type Output = ();
 

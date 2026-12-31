@@ -338,7 +338,6 @@ pub(in crate::cells::repository) struct Inspect;
 
 impl Mutation for Inspect {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 65_527;
     type Input = Fixture;
     type Output = Vec<String>;
 

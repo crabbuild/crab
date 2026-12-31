@@ -367,7 +367,6 @@ pub(crate) struct GetStatus;
 
 impl Read for GetStatus {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 86;
     type Input = ();
     type Output = Status;
 
@@ -407,7 +406,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 86;
     type Input = ();
     type Output = Status;
 
@@ -430,7 +428,6 @@ pub(crate) struct Append;
 
 impl Mutation for Append {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 87;
     type Input = AppendInput;
     type Output = Ack;
 
@@ -518,7 +515,6 @@ pub(crate) struct Export;
 
 impl Read for Export {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 87;
     type Input = PageInput;
     type Output = Page;
 

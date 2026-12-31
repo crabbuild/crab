@@ -93,7 +93,6 @@ pub(crate) struct Wait;
 
 impl Read for Wait {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 544;
     type Input = (Scope, Ticket, Option<Uuid>);
     type Output = Option<Reply>;
 
@@ -116,7 +115,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 544;
     type Input = (Scope, Action);
     type Output = Reply;
 

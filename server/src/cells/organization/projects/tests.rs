@@ -776,7 +776,6 @@ pub(in crate::cells::organization) struct WithoutProjects;
 
 impl Mutation for WithoutProjects {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 65502;
     type Input = Caller;
     type Output = bool;
 

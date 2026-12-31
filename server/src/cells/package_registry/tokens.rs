@@ -83,7 +83,6 @@ fn short_lived(created: u64, expires: Option<u64>) -> bool {
 
 impl Mutation for CreateToken {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 10;
     type Input = CreateTokenInput;
     type Output = TokenSummary;
 
@@ -164,7 +163,6 @@ pub(crate) struct RevokeToken;
 
 impl Mutation for RevokeToken {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 11;
     type Input = RevokeTokenInput;
     type Output = bool;
 
@@ -228,7 +226,6 @@ pub(super) struct ListTokensV1;
 
 impl Read for ListTokensV1 {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 12;
     type Input = ();
     type Output = Vec<TokenSummary>;
 
@@ -245,7 +242,6 @@ pub(crate) struct ListTokens;
 
 impl Read for ListTokens {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 14;
     type Input = ListTokensInput;
     type Output = TokenPage;
 
@@ -321,7 +317,6 @@ pub(crate) struct VerifyToken;
 
 impl Read for VerifyToken {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 13;
     type Input = VerifyTokenInput;
     type Output = Option<VerifiedToken>;
 

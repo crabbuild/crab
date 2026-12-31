@@ -141,7 +141,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 83;
     type Input = Find;
     type Output = Option<Header>;
 
@@ -167,7 +166,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 84;
     type Input = (Range, Option<(Uuid, i64, i64)>);
     type Output = Vec<Header>;
 
@@ -230,7 +228,6 @@ pub(crate) struct Update;
 
 impl Mutation for Update {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 83;
     type Input = Change;
     type Output = bool;
 
@@ -544,7 +541,6 @@ pub(crate) struct Handoff;
 
 impl Read for Handoff {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 85;
     type Input = Uuid;
     type Output = Option<Pin>;
 
@@ -569,7 +565,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 86;
     type Input = (i64, Option<(i64, Uuid)>);
     type Output = Vec<(Uuid, Uuid, i64, Uuid, i64)>;
 
@@ -607,7 +602,6 @@ pub(crate) struct Transfer;
 
 impl Mutation for Transfer {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 84;
     type Input = Move;
     type Output = Outcome;
 
@@ -692,7 +686,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 85;
     type Input = Legacy;
     type Output = ();
 

@@ -28,7 +28,6 @@ pub(crate) struct Attempts;
 
 impl Read for Attempts {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 19;
     type Input = (Uuid, i64, Option<Uuid>);
     type Output = Vec<Attempt>;
 
@@ -97,7 +96,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 20;
     type Input = (Uuid, i64);
     type Output = Option<(Uuid, Uuid, String, i64, i64, i64)>;
 
@@ -155,7 +153,6 @@ pub(crate) struct Measure;
 
 impl Read for Measure {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 21;
     type Input = (Uuid, i64, i64, i64);
     type Output = Totals;
 
@@ -206,7 +203,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 22;
     type Input = (Uuid, i64, Option<Uuid>);
     type Output = Vec<RepositoryUsageRow>;
 

@@ -169,7 +169,6 @@ pub(crate) struct AssigneeOptions;
 
 impl Read for AssigneeOptions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 263;
     type Input = OptionInput;
     type Output = Matches;
 

@@ -30,7 +30,7 @@ use super::{Bucket, Host, HostOptions, ShutdownMode};
 use crate::{
     CellDurabilityMode, RepositoryAccess, RepositoryMember,
     cells::{
-        Address,
+        Address, OperationId,
         application::REPOSITORY_OWNER,
         catalog::{Partition, transaction::ReadView},
         repository::{
@@ -63,11 +63,11 @@ const TOKENS: &str = "/credential-authorities/personal-tokens/";
 /// Body of a request that lists the refs.
 const LIST: &str = "0014command=ls-refs\n00010000";
 /// Cell operation that commits pushes.
-const APPEND: u32 = <git_log::Append as crate::cells::application::Mutation>::ID;
+const APPEND: u32 = git_log::Append::ID;
 /// Cell operation that finds out whether an earlier attempt of a push committed.
-const FIND: u32 = <git_log::FindRequest as crate::cells::application::Read>::ID;
+const FIND: u32 = git_log::FindRequest::ID;
 /// Cell operation that finds out whether names of repositories changed.
-const NAMES: u32 = <ReadView as crate::cells::application::Read>::ID;
+const NAMES: u32 = ReadView::ID;
 
 /// Repository servers that share one Cell bucket and one object store.
 struct Fleet {

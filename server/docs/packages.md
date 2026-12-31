@@ -217,12 +217,12 @@ publication, range reads, denial, deletion and payload request accounting.
 ## Upgrade and recover
 
 Follow the [coordinated replacement procedure](../deploy/operations.md#replace-a-version-or-restore-a-deployment).
-Plan downtime. Mixed versions on the same root are unsupported. Registry
-Cell operation 12 still accepts a unit request and returns the newest 200
-tokens. Cursor pages use operation 14. Older nodes cannot answer the new
-filters, pages or recovery queries. Operation 64 selects version retention or upload
-cleanup. Operations 28 and 29 claim and acknowledge upload cleanup. Operation
-65 reads publisher team IDs. Existing registries start with writes enabled,
+Plan downtime. Mixed versions on the same root are unsupported. In the
+Registry Cell, `ListTokensV1` accepts a unit request and returns the newest
+200 tokens. `ListTokens` supports cursor pages. `RetentionDue` selects
+version retention or upload cleanup. `ReapUploads` and `AckPartDeletes`
+claim and acknowledge upload cleanup. `PublisherTeams` reads publisher
+team IDs. Existing registries start with writes enabled,
 no team restriction and no quota.
 
 1. Stop publication, close public ingress, pause automation and drain every

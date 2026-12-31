@@ -12,7 +12,6 @@ pub(crate) struct CreatePull;
 
 impl Mutation for CreatePull {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 16;
     type Input = CreatePullInput;
     type Output = CreatePullOutcome;
 
@@ -28,7 +27,6 @@ pub(crate) struct CreatePullWithLinks;
 
 impl Mutation for CreatePullWithLinks {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 475;
     type Input = (CreatePullInput, cross::Batch);
     type Output = CreatePullOutcome;
 
@@ -44,7 +42,6 @@ pub(crate) struct RejectStalePullComparison;
 
 impl Mutation for RejectStalePullComparison {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 400;
     type Input = CreatePullInput;
     type Output = CreatePullOutcome;
 
@@ -224,7 +221,6 @@ pub(crate) struct UpdatePull;
 
 impl Mutation for UpdatePull {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 17;
     type Input = UpdatePullInput;
     type Output = UpdatePullOutcome;
 
@@ -419,7 +415,6 @@ pub(crate) struct GetPull;
 
 impl Read for GetPull {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 15;
     type Input = u64;
     type Output = Option<PullRecord>;
 
@@ -456,7 +451,6 @@ pub(crate) struct GetPullCreation;
 
 impl Read for GetPullCreation {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 6206;
     type Input = CreatePullInput;
     type Output = Result<Option<u64>, creation::Failure>;
 
@@ -488,7 +482,6 @@ pub(crate) struct GetPullSubmission;
 
 impl Read for GetPullSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 16;
     type Input = PullSubmissionKey;
     type Output = Option<crate::cells::repository::collaboration::creation::Comparison>;
 
@@ -536,7 +529,6 @@ pub(crate) struct ListPulls;
 
 impl Read for ListPulls {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 17;
     type Input = SearchInput;
     type Output = search::index::Page<PullSummary>;
 

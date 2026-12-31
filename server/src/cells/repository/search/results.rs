@@ -27,7 +27,6 @@ pub(crate) struct ListDiscussions;
 
 impl Read for ListDiscussions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 3;
     type Input = SearchInput;
     type Output = Page<DiscussionSummary>;
 

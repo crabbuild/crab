@@ -50,7 +50,6 @@ pub(crate) struct Admit;
 
 impl Read for Admit {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 515;
     type Input = ();
     type Output = Admission;
 
@@ -167,7 +166,6 @@ pub(crate) struct Decide;
 
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 490;
     type Input = (Option<Authority>, Decision, Observed);
     type Output = bool;
 
@@ -242,7 +240,6 @@ pub(crate) struct DecideBatch;
 
 impl Mutation for DecideBatch {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 513;
     type Input = (Option<Authority>, Vec<Member>);
     type Output = bool;
 
@@ -538,7 +535,6 @@ pub(crate) enum Completion {
 
 impl Mutation for Finish {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 491;
     type Input = Completion;
     type Output = Option<BillingCommit>;
 
@@ -685,7 +681,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 492;
     type Input = ();
     type Output = Option<Decision>;
 
@@ -705,7 +700,6 @@ pub(crate) struct GetPending;
 
 impl Read for GetPending {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 514;
     type Input = ();
     type Output = Recovery;
 
@@ -723,7 +717,6 @@ pub(crate) struct BillingPosition;
 
 impl Read for BillingPosition {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 507;
     type Input = ();
     type Output = Option<i64>;
 
@@ -769,7 +762,6 @@ pub(crate) struct ReserveRoot;
 
 impl Mutation for ReserveRoot {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 508;
     type Input = RootRequest;
     type Output = Option<RootReservation>;
 
@@ -824,7 +816,6 @@ pub(crate) struct ReservedRoot;
 
 impl Read for ReservedRoot {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 509;
     type Input = ();
     type Output = Option<RootReservation>;
 
@@ -837,7 +828,6 @@ pub(crate) struct ReleaseRoot;
 
 impl Mutation for ReleaseRoot {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 510;
     type Input = (RootReservation, bool);
     type Output = ();
 

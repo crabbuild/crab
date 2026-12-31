@@ -70,7 +70,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 601;
     type Input = Vec<Entry>;
     type Output = Counts;
 
@@ -129,7 +128,6 @@ pub(crate) struct ReviewSources;
 
 impl Read for ReviewSources {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 601;
     type Input = u64;
     type Output = Vec<u64>;
 

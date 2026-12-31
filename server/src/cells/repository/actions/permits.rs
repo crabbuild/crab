@@ -70,7 +70,6 @@ pub(in crate::cells) struct Active;
 
 impl Read for Active {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6107;
     type Input = Run;
     type Output = Vec<ExecutorPermit>;
 
@@ -99,7 +98,6 @@ pub(in crate::cells) struct Authority;
 
 impl Read for Authority {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6110;
     type Input = Assignment;
     type Output = Option<(Evidence, reports::Lease)>;
 
@@ -140,7 +138,6 @@ impl Read for Authority {
 
 impl Mutation for ExecutorPermit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6105;
     type Input = Self;
     type Output = Receipt;
 

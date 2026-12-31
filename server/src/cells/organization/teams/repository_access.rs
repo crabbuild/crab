@@ -43,7 +43,6 @@ pub(crate) struct RepositoryTeamsForActor;
 
 impl Read for RepositoryTeamsForActor {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 42;
     type Input = RepositoryActor;
     type Output = ActorTeams;
 
@@ -119,7 +118,6 @@ pub(crate) struct ResolveReviewTeams;
 
 impl Read for ResolveReviewTeams {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 49;
     type Input = ReviewTeamQuery;
     type Output = ReviewTeams;
 
@@ -251,7 +249,6 @@ pub(crate) struct InspectMemberRepositoryRoles;
 
 impl Read for InspectMemberRepositoryRoles {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 48;
     type Input = super::super::MemberKey;
     type Output = Option<MemberRepositoryRoles>;
 
@@ -294,7 +291,6 @@ pub(crate) struct RepositoryRosterQuery {
 
 impl Read for RepositoryTeamRoster {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 43;
     type Input = RepositoryRosterQuery;
     type Output = RepositoryRoster;
 
@@ -383,7 +379,6 @@ pub(crate) struct RepositoryTeamNames;
 
 impl Read for RepositoryTeamNames {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 44;
     type Input = RepositoryTeamQuery;
     type Output = VisibleRepositoryTeams;
 
@@ -427,7 +422,6 @@ pub(crate) struct CodeOwnerTeams;
 
 impl Read for CodeOwnerTeams {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 45;
     type Input = CodeOwnerTeamQuery;
     type Output = Vec<CodeOwnerTeam>;
 
@@ -519,7 +513,6 @@ pub(crate) struct GetRepositoryTeamAccess;
 
 impl Read for GetRepositoryTeamAccess {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 17;
     type Input = RepositoryTeams;
     type Output = RepositoryTeamAccess;
 

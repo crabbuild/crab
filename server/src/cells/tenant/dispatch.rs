@@ -1,5 +1,5 @@
 use super::*;
-use crate::cells::application::{invoke_mutation, invoke_read};
+use crate::cells::OperationId;
 use serde_json::Value;
 
 pub(in crate::cells) fn authorize(
@@ -73,42 +73,26 @@ pub(in crate::cells) fn authorize(
 
 // Authorization also selects by operation ID. Overlap must fail compilation,
 // otherwise a narrow eligibility exception could admit an administrative read.
-#[deny(unreachable_patterns)]
-pub(in crate::cells) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<Value> {
-    match operation {
-        approvals::Check::ID => invoke_read::<approvals::Check>(context, input),
-        sso::Select::ID => invoke_read::<sso::Select>(context, input),
-        sso::Admit::ID => invoke_read::<sso::Admit>(context, input),
-        Get::ID => invoke_read::<Get>(context, input),
-        GetAccount::ID => invoke_read::<GetAccount>(context, input),
-        GetEligibility::ID => invoke_read::<GetEligibility>(context, input),
-        availability::Get::ID => invoke_read::<availability::Get>(context, input),
-        ListAudit::ID => invoke_read::<ListAudit>(context, input),
-        _ => Err(Error::Invalid("unknown tenant query")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown tenant query";
+    approvals::Check => "tenant.approvals.check",
+    sso::Select => "tenant.sso.select",
+    sso::Admit => "tenant.sso.admit",
+    Get => "tenant.get",
+    GetAccount => "tenant.get_account",
+    GetEligibility => "tenant.get_eligibility",
+    availability::Get => "tenant.availability.get",
+    ListAudit => "tenant.list_audit",
 }
 
-#[deny(unreachable_patterns)]
-pub(in crate::cells) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match operation {
-        #[cfg(test)]
-        availability::SeedRetained::ID => {
-            invoke_mutation::<availability::SeedRetained>(context, input)
-        }
-        approvals::Set::ID => invoke_mutation::<approvals::Set>(context, input),
-        sso::Update::ID => invoke_mutation::<sso::Update>(context, input),
-        sso::Authorize::ID => invoke_mutation::<sso::Authorize>(context, input),
-        Bootstrap::ID => invoke_mutation::<Bootstrap>(context, input),
-        SetAccount::ID => invoke_mutation::<SetAccount>(context, input),
-        availability::Set::ID => invoke_mutation::<availability::Set>(context, input),
-        _ => Err(Error::Invalid("unknown tenant command")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown tenant command";
+    #[cfg(test)]
+    availability::SeedRetained => "tenant.availability.seed_retained",
+    approvals::Set => "tenant.approvals.set",
+    sso::Update => "tenant.sso.update",
+    sso::Authorize => "tenant.sso.authorize",
+    Bootstrap => "tenant.bootstrap",
+    SetAccount => "tenant.set_account",
+    availability::Set => "tenant.availability.set",
 }

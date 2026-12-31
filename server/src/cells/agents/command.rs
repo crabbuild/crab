@@ -169,7 +169,6 @@ pub(crate) struct PollCommand;
 
 impl Read for PollCommand {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = (Key, IdentityKey, u32, Uuid);
     type Output = Option<Value>;
 

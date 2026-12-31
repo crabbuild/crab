@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{Partition, advance, bump_revision, snapshot};
 use crate::cells::{
-    Error, Result,
+    Error, OperationId, Result,
     application::{Mutation, MutationResult, Read, Transaction, invoke_mutation, invoke_read},
 };
 
@@ -198,7 +198,6 @@ pub(crate) struct ReadView;
 
 impl Read for ReadView {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 10;
     type Input = ();
     type Output = View;
 
@@ -211,7 +210,6 @@ pub(crate) struct ReadDecision;
 
 impl Read for ReadDecision {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 11;
     type Input = Commit;
     type Output = Option<Outcome>;
 
@@ -224,7 +222,6 @@ pub(crate) struct Decide;
 
 impl Mutation for Decide {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 10;
     type Input = DecideInput;
     type Output = Outcome;
 
@@ -259,7 +256,6 @@ pub(crate) struct Save;
 
 impl Mutation for Save {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 11;
     type Input = Write;
     type Output = bool;
 
@@ -281,7 +277,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 12;
     type Input = Prepared;
     type Output = bool;
 
@@ -336,7 +331,6 @@ pub(crate) struct Settle;
 
 impl Mutation for Settle {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 13;
     type Input = Resolution;
     type Output = ();
 

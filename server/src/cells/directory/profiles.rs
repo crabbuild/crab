@@ -76,7 +76,6 @@ pub(crate) struct CreateProfile;
 
 impl Mutation for CreateProfile {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 1;
     type Input = CreateProfileInput;
     type Output = ProfileOutcome;
 
@@ -149,7 +148,6 @@ pub(crate) struct EditProfile;
 
 impl Mutation for EditProfile {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 2;
     type Input = EditProfileInput;
     type Output = ProfileOutcome;
 

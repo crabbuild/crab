@@ -112,7 +112,6 @@ pub(crate) struct ListFilters;
 
 impl Read for ListFilters {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 33;
     type Input = IdentityKey;
     type Output = Collection;
 
@@ -187,7 +186,6 @@ pub(crate) struct UpdateFilters;
 
 impl Mutation for UpdateFilters {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 33;
     type Input = Input;
     type Output = Outcome;
 

@@ -138,7 +138,6 @@ pub(crate) struct ListConversation;
 
 impl Read for ListConversation {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 253;
     type Input = Query;
     type Output = Option<Page>;
 

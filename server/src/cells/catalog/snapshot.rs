@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use super::Partition;
 use crate::cells::{
-    Error, Result,
+    Error, OperationId, Result,
     application::{Mutation, MutationResult, Read, Transaction},
 };
 
@@ -83,7 +83,6 @@ pub(crate) struct ReadPages;
 
 impl Read for ReadPages {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 3;
     type Input = PageSelection;
     type Output = Option<Vec<String>>;
 
@@ -111,7 +110,6 @@ pub(crate) struct PutPages;
 
 impl Mutation for PutPages {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 2;
     type Input = StagedPages;
     type Output = ();
 
@@ -159,7 +157,6 @@ pub(crate) struct SweepPages;
 
 impl Mutation for SweepPages {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 5;
     type Input = Sweep;
     type Output = Option<String>;
 
@@ -210,7 +207,6 @@ pub(crate) struct ReadAudit;
 
 impl Read for ReadAudit {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 4;
     type Input = AuditKey;
     type Output = Option<Vec<String>>;
 
@@ -223,7 +219,6 @@ pub(crate) struct SealAudit;
 
 impl Mutation for SealAudit {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 4;
     type Input = AuditIndex;
     type Output = bool;
 
@@ -254,7 +249,7 @@ pub(super) fn dispatch_read(
     input: Value,
 ) -> Result<Value> {
     match (partition, operation) {
-        (Partition::Snapshot(shard), <ReadPages as Read>::ID) => {
+        (Partition::Snapshot(shard), ReadPages::ID) => {
             let selection: PageSelection = serde_json::from_value(input)?;
             if selection.shard != shard {
                 return Err(Error::Invalid("catalog page belongs to another shard"));
@@ -263,7 +258,7 @@ pub(super) fn dispatch_read(
                 context, selection,
             )?)?)
         }
-        (Partition::Snapshot(shard), <ReadAudit as Read>::ID) => {
+        (Partition::Snapshot(shard), ReadAudit::ID) => {
             let key: AuditKey = serde_json::from_value(input)?;
             if key.shard != shard {
                 return Err(Error::Invalid(
@@ -285,7 +280,7 @@ pub(super) fn dispatch_mutation(
     input: Value,
 ) -> Result<MutationResult<Value>> {
     match (partition, operation) {
-        (Partition::Snapshot(shard), <PutPages as Mutation>::ID) => {
+        (Partition::Snapshot(shard), PutPages::ID) => {
             let batch: StagedPages = serde_json::from_value(input)?;
             if batch.shard != shard || batch.staged_from.is_some() {
                 return Err(Error::Invalid("catalog page belongs to another shard"));
@@ -293,7 +288,7 @@ pub(super) fn dispatch_mutation(
             PutPages::execute(context, batch)?;
             Ok(MutationResult::Success(Value::Null))
         }
-        (Partition::Snapshot(shard), <SealAudit as Mutation>::ID) => {
+        (Partition::Snapshot(shard), SealAudit::ID) => {
             let index: AuditIndex = serde_json::from_value(input)?;
             if index.key.shard != shard {
                 return Err(Error::Invalid(

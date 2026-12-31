@@ -128,7 +128,6 @@ pub(crate) struct Tracking;
 
 impl Read for Tracking {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6109;
     type Input = (Uuid, u32);
     type Output = Option<(String, String)>;
 
@@ -167,7 +166,6 @@ pub(crate) struct Snapshot {
 
 impl Mutation for Published {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6109;
     type Input = Self;
     type Output = ();
 
@@ -195,7 +193,6 @@ pub(crate) struct Owned;
 
 impl Mutation for Owned {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6125;
     type Input = u32;
     type Output = ();
 
@@ -221,7 +218,6 @@ pub(crate) struct Deleted;
 
 impl Mutation for Deleted {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6126;
     type Input = u32;
     type Output = ();
 

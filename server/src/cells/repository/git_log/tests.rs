@@ -88,7 +88,6 @@ pub(in crate::cells::repository) struct Steps {
 
 impl Mutation for Exercise {
     const CLASS: &'static str = Append::CLASS;
-    const ID: u32 = 65_506;
     type Input = Steps;
     /// Keys of the log afterwards, or the plans of the recent pushes.
     type Output = Vec<String>;

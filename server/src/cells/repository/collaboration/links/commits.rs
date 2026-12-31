@@ -82,7 +82,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 441;
     type Input = Reservation;
     type Output = bool;
 
@@ -204,7 +203,6 @@ pub(crate) struct Cross;
 
 impl Read for Cross {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 468;
     type Input = String;
     type Output = Option<(CrossClosure, RepositoryAuthor)>;
 
@@ -224,7 +222,6 @@ pub(crate) struct OpenStateVersion;
 
 impl Read for OpenStateVersion {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 469;
     type Input = u64;
     type Output = Option<u64>;
 
@@ -253,7 +250,6 @@ pub(crate) struct CloseCross;
 
 impl Mutation for CloseCross {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 468;
     type Input = DeliverCross;
     type Output = bool;
 
@@ -289,7 +285,6 @@ pub(crate) struct Next;
 
 impl Read for Next {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 441;
     type Input = ();
     type Output = Option<(u64, Publication)>;
 
@@ -320,7 +315,6 @@ pub(crate) struct Resolve;
 
 impl Mutation for Resolve {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 442;
     type Input = Resolution;
     type Output = ();
 

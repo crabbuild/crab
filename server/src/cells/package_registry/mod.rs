@@ -4,9 +4,7 @@ use uuid::Uuid;
 
 use super::{
     Error, Result,
-    application::{
-        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-    },
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
 pub(crate) mod artifacts;
@@ -98,7 +96,6 @@ pub(crate) struct ConfigureRegistry;
 
 impl Mutation for ConfigureRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = ConfigureRegistryInput;
     type Output = RegistryRecord;
 
@@ -164,7 +161,6 @@ pub(crate) struct GetRegistry;
 
 impl Read for GetRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = ();
     type Output = Option<RegistryRecord>;
 
@@ -201,7 +197,6 @@ pub(crate) struct PublisherTeams;
 
 impl Read for PublisherTeams {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65;
     type Input = ();
     type Output = Vec<Uuid>;
 
@@ -219,7 +214,6 @@ pub(crate) struct UpdateRegistryPolicy;
 
 impl Mutation for UpdateRegistryPolicy {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 3;
     type Input = UpdateRegistryPolicyInput;
     type Output = PolicyUpdateOutcome;
 
@@ -312,7 +306,6 @@ pub(crate) struct RetireRegistry;
 
 impl Mutation for RetireRegistry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 4;
     type Input = RetireRegistryInput;
     type Output = RegistryRecord;
 
@@ -536,130 +529,72 @@ pub(in crate::cells) fn initialize(
     Ok(())
 }
 
-pub(in crate::cells) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<Value> {
-    match operation {
-        deleted::ListDeleted::ID => invoke_read::<deleted::ListDeleted>(context, input),
-        PublisherTeams::ID => invoke_read::<PublisherTeams>(context, input),
-        GetRegistry::ID => invoke_read::<GetRegistry>(context, input),
-        tokens::ListTokensV1::ID => invoke_read::<tokens::ListTokensV1>(context, input),
-        tokens::ListTokens::ID => invoke_read::<tokens::ListTokens>(context, input),
-        tokens::VerifyToken::ID => invoke_read::<tokens::VerifyToken>(context, input),
-        uploads::GetUpload::ID => invoke_read::<uploads::GetUpload>(context, input),
-        blobs::GetRepoBlob::ID => invoke_read::<blobs::GetRepoBlob>(context, input),
-        manifests::ResolveManifest::ID => invoke_read::<manifests::ResolveManifest>(context, input),
-        manifests::ListTags::ID => invoke_read::<manifests::ListTags>(context, input),
-        manifests::ListReferrers::ID => invoke_read::<manifests::ListReferrers>(context, input),
-        manifests::ListImages::ID => invoke_read::<manifests::ListImages>(context, input),
-        manifests::ListVersions::ID => invoke_read::<manifests::ListVersions>(context, input),
-        manifests::ListImageSummaries::ID => {
-            invoke_read::<manifests::ListImageSummaries>(context, input)
-        }
-        manifests::GetImageUsage::ID => invoke_read::<manifests::GetImageUsage>(context, input),
-        manifests::GetManifestInspectionMeta::ID => {
-            invoke_read::<manifests::GetManifestInspectionMeta>(context, input)
-        }
-        artifacts::ListPackageSummaries::ID => {
-            invoke_read::<artifacts::ListPackageSummaries>(context, input)
-        }
-        artifacts::GetPackageUsage::ID => invoke_read::<artifacts::GetPackageUsage>(context, input),
-        artifacts::ListPackageNames::ID => {
-            invoke_read::<artifacts::ListPackageNames>(context, input)
-        }
-        artifacts::GetPackageDetail::ID => {
-            invoke_read::<artifacts::GetPackageDetail>(context, input)
-        }
-        artifacts::ResolvePackageAsset::ID => {
-            invoke_read::<artifacts::ResolvePackageAsset>(context, input)
-        }
-        artifacts::ListPackageVersions::ID => {
-            invoke_read::<artifacts::ListPackageVersions>(context, input)
-        }
-        artifacts::ListPackageFiles::ID => {
-            invoke_read::<artifacts::ListPackageFiles>(context, input)
-        }
-        artifacts::ListPackageTags::ID => invoke_read::<artifacts::ListPackageTags>(context, input),
-        artifacts::ListVersionSummaries::ID => {
-            invoke_read::<artifacts::ListVersionSummaries>(context, input)
-        }
-        artifacts::ListVersionFiles::ID => {
-            invoke_read::<artifacts::ListVersionFiles>(context, input)
-        }
-        retention::RetentionDue::ID => invoke_read::<retention::RetentionDue>(context, input),
-        retention::PreviewRetention::ID => {
-            invoke_read::<retention::PreviewRetention>(context, input)
-        }
-        artifacts::ListRegistryVersions::ID => {
-            invoke_read::<artifacts::ListRegistryVersions>(context, input)
-        }
-        _ => Err(Error::Invalid("unknown package registry query")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown package registry query";
+    deleted::ListDeleted => "package_registry.deleted.list_deleted",
+    PublisherTeams => "package_registry.publisher_teams",
+    GetRegistry => "package_registry.get_registry",
+    tokens::ListTokensV1 => "package_registry.tokens.list_tokens_v1",
+    tokens::ListTokens => "package_registry.tokens.list_tokens",
+    tokens::VerifyToken => "package_registry.tokens.verify_token",
+    uploads::GetUpload => "package_registry.uploads.get_upload",
+    blobs::GetRepoBlob => "package_registry.blobs.get_repo_blob",
+    manifests::ResolveManifest => "package_registry.manifests.resolve_manifest",
+    manifests::ListTags => "package_registry.manifests.list_tags",
+    manifests::ListReferrers => "package_registry.manifests.list_referrers",
+    manifests::ListImages => "package_registry.manifests.list_images",
+    manifests::ListVersions => "package_registry.manifests.list_versions",
+    manifests::ListImageSummaries => "package_registry.manifests.list_image_summaries",
+    manifests::GetImageUsage => "package_registry.manifests.get_image_usage",
+    manifests::GetManifestInspectionMeta => "package_registry.manifests.get_manifest_inspection_meta",
+    artifacts::ListPackageSummaries => "package_registry.artifacts.list_package_summaries",
+    artifacts::GetPackageUsage => "package_registry.artifacts.get_package_usage",
+    artifacts::ListPackageNames => "package_registry.artifacts.list_package_names",
+    artifacts::GetPackageDetail => "package_registry.artifacts.get_package_detail",
+    artifacts::ResolvePackageAsset => "package_registry.artifacts.resolve_package_asset",
+    artifacts::ListPackageVersions => "package_registry.artifacts.list_package_versions",
+    artifacts::ListPackageFiles => "package_registry.artifacts.list_package_files",
+    artifacts::ListPackageTags => "package_registry.artifacts.list_package_tags",
+    artifacts::ListVersionSummaries => "package_registry.artifacts.list_version_summaries",
+    artifacts::ListVersionFiles => "package_registry.artifacts.list_version_files",
+    retention::RetentionDue => "package_registry.retention.retention_due",
+    retention::PreviewRetention => "package_registry.retention.preview_retention",
+    artifacts::ListRegistryVersions => "package_registry.artifacts.list_registry_versions",
 }
 
-pub(in crate::cells) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match operation {
-        ConfigureRegistry::ID => invoke_mutation::<ConfigureRegistry>(context, input),
-        UpdateRegistryPolicy::ID => invoke_mutation::<UpdateRegistryPolicy>(context, input),
-        RetireRegistry::ID => invoke_mutation::<RetireRegistry>(context, input),
-        tokens::CreateToken::ID => invoke_mutation::<tokens::CreateToken>(context, input),
-        tokens::RevokeToken::ID => invoke_mutation::<tokens::RevokeToken>(context, input),
-        uploads::ReapUploads::ID => invoke_mutation::<uploads::ReapUploads>(context, input),
-        uploads::AckPartDeletes::ID => invoke_mutation::<uploads::AckPartDeletes>(context, input),
-        uploads::StartUpload::ID => invoke_mutation::<uploads::StartUpload>(context, input),
-        #[cfg(test)]
-        tests::ExpireUpload::ID => invoke_mutation::<tests::ExpireUpload>(context, input),
-        #[cfg(test)]
-        tests::InspectStateIndex::ID => invoke_mutation::<tests::InspectStateIndex>(context, input),
-        #[cfg(test)]
-        retention::tests::BackdateVersion::ID => {
-            invoke_mutation::<retention::tests::BackdateVersion>(context, input)
-        }
-        uploads::AppendUploadPart::ID => {
-            invoke_mutation::<uploads::AppendUploadPart>(context, input)
-        }
-        uploads::CompleteUpload::ID => invoke_mutation::<uploads::CompleteUpload>(context, input),
-        uploads::CancelUpload::ID => invoke_mutation::<uploads::CancelUpload>(context, input),
-        blobs::CommitDirectBlob::ID => invoke_mutation::<blobs::CommitDirectBlob>(context, input),
-        blobs::MountBlob::ID => invoke_mutation::<blobs::MountBlob>(context, input),
-        manifests::PutManifest::ID => invoke_mutation::<manifests::PutManifest>(context, input),
-        manifests::DeleteManifestOrTag::ID => {
-            invoke_mutation::<manifests::DeleteManifestOrTag>(context, input)
-        }
-        manifests::RestoreManifest::ID => {
-            invoke_mutation::<manifests::RestoreManifest>(context, input)
-        }
-        manifests::SetTagAlias::ID => invoke_mutation::<manifests::SetTagAlias>(context, input),
-        artifacts::PublishPackageAsset::ID => {
-            invoke_mutation::<artifacts::PublishPackageAsset>(context, input)
-        }
-        artifacts::SetPackageTag::ID => invoke_mutation::<artifacts::SetPackageTag>(context, input),
-        artifacts::DeletePackageTag::ID => {
-            invoke_mutation::<artifacts::DeletePackageTag>(context, input)
-        }
-        artifacts::SetPackageYank::ID => {
-            invoke_mutation::<artifacts::SetPackageYank>(context, input)
-        }
-        artifacts::SoftDeletePackageVersion::ID => {
-            invoke_mutation::<artifacts::SoftDeletePackageVersion>(context, input)
-        }
-        artifacts::RestorePackageVersion::ID => {
-            invoke_mutation::<artifacts::RestorePackageVersion>(context, input)
-        }
-        retention::SetRetentionPolicy::ID => {
-            invoke_mutation::<retention::SetRetentionPolicy>(context, input)
-        }
-        retention::ApplyRetention::ID => {
-            invoke_mutation::<retention::ApplyRetention>(context, input)
-        }
-        _ => Err(Error::Invalid("unknown package registry command")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown package registry command";
+    ConfigureRegistry => "package_registry.configure_registry",
+    UpdateRegistryPolicy => "package_registry.update_registry_policy",
+    RetireRegistry => "package_registry.retire_registry",
+    tokens::CreateToken => "package_registry.tokens.create_token",
+    tokens::RevokeToken => "package_registry.tokens.revoke_token",
+    uploads::ReapUploads => "package_registry.uploads.reap_uploads",
+    uploads::AckPartDeletes => "package_registry.uploads.ack_part_deletes",
+    uploads::StartUpload => "package_registry.uploads.start_upload",
+    #[cfg(test)]
+    tests::ExpireUpload => "package_registry.tests.expire_upload",
+    #[cfg(test)]
+    tests::InspectStateIndex => "package_registry.tests.inspect_state_index",
+    #[cfg(test)]
+    retention::tests::BackdateVersion => "package_registry.retention.tests.backdate_version",
+    uploads::AppendUploadPart => "package_registry.uploads.append_upload_part",
+    uploads::CompleteUpload => "package_registry.uploads.complete_upload",
+    uploads::CancelUpload => "package_registry.uploads.cancel_upload",
+    blobs::CommitDirectBlob => "package_registry.blobs.commit_direct_blob",
+    blobs::MountBlob => "package_registry.blobs.mount_blob",
+    manifests::PutManifest => "package_registry.manifests.put_manifest",
+    manifests::DeleteManifestOrTag => "package_registry.manifests.delete_manifest_or_tag",
+    manifests::RestoreManifest => "package_registry.manifests.restore_manifest",
+    manifests::SetTagAlias => "package_registry.manifests.set_tag_alias",
+    artifacts::PublishPackageAsset => "package_registry.artifacts.publish_package_asset",
+    artifacts::SetPackageTag => "package_registry.artifacts.set_package_tag",
+    artifacts::DeletePackageTag => "package_registry.artifacts.delete_package_tag",
+    artifacts::SetPackageYank => "package_registry.artifacts.set_package_yank",
+    artifacts::SoftDeletePackageVersion => "package_registry.artifacts.soft_delete_package_version",
+    artifacts::RestorePackageVersion => "package_registry.artifacts.restore_package_version",
+    retention::SetRetentionPolicy => "package_registry.retention.set_retention_policy",
+    retention::ApplyRetention => "package_registry.retention.apply_retention",
 }
 
 pub(super) fn identity_id(context: &Transaction<'_>) -> Result<Uuid> {

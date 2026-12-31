@@ -4,14 +4,11 @@ use std::{collections::BTreeSet, fmt};
 
 use crab_metadata::capsule_protocol::XorbCatalogEntry;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use uuid::Uuid;
 
 use super::{
     Error, Result,
-    application::{
-        Mutation, MutationResult, Read, SqlValue, Transaction, invoke_mutation, invoke_read,
-    },
+    application::{Mutation, MutationResult, Read, SqlValue, Transaction},
 };
 
 pub(super) const CLASS: &str = "XetIndex";
@@ -174,7 +171,6 @@ pub(crate) struct Publish;
 
 impl Read for Current {
     const CLASS: &str = CLASS;
-    const ID: u32 = 1;
     type Input = Position;
     type Output = Option<Ticket>;
 
@@ -195,7 +191,6 @@ impl Read for Current {
 
 impl Mutation for Begin {
     const CLASS: &str = CLASS;
-    const ID: u32 = 2;
     type Input = Position;
     type Output = Plan;
 
@@ -235,7 +230,6 @@ impl Mutation for Begin {
 
 impl Mutation for Publish {
     const CLASS: &str = CLASS;
-    const ID: u32 = 3;
     type Input = Ticket;
     type Output = bool;
 
@@ -266,7 +260,6 @@ pub(crate) struct Write;
 
 impl Mutation for Write {
     const CLASS: &str = CLASS;
-    const ID: u32 = 4;
     type Input = WriteBatch;
     type Output = bool;
 
@@ -329,7 +322,6 @@ pub(crate) struct Xorb;
 
 impl Read for Chunk {
     const CLASS: &str = CLASS;
-    const ID: u32 = 5;
     type Input = PlacementQuery;
     type Output = Option<Hash>;
 
@@ -350,7 +342,6 @@ impl Read for Chunk {
 
 impl Read for Xorb {
     const CLASS: &str = CLASS;
-    const ID: u32 = 6;
     type Input = PlacementQuery;
     type Output = Option<XorbCatalogEntry>;
 
@@ -382,7 +373,6 @@ pub(crate) struct FilesBySha;
 
 impl Read for FilesBySha {
     const CLASS: &str = CLASS;
-    const ID: u32 = 9;
     type Input = Vec<Hash>;
     type Output = Vec<FileIdentity>;
 
@@ -429,7 +419,6 @@ pub(crate) struct StagedCopies;
 
 impl Mutation for RecordCopies {
     const CLASS: &str = CLASS;
-    const ID: u32 = 10;
     type Input = (Uuid, Vec<CopySource>);
     type Output = ();
 
@@ -468,7 +457,6 @@ impl Mutation for RecordCopies {
 
 impl Read for StagedCopies {
     const CLASS: &str = CLASS;
-    const ID: u32 = 11;
     type Input = (Uuid, Vec<Hash>);
     type Output = Vec<CopySource>;
 
@@ -499,7 +487,6 @@ impl Read for StagedCopies {
 
 impl Mutation for RecordFileIdentities {
     const CLASS: &str = CLASS;
-    const ID: u32 = 7;
     type Input = Vec<FileIdentity>;
     type Output = ();
 
@@ -533,7 +520,6 @@ impl Mutation for RecordFileIdentities {
 
 impl Read for FileIdentities {
     const CLASS: &str = CLASS;
-    const ID: u32 = 8;
     type Input = Vec<Hash>;
     type Output = Vec<FileIdentity>;
 
@@ -677,41 +663,29 @@ fn advance(context: &Transaction<'_>) -> Result<u64> {
     Ok(next)
 }
 
-pub(super) fn dispatch_read(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<Value> {
-    match operation {
-        Current::ID => invoke_read::<Current>(context, input),
-        Chunk::ID => invoke_read::<Chunk>(context, input),
-        Xorb::ID => invoke_read::<Xorb>(context, input),
-        FileIdentities::ID => invoke_read::<FileIdentities>(context, input),
-        FilesBySha::ID => invoke_read::<FilesBySha>(context, input),
-        StagedCopies::ID => invoke_read::<StagedCopies>(context, input),
-        Candidates::ID => invoke_read::<Candidates>(context, input),
-        ReusedXorb::ID => invoke_read::<ReusedXorb>(context, input),
-        PlanCandidates::ID => invoke_read::<PlanCandidates>(context, input),
-        _ => Err(Error::Invalid("unknown Xet index read")),
-    }
+crate::cells::operation::dispatch! {
+    Read dispatch_read, "unknown Xet index read";
+    Current => "xet_index.current",
+    Chunk => "xet_index.chunk",
+    Xorb => "xet_index.xorb",
+    FileIdentities => "xet_index.file_identities",
+    FilesBySha => "xet_index.files_by_sha",
+    StagedCopies => "xet_index.staged_copies",
+    Candidates => "xet_index.candidates",
+    ReusedXorb => "xet_index.reused_xorb",
+    PlanCandidates => "xet_index.plan_candidates",
 }
 
-pub(super) fn dispatch_mutation(
-    context: &mut Transaction<'_>,
-    operation: u32,
-    input: Value,
-) -> Result<MutationResult<Value>> {
-    match operation {
-        Begin::ID => invoke_mutation::<Begin>(context, input),
-        Publish::ID => invoke_mutation::<Publish>(context, input),
-        Write::ID => invoke_mutation::<Write>(context, input),
-        RecordFileIdentities::ID => invoke_mutation::<RecordFileIdentities>(context, input),
-        RecordCopies::ID => invoke_mutation::<RecordCopies>(context, input),
-        RecordCandidates::ID => invoke_mutation::<RecordCandidates>(context, input),
-        OfferXorb::ID => invoke_mutation::<OfferXorb>(context, input),
-        PublishCandidates::ID => invoke_mutation::<PublishCandidates>(context, input),
-        _ => Err(Error::Invalid("unknown Xet index mutation")),
-    }
+crate::cells::operation::dispatch! {
+    Mutation dispatch_mutation, "unknown Xet index mutation";
+    Begin => "xet_index.begin",
+    Publish => "xet_index.publish",
+    Write => "xet_index.write",
+    RecordFileIdentities => "xet_index.record_file_identities",
+    RecordCopies => "xet_index.record_copies",
+    RecordCandidates => "xet_index.record_candidates",
+    OfferXorb => "xet_index.offer_xorb",
+    PublishCandidates => "xet_index.publish_candidates",
 }
 
 #[cfg(test)]

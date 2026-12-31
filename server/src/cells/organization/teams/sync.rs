@@ -68,7 +68,6 @@ pub(crate) struct GetSync;
 
 impl Read for GetSync {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 19;
     type Input = Key;
     type Output = Option<Status>;
 
@@ -142,7 +141,6 @@ pub(crate) struct SyncGroup;
 
 impl Mutation for SyncGroup {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 19;
     type Input = SyncInput;
     type Output = super::super::membership::Progress;
 

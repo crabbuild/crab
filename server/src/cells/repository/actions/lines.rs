@@ -229,7 +229,6 @@ pub(crate) struct Removed;
 
 impl Mutation for Removed {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6128;
     type Input = Uuid;
     type Output = ();
 

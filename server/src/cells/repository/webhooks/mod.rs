@@ -302,7 +302,6 @@ pub(crate) struct QueuePublication;
 
 impl Mutation for QueuePublication {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 430;
     type Input = Publication;
     type Output = ();
 
@@ -442,7 +441,6 @@ pub(crate) struct Configure;
 
 impl Mutation for Configure {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 431;
     type Input = ConfigureInput;
     type Output = bool;
 
@@ -527,7 +525,6 @@ pub(crate) struct View;
 
 impl Read for View {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 430;
     type Input = ();
     type Output = Snapshot;
 
@@ -581,7 +578,6 @@ pub(crate) struct QueueStats;
 
 impl Read for QueueStats {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 480;
     type Input = ();
     type Output = QueueStatsOutput;
 
@@ -620,7 +616,6 @@ pub(crate) struct HasSubscribers;
 
 impl Read for HasSubscribers {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 516;
     type Input = ();
     type Output = bool;
 
@@ -633,7 +628,6 @@ pub(crate) struct HasWork;
 
 impl Read for HasWork {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 431;
     type Input = ();
     type Output = bool;
 
@@ -646,7 +640,6 @@ pub(crate) struct Current;
 
 impl Read for Current {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 432;
     type Input = Subscription;
     type Output = bool;
 
@@ -662,7 +655,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 432;
     type Input = ();
     type Output = Option<Delivery>;
 
@@ -701,7 +693,6 @@ pub(crate) struct ClaimBatch;
 
 impl Mutation for ClaimBatch {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 480;
     type Input = ClaimBatchInput;
     type Output = Vec<Delivery>;
 
@@ -803,7 +794,6 @@ pub(crate) struct Finish;
 
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 433;
     type Input = FinishInput;
     type Output = ();
 
@@ -931,7 +921,6 @@ pub(crate) struct Retry;
 
 impl Mutation for Retry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 434;
     type Input = (Uuid, u64, String);
     type Output = bool;
 
@@ -979,7 +968,6 @@ pub(crate) struct BulkRetry;
 
 impl Mutation for BulkRetry {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 481;
     type Input = BulkRetryInput;
     type Output = usize;
 

@@ -54,7 +54,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 24;
     type Input = (Uuid, i64, String);
     type Output = Option<(String, String, bool)>;
 
@@ -86,7 +85,6 @@ pub(crate) struct Ready;
 
 impl Read for Ready {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 25;
     type Input = ();
     type Output = Option<Pair>;
 
@@ -148,7 +146,6 @@ pub(crate) struct Finish;
 
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 45;
     type Input = (Uuid, i64, State);
     type Output = ();
 
@@ -173,7 +170,6 @@ pub(crate) struct Ages;
 
 impl Read for Ages {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 26;
     type Input = ();
     type Output = (i64, i64, i64);
 

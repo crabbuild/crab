@@ -5,7 +5,6 @@ pub(crate) struct SetEgress;
 
 impl Mutation for SetEgress {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 1;
     type Input = (Uuid, i64);
     type Output = ();
 
@@ -37,7 +36,6 @@ pub(crate) struct ReserveEgress;
 
 impl Mutation for ReserveEgress {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 2;
     type Input = (Uuid, i32, i64);
     type Output = Option<Grant>;
 
@@ -99,7 +97,6 @@ pub(crate) struct ImportEgress;
 
 impl Mutation for ImportEgress {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 20;
     type Input = Vec<(Uuid, i64, i64, i64)>;
     type Output = ();
 
@@ -121,7 +118,6 @@ pub(crate) struct Window;
 
 impl Read for Window {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6;
     type Input = Uuid;
     type Output = Option<(i64, i64, i64)>;
 

@@ -74,7 +74,6 @@ pub(crate) struct ListReviewers;
 
 impl Read for ListReviewers {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 252;
     type Input = Query;
     type Output = Option<Page>;
 

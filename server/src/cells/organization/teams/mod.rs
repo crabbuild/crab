@@ -4,6 +4,7 @@ use super::{
     Action, Caller, Error, Mutation, MutationResult, Read, Result, Role as OrganizationRole,
     SqlValue, Transaction, actor, advance, blob, integer, member, record, text, uint, uuid,
 };
+use crate::cells::OperationId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

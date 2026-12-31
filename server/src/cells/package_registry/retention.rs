@@ -101,7 +101,6 @@ pub(crate) struct SetRetentionPolicy;
 
 impl Mutation for SetRetentionPolicy {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 52;
     type Input = SetRetentionPolicyInput;
     type Output = PolicyUpdateOutcome;
 
@@ -198,7 +197,6 @@ pub(crate) enum SweepWork {
 
 impl Read for RetentionDue {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 64;
     type Input = ();
     type Output = Option<SweepWork>;
 
@@ -225,7 +223,6 @@ pub(crate) struct PreviewRetention;
 
 impl Read for PreviewRetention {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 53;
     type Input = PreviewRetentionInput;
     type Output = RetentionPreview;
 
@@ -278,7 +275,6 @@ pub(crate) struct ApplyRetention;
 
 impl Mutation for ApplyRetention {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 54;
     type Input = ApplyRetentionInput;
     type Output = RetentionApplied;
 

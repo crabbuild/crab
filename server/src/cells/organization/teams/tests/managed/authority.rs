@@ -53,7 +53,6 @@ pub(in crate::cells::organization) struct MaximumTeamVersion;
 
 impl Mutation for MaximumTeamVersion {
     const CLASS: &'static str = crate::cells::organization::CLASS;
-    const ID: u32 = 65_505;
     type Input = Key;
     type Output = ();
 

@@ -10,7 +10,6 @@ pub(crate) struct Seed;
 
 impl Mutation for Seed {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59020;
     type Input = serde_json::Value;
     type Output = ();
 

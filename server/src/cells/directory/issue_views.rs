@@ -190,7 +190,6 @@ pub(crate) struct ListViews;
 
 impl Read for ListViews {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 35;
     type Input = Scope;
     type Output = Collection;
 
@@ -215,7 +214,6 @@ pub(crate) struct ReplaceViews;
 
 impl Mutation for ReplaceViews {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 35;
     type Input = Input;
     type Output = Outcome;
 

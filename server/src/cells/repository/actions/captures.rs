@@ -166,7 +166,6 @@ pub(crate) struct Settle {
 
 impl Mutation for Settle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6124;
     type Input = Self;
     type Output = bool;
 

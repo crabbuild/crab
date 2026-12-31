@@ -93,7 +93,6 @@ pub(crate) struct List;
 
 impl Read for List {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 505;
     type Input = i64;
     type Output = Page;
 
@@ -155,7 +154,6 @@ pub(crate) struct VerifyEmpty;
 
 impl Read for VerifyEmpty {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 599;
     type Input = ();
     type Output = Option<i64>;
 
@@ -178,7 +176,6 @@ pub(crate) struct Baseline;
 
 impl Read for Baseline {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 506;
     type Input = Option<Continuation>;
     type Output = Option<BaselinePage>;
 

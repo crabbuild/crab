@@ -101,7 +101,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 463;
     type Input = Request;
     type Output = Decision;
 
@@ -161,7 +160,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 463;
     type Input = Uuid;
     type Output = Option<Job>;
 
@@ -206,7 +204,6 @@ pub(crate) struct PendingForPull;
 
 impl Read for PendingForPull {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 466;
     type Input = u64;
     type Output = Vec<Request>;
 
@@ -235,7 +232,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 464;
     type Input = ();
     type Output = Vec<DueJob>;
 
@@ -269,7 +265,6 @@ pub(crate) struct Settle;
 
 impl Mutation for Settle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 464;
     type Input = (Uuid, Resolution);
     type Output = Option<Status>;
 

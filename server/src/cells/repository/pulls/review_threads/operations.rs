@@ -9,7 +9,6 @@ pub(crate) struct CreatePullReviewThread;
 
 impl Mutation for CreatePullReviewThread {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 32;
     type Input = CreatePullReviewThreadInput;
     type Output = CreatePullReviewThreadOutcome;
 
@@ -157,7 +156,6 @@ pub(crate) struct UpdatePullReviewThread;
 
 impl Mutation for UpdatePullReviewThread {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 33;
     type Input = UpdatePullReviewThreadInput;
     type Output = UpdatePullReviewThreadOutcome;
 
@@ -320,7 +318,6 @@ pub(crate) struct CreatePullReviewReply;
 
 impl Mutation for CreatePullReviewReply {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 34;
     type Input = CreatePullReviewReplyInput;
     type Output = CreatePullReviewReplyOutcome;
 
@@ -455,7 +452,6 @@ pub(crate) struct UpdatePullReviewReply;
 
 impl Mutation for UpdatePullReviewReply {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 35;
     type Input = UpdatePullReviewReplyInput;
     type Output = UpdatePullReviewReplyOutcome;
 
@@ -552,7 +548,6 @@ pub(crate) struct CountUnresolvedConversations;
 
 impl Read for CountUnresolvedConversations {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 411;
     type Input = u64;
     type Output = u64;
 
@@ -572,7 +567,6 @@ pub(crate) struct GetPullReviewThread;
 
 impl Read for GetPullReviewThread {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 29;
     type Input = PullReviewThreadKey;
     type Output = Option<PullReviewThreadRecord>;
 
@@ -589,7 +583,6 @@ pub(crate) struct ListPullReviewThreads;
 
 impl Read for ListPullReviewThreads {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 30;
     type Input = PullReviewThreadListInput;
     type Output = Option<PullReviewThreadPage>;
 
@@ -615,7 +608,6 @@ pub(crate) struct GetPullReviewThreadSubmission;
 
 impl Read for GetPullReviewThreadSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 31;
     type Input = PullReviewThreadSubmissionKey;
     type Output = Option<PullReviewThreadRecord>;
 
@@ -648,7 +640,6 @@ pub(crate) struct GetPullReviewReply;
 
 impl Read for GetPullReviewReply {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 32;
     type Input = PullReviewReplyKey;
     type Output = Option<PullReviewReplyRecord>;
 
@@ -665,7 +656,6 @@ pub(crate) struct ListPullReviewReplies;
 
 impl Read for ListPullReviewReplies {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 33;
     type Input = PullReviewReplyListInput;
     type Output = Option<PullReviewReplyPage>;
 
@@ -691,7 +681,6 @@ pub(crate) struct GetPullReviewReplySubmission;
 
 impl Read for GetPullReviewReplySubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 34;
     type Input = PullReviewReplySubmissionKey;
     type Output = Option<PullReviewReplyRecord>;
 

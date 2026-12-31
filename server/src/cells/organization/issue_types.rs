@@ -60,7 +60,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 60;
     type Input = Caller;
     type Output = Schema;
 
@@ -73,7 +72,6 @@ pub(crate) struct Active;
 
 impl Read for Active {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 61;
     type Input = ();
     type Output = Schema;
 
@@ -103,7 +101,6 @@ pub(crate) struct Replace;
 
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 60;
     type Input = ReplaceInput;
     type Output = Outcome;
 

@@ -50,7 +50,6 @@ pub(crate) struct CompleteSearch;
 
 impl Read for CompleteSearch {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 260;
     type Input = CompletionInput;
     type Output = Suggestions;
 

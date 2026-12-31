@@ -43,7 +43,6 @@ pub(crate) struct GetHistory;
 
 impl Read for GetHistory {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 34;
     type Input = HistoryQuery;
     type Output = Option<crate::cells::planning::History>;
 

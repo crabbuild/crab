@@ -68,7 +68,6 @@ pub(crate) struct CommitDirectBlob;
 
 impl Mutation for CommitDirectBlob {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 25;
     type Input = CommitDirectBlobInput;
     type Output = CommitDirectBlobOutput;
 
@@ -139,7 +138,6 @@ pub(crate) struct MountBlob;
 
 impl Mutation for MountBlob {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 26;
     type Input = MountBlobInput;
     type Output = MountBlobOutcome;
 
@@ -190,7 +188,6 @@ pub(crate) struct GetRepoBlob;
 
 impl Read for GetRepoBlob {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 27;
     type Input = GetRepoBlobInput;
     type Output = Option<BlobRecord>;
 

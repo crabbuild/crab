@@ -40,7 +40,6 @@ pub(crate) struct MatchRepositories;
 
 impl Read for MatchRepositories {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 57;
     type Input = Selection;
     type Output = Matches;
 
@@ -108,7 +107,6 @@ pub(crate) struct Fields;
 
 impl Read for Fields {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 58;
     type Input = ();
     type Output = Schema;
 

@@ -121,7 +121,6 @@ pub(crate) struct GetState;
 
 impl Read for GetState {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 485;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -134,7 +133,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 485;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 
@@ -310,7 +308,6 @@ pub(crate) struct GetWorkspace;
 
 impl Read for GetWorkspace {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 486;
     type Input = Selector;
     type Output = Option<Workspace>;
 
@@ -365,7 +362,6 @@ pub(in crate::cells::repository) struct Historical;
 #[cfg(test)]
 impl Mutation for Historical {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 994;
     type Input = (Vec<ReleaseAssetReservation>, bool);
     type Output = ();
 

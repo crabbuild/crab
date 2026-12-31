@@ -16,7 +16,6 @@ pub(crate) struct Replace;
 
 impl Mutation for Replace {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 87;
     type Input = Project;
     type Output = ();
 
@@ -54,7 +53,6 @@ pub(crate) struct Pulls;
 
 impl Read for Pulls {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 87;
     type Input = Destination;
     type Output = Vec<Destination>;
 

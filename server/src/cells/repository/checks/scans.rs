@@ -103,7 +103,6 @@ pub(crate) struct CountByCommit;
 
 impl Read for CountByCommit {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 479;
     type Input = Vec<String>;
     type Output = Vec<usize>;
 

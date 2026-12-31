@@ -21,7 +21,6 @@ pub(crate) struct GetBinding;
 
 impl Read for GetBinding {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 101;
     type Input = ();
     type Output = Option<Binding>;
 
@@ -34,7 +33,6 @@ pub(crate) struct Bind;
 
 impl Mutation for Bind {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 101;
     type Input = BindInput;
     type Output = ChangeOutcome<Binding>;
 

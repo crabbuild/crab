@@ -18,7 +18,6 @@ pub(crate) struct SetFollowTimes;
 
 impl Mutation for SetFollowTimes {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 984;
     type Input = FollowTimes;
     type Output = ();
 

@@ -128,7 +128,6 @@ pub(crate) struct Record;
 
 impl Mutation for Record {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 477;
     type Input = Attribution;
     type Output = ();
 
@@ -172,7 +171,6 @@ pub(crate) struct Latest;
 
 impl Read for Latest {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 478;
     type Input = LatestInput;
     type Output = Option<Actor>;
 
@@ -202,7 +200,6 @@ pub(crate) struct Verify;
 
 impl Read for Verify {
     const CLASS: &'static str = super::CLASS;
-    const ID: u32 = 477;
     type Input = VerifyInput;
     type Output = bool;
 

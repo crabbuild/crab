@@ -26,7 +26,6 @@ pub(crate) struct Stage;
 
 impl Mutation for Stage {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 74;
     type Input = (Uuid, i64, Vec<(String, Metadata)>);
     type Output = bool;
 
@@ -86,7 +85,6 @@ pub(crate) struct Publish;
 
 impl Mutation for Publish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 75;
     type Input = (Uuid, Option<i64>, i64);
     type Output = bool;
 
@@ -136,7 +134,6 @@ pub(crate) struct Import;
 
 impl Mutation for Import {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 76;
     type Input = (Uuid, Option<i64>, Vec<Object>, bool);
     type Output = bool;
 
@@ -172,7 +169,6 @@ pub(crate) struct Fork;
 
 impl Mutation for Fork {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 77;
     type Input = (Uuid, i64, Uuid, i64);
     type Output = bool;
 
@@ -203,7 +199,6 @@ pub(crate) struct Equivalent;
 
 impl Read for Equivalent {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 67;
     type Input = (Uuid, i64, Uuid, i64);
     type Output = bool;
 
@@ -242,7 +237,6 @@ pub(crate) struct Page;
 
 impl Read for Page {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 68;
     type Input = (Uuid, View, Option<(String, i64)>);
     type Output = Vec<Object>;
 
@@ -281,7 +275,6 @@ pub(crate) struct Linked;
 
 impl Read for Linked {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 69;
     type Input = (Vec<(Uuid, i64)>, Vec<String>);
     type Output = Vec<String>;
 
@@ -311,7 +304,6 @@ pub(crate) struct SaveHeads;
 
 impl Mutation for SaveHeads {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 79;
     type Input = (Uuid, i64, Vec<(String, Vec<u8>)>);
     type Output = bool;
 
@@ -350,7 +342,6 @@ pub(crate) struct Heads;
 
 impl Read for Heads {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 72;
     type Input = (Uuid, i64, Option<String>);
     type Output = Vec<(String, Vec<u8>)>;
 
@@ -399,7 +390,6 @@ pub(crate) struct Begin;
 
 impl Mutation for Begin {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 80;
     type Input = (Uuid, Step);
     type Output = bool;
 
@@ -420,7 +410,6 @@ pub(crate) struct AppliedRoot;
 
 impl Read for AppliedRoot {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 73;
     type Input = (Uuid, String, i64);
     type Output = Option<i64>;
 
@@ -456,7 +445,6 @@ pub(crate) struct Clocks;
 
 impl Read for Clocks {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 74;
     type Input = (physical::Target, Uuid, i64, i64);
     type Output = Vec<Clock>;
 
@@ -489,7 +477,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 75;
     type Input = (physical::Target, i64, String);
     type Output = bool;
 
@@ -508,7 +495,6 @@ pub(crate) struct Steps;
 #[cfg(test)]
 impl Read for Steps {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 76;
     type Input = Uuid;
     type Output = Vec<(Step, bool)>;
 

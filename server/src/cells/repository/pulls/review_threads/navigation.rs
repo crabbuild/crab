@@ -22,7 +22,6 @@ pub(crate) struct GetReviewNavigation;
 
 impl Read for GetReviewNavigation {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 443;
     type Input = ReviewNavigationInput;
     type Output = Option<ReviewNavigation>;
 

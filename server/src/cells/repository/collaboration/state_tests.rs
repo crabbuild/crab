@@ -348,7 +348,6 @@ pub(in crate::cells::repository) struct Historical;
 
 impl Mutation for Historical {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 65_519;
     type Input = (SubjectKind, bool);
     type Output = ();
 
@@ -382,7 +381,6 @@ pub(in crate::cells::repository) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 65_519;
     type Input = SubjectKind;
     type Output = Vec<(String, serde_json::Value)>;
 
@@ -395,7 +393,6 @@ pub(in crate::cells::repository) struct FailedPreparation;
 
 impl Mutation for FailedPreparation {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 65_520;
     type Input = preparation::Input;
     type Output = ();
 

@@ -130,7 +130,6 @@ pub(in crate::cells::repository) struct DeleteSource;
 
 impl Mutation for DeleteSource {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_529;
     type Input = Target;
     type Output = ();
 

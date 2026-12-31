@@ -30,7 +30,6 @@ pub(crate) struct Lookup;
 
 impl Read for Lookup {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 47;
     type Input = (Uuid, i64);
     type Output = Option<Review>;
 
@@ -94,7 +93,6 @@ pub(crate) struct Submit;
 
 impl Mutation for Submit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 61;
     type Input = (Uuid, i64, String, Value, Option<i64>);
     type Output = Option<(i64, i64, bool)>;
 
@@ -159,7 +157,6 @@ pub(crate) struct Claim;
 
 impl Mutation for Claim {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 62;
     type Input = Uuid;
     type Output = Option<Writer>;
 
@@ -212,7 +209,6 @@ pub(crate) struct Due;
 
 impl Read for Due {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 48;
     type Input = ();
     type Output = bool;
 

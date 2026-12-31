@@ -62,7 +62,6 @@ pub(crate) struct GetOwnAvatar;
 
 impl Read for GetOwnAvatar {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 34;
     type Input = IdentityKey;
     type Output = Option<AvatarConfig>;
 
@@ -89,7 +88,6 @@ pub(crate) struct SetOwnAvatar;
 
 impl Mutation for SetOwnAvatar {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 34;
     type Input = SetAvatarInput;
     type Output = Option<AvatarConfig>;
 
@@ -145,7 +143,6 @@ pub(crate) struct SetPhoto;
 
 impl Mutation for SetPhoto {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 88;
     type Input = (IdentityKey, Photo);
     type Output = Photo;
 
@@ -178,7 +175,6 @@ pub(crate) struct Portraits;
 
 impl Read for Portraits {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 88;
     type Input = Vec<IdentityKey>;
     type Output = Vec<Option<Portrait>>;
 

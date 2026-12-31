@@ -40,7 +40,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 402;
     type Input = Key;
     type Output = Option<Draft>;
 
@@ -88,7 +87,6 @@ pub(crate) struct Change;
 
 impl Mutation for Change {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 402;
     type Input = EditInput;
     type Output = Edited;
 
@@ -223,7 +221,6 @@ pub(crate) struct Submit;
 
 impl Mutation for Submit {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 403;
     type Input = SubmitInput;
     type Output = Submitted;
 

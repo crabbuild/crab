@@ -110,7 +110,6 @@ pub(crate) struct Get;
 
 impl Read for Get {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 82;
     type Input = Caller;
     type Output = Policy;
 
@@ -130,7 +129,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 82;
     type Input = Update;
     type Output = Option<Policy>;
 

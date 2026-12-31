@@ -7,7 +7,6 @@ pub(in crate::cells::repository) struct ExpireLease;
 
 impl Mutation for ExpireLease {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59022;
     type Input = Target;
     type Output = ();
 
@@ -25,7 +24,6 @@ pub(in crate::cells::repository) struct RetireReceipt;
 
 impl Mutation for RetireReceipt {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59023;
     type Input = Target;
     type Output = ();
 

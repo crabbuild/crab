@@ -143,7 +143,6 @@ pub(crate) struct GetState;
 
 impl Read for GetState {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6100;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -160,7 +159,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6100;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 
@@ -379,7 +377,6 @@ pub(crate) struct Receipt {
 
 impl Read for Receipt {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6118;
     type Input = Self;
     type Output = Option<Key>;
 
@@ -404,7 +401,6 @@ pub(crate) struct Submission;
 
 impl Read for Submission {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6101;
     type Input = Binding;
     type Output = Option<Decision>;
 
@@ -471,7 +467,6 @@ pub(crate) struct Lookup;
 impl Read for Lookup {
     const RETRY_UNAVAILABLE: bool = true;
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6102;
     type Input = Uuid;
     type Output = Option<Entry>;
 
@@ -495,7 +490,6 @@ pub(crate) struct History {
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6111;
     type Input = Self;
     // Keep authentication keys separate from the HTTP payload.
     type Output = (serde_json::Value, Vec<Option<IdentityKey>>);
@@ -594,7 +588,6 @@ pub(crate) struct Reserve;
 
 impl Mutation for Reserve {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6104;
     type Input = Intent;
     type Output = Decision;
 
@@ -655,7 +648,6 @@ pub(crate) struct Admit {
 
 impl Mutation for Admit {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6101;
     type Input = Self;
     type Output = Decision;
 
@@ -1276,7 +1268,6 @@ pub(crate) enum CancelResult {
 
 impl Mutation for CancelRun {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6103;
     type Input = Self;
     type Output = CancelResult;
 
@@ -1307,7 +1298,6 @@ pub(in crate::cells) struct Finish;
 
 impl Mutation for Finish {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 6102;
     type Input = (Run, String);
     type Output = Key;
 

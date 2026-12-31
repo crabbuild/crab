@@ -43,7 +43,6 @@ pub(crate) struct PublishCandidates;
 
 impl Read for PlanCandidates {
     const CLASS: &str = CLASS;
-    const ID: u32 = 16;
     type Input = Ticket;
     type Output = CandidatePlan;
 
@@ -68,7 +67,6 @@ impl Read for PlanCandidates {
 
 impl Mutation for PublishCandidates {
     const CLASS: &str = CLASS;
-    const ID: u32 = 17;
     type Input = Ticket;
     type Output = bool;
 
@@ -91,7 +89,6 @@ pub(crate) struct Candidates;
 
 impl Mutation for RecordCandidates {
     const CLASS: &str = CLASS;
-    const ID: u32 = 12;
     type Input = (Uuid, Vec<Hash>);
     type Output = ();
 
@@ -124,7 +121,6 @@ impl Mutation for RecordCandidates {
 
 impl Read for Candidates {
     const CLASS: &str = CLASS;
-    const ID: u32 = 13;
     type Input = (Hash, Uuid);
     type Output = Vec<Uuid>;
 
@@ -167,7 +163,6 @@ pub(crate) struct ReusedXorb;
 
 impl Mutation for OfferXorb {
     const CLASS: &str = CLASS;
-    const ID: u32 = 14;
     type Input = (Uuid, Hash, XorbOffer);
     type Output = ();
 
@@ -203,7 +198,6 @@ impl Mutation for OfferXorb {
 
 impl Read for ReusedXorb {
     const CLASS: &str = CLASS;
-    const ID: u32 = 15;
     type Input = (Uuid, Hash);
     type Output = Option<XorbOffer>;
 

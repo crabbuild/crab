@@ -154,7 +154,6 @@ pub(crate) struct History;
 
 impl Read for History {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 555;
     type Input = (Scope, u64);
     type Output = Page;
 
@@ -182,7 +181,6 @@ pub(crate) struct Unsettled;
 
 impl Read for Unsettled {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 556;
     type Input = (Scope, Option<Uuid>);
     type Output = Vec<Uuid>;
 

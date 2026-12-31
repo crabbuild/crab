@@ -54,7 +54,6 @@ impl GetState {
 
 impl Read for GetState {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 399;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -67,7 +66,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 399;
     type Input = PrepareLifecycleInput;
     type Output = PrepareLifecycleOutcome;
 

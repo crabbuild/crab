@@ -76,7 +76,6 @@ pub(crate) struct MilestoneOptions;
 
 impl Read for MilestoneOptions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 261;
     type Input = OptionInput;
     type Output = Options;
 

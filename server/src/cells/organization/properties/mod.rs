@@ -308,7 +308,6 @@ pub(crate) struct GetSchema;
 
 impl Read for GetSchema {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 54;
     type Input = Caller;
     type Output = Schema;
 
@@ -328,7 +327,6 @@ pub(crate) struct ReadValues {
 
 impl Read for GetValues {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 55;
     type Input = ReadValues;
     type Output = View;
 
@@ -349,7 +347,6 @@ pub(crate) struct SetSchema;
 
 impl Mutation for SetSchema {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 54;
     type Input = SetSchemaInput;
     type Output = Outcome<Schema>;
 
@@ -460,7 +457,6 @@ pub(crate) struct SetValues;
 
 impl Mutation for SetValues {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 55;
     type Input = SetValuesInput;
     type Output = Outcome<View>;
 
@@ -577,7 +573,6 @@ pub(crate) struct InitializeImportValues;
 
 impl Mutation for InitializeImportValues {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 99;
     type Input = ImportValues;
     type Output = ();
 
@@ -620,7 +615,6 @@ pub(crate) struct PrepareTransferValues;
 
 impl Mutation for PrepareTransferValues {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 100;
     type Input = TransferValues;
     type Output = std::result::Result<(), ValueError>;
 
@@ -694,7 +688,6 @@ pub(crate) struct GetSelection;
 
 impl Read for GetSelection {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 56;
     type Input = Selection;
     type Output = SelectionView;
 
@@ -754,7 +747,6 @@ pub(crate) struct SetSelection;
 
 impl Mutation for SetSelection {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 56;
     type Input = UpdateSelection;
     type Output = Outcome<SelectionReceipt>;
 

@@ -65,7 +65,6 @@ pub(crate) struct PrepareSuggestions;
 
 impl Read for PrepareSuggestions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 444;
     type Input = PrepareSuggestionsInput;
     type Output = PrepareSuggestionsOutcome;
 
@@ -120,7 +119,6 @@ pub(crate) struct VerifySuggestionVersions;
 
 impl Read for VerifySuggestionVersions {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 445;
     type Input = SuggestionSelection;
     type Output = bool;
 

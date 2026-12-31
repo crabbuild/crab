@@ -42,7 +42,6 @@ pub(crate) struct GetRollups;
 
 impl Read for GetRollups {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 321;
     type Input = Input;
     type Output = Option<Vec<Rollup>>;
 

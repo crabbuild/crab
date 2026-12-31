@@ -152,7 +152,6 @@ pub(crate) struct CreateCheckRun;
 
 impl Mutation for CreateCheckRun {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 12;
     type Input = CreateCheckRunInput;
     type Output = CreateCheckRunOutcome;
 
@@ -281,7 +280,6 @@ pub(crate) struct UpdateCheckRun;
 
 impl Mutation for UpdateCheckRun {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 13;
     type Input = UpdateCheckRunInput;
     type Output = UpdateCheckRunOutcome;
 
@@ -398,7 +396,6 @@ pub(crate) struct ListCheckRuns;
 
 impl Read for ListCheckRuns {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 9;
     type Input = ListCheckRunsInput;
     type Output = CheckRunPage;
 
@@ -448,7 +445,6 @@ pub(crate) struct GetCheckRun;
 
 impl Read for GetCheckRun {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 10;
     type Input = CheckRunKey;
     type Output = Option<CheckRunDetail>;
 
@@ -471,7 +467,6 @@ pub(crate) struct GetCheckCreateSubmission;
 
 impl Read for GetCheckCreateSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 11;
     type Input = CheckSubmissionKey;
     type Output = Option<CheckRunDetail>;
 
@@ -497,7 +492,6 @@ pub(crate) struct GetCheckUpdateSubmission;
 
 impl Read for GetCheckUpdateSubmission {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 12;
     type Input = CheckSubmissionKey;
     type Output = Option<CheckRunDetail>;
 

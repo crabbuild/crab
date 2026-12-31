@@ -31,7 +31,6 @@ pub(in crate::cells) struct BackdateVersion;
 
 impl Mutation for BackdateVersion {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 991;
     type Input = (String, String, i64);
     type Output = ();
 

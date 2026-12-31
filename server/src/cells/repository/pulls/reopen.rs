@@ -14,7 +14,6 @@ pub(crate) struct ForReopen;
 
 impl Read for ForReopen {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 446;
     type Input = Vec<(u64, u64)>;
     type Output = Vec<Branches>;
 

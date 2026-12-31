@@ -649,7 +649,6 @@ pub(crate) struct Admission;
 
 impl Read for Admission {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 535;
     type Input = (Uuid, String, [u8; 32]);
     type Output = Outcome;
 
@@ -680,7 +679,6 @@ pub(crate) struct Reader;
 
 impl Read for Reader {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 530;
     type Input = Attempt;
     type Output = Option<ReaderClaim>;
 
@@ -714,7 +712,6 @@ pub(crate) struct Stage {
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 523;
     type Input = (Attempt, Select);
     type Output = Option<Stage>;
 
@@ -969,7 +966,6 @@ fn claim(
 
 impl Mutation for Change {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 523;
     type Input = Vec<Input>;
     type Output = Vec<Outcome>;
 

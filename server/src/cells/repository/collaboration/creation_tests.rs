@@ -186,7 +186,6 @@ pub(in crate::cells::repository) struct ExhaustProgress;
 
 impl Mutation for ExhaustProgress {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 65_513;
     type Input = u64;
     type Output = ();
 

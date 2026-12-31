@@ -18,7 +18,6 @@ pub(crate) struct GetIssueLifecycleStatus;
 
 impl Read for GetIssueLifecycleStatus {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 290;
     type Input = ();
     type Output = LifecycleStatus;
 
@@ -31,7 +30,6 @@ pub(crate) struct PrepareIssueLifecycle;
 
 impl Mutation for PrepareIssueLifecycle {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 290;
     type Input = preparation::PrepareLifecycleInput;
     type Output = preparation::PrepareLifecycleOutcome;
 

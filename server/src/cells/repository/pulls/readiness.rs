@@ -63,7 +63,6 @@ pub(crate) struct SetPullReadiness;
 
 impl Mutation for SetPullReadiness {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 240;
     type Input = SetPullReadinessInput;
     type Output = SetPullReadinessOutcome;
 

@@ -193,7 +193,6 @@ pub(in crate::cells::repository) struct Unprepare;
 
 impl Mutation for Unprepare {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 59021;
     type Input = ();
     type Output = ();
 
@@ -327,7 +326,6 @@ pub(in crate::cells::repository) struct ReclaimLater;
 
 impl Mutation for ReclaimLater {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_495;
     type Input = iceberg_maintenance::Scope;
     type Output = ();
 

@@ -113,7 +113,6 @@ pub(crate) struct View {
 
 impl Read for Get {
     const CLASS: &'static str = super::super::super::CLASS;
-    const ID: u32 = 462;
     type Input = u64;
     type Output = Option<View>;
 
@@ -150,7 +149,6 @@ pub(crate) struct Set;
 
 impl Mutation for Set {
     const CLASS: &'static str = super::super::super::CLASS;
-    const ID: u32 = 462;
     type Input = Edit;
     type Output = Decision;
 

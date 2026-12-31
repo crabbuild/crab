@@ -34,7 +34,6 @@ pub(crate) struct ClaimOrganizationHandle;
 
 impl Mutation for ClaimOrganizationHandle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 83;
     type Input = HandleClaimInput;
     type Output = HandleClaimOutcome;
 
@@ -86,7 +85,6 @@ pub(crate) struct ResolveOrganizationHandle;
 
 impl Read for ResolveOrganizationHandle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 84;
     type Input = String;
     type Output = Option<Uuid>;
 
@@ -103,7 +101,6 @@ pub(crate) struct GetOrganizationHandle;
 
 impl Read for GetOrganizationHandle {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 85;
     type Input = Uuid;
     type Output = Option<String>;
 
@@ -148,7 +145,6 @@ pub(crate) struct RecordCandidate;
 
 impl Mutation for RecordCandidate {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 80;
     type Input = Candidate;
     type Output = ();
 
@@ -184,7 +180,6 @@ pub(crate) struct Candidates;
 
 impl Read for Candidates {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 80;
     type Input = Query;
     type Output = Page;
 

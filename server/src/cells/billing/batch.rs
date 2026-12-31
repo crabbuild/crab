@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::cells::{
-    Address, CellClient, CommandTiming, Committed, MutationIdentity, Receipt,
+    Address, CellClient, CommandTiming, Committed, MutationIdentity, OperationId, Receipt,
     application::{Reply, Request},
 };
 use futures_util::stream::{FuturesUnordered, StreamExt};

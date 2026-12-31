@@ -199,7 +199,6 @@ pub(crate) struct Pending;
 
 impl Read for Pending {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 336;
     type Input = ();
     type Output = PendingEvents;
 
@@ -236,7 +235,6 @@ pub(crate) struct Acknowledge;
 
 impl Mutation for Acknowledge {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 337;
     type Input = EventKey;
     type Output = ();
 
@@ -427,7 +425,6 @@ pub(crate) struct Enroll;
 
 impl Mutation for Enroll {
     const CLASS: &'static str = repository::CLASS;
-    const ID: u32 = 420;
     type Input = Enrollment;
     type Output = ();
 

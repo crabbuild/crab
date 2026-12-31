@@ -32,7 +32,6 @@ pub(crate) struct FindReferences;
 
 impl Read for FindReferences {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 264;
     type Input = ReferenceInput;
     type Output = Vec<SubjectSummary>;
 

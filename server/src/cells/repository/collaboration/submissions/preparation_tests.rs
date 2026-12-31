@@ -118,7 +118,6 @@ pub(in crate::cells::repository) struct Historical;
 
 impl Mutation for Historical {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_521;
     type Input = (Kind, bool);
     type Output = ();
 
@@ -156,7 +155,6 @@ pub(in crate::cells::repository) struct Inspect;
 
 impl Read for Inspect {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_521;
     type Input = Kind;
     type Output = Vec<(String, Value)>;
 
@@ -169,7 +167,6 @@ pub(in crate::cells::repository) struct Interrupted;
 
 impl Mutation for Interrupted {
     const CLASS: &'static str = CLASS;
-    const ID: u32 = 65_522;
     type Input = Input;
     type Output = ();
 

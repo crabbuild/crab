@@ -15,7 +15,6 @@ pub(crate) struct ListMergedPullsForRelease;
 
 impl Read for ListMergedPullsForRelease {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 439;
     type Input = Option<u64>;
     type Output = (Vec<MergedPullForRelease>, Option<u64>);
 
@@ -68,7 +67,6 @@ impl SeedHistoricalMerges {
 #[cfg(test)]
 impl Mutation for SeedHistoricalMerges {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 59001;
     type Input = u64;
     type Output = ();
 

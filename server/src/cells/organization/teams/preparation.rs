@@ -116,7 +116,6 @@ pub(crate) struct GetPreparation;
 
 impl Read for GetPreparation {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 10;
     type Input = Caller;
     type Output = OrganizationTeamState;
 
@@ -143,7 +142,6 @@ pub(crate) struct Prepare;
 
 impl Mutation for Prepare {
     const CLASS: &'static str = super::super::CLASS;
-    const ID: u32 = 10;
     type Input = PrepareInput;
     type Output = OrganizationTeamState;
 

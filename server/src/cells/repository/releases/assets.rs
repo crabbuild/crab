@@ -25,7 +25,6 @@ pub(crate) struct ReserveReleaseAsset;
 
 impl Mutation for ReserveReleaseAsset {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 28;
     type Input = ReserveReleaseAssetInput;
     type Output = ReserveReleaseAssetOutcome;
 
@@ -131,7 +130,6 @@ pub(crate) struct AttachReleaseAsset;
 
 impl Mutation for AttachReleaseAsset {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 29;
     type Input = AttachReleaseAssetInput;
     type Output = AttachReleaseAssetOutcome;
 
@@ -273,7 +271,6 @@ pub(crate) struct DeleteReleaseAsset;
 
 impl Mutation for DeleteReleaseAsset {
     const CLASS: &'static str = crate::cells::repository::CLASS;
-    const ID: u32 = 30;
     type Input = DeleteReleaseAssetInput;
     type Output = DeleteReleaseAssetOutcome;
 
