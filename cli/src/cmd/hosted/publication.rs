@@ -71,7 +71,7 @@ pub fn route(
     if url.starts_with("crab://") {
         return Ok(None);
     }
-    let (host, full) = repo::remote(&url).ok_or(Error::Input(
+    let (host, full) = crab_cli_hosted_target::remote(&url).ok_or(Error::Input(
         "Expected a Crab Server HTTPS clone URL or a crab:// storage remote",
     ))?;
     Ok(Some(HostedPush {
@@ -303,7 +303,8 @@ pub(super) async fn push_command(
     let mut cmd = git::transport(host, generation, url, root).await?;
     // A commit hook can change the remote between ship's preflight and push.
     check_url(root, remote, url)?;
-    let (_, full) = repo::remote(url).ok_or(Error::Input("Invalid hosted remote"))?;
+    let (_, full) =
+        crab_cli_hosted_target::remote(url).ok_or(Error::Input("Invalid hosted remote"))?;
     let executable = std::env::current_exe()?;
     let path = executable
         .to_str()

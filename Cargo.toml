@@ -9,6 +9,7 @@ members = [
     "crates/crab-cache-store",
     "crates/crab-cache-server",
     "cli",
+    "cli/crates/hosted-target",
     "crates/crab-coordination",
     "crates/crab-diff",
     "crates/crab-git",
@@ -55,6 +56,7 @@ crab-git = { version = "=0.1.0", path = "crates/crab-git", default-features = fa
 crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
 crab-server-graphql = { version = "=0.1.0", path = "server/crates/graphql", default-features = false }
 crab-server-iceberg-metadata = { version = "=0.1.0", path = "server/crates/iceberg-metadata", default-features = false }
+crab-cli-hosted-target = { version = "=0.1.0", path = "cli/crates/hosted-target", default-features = false }
 crab-server = { version = "=0.1.0", path = "server", default-features = false }
 crab-lfs = { version = "=0.1.0", path = "crates/crab-lfs", default-features = false }
 crab-metadata = { version = "=0.1.0", path = "crates/crab-metadata", default-features = false }
@@ -167,6 +169,7 @@ tracing = "0.1"
 time = { version = "=0.3.47", features = ["formatting", "parsing", "serde", "serde-well-known"] }
 jsonwebtoken = { version = "=11.0.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
 utoipa = { version = "=5.5.0", default-features = false, features = ["macros", "uuid"] }
+url = "2.5"
 uuid = { version = "=1.24.0", features = ["v7", "serde"] }
 
 [profile.release]

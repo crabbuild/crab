@@ -1,4 +1,5 @@
-use super::{Error, Result, ServerLogin, repo::component};
+use super::{Error, Result, ServerLogin};
+use crab_cli_hosted_target::component;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;

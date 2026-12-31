@@ -2,7 +2,6 @@ use super::{
     Error, Result,
     collaboration::{DETAILS, Kind, List, Repository, SUMMARY, field, issue_status},
     discussion::{LockOptions, set_lock},
-    repo,
 };
 use clap::{Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -412,7 +411,8 @@ async fn transfer(
         };
         return Ok(json!({"number":number,"state":state,"name":name,"transfer":moved}));
     };
-    let (_, canonical) = repo::target(full, Some(repo.client.host))?;
+    let (_, canonical) =
+        crab_cli_hosted_target::target(full, Some(repo.client.host)).map_err(Error::Input)?;
     let (owner, name) = canonical
         .split_once('/')
         .ok_or(Error::Input("Use OWNER/REPO"))?;

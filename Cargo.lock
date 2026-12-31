@@ -3194,6 +3194,7 @@ dependencies = [
  "crab-cache",
  "crab-cache-server",
  "crab-cache-store",
+ "crab-cli-hosted-target",
  "crab-coordination",
  "crab-diff",
  "crab-git",
@@ -3308,6 +3309,13 @@ dependencies = [
  "xet-runtime",
  "zip 6.0.0",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "crab-cli-hosted-target"
+version = "0.1.0"
+dependencies = [
+ "url",
 ]
 
 [[package]]

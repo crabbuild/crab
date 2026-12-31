@@ -1,7 +1,6 @@
 use super::{
     Error, Result,
     collaboration::{Limit, Repository, field},
-    repo,
 };
 use clap::Subcommand;
 use reqwest::Method;
@@ -145,7 +144,8 @@ async fn write(
 }
 
 async fn clone_labels(repo: &Repository<'_>, source: &str, force: bool) -> Result<Value> {
-    let (_, full) = repo::target(source, Some(repo.client.host))?;
+    let (_, full) =
+        crab_cli_hosted_target::target(source, Some(repo.client.host)).map_err(Error::Input)?;
     if full.eq_ignore_ascii_case(&repo.full) {
         return Err(Error::Input("Choose a different source repository"));
     }

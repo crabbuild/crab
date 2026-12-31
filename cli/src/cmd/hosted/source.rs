@@ -1,5 +1,5 @@
 //! Publish the current branch of an existing Git worktree after repository creation.
-use super::{Error, Result, publication, repo};
+use super::{Error, Result, publication};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 use uuid::Uuid;
@@ -35,7 +35,7 @@ impl Source {
         url: &str,
     ) -> Result<Self> {
         let remote = remote.unwrap_or_else(|| "origin".into());
-        if !repo::component(&remote) || remote.starts_with('-') {
+        if !crab_cli_hosted_target::component(&remote) || remote.starts_with('-') {
             return Err(Error::Input("Invalid Git remote name"));
         }
         let root = root.canonicalize()?;

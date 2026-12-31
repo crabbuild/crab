@@ -3,17 +3,15 @@ use super::{
     repo_admin::Admin,
 };
 use clap::{Args, Subcommand};
+use crab_cli_hosted_target::{component, infer, target};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
     io::IsTerminal,
     path::{Path, PathBuf},
 };
 
-use super::{
-    Accounts, Client, Error, Options, Result, ServerLogin, authority, git, select, snapshot,
-};
+use super::{Accounts, Client, Error, Options, Result, ServerLogin, git, select, snapshot};
 
 #[derive(Subcommand)]
 pub enum Repo {
@@ -165,65 +163,6 @@ impl Template {
     }
 }
 
-pub(super) fn component(value: &str) -> bool {
-    (1..=100).contains(&value.len())
-        && !matches!(value, "." | "..")
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-}
-
-pub(super) fn target(value: &str, hostname: Option<&str>) -> Result<(Option<String>, String)> {
-    let invalid = Error::Input("Expected [HOST/]OWNER/NAME");
-    let mut parts = value.rsplit('/');
-    let name = parts
-        .next()
-        .filter(|s| component(s))
-        .ok_or(Error::Input("Invalid repository name"))?;
-    let owner = parts.next().filter(|s| component(s)).ok_or(invalid)?;
-    let host = parts
-        .next()
-        .map(authority)
-        .transpose()
-        .map_err(Error::Input)?;
-    if parts.next().is_some() || host.as_deref().zip(hostname).is_some_and(|(a, b)| a != b) {
-        return Err(Error::Input("Invalid target or conflicting hostnames"));
-    }
-    Ok((
-        host.or_else(|| hostname.map(str::to_owned)),
-        format!("{owner}/{name}"),
-    ))
-}
-
-pub(super) fn remote(value: &str) -> Option<(String, String)> {
-    let (host, path) = value.strip_prefix("https://")?.split_once('/')?;
-    let host = authority(host).ok()?;
-    let path = path.strip_prefix("git/").unwrap_or(path);
-    let path = path.strip_suffix(".git")?;
-    let (owner, name) = path.split_once('/')?;
-    (component(owner) && component(name)).then(|| (host, path.to_owned()))
-}
-
-pub(super) async fn infer(accounts: &Accounts, hostname: Option<&str>) -> Result<(String, String)> {
-    let mut choices = BTreeSet::new();
-    for url in git::remotes().await? {
-        if let Some((host, name)) = remote(&url)
-            && accounts.contains_key(&host)
-            && hostname.is_none_or(|h| h == host)
-        {
-            choices.insert((host, name));
-        }
-    }
-    if choices.len() > 1 {
-        return Err(Error::Input(
-            "Multiple Crab Server remotes. Specify HOST/OWNER/NAME.",
-        ));
-    }
-    choices.pop_first().ok_or(Error::Input(
-        "No signed-in HTTPS remote. Specify OWNER/NAME.",
-    ))
-}
-
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all(serialize = "camelCase"))]
 pub(super) struct Repository {
@@ -344,9 +283,9 @@ pub(super) async fn resolve(
     repo: Option<&str>,
 ) -> Result<(String, String)> {
     let (host, full) = if let Some(value) = name.or(repo) {
-        let (host, full) = target(value, hostname)?;
+        let (host, full) = target(value, hostname).map_err(Error::Input)?;
         if let (Some(_), Some(other)) = (name, repo) {
-            let (second, other) = target(other, host.as_deref())?;
+            let (second, other) = target(other, host.as_deref()).map_err(Error::Input)?;
             if other != full {
                 return Err(Error::Input("Conflicting repository arguments"));
             }
@@ -355,7 +294,9 @@ pub(super) async fn resolve(
             (host, full)
         }
     } else {
-        let (host, full) = infer(accounts, hostname).await?;
+        let remotes = git::remotes().await?;
+        let (host, full) =
+            infer(&remotes, hostname, |host| accounts.contains_key(host)).map_err(Error::Input)?;
         (Some(host), full)
     };
     Ok((select(accounts, host.as_deref())?.0.to_owned(), full))
@@ -422,7 +363,7 @@ impl Repo {
                 } else {
                     format!("{}/{name}", login.login)
                 };
-                let (_, full) = target(&full, Some(host))?;
+                let (_, full) = target(&full, Some(host)).map_err(Error::Input)?;
                 if name.matches('/').count() > 1 {
                     return Err(Error::Input("Expected [OWNER/]NAME").into());
                 }
@@ -436,7 +377,7 @@ impl Repo {
                 (host, full, None)
             }
             Self::Clone { name, directory } => {
-                let (host, full) = target(name, hostname)?;
+                let (host, full) = target(name, hostname).map_err(Error::Input)?;
                 let path = directory
                     .clone()
                     .unwrap_or_else(|| PathBuf::from(full.rsplit('/').next().unwrap_or_default()));
@@ -795,45 +736,6 @@ mod tests {
         for name in ["", "..", "a/b", "%2f", "abc?x=1", "a#b"] {
             assert!(!template_name(name));
         }
-    }
-
-    #[test]
-    fn only_crab_https_layouts_identify_repositories() {
-        for path in ["me/demo.git", "git/me/demo.git"] {
-            assert_eq!(
-                remote(&format!("https://Host.test:8443/{path}")),
-                Some(("host.test:8443".into(), "me/demo".into()))
-            );
-        }
-        for url in [
-            "crab://bucket/me/demo.git",
-            "file:///me/demo.git",
-            "https://me@host.test/me/demo.git",
-            "https://host.test/me/demo.git?foo",
-            "https://host.test/../demo.git",
-            "https://host.test/a/b/c.git",
-        ] {
-            assert_eq!(remote(url), None, "{url}");
-        }
-    }
-
-    #[test]
-    fn conflicting_hosts_and_unsafe_names_fail_before_dispatch() {
-        for name in [
-            "x.test/me/demo",
-            "owner/..",
-            "owner/%2F",
-            "a/b/c/d",
-            "../r",
-            "owner/",
-            "name",
-        ] {
-            assert!(target(name, Some("host.test")).is_err(), "{name}");
-        }
-        assert_eq!(
-            target("host.test:443/me/demo", Some("host.test")).unwrap(),
-            (Some("host.test".into()), "me/demo".into())
-        );
     }
 
     #[test]
