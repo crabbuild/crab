@@ -12,11 +12,12 @@ provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
+crab-server-dataset-schema = { workspace = true }
 datafusion = { version = "=54.2.0", default-features = false, features = ["sql", "recursive_protection", "parquet"] }
 apache-avro = "0.21"
 arrow-array = "59.3.1"
 arrow-ipc = "59.3.1"
-arrow-schema = "59.3.1"
+arrow-schema = { workspace = true }
 arrow-select = "59.3.1"
 arrow-json = "59.3.1"
 async-trait = { workspace = true }

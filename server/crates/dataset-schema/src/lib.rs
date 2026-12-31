@@ -18,10 +18,10 @@ const METADATA: &str = "huggingface";
 
 /// Named top-level columns in declaration order.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Features(Vec<(String, Feature)>);
+pub struct Features(Vec<(String, Feature)>);
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Feature {
+pub enum Feature {
     Value(Dtype),
     ClassLabel(Vec<String>),
     /// Item type and fixed length.
@@ -37,13 +37,13 @@ pub(crate) enum Feature {
 
 /// A `Value` dtype with its canonical `datasets` name.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Dtype {
+pub struct Dtype {
     name: String,
     arrow: DataType,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum FeatureError {
+pub enum FeatureError {
     #[error("Feature dtype `{0}` is not supported")]
     Dtype(String),
     #[error("Feature type `{0}` is not supported")]
@@ -56,12 +56,12 @@ pub(crate) enum FeatureError {
     Json(#[from] serde_json::Error),
 }
 
-pub(super) type ClassNames = BTreeMap<String, Vec<String>>;
+pub type ClassNames = BTreeMap<String, Vec<String>>;
 
 impl Features {
-    // Profiles travel with every page of rows. Keep dictionaries complete
-    // and bounded, so omitted classes always fall back to their raw IDs.
-    pub(super) fn class_names(&self) -> ClassNames {
+    /// Profiles travel with every page of rows. Keep dictionaries complete
+    /// and bounded, so omitted classes always fall back to their raw IDs.
+    pub fn class_names(&self) -> ClassNames {
         let mut result = BTreeMap::new();
         let mut remaining = 32 * 1024;
         for (column, feature) in &self.0 {
@@ -86,7 +86,8 @@ impl Features {
         result
     }
 
-    pub(super) fn arrow_class_names(schema: &Schema) -> ClassNames {
+    /// Reads bounded label dictionaries from Arrow metadata.
+    pub fn arrow_class_names(schema: &Schema) -> ClassNames {
         if !schema.metadata().contains_key(METADATA) {
             return ClassNames::new();
         }
@@ -96,7 +97,7 @@ impl Features {
     }
 
     /// Parses a card `features:` list.
-    pub(super) fn from_yaml(value: &Value) -> Result<Self, FeatureError> {
+    pub fn from_yaml(value: &Value) -> Result<Self, FeatureError> {
         let Value::Sequence(items) = value else {
             return Err(FeatureError::Shape("features are a list of named columns"));
         };
@@ -104,18 +105,18 @@ impl Features {
     }
 
     /// Returns the card `features:` list that `datasets` writes.
-    pub(super) fn to_yaml(&self) -> Value {
+    pub fn to_yaml(&self) -> Value {
         yaml_named(&self.0)
     }
 
     /// Parses `Features.to_dict()` JSON.
-    pub(crate) fn from_json(text: &str) -> Result<Self, FeatureError> {
+    pub fn from_json(text: &str) -> Result<Self, FeatureError> {
         Self::from_dict(&serde_json::from_str(text)?)
     }
 
     /// Writes `Features.to_dict()` as Python `json.dumps` does. Each column
     /// value is the Reference_Viewer `type`.
-    pub(crate) fn to_json(&self) -> String {
+    pub fn to_json(&self) -> String {
         let mut output = String::new();
         json_fields(&self.0, &mut output);
         output
@@ -123,7 +124,7 @@ impl Features {
 
     /// Returns the schema `Features.arrow_schema` produces, including its
     /// `huggingface` metadata.
-    pub(super) fn to_arrow(&self) -> Schema {
+    pub fn to_arrow(&self) -> Schema {
         let metadata = format!(r#"{{"info": {{"features": {}}}}}"#, self.to_json());
         Schema::new_with_metadata(
             arrow_fields(&self.0),
@@ -134,7 +135,7 @@ impl Features {
     /// Reads features like `Features.from_arrow_schema`: a column keeps its
     /// declared feature only when that feature still produces the column's
     /// Arrow field, and is inferred from the Arrow type otherwise.
-    pub(crate) fn from_arrow(schema: &Schema) -> Result<Self, FeatureError> {
+    pub fn from_arrow(schema: &Schema) -> Result<Self, FeatureError> {
         let declared = match schema.metadata().get(METADATA) {
             Some(text) => {
                 let metadata: Value = serde_json::from_str(text)?;
@@ -166,7 +167,7 @@ impl Features {
     }
 
     /// Named columns in declaration order.
-    pub(crate) fn columns(&self) -> &[(String, Feature)] {
+    pub fn columns(&self) -> &[(String, Feature)] {
         &self.0
     }
 
@@ -207,7 +208,8 @@ impl Feature {
         }
     }
 
-    pub(crate) fn is_list(&self) -> bool {
+    /// Returns whether this feature uses list storage.
+    pub fn is_list(&self) -> bool {
         matches!(
             self.arrow(),
             DataType::List(_) | DataType::FixedSizeList(..)
@@ -406,7 +408,8 @@ impl Feature {
 }
 
 impl Dtype {
-    pub(crate) fn arrow(&self) -> &DataType {
+    /// Returns the Arrow type for this scalar.
+    pub fn arrow(&self) -> &DataType {
         &self.arrow
     }
 
@@ -778,5 +781,4 @@ fn python_string(value: &str, output: &mut String) {
 }
 
 #[cfg(test)]
-#[path = "features_tests.rs"]
 mod tests;

@@ -3735,6 +3735,7 @@ dependencies = [
  "crab-remote",
  "crab-remote-git",
  "crab-s3-gateway",
+ "crab-server-dataset-schema",
  "crab-storage",
  "crab-types",
  "crab-workflow",
@@ -3816,6 +3817,16 @@ dependencies = [
  "yaml-rust2",
  "zip 6.0.0",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "crab-server-dataset-schema"
+version = "0.1.0"
+dependencies = [
+ "arrow-schema 59.3.3",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

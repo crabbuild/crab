@@ -8,6 +8,7 @@ use axum::{
     body::Body,
     http::{HeaderMap, Method},
 };
+use crab_server_dataset_schema::{ClassNames, Feature, FeatureError, Features};
 use crab_storage::StorageError;
 use futures_util::TryStreamExt;
 use sha2::{Digest, Sha256};
@@ -32,16 +33,6 @@ pub(super) use columnar::{SCAN_FILES, sql};
 pub(super) use convert::{export_csv, export_parquet};
 mod db;
 pub(super) use db::{ordered_float, scalar};
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Viewer types and cardData adopt the remaining feature conversions next"
-    )
-)]
-mod features;
-use features::ClassNames;
-pub(crate) use features::{Feature, FeatureError, Features};
 mod options;
 pub(super) use options::{OptionError, Options};
 mod profile;

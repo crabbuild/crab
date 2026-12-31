@@ -4,6 +4,7 @@
 //! `offset` or `length` never costs an object-store request. `ready` queues a
 //! Split that is not prepared yet, and `answer` encodes a facade page.
 use bytes::Bytes;
+use crab_server_dataset_schema::Features;
 
 use super::{
     Answer, Query, Request, encode,
@@ -15,7 +16,7 @@ use crate::{
     api::{
         ApiError,
         datasets::{
-            Features, IndexError, Problem,
+            IndexError, Problem,
             hub::{MAX_WINDOW, Page, Window},
         },
     },

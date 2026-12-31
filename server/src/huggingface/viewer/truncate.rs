@@ -10,6 +10,7 @@
 //! limit when a row has very many columns.
 use std::io;
 
+use crab_server_dataset_schema::{Feature, Features};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -17,7 +18,7 @@ use super::{
     error::ViewerError,
     wire::{FirstRowsResponse, RowItem},
 };
-use crate::api::datasets::{Feature, Features, Problem};
+use crate::api::datasets::Problem;
 
 /// `FIRST_ROWS_MAX_BYTES`: the bound on the serialized `/first-rows` body.
 const MAX_BYTES: usize = 1_000_000;

@@ -9,13 +9,14 @@ use std::collections::HashSet;
 
 use arrow_schema::DataType;
 use bytes::Bytes;
+use crab_server_dataset_schema::{Feature, Features};
 use serde_json::{Map, Value, json};
 
 use super::{Answer, Request, error::ViewerError, size};
 use crate::{
     api::{
         ApiError,
-        datasets::{Feature, Features, IndexError, Problem},
+        datasets::{IndexError, Problem},
     },
     huggingface::Hub,
 };

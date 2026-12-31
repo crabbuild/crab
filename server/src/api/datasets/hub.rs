@@ -9,6 +9,7 @@ use std::{ops::Range, sync::Arc};
 use arrow_schema::{Schema, SchemaRef};
 use bytes::Bytes;
 use crab_remote_git::{GitPath, Revision};
+use crab_server_dataset_schema::Features;
 use crab_storage::Store;
 use datafusion::{
     common::ScalarValue,
@@ -996,7 +997,7 @@ async fn footer(size: u64, file: &mut impl Ranges) -> Result<Footer, Problem> {
 /// column order: declared features from its `huggingface` metadata where they
 /// still match, inferred ones otherwise. Each column value is a Viewer `type`.
 pub(crate) fn features(schema: &Schema) -> Result<String, Problem> {
-    let features = index::Features::from_arrow(schema).map_err(index::Error::from)?;
+    let features = Features::from_arrow(schema).map_err(index::Error::from)?;
     Ok(features.to_json())
 }
 
