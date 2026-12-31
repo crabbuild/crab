@@ -8,7 +8,6 @@
 
 mod collaboration;
 mod discovery;
-mod graphql;
 pub(crate) mod ids;
 mod native;
 mod objects;
@@ -31,6 +30,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
+use crab_server_graphql as graphql;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 

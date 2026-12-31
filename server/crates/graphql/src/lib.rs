@@ -11,7 +11,8 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use schema::Schema;
+pub use schema::Schema;
+pub use syntax::SyntaxError;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -26,7 +27,7 @@ use syntax::{
     Field, Fragment, Operation, OperationKind, Position, Selection, Type, Value as Literal,
 };
 
-pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 64 * 1024;
 const MAX_RESOLVED_OBJECTS: usize = 25_000;
 /// Most memory that variables may take in all arguments of a request together. One
 /// that names each of its variables once stays far below it.
@@ -35,71 +36,71 @@ const MAX_ERRORS: usize = 50;
 
 /// A resolver failure, reported with GitHub's error `type` when it has one.
 #[derive(Debug)]
-pub(crate) struct FieldError {
+pub struct FieldError {
     message: String,
     kind: Option<&'static str>,
 }
 
 impl FieldError {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             kind: None,
         }
     }
 
-    pub(crate) fn typed(kind: &'static str, message: impl Into<String>) -> Self {
+    pub fn typed(kind: &'static str, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             kind: Some(kind),
         }
     }
 
-    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+    pub fn not_found(message: impl Into<String>) -> Self {
         Self::typed("NOT_FOUND", message)
     }
 
-    pub(crate) fn forbidden(message: impl Into<String>) -> Self {
+    pub fn forbidden(message: impl Into<String>) -> Self {
         Self::typed("FORBIDDEN", message)
     }
 
-    pub(crate) fn unprocessable(message: impl Into<String>) -> Self {
+    pub fn unprocessable(message: impl Into<String>) -> Self {
         Self::typed("UNPROCESSABLE", message)
     }
 
-    pub(crate) fn kind(&self) -> Option<&'static str> {
+    pub fn kind(&self) -> Option<&'static str> {
         self.kind
     }
 
-    pub(crate) fn message(&self) -> &str {
+    pub fn message(&self) -> &str {
         &self.message
     }
 }
 
 /// A resolved field value before it is completed against the schema type.
-pub(crate) enum Resolved<C> {
+pub enum Resolved<C> {
     Leaf(Value),
     Object(Box<dyn Object<C>>),
     List(Vec<Resolved<C>>),
 }
 
 impl<C> Resolved<C> {
-    pub(crate) fn null() -> Self {
+    pub fn null() -> Self {
         Self::Leaf(Value::Null)
     }
 
-    pub(crate) fn leaf(value: impl Into<Value>) -> Self {
+    pub fn leaf(value: impl Into<Value>) -> Self {
         Self::Leaf(value.into())
     }
 
-    pub(crate) fn object(object: impl Object<C> + 'static) -> Self
+    pub fn object(object: impl Object<C> + 'static) -> Self
     where
         C: Sync,
     {
         Self::Object(Box::new(object))
     }
 
-    pub(crate) fn optional(object: Option<impl Object<C> + 'static>) -> Self
+    pub fn optional(object: Option<impl Object<C> + 'static>) -> Self
     where
         C: Sync,
     {
@@ -114,7 +115,7 @@ impl<C> Resolved<C> {
     reason = "async_trait marks boxed futures must-use; Result is also must-use"
 )]
 #[async_trait]
-pub(crate) trait Object<C: Sync>: Send + Sync {
+pub trait Object<C: Sync>: Send + Sync {
     fn typename(&self) -> &str;
 
     async fn resolve(
@@ -125,30 +126,30 @@ pub(crate) trait Object<C: Sync>: Send + Sync {
 }
 
 /// The coerced arguments and merged sub-selection of one response field.
-pub(crate) struct FieldRequest<'a> {
-    pub(crate) name: &'a str,
-    pub(crate) arguments: Map<String, Value>,
+pub struct FieldRequest<'a> {
+    pub name: &'a str,
+    arguments: Map<String, Value>,
     fields: Vec<&'a Field>,
     fragments: &'a HashMap<&'a str, &'a Fragment>,
 }
 
 impl FieldRequest<'_> {
     /// A present, non-null argument.
-    pub(crate) fn argument(&self, name: &str) -> Option<&Value> {
+    pub fn argument(&self, name: &str) -> Option<&Value> {
         self.arguments.get(name).filter(|value| !value.is_null())
     }
 
-    pub(crate) fn string(&self, name: &str) -> Option<&str> {
+    pub fn string(&self, name: &str) -> Option<&str> {
         self.argument(name).and_then(Value::as_str)
     }
 
-    pub(crate) fn int(&self, name: &str) -> Option<i64> {
+    pub fn int(&self, name: &str) -> Option<i64> {
         self.argument(name).and_then(Value::as_i64)
     }
 
     /// Whether the client selected `path` beneath this field, through any
     /// fragment. Type conditions are ignored, so this may over-approximate.
-    pub(crate) fn selects(&self, path: &[&str]) -> bool {
+    pub fn selects(&self, path: &[&str]) -> bool {
         fn search(
             selections: &[Selection],
             path: &[&str],
@@ -179,21 +180,21 @@ impl FieldRequest<'_> {
     }
 }
 
-pub(crate) struct Request {
-    pub(crate) query: String,
-    pub(crate) operation_name: Option<String>,
-    pub(crate) variables: Map<String, Value>,
+pub struct Request {
+    pub query: String,
+    pub operation_name: Option<String>,
+    pub variables: Map<String, Value>,
 }
 
 /// A root field of a request.
-pub(crate) struct RootField<'a> {
-    pub(crate) name: &'a str,
+pub struct RootField<'a> {
+    pub name: &'a str,
     arguments: &'a [(String, Literal)],
     scope: Scope<'a>,
 }
 
 impl<'a> RootField<'a> {
-    pub(crate) fn argument(&self, name: &str) -> Option<Argument<'a>> {
+    pub fn argument(&self, name: &str) -> Option<Argument<'a>> {
         let (_, value) = self.arguments.iter().rfind(|(key, _)| key == name)?;
         Argument::new(value, Some(self.scope))
     }
@@ -201,7 +202,7 @@ impl<'a> RootField<'a> {
 
 /// Where a document's variables have their values.
 #[derive(Clone, Copy)]
-pub(crate) struct Scope<'a> {
+struct Scope<'a> {
     operation: &'a Operation,
     provided: &'a Map<String, Value>,
 }
@@ -210,7 +211,10 @@ pub(crate) struct Scope<'a> {
 ///
 /// A short document can name a long variable many times, so this copies nothing.
 #[derive(Clone, Copy)]
-pub(crate) enum Argument<'a> {
+pub struct Argument<'a>(Source<'a>);
+
+#[derive(Clone, Copy)]
+enum Source<'a> {
     /// The default value of a variable is a constant and has no scope.
     Literal(&'a Literal, Option<Scope<'a>>),
     Variable(&'a Value),
@@ -219,50 +223,52 @@ pub(crate) enum Argument<'a> {
 impl<'a> Argument<'a> {
     fn new(value: &'a Literal, scope: Option<Scope<'a>>) -> Option<Self> {
         let Literal::Variable(name) = value else {
-            return Some(Self::Literal(value, scope));
+            return Some(Self(Source::Literal(value, scope)));
         };
         let Scope {
             operation,
             provided,
         } = scope?;
         if let Some(value) = provided.get(name) {
-            return Some(Self::Variable(value));
+            return Some(Self(Source::Variable(value)));
         }
         let mut variables = operation.variables.iter();
         let definition = variables.find(|variable| variable.name == *name)?;
         Self::new(definition.default.as_ref()?, None)
     }
 
-    pub(crate) fn text(self) -> Option<&'a str> {
-        match self {
-            Self::Literal(Literal::String(text) | Literal::Enum(text), _) => Some(text),
-            Self::Literal(..) => None,
-            Self::Variable(value) => value.as_str(),
+    pub fn text(self) -> Option<&'a str> {
+        match self.0 {
+            Source::Literal(Literal::String(text) | Literal::Enum(text), _) => Some(text),
+            Source::Literal(..) => None,
+            Source::Variable(value) => value.as_str(),
         }
     }
 
-    pub(crate) fn field(self, name: &str) -> Option<Self> {
-        match self {
-            Self::Literal(Literal::Object(fields), scope) => {
+    pub fn field(self, name: &str) -> Option<Self> {
+        match self.0 {
+            Source::Literal(Literal::Object(fields), scope) => {
                 let (_, value) = fields.iter().rfind(|(key, _)| key == name)?;
                 Self::new(value, scope)
             }
-            Self::Literal(..) => None,
-            Self::Variable(value) => value.get(name).map(Self::Variable),
+            Source::Literal(..) => None,
+            Source::Variable(value) => value.get(name).map(|v| Self(Source::Variable(v))),
         }
     }
 
     /// The first items of a list. One value can stand for a list of itself.
-    pub(crate) fn items(self, limit: usize) -> Vec<Self> {
-        match self {
-            Self::Literal(Literal::List(items), scope) => {
+    pub fn items(self, limit: usize) -> Vec<Self> {
+        match self.0 {
+            Source::Literal(Literal::List(items), scope) => {
                 let items = items.iter().take(limit);
                 items.filter_map(|item| Self::new(item, scope)).collect()
             }
-            Self::Variable(Value::Array(items)) => {
-                items.iter().take(limit).map(Self::Variable).collect()
-            }
-            value => vec![value],
+            Source::Variable(Value::Array(items)) => items
+                .iter()
+                .take(limit)
+                .map(|v| Self(Source::Variable(v)))
+                .collect(),
+            _ => vec![self],
         }
     }
 }
@@ -270,7 +276,7 @@ impl<'a> Argument<'a> {
 /// Search the root fields that a request resolves.
 ///
 /// A document that does not parse has none.
-pub(crate) fn find_root<T>(
+pub fn find_root<T>(
     request: &Request,
     mut find: impl FnMut(RootField<'_>) -> Option<T>,
 ) -> Option<T> {
@@ -327,7 +333,7 @@ fn operation<'a>(document: &'a syntax::Document, name: Option<&str>) -> Option<&
 }
 
 /// Executes `request` and returns the complete GraphQL response document.
-pub(crate) async fn execute<C: Sync>(
+pub async fn execute<C: Sync>(
     schema: &'static Schema,
     context: &C,
     query: &dyn Object<C>,

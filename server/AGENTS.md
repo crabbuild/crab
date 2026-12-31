@@ -416,7 +416,7 @@ submissions before HTTP effects.
 | --- | --- |
 | `github/` | GitHub-compatible REST (`/api/v3`) and GraphQL (`/api/graphql`) surfaces that GitHub clients such as `gh` use. |
 | `native.rs` | Dispatches each operation in process to the native routes through the shared boundary with a `Delegated` principal. |
-| `graphql/` | Bounded parser, validator, and executor. |
+| `server/crates/graphql/` | Bounded parser, validator, and executor. |
 | `schema.graphql` | The served GitHub subset. |
 | `objects/` | Resolves GitHub types from native JSON. |
 | `rest.rs` | REST endpoints that run internal GraphQL documents against the same resolvers. |
@@ -854,7 +854,7 @@ These are the cross-path rules. Read them before changing any owner above.
 | Commit review suggestions | `server/src/api/pulls/review_threads/suggestions.rs` | `src/git/receive/publish.rs` (target lease and fresh review checks), `packages/ui/src/features/pull-requests/reviews/suggestion.tsx` (destination and commit dialog) |
 | Browse APIs | `server/src/api/mod.rs` | `src/api/query.rs` (Git queries), `src/api/representation.rs` (encoding/ranges) |
 | Add a CI pipeline provider | `server/docs/checks.md#external-ci-connectors` | Implement the v1 HTTP contract or supply a Python provider module to `examples/ci/external_connector.py`. Use Add integration for live setup, or provision an operator binding. |
-| GitHub API and gh compatibility | `server/src/github/mod.rs` | `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
+| GitHub API and gh compatibility | `server/src/github/mod.rs` | `server/crates/graphql/` (execution), `src/github/schema.graphql` (served schema), `src/github/objects/` (resolvers), `src/github/rest.rs` (REST shapes), `src/auth/personal_tokens.rs` (credentials), `src/github/tests/` (gh documents and the real-CLI test) |
 
 ## Features and platform
 

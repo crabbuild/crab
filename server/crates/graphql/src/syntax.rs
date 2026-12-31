@@ -13,7 +13,7 @@ pub(crate) struct Position {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SyntaxError {
+pub struct SyntaxError {
     pub(crate) message: String,
     pub(crate) position: Position,
 }
