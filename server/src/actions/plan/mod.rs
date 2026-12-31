@@ -6,9 +6,8 @@ pub(crate) use catalog::digest as inventory_digest;
 mod composite;
 pub(crate) use composite::{Import, Imported, Shared, files as action_files, uses};
 mod condition;
-mod cron;
-pub(crate) use cron::Cron;
-mod event;
+mod trigger;
+pub(crate) use trigger::Event;
 mod inputs;
 pub(crate) use inputs::{DispatchForm, dispatch_forms};
 #[cfg(test)]
@@ -16,15 +15,14 @@ mod language_tests;
 mod limits;
 #[cfg(test)]
 mod linux_ci_tests;
-mod matrix;
 mod runtime;
 mod schedule;
 mod script;
+pub(crate) use crab_server_actions_plan::event::{MAX_CHANGED_PATHS, TagPattern};
+use crab_server_actions_plan::{cron, event, fields, identifier, matrix, names, scalar, source};
 pub(crate) use limits::{MAX_MINUTES, MAX_STEPS};
 pub(crate) use runtime::{Instruction, Observation};
 pub(crate) use schedule::{Change, Outcome};
-mod source;
-pub(crate) use event::{Event, MAX_CHANGED_PATHS, TagPattern};
 
 use super::Discovery;
 use serde::{Deserialize, Serialize};
@@ -304,45 +302,10 @@ impl Diagnostic {
     }
 }
 
-fn identifier(s: &str) -> bool {
-    s.len() <= 100
-        && s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-fn scalar(v: &Value) -> bool {
-    match v {
-        Value::String(s) => !s.contains("${{") && !s.contains('\0'),
-        Value::Bool(_) | Value::Number(_) => true,
-        _ => false,
-    }
-}
-
-fn fields<'a>(v: &'a Value, allowed: &[&str]) -> Check<&'a Fields> {
-    let m = v.as_object().ok_or("expected a mapping")?;
-    if !m.keys().all(|k| allowed.contains(&k.as_str())) {
-        return Err("unknown or unsupported workflow key");
-    }
-    Ok(m)
-}
-
 fn values(v: Option<&Value>) -> Check<Fields> {
     match v {
         Some(v) => v.as_object().cloned().ok_or("expected named values"),
         None => Ok(Fields::new()),
-    }
-}
-
-fn names(v: Option<&Value>) -> Check<Vec<&str>> {
-    match v {
-        None => Ok(vec![]),
-        Some(Value::String(s)) => Ok(vec![s]),
-        Some(Value::Array(a)) if !a.is_empty() => a
-            .iter()
-            .map(|v| v.as_str().ok_or("expected a name"))
-            .collect(),
-        _ => Err("expected a name or list"),
     }
 }
 
@@ -1302,7 +1265,9 @@ impl<'a> Builder<'a> {
                 .condition(job.get("if"))?;
                 self.line = Some(location.at("strategy").line);
                 let strategy = job.get("strategy");
-                let strategy = strategy.map(|v| matrix::known(v, &context)).transpose()?;
+                let strategy = strategy
+                    .map(|v| condition::known(v, &context))
+                    .transpose()?;
                 let legs = matrix::expand(strategy.as_ref())?;
                 let max_parallel = strategy
                     .as_ref()
@@ -1384,7 +1349,7 @@ impl<'a> Builder<'a> {
                     }
                     self.line = Some(location.at("runs-on").line);
                     let labels = job.get("runs-on").ok_or("missing runs-on")?;
-                    let labels = matrix::known(labels, &scope)?;
+                    let labels = condition::known(labels, &scope)?;
                     let runner = runner(&labels).ok_or("unsupported runner label")?;
                     self.line = Some(location.at("timeout-minutes").line);
                     let timeout_minutes = match job.get("timeout-minutes") {

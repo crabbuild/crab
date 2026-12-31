@@ -135,7 +135,7 @@ No workflow commands ran in this comparison.
 The [offline scanner](../../server/tests/actions/qualify_corpus.py)
 found catalog gaps in 15 of 18 scanned files. Its denominator differs.
 It includes callable files and rejects aliases in `architecture.yml` and
-`desktop.yml` that the [Rust parser](../../server/src/actions/plan/source.rs)
+`desktop.yml` that the [Rust parser](../../server/crates/actions-plan/src/source.rs)
 expands within bounds. Use it for inventory, then use the planner for admission.
 
 Across **all 22 files**, 13 use `dtolnay/rust-toolchain`, 12 use

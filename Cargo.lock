@@ -3743,6 +3743,7 @@ dependencies = [
  "crab-remote",
  "crab-remote-git",
  "crab-s3-gateway",
+ "crab-server-actions-plan",
  "crab-server-dataset-conversion",
  "crab-server-dataset-filter",
  "crab-server-dataset-schema",
@@ -3830,9 +3831,19 @@ dependencies = [
  "urlencoding",
  "uuid",
  "x509-cert",
- "yaml-rust2",
  "zip 6.0.0",
  "zstd 0.13.3",
+]
+
+[[package]]
+name = "crab-server-actions-plan"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde",
+ "serde_json",
+ "time",
+ "yaml-rust2",
 ]
 
 [[package]]

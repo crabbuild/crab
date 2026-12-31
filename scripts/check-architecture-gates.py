@@ -1789,6 +1789,7 @@ PRIVATE_INTERNAL_PACKAGES = {
     "crab-server-iceberg-metadata",
     "crab-server-discussion-search",
     "crab-server-graphql",
+    "crab-server-actions-plan",
     "crab-server-dataset-conversion",
     "crab-server-dataset-filter",
     "crab-server-dataset-schema",
@@ -1894,6 +1895,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
     "crab-write": {"normal": {"crab-coordination", "crab-types", "crab-git", "crab-metadata", "crab-remote-git", "crab-storage", "crab-xet"}},
     # The server composes Git and native Cellar. Hub and package adapters
     # also use the Xet wire format and chunker directly.
+    "crab-server-actions-plan": {},
     "crab-server-dataset-conversion": {"normal": {"crab-server-dataset-schema"}},
     "crab-server-dataset-filter": {},
     "crab-server-dataset-schema": {},
@@ -1911,6 +1913,7 @@ WORKSPACE_DEPENDENCY_POLICY = {
             "crab-server-iceberg-metadata",
             "crab-server-discussion-search",
             "crab-server-graphql",
+            "crab-server-actions-plan",
             "crab-server-dataset-conversion",
             "crab-server-dataset-filter",
             "crab-server-dataset-schema",
@@ -2063,6 +2066,7 @@ WORKSPACE_DEPENDENCY_PATHS = {
     "crab-server-iceberg-metadata": "server/crates/iceberg-metadata",
     "crab-server-discussion-search": "server/crates/discussion-search",
     "crab-server-graphql": "server/crates/graphql",
+    "crab-server-actions-plan": "server/crates/actions-plan",
     "crab-server-dataset-conversion": "server/crates/dataset-conversion",
     "crab-server-dataset-filter": "server/crates/dataset-filter",
     "crab-server-dataset-schema": "server/crates/dataset-schema",

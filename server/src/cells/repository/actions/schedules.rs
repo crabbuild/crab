@@ -1,6 +1,6 @@
 //! Start workflows at the times that their approvals name.
 use super::*;
-use crate::actions::plan::Cron;
+use crab_server_actions_plan::cron::Cron;
 
 const KEY: &str = "actions/v1/schedules";
 const RETRY_MS: i64 = 30_000;

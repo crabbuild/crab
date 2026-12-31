@@ -20,6 +20,7 @@ members = [
     "server/crates/iceberg-metadata",
     "server/crates/discussion-search",
     "server/crates/graphql",
+    "server/crates/actions-plan",
     "server/crates/dataset-conversion",
     "server/crates/dataset-filter",
     "server/crates/dataset-schema",
@@ -59,6 +60,7 @@ crab-cache-store = { version = "=0.1.0", path = "crates/crab-cache-store", defau
 crab-coordination = { version = "=0.1.0", path = "crates/crab-coordination", default-features = false }
 crab-diff = { version = "=0.1.0", path = "crates/crab-diff", default-features = false }
 crab-git = { version = "=0.1.0", path = "crates/crab-git", default-features = false }
+crab-server-actions-plan = { version = "=0.1.0", path = "server/crates/actions-plan", default-features = false }
 crab-server-dataset-conversion = { version = "=0.1.0", path = "server/crates/dataset-conversion", default-features = false }
 crab-server-dataset-filter = { version = "=0.1.0", path = "server/crates/dataset-filter", default-features = false }
 crab-server-dataset-schema = { version = "=0.1.0", path = "server/crates/dataset-schema", default-features = false }
