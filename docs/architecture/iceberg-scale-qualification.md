@@ -485,7 +485,7 @@ peer acknowledgements and zero task replays.
 | Five hosts, five interleaved sorted runs | One four-way merge, one carried run and a final two-way merge returned all 25,000 IDs in order. Inline checkpoints and local intermediate files needed no shuffle GETs or HEADs. |
 | Two hosts, 150,000 rows per run, 60 projected integers | The download exceeded 128 MiB. All 300,000 IDs matched in ascending order. Aligning batches to 1,000 rows reduced each run from ten chunks to nine. Verification and merge fell from 40 to 36 shuffle GETs, with zero HEADs. |
 
-The [worker checks](../../server/src/sql_worker/tests.rs)
+The [worker checks](../../server/crates/sql-worker/src/tests.rs)
 also forced a 160 MiB projected sort through the 128 MiB execution pool.
 DataFusion reported spill writes, all 327,680 rows matched and tracked
 disk usage returned to zero. A 16-run test checked null placement and
@@ -685,7 +685,7 @@ within 10% of a Git-only run. Track starvation and rejected work explicitly.
 
 ## 3. Qualify analytical SQL and branch-safe changes
 
-**Baseline.** The [SQL worker](../../server/src/sql_worker/mod.rs)
+**Baseline.** The [SQL worker](../../server/crates/sql-worker/src/lib.rs)
 accepts a bounded read-only subset. The [catalog commit path](iceberg-tables.md#commit-protocol)
 already supports table mutations. SQL writes need a governed connection to
 that path. A compute grant alone cannot authorize publication.

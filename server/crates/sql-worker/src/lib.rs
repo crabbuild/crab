@@ -40,7 +40,9 @@ const BATCH_SIZE: usize = 8192;
 type Fetch = Arc<dyn Fn(u8, Option<(i64, i64)>) -> Result<Bytes> + Send + Sync>;
 use policy::{MAX_RESULT, dataset_rows, logical, widen_aggregates};
 
-pub(super) fn main() -> ExitCode {
+/// Runs one SQL child on its inherited pipes, setting process limits on Unix.
+/// Call only in the isolated worker process before starting other threads.
+pub fn main() -> ExitCode {
     // Only an exit code crosses the error boundary. Engine diagnostics can
     // contain SQL, values or file names.
     match run() {

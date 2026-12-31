@@ -43,7 +43,7 @@ FROM rust:1.97-bookworm@sha256:0e2bcaef56d041a486784e54104a81aebe0da44bd03019bd7
 RUN apt-get update && apt-get install --yes --no-install-recommends protobuf-compiler libprotobuf-dev
 WORKDIR /build/server/lance-reader
 COPY server/lance-reader/ ./
-COPY server/src/sql_worker/ ../src/sql_worker/
+COPY server/crates/sql-worker/src/policy.rs server/crates/sql-worker/src/sum.rs ../crates/sql-worker/src/
 # BuildKit preserves checkout mtimes. A source change can predate a cached
 # artifact, so refresh the binary crate when this layer runs.
 ARG TARGETARCH

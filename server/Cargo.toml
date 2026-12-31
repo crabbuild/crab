@@ -12,11 +12,12 @@ provider-cdn = ["dep:crab-auth-store", "crab-auth-store/operator-cdn", "dep:crab
 provider-cdn-qualification = ["provider-cdn", "crab-storage/provider-cdn-qualification", "crab-s3-gateway/provider-cdn-qualification"]
 
 [dependencies]
+crab-server-sql-worker = { workspace = true }
 crab-server-sql-protocol = { workspace = true }
 crab-server-iceberg-metadata = { workspace = true }
 crab-server-graphql = { workspace = true }
 crab-server-dataset-schema = { workspace = true }
-datafusion = { version = "=54.2.0", default-features = false, features = ["sql", "recursive_protection", "parquet"] }
+datafusion = { workspace = true }
 apache-avro = "0.21"
 arrow-array = "59.3.1"
 arrow-ipc = "59.3.1"
@@ -74,7 +75,7 @@ regex = "1.12.3"
 regex-syntax = "0.8.10"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 quick-xml = "0.37"
-lz4_flex = "=0.14.2"
+lz4_flex = { workspace = true }
 parquet = { version = "=59.3.1", default-features = false, features = ["arrow", "crc", "json", "snap", "lz4", "zstd", "brotli", "flate2-rust_backend"] }
 parquet-format-safe = "=0.2.4"
 openidconnect = { version = "4.0.1", default-features = false, features = ["reqwest", "rustls-tls"] }
@@ -124,7 +125,7 @@ zip = { version = "6.0", default-features = false, features = ["deflate"] }
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { workspace = true }
 
 [build-dependencies]
 serde = { workspace = true }

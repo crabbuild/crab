@@ -46,7 +46,7 @@ The replica tests use `openssl` to create Ed25519 peer certificates. Check that
 export RUST_MIN_STACK=8388608
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bins
-cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server-sql-worker --locked --lib
 cargo test -p crab-server --locked --lib -j 1 -- --test-threads=1 --include-ignored \
   cells::repository::iceberg_query::tests iceberg::query::jobs::tests \
   iceberg::query::admission::tests iceberg::scheduler::tests \
@@ -132,7 +132,7 @@ array of key field IDs in `keys`. Each version specifies a full Git commit
 and an optional decimal snapshot string. One query lease covers both
 read pins. The server checks the Iceberg table UUID before scanning.
 
-The [worker](../../server/src/sql_worker/compare.rs) sorts
+The [worker](../../server/crates/sql-worker/src/compare.rs) sorts
 each live input by key, then merges in order. Duplicate or null keys fail
 the comparison. Matched rows compare shared field IDs. Added or removed
 columns appear in the schema diff. The worker returns complete changes
@@ -341,7 +341,7 @@ outside table files and Git. The [Repository Cell](../../server/src/cells/reposi
 charges at least 1 MiB per attempt. A 1 GiB repository budget includes
 live results, incomplete uploads, encryption overhead and pending deletes.
 
-For local background queries and eligible exchange reducers the [worker](../../server/src/sql_worker/stream.rs)
+For local background queries and eligible exchange reducers the [worker](../../server/crates/sql-worker/src/stream.rs)
 sends up to 4,096 independently decodable Arrow frames. Each frame holds
 up to 1,000 rows, targeting 1 MiB. A single row may use up to 4 MiB
 including IPC framing. The child waits for credit after each frame.
@@ -535,14 +535,14 @@ on the deployment and compaction schedule.
   in the foreground and 720 seconds with `?background=true`. It rechecks current access before dispatch and delivery.
   Disconnect cancels foreground work. Shutdown cancels both modes. A stale lease cannot release
   a successor or deliver output. A retry with changed inputs returns 409.
-- The [worker](../../server/src/sql_worker/mod.rs)
+- The [worker](../../server/crates/sql-worker/src/lib.rs)
   accepts one read-only SELECT with comparisons, IN, BETWEEN, null tests,
   inner joins, grouping, count, sum, min, max, integer column averages,
   ordering and limit. No table functions,
   external scans, writes or scalar subqueries. It applies delete masks
   before SQL. It binds flat columns by Parquet field ID, preserves stored
   nulls and supplies initial defaults for absent fields. Ungrouped integer
-  [sums](../../server/src/sql_worker/sum.rs) reduce
+  [sums](../../server/crates/sql-worker/src/sum.rs) reduce
   typed Arrow buffers into 128-bit totals without a decimal array per batch.
   Non-distinct integer `AVG` tracks a 128-bit sum and a non-null count,
   returning Float64. For a single-table projection of counts, integer sums
@@ -698,7 +698,7 @@ The process reuses its DataFusion session and can reuse the validated logical pl
 when the projected schemas are unchanged and no runtime key needs binding.
 No worker state crosses requests.
 
-The [worker planner](../../server/src/sql_worker/planner.rs)
+The [worker planner](../../server/crates/sql-worker/src/planner.rs)
 collects columns needed to resolve the original statement and filters
 DataFusion places directly above a single use of each input. An equality
 join can propagate a range on one key to both scans.
@@ -744,13 +744,13 @@ in the footer window. Equality keys, position deletes and deletion vectors
 use the same source tracking and read budget. The server resolves delete
 masks up front, including any required equality-key reads.
 
-DataFusion drives the [worker stream](../../server/src/sql_worker/projection.rs)
+DataFusion drives the [worker stream](../../server/crates/sql-worker/src/projection.rs)
 through a bidirectional pipe. The worker identifies an input and a forward-only
 cursor. Only the server selects objects, ranges and generations. On demand
 it opens a file, inspects its footer and sends one projected group with
 group-relative delete positions.
 
-The [sparse reader](../../server/src/sql_worker/ranges.rs)
+The [sparse reader](../../server/crates/sql-worker/src/ranges.rs)
 reuses the parsed footer for later groups in that file. A count without data
 columns still applies deletes. A limit can stop later reads after DataFusion
 has applied deletes and filters. Sorting may still require the entire scan.
@@ -949,10 +949,10 @@ in the foreground or 1,152 GiB in the background before retries. A distributed p
 that exceeds its budget can cause a fresh local execution at the same pin.
 
 - A single-table projection of ungrouped counts, integer sums and averages uses
-  [checked scalar reduction](../../server/src/sql_worker/partial.rs).
+  [checked scalar reduction](../../server/crates/sql-worker/src/partial.rs).
 - A direct integer or string grouping key or a two-input, same-type
   integer or string inner equijoin can use
-  [Arrow exchange](../../server/src/sql_worker/exchange.rs).
+  [Arrow exchange](../../server/crates/sql-worker/src/exchange.rs).
   Mappers mix integer keys with the SplitMix64 finalizer before taking
   the remainder to distribute common strides. They use the first four bytes
   of the BLAKE3 digest of UTF-8 keys as a little-endian unsigned integer
@@ -971,7 +971,7 @@ that exceeds its budget can cause a fresh local execution at the same pin.
   For other distributed results the final worker checks schemas, total rows
   and IPC bytes before concatenation. Result order is unspecified.
 - A projection over one table with an optional filter can use
-  [distributed top-N](../../server/src/sql_worker/top_n.rs).
+  [distributed top-N](../../server/crates/sql-worker/src/top_n.rs).
   Use a literal LIMIT from 1 through 1,000, zero offset and ORDER BY
   projected integer or string columns. Each partition returns at most N
   candidates. A row below its local cutoff already has at least N rows ahead
@@ -1040,7 +1040,7 @@ Each run fits inline or in private 8 MiB chunks. The
 [coordinator](../../server/src/iceberg/query/streaming.rs)
 reserves the total checkpoint bytes on local disk, validates each block,
 checks matching IPC schemas and writes one Arrow stream per run. The
-[final worker](../../server/src/sql_worker/ordered.rs)
+[final worker](../../server/crates/sql-worker/src/ordered.rs)
 merges up to four streams at a time in the requested key order with
 the same null placement. For five through sixteen runs, the coordinator
 orders the inputs by checkpoint size. The worker merges just enough
@@ -1174,7 +1174,7 @@ body GETs. A failed deletion leaves that key for a later pass. Deferred or seale
 objects for takeover until release or expiry.
 
 For distributed background queries with disjoint result rows, the
-[reducer](../../server/src/sql_worker/exchange.rs) emits
+[reducer](../../server/crates/sql-worker/src/exchange.rs) emits
 independent Arrow pages with one outstanding credit. Each page adds two
 32-bit fields for row count and length. A small reducer checkpoint fits
 the Cell block limit. A larger reducer checkpoints up to eight immutable

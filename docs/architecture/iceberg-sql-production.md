@@ -95,10 +95,10 @@ All release gates below remain open.
 | [Submission](../../server/src/iceberg/query/mod.rs) | Recoverable SQL commits the queue entry and binding before worker admission. Other modes acquire capacity first. | Git capture and queue limits can still reject a request before HTTP 202. |
 | [Recovery](../../server/src/cells/repository/iceberg_query.rs) | A registered distributed plan can resume. Local execution and the period before plan registration lack that checkpoint. The lease is 90 seconds and request retry window is 15 minutes. | Repeating a lost acknowledgement can return the original run ID even when the job is interrupted. |
 | [History](../../server/src/cells/repository/iceberg_history.rs) | 24 entries per account and repository, active entries and six favorites protected. | SQL exports survive rollover by ID. Comparison results can rotate early. Ordinary history expires after seven days. |
-| [Worker](../../server/src/sql_worker/mod.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground results buffer up to 10,000 rows and 4 MiB. Local and disjoint exchange background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
+| [Worker](../../server/crates/sql-worker/src/lib.rs) | One child per execution, one DataFusion target partition, 128 MiB operator pool, 512 MiB spill reservation. Foreground results buffer up to 10,000 rows and 4 MiB. Local and disjoint exchange background output streams. | A valid analytical query can exhaust a worker or finish without a usable background result. |
 | [Admission](../../server/src/iceberg/query/admission.rs) | Four active runs and eight queued per repository. Two executing per account and three per organization across the fleet. | Waiting limits are per repository. Fleet scores share one bounded Directory document. |
 | [Scheduler](../../server/src/iceberg/scheduler/mod.rs) | Up to 16 partitions for selected scalar reductions and hash exchanges. Other plans can stay local. | A large input or skewed key can overload one task. |
-| [SQL validation](../../server/src/sql_worker/mod.rs) | One read-only statement, one or two inputs, 8 KiB of SQL, restricted expressions and joins. | Dataset SQL and Iceberg SQL expose different subsets through the shared worker. |
+| [SQL validation](../../server/crates/sql-worker/src/lib.rs) | One read-only statement, one or two inputs, 8 KiB of SQL, restricted expressions and joins. | Dataset SQL and Iceberg SQL expose different subsets through the shared worker. |
 
 The [scale trials](iceberg-scale-qualification.md#wide-shuffle-and-physical-scan-qualification)
 recorded 102.45 GiB of distinct files and 13,600 range reads on a local
@@ -294,7 +294,7 @@ a 1,000-repository test with compaction stalled.
 
 ## SQL-B Results and history
 
-**Owners.** [Worker encoder](../../server/src/sql_worker/mod.rs),
+**Owners.** [Worker encoder](../../server/crates/sql-worker/src/lib.rs),
 [result delivery](../../server/src/iceberg/query/history.rs),
 [storage keys](../../crates/crab-storage/src/layout.rs),
 [query client](../../packages/ui/src/features/repository/table-query.ts)
@@ -464,8 +464,8 @@ Repeat the dataset and comparison suites against the shared protocol.
 **Owners.** [Placement](../../server/src/iceberg/scheduler/placement.rs),
 [scan planning](../../server/src/iceberg/dependencies/scan/mod.rs),
 [shuffle](../../server/src/iceberg/scheduler/shuffle.rs),
-[partial aggregation](../../server/src/sql_worker/partial.rs)
-and [exchange](../../server/src/sql_worker/exchange.rs).
+[partial aggregation](../../server/crates/sql-worker/src/partial.rs)
+and [exchange](../../server/crates/sql-worker/src/exchange.rs).
 
 ### E1. Separate task count from worker count
 
@@ -516,10 +516,10 @@ Report speedup, cost and the point where more workers cease to help.
 
 ## SQL-F SQL coverage and correctness
 
-**Owners.** [Logical validation](../../server/src/sql_worker/mod.rs),
-[planner](../../server/src/sql_worker/planner.rs),
-[projection](../../server/src/sql_worker/projection.rs),
-[sum semantics](../../server/src/sql_worker/sum.rs) and
+**Owners.** [Logical validation](../../server/crates/sql-worker/src/lib.rs),
+[planner](../../server/crates/sql-worker/src/planner.rs),
+[projection](../../server/crates/sql-worker/src/projection.rs),
+[sum semantics](../../server/crates/sql-worker/src/sum.rs) and
 [engine qualification](../../server/tests/qualify_iceberg.py).
 
 ### F1. Establish a semantic baseline
@@ -652,7 +652,7 @@ a small dashboard, a broad scan and a failed retry separately.
 
 | Level | Extend existing evidence | Required proof |
 | --- | --- | --- |
-| Unit and state machine | [Ledger tests](../../server/src/cells/repository/iceberg_query.rs), [worker tests](../../server/src/sql_worker/tests.rs), [placement tests](../../server/src/iceberg/scheduler/tests.rs) | Randomized claim, renew, retry, cancel and finish ordering with controlled time. Test malformed frames and resource accounting. |
+| Unit and state machine | [Ledger tests](../../server/src/cells/repository/iceberg_query.rs), [worker tests](../../server/crates/sql-worker/src/tests.rs), [placement tests](../../server/src/iceberg/scheduler/tests.rs) | Randomized claim, renew, retry, cancel and finish ordering with controlled time. Test malformed frames and resource accounting. |
 | Integrated server | [Query fixtures](../../server/src/iceberg/tests/preview/query.rs) and [physical scans](../../server/src/iceberg/tests/preview/scale.rs) | Exercise the real child, authenticated routes, retained reads, object-backed results, stale leases and cleanup. |
 | Multiple processes | [Peer fixtures](../../server/src/server/peer_e2e_tests/iceberg.rs) and [RustFS recovery drills](../../server/tests/qualify_iceberg_recovery.py) | Kill owners and workers at durable boundaries. Restore a consistent backup to isolated storage and fence the old deployment. |
 | Browser | [Tables workbench](../../packages/ui/src/features/repository/table-workbench.tsx) | Submit, close the tab, reconnect, page, cancel and export. Revoke access mid-transfer. Verify no physical table payload reaches the browser through server SQL. |
@@ -668,7 +668,7 @@ isolated environment with their documented prerequisites.
 npm ci --prefix packages/ui
 npm run build --prefix packages/ui
 cargo build -p crab-server --locked --bins
-cargo test -p crab-server --locked --bin crab-server sql_worker::
+cargo test -p crab-server-sql-worker --locked --lib
 cargo test -p crab-server --locked --lib cells::repository::iceberg_query
 RUST_MIN_STACK=8388608 cargo test -p crab-server --locked --lib iceberg::tests::preview::query
 ```
