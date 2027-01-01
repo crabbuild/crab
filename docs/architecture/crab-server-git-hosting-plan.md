@@ -550,6 +550,10 @@ alone does not prove cleanup.
 
 #### Profile peer assembly
 
+The [RustFS comparison](../benchmarks/git-assembly-rustfs.md) found faster
+claim reuse and verification. Owner CPU and latency still exceeded the M3
+limits on both routes. Keep peer assembly opt-in.
+
 With `--trace-fetch`, read `assembly_phases` for the count and p50, p95 and
 p99 milliseconds across both nodes. Background requests and worker retries
 can change the sample count. Do not sum overlapping intervals.
