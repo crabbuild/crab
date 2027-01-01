@@ -1,3 +1,5 @@
+from pathlib import Path
+import re
 import unittest
 from unittest.mock import Mock, patch
 
@@ -17,6 +19,29 @@ RUN = {
 
 
 class MergeCleanup(unittest.TestCase):
+    def test_merge_matrix_covers_each_pr_concurrency_group(self):
+        workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
+        matrix = workflows / "cancel-merged-pr-groups.yml"
+        prefixes = re.findall(r"^ +- (.+)$", matrix.read_text(), re.MULTILINE)
+        called = (workflows / "cancel-pr-group.yml").read_text()
+        template = re.search(r"^  group: (.+)$", called, re.MULTILINE)
+        self.assertIsNotNone(template)
+        actual = [template[1].replace("${{ inputs.prefix }}", prefix) for prefix in prefixes]
+        expected = []
+        for path in workflows.glob("*.y*ml"):
+            text = path.read_text()
+            if path == matrix or not re.search(r"^  pull_request:", text, re.MULTILINE):
+                continue
+            # Resolve the naming convention used by the PR workflows. A new
+            # group format needs a matching merge-time cancellation rule.
+            name = re.search(r"^name: (.+)$", text, re.MULTILINE)
+            group = re.search(r"^  group: (.+)$", text, re.MULTILINE)
+            self.assertIsNotNone(name, path.name)
+            self.assertIsNotNone(group, path.name)
+            key = group[1].replace("${{ github.workflow }}", name[1])
+            expected.append(key.replace(" || github.ref", ""))
+        self.assertCountEqual(actual, expected)
+
     def test_never_target_the_default_branch_or_main(self):
         runs = [dict(RUN, head_branch=branch) for branch in ("main", "stable")]
         with patch.object(cancel, "active_runs", return_value=runs), patch.object(cancel, "pages") as pages:
