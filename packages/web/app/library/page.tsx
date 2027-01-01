@@ -88,14 +88,18 @@ export default function LibraryIndexPage() {
               Crab Library · {posts.length} guides
             </span>
             <h1 className="site-title max-w-xl text-balance">
-              Learn Crab by solving real problems.
+              Practice a pull request review.
             </h1>
             <p className="site-intro">
-              A pull request has a green build. Why can’t it merge? Try the
-              check here, then follow the evidence in Crab Server.
+              The build passed, but the merge is blocked. Check which commit the
+              build tested, then run it on the latest change.
             </p>
             <div className="site-actions">
-              <Link className="site-action" href="/library/required-checks">
+              <Link
+                prefetch={false}
+                className="site-action"
+                href="/library/required-checks"
+              >
                 Read the CI guide <ArrowRight size={16} />
               </Link>
               <LibraryJump target="all-guides" />
@@ -118,6 +122,7 @@ export default function LibraryIndexPage() {
         <div className="grid gap-x-7 gap-y-2 sm:grid-cols-2">
           {labs.map(({ slug, icon: Icon, topic, text, color }) => (
             <Link
+              prefetch={false}
               key={slug}
               href={"/library/" + slug}
               className="group border-t pt-5 pb-4 hover:border-primary"

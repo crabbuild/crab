@@ -17,15 +17,20 @@ export function HeroSurface({
 
   function illuminate(event: PointerEvent<HTMLElement>) {
     const glow = light.current
-    if (!glow || !event.isPrimary || !glow.offsetWidth) return
+    if (
+      !glow ||
+      !event.isPrimary ||
+      (event.pointerType === "touch" && event.type !== "pointerdown") ||
+      !glow.offsetWidth
+    )
+      return
 
     const bounds = event.currentTarget.getBoundingClientRect()
-    glow.style.setProperty("--x", `${event.clientX - bounds.left}px`)
-    glow.style.setProperty("--y", `${event.clientY - bounds.top}px`)
+    glow.style.transform = `translate3d(${event.clientX - bounds.left}px, ${event.clientY - bounds.top}px, 0)`
 
     if (event.pointerType !== "touch") {
       glow.style.opacity = "1"
-    } else if (event.type === "pointerdown") {
+    } else {
       // A tap can end before the next paint, so give it its own short pulse.
       glow.animate(
         [{ opacity: 0 }, { opacity: 1, offset: 0.2 }, { opacity: 0 }],
@@ -47,11 +52,7 @@ export function HeroSurface({
       onPointerCancel={fade}
     >
       <WaveDots />
-      <div ref={light} className={styles.light} aria-hidden="true">
-        <div className={styles.highlight}>
-          <WaveDots highlight />
-        </div>
-      </div>
+      <div ref={light} className={styles.light} aria-hidden="true" />
       {children}
     </Root>
   )
