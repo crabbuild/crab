@@ -2,6 +2,7 @@ import type { MetadataRoute } from "next"
 import { blogSource } from "@/lib/blog-source"
 import { librarySource } from "@/lib/library-source"
 import { productPages } from "@/lib/product-pages"
+import { scenarioKeys } from "@/lib/use-cases"
 import { SITE_URL } from "@/lib/metadata"
 import { docPages } from "@/lib/source"
 
@@ -23,6 +24,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${SITE_URL}/spec/v1` },
     { url: `${SITE_URL}/terms-of-service` },
     { url: `${SITE_URL}/use-cases` },
+    ...scenarioKeys.map((key) => ({ url: `${SITE_URL}/use-cases/${key}` })),
   ]
 
   const docEntries: MetadataRoute.Sitemap = docPages.map((page) => ({
