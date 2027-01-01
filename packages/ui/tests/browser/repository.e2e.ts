@@ -3241,9 +3241,10 @@ test("Markdown files switch between source and a repository-aware preview", asyn
     "src",
     `/api/repos/team/project/asset?rev=${oid}&path_hex=${pathHex("docs/architecture.png")}`,
   );
-  await expect(preview.locator("[data-streamdown=code-block]")).toContainText(
-    'const project: string = "Crab";',
-  );
+  // Mermaid also renders a code block until the diagram is ready.
+  await expect(
+    preview.locator("[data-streamdown=code-block][data-language=typescript]"),
+  ).toContainText('const project: string = "Crab";');
   await preview.locator("a[data-footnote-ref]").click();
   await expect(page).toHaveURL(/#user-content-fn-note$/);
   await preview.locator("a[data-footnote-backref]").click();

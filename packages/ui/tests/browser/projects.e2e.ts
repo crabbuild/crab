@@ -402,6 +402,11 @@ test("templates, linked issue and PR items, board moves, roadmap dates, saved se
   await expect(
     page.getByRole("heading", { name: "Release planning", exact: true }),
   ).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(
+    page.getByLabel("Make available as a project template"),
+  ).toBeChecked();
+  await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 390, height: 844 });
   await selectDarkTheme(page);
   await page.getByRole("tab", { name: "Table", exact: true }).click();

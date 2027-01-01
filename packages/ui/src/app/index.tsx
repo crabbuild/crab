@@ -13,7 +13,7 @@ import { ForkCommandsProvider } from "@/features/repository/fork-commands";
 import { ReleaseRecoveryProvider } from "@/features/releases/recovery";
 import { ProjectCommandsProvider } from "@/features/projects/commands";
 import { OrganizationProjects } from "@/features/projects/workspace";
-import { AppearanceControl, type Theme } from "@/app/theme/control";
+import { AppearanceControl } from "@/app/theme/control";
 import { ThemeSettingsContext } from "@/app/theme/settings";
 import { GlobalHeader } from "@/app/global-header";
 import { Link } from "@/components/navigation/link";
@@ -66,6 +66,7 @@ import {
   DiscussionRepository,
 } from "@/components/discussion/repository-context";
 import { navigate, useLocation, useRequest, type Repository } from "@/lib/api";
+import { useBrowserPreference } from "@/lib/browser-preference";
 import {
   codeThemeChoices,
   codeThemeFrom,
@@ -83,15 +84,30 @@ const DatasetCatalog = lazy(
   () => import("@/features/repository/datasets/catalog"),
 );
 const WorkSearch = lazy(() => import("@/features/personal-work/search"));
+const codeThemes = [
+  codeThemeFrom(null),
+  ...(Object.keys(codeThemeChoices) as CodeTheme[]),
+] as const;
+
+async function loadCodeTheme(theme: CodeTheme) {
+  const { preloadHighlighter } = await import("@pierre/diffs");
+  await preloadHighlighter({
+    themes: codeThemeNamesFor(theme),
+    preferredHighlighter: "highlights",
+    langs: ["text"],
+  });
+}
 
 export function App() {
   const location = useLocation();
-  const [theme, setTheme] = useState<Theme>(() => {
-    const saved = localStorage.getItem("crab-theme");
-    return saved === "light" || saved === "dark" ? saved : "auto";
-  });
-  const [codeTheme, setCodeTheme] = useState<CodeTheme>(() =>
-    codeThemeFrom(localStorage.getItem("crab-code-theme")),
+  const [theme, setTheme] = useBrowserPreference("crab-theme", [
+    "auto",
+    "light",
+    "dark",
+  ]);
+  const [codeTheme, setCodeTheme] = useBrowserPreference(
+    "crab-code-theme",
+    codeThemes,
   );
   const [systemDark, setSystemDark] = useState(
     () => matchMedia("(prefers-color-scheme: dark)").matches,
@@ -102,31 +118,8 @@ export function App() {
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
   }, []);
-  useEffect(() => {
-    localStorage.setItem("crab-theme", theme);
-  }, [theme]);
-  useEffect(() => {
-    localStorage.setItem("crab-code-theme", codeTheme);
-  }, [codeTheme]);
-  useEffect(() => {
-    void import("@pierre/diffs").then(({ preloadHighlighter }) =>
-      preloadHighlighter({
-        themes: codeThemeNamesFor(codeTheme),
-        preferredHighlighter: "highlights",
-        langs: ["text"],
-      }),
-    );
-  }, [codeTheme]);
   const selectCodeTheme = (next: CodeTheme) => {
-    void import("@pierre/diffs")
-      .then(({ preloadHighlighter }) =>
-        preloadHighlighter({
-          themes: codeThemeNamesFor(next),
-          preferredHighlighter: "highlights",
-          langs: ["text"],
-        }),
-      )
-      .then(() => setCodeTheme(next));
+    void loadCodeTheme(next).then(() => setCodeTheme(next));
   };
   const resolved = theme === "auto" ? (systemDark ? "dark" : "light") : theme;
   useLayoutEffect(() => {
@@ -255,6 +248,12 @@ export function App() {
     codeSearch
       ? undefined
       : repositoryRoute(url);
+  // Warm the viewer alongside the repository reads. A cold highlighter
+  // can replace the code scrollport after its saved position is restored.
+  const inRepository = !!route;
+  useEffect(() => {
+    if (inRepository) void loadCodeTheme(codeTheme);
+  }, [inRepository, codeTheme]);
   const projectWorkspace = organizationRoute?.[2]?.startsWith("/projects")
     ? organizationRoute[1]
     : undefined;
@@ -873,11 +872,19 @@ export function App() {
                             url={url}
                           />
                         ) : datasets ? (
-                          <DatasetCatalog
-                            account={teamAccount}
-                            key={url.searchParams.get("q") ?? ""}
-                            url={url}
-                          />
+                          <Suspense
+                            fallback={
+                              <p role="status" className="notice">
+                                <Spinner /> Loading datasets…
+                              </p>
+                            }
+                          >
+                            <DatasetCatalog
+                              account={teamAccount}
+                              key={url.searchParams.get("q") ?? ""}
+                              url={url}
+                            />
+                          </Suspense>
                         ) : !repositoryCatalogPage && !route ? (
                           <div className="notice error" role="alert">
                             <h1>Page not found</h1>

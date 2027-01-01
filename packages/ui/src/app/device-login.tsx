@@ -1,4 +1,6 @@
 import { TerminalIcon } from "@primer/octicons-react";
+import crabMark from "../../../web/crab.optimized.svg";
+import "@/features/auth/sign-in.css";
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -17,28 +19,44 @@ type Preview = {
 export function DeviceLogin() {
   const session = useRequest<Session>("/api/session");
   return (
-    <main className="mx-auto flex min-h-dvh max-w-md flex-col justify-center gap-5 px-6 py-12">
-      <div className="flex items-center gap-2 font-semibold">
-        <TerminalIcon size={20} /> Crab CLI
+    <main className="sign-in-page">
+      <title>Connect your terminal · Crab</title>
+      <div className="sign-in-main flex min-w-0 flex-col gap-5 p-6 sm:p-8 [&_button]:min-h-11">
+        <header className="flex flex-col items-center gap-2 text-center">
+          <img
+            className="brand-mark"
+            src={crabMark}
+            width={56}
+            height={56}
+            alt="Crab"
+          />
+          <h1 className="text-2xl font-semibold tracking-tight">
+            Connect your terminal
+          </h1>
+        </header>
+        {session.error ? (
+          <>
+            <p role="alert">Could not verify your session.</p>
+            <Button variant="outline" onClick={session.retry}>
+              Try again
+            </Button>
+          </>
+        ) : !session.data ? (
+          <p role="status">Checking your session…</p>
+        ) : session.data.mode === "local" ? (
+          <p>
+            Browser approval requires a server with account sign-in enabled.
+          </p>
+        ) : !session.data.authenticated || !session.data.csrf ? (
+          <Button className="sign-in-action" asChild>
+            <a href="/auth/login?return_to=%2F-%2Flogin%2Fdevice">
+              Sign in to Crab
+            </a>
+          </Button>
+        ) : (
+          <Consent key={session.data.sign_in_id} csrf={session.data.csrf} />
+        )}
       </div>
-      <h1 className="text-2xl font-semibold tracking-tight">
-        Connect your terminal
-      </h1>
-      {session.error ? (
-        <p role="alert">Could not verify your session. Reload this page.</p>
-      ) : !session.data ? (
-        <p role="status">Checking your session…</p>
-      ) : session.data.mode === "local" ? (
-        <p>Browser approval requires a server with account sign-in enabled.</p>
-      ) : !session.data.authenticated || !session.data.csrf ? (
-        <Button asChild>
-          <a href="/auth/login?return_to=%2F-%2Flogin%2Fdevice">
-            Sign in to Crab
-          </a>
-        </Button>
-      ) : (
-        <Consent key={session.data.sign_in_id} csrf={session.data.csrf} />
-      )}
     </main>
   );
 }
@@ -115,23 +133,25 @@ function Consent({ csrf }: { csrf: string }) {
 
   return (
     <>
-      <p className="text-sm text-muted-foreground">
+      <p className="text-center text-sm leading-relaxed text-pretty text-muted-foreground">
         Only enter a code from a terminal you control. Never use a code someone
         sent you.
       </p>
       {preview ? (
-        <section className="flex flex-col gap-4 rounded-lg border p-5">
+        <section className="flex flex-col gap-4 border-t pt-4 [overflow-wrap:anywhere]">
           <p>
             Allow Crab CLI to act as <strong>{preview.account}</strong> on{" "}
             <strong>{preview.origin}</strong>?
           </p>
           <p className="font-mono text-lg tracking-widest">{code}</p>
           <p className="text-sm">
-            For {preview.expires_in_days} day, the CLI can read and write
-            repositories within your role and read organization membership.
+            For {preview.expires_in_days}{" "}
+            {preview.expires_in_days === 1 ? "day" : "days"}, the CLI can read
+            and write repositories within your role and read organization
+            membership.
           </p>
           <code className="text-sm">{preview.scopes.join(" · ")}</code>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button disabled={busy} onClick={() => submit(true)}>
               Approve sign-in
             </Button>
@@ -152,8 +172,11 @@ function Consent({ csrf }: { csrf: string }) {
             void submit();
           }}
         >
-          <label htmlFor="device-code" className="text-sm font-medium">
-            Code from your terminal
+          <label
+            htmlFor="device-code"
+            className="flex items-center gap-2 text-sm font-medium"
+          >
+            <TerminalIcon aria-hidden="true" /> Code from your terminal
           </label>
           <Input
             id="device-code"
@@ -161,19 +184,28 @@ function Consent({ csrf }: { csrf: string }) {
             spellCheck={false}
             required
             maxLength={11}
-            className="font-mono tracking-widest"
+            className="h-12 text-center font-mono text-xl tracking-widest md:text-xl"
+            aria-invalid={!!error}
+            aria-describedby={error ? "device-error" : undefined}
             placeholder="XXXXX-XXXXX"
             disabled={busy}
             value={code}
-            onChange={(event) => setCode(event.target.value.toUpperCase())}
+            onChange={(event) => {
+              setError(undefined);
+              setCode(event.target.value.toUpperCase());
+            }}
           />
-          <Button type="submit" disabled={busy || !code.trim()}>
-            Review access
+          <Button
+            className="sign-in-action"
+            type="submit"
+            disabled={busy || !code.trim()}
+          >
+            {busy ? "Checking code…" : "Review access"}
           </Button>
         </form>
       )}
       {error && (
-        <p className="text-sm text-destructive" role="alert">
+        <p id="device-error" className="text-sm text-destructive" role="alert">
           {error}
         </p>
       )}

@@ -95,3 +95,28 @@ test("GitHub sign-in links to GitHub account creation", async ({ page }) => {
   ).toHaveAttribute("href", "https://github.com/signup");
   await expectNoAccessibilityViolations(page);
 });
+
+test("sign-in and appearance controls remain usable when storage is blocked", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, "localStorage", {
+      get() {
+        throw new DOMException("Denied", "SecurityError");
+      },
+    });
+  });
+  await page.route("**/api/session", (route) =>
+    route.fulfill({
+      json: { authenticated: false, mode: "oidc", user: null, csrf: null },
+    }),
+  );
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Sign in to Crab" }),
+  ).toBeVisible();
+  await selectDarkTheme(page);
+  await expect(
+    page.getByRole("link", { name: "Continue to sign in" }),
+  ).toBeVisible();
+});
