@@ -3,38 +3,22 @@
 import Link from "next/link"
 import {
   ArrowRight,
+  Server,
   BookOpen,
   GitBranch,
   FlaskConical,
-  Package,
-  GraduationCap,
   Layers,
-  Briefcase,
-  Rocket,
-  Clock,
   Network,
 } from "lucide-react"
-
-import { Badge } from "@/components/ui/badge"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { LibraryGuideFilter } from "@/components/library/library-guide-filter"
 import {
-  getLibraryPath,
-  type LibraryPathKey,
+  LIBRARY_PATHS,
+  getPathGuides,
   type LibraryGuideMeta,
 } from "@/lib/library"
-import { formatBlogDate } from "@/lib/blog-date"
-import { cn } from "@/lib/utils"
 
-const categoryIcons: Record<string, typeof Package> = {
-  Product: Package,
-  Tutorial: GraduationCap,
-  Architecture: Layers,
-  "Use Case": Briefcase,
-  Release: Rocket,
-}
-
-const pathIcons: Record<LibraryPathKey, typeof BookOpen> = {
+const icons = {
+  "crab-server": Server,
   "start-here": BookOpen,
   "first-workflow": GitBranch,
   "ml-workflows": FlaskConical,
@@ -42,112 +26,65 @@ const pathIcons: Record<LibraryPathKey, typeof BookOpen> = {
   "advanced-operations": Layers,
 }
 
-function PostCard({ post }: { post: LibraryGuideMeta }) {
-  const Icon = categoryIcons[post.category] ?? Package
-  const learningPath = getLibraryPath(post.path)
-  const PathIcon = pathIcons[post.path] ?? BookOpen
-
+export function GuideList({ posts }: { posts: LibraryGuideMeta[] }) {
   return (
-    <Link href={`/library/${post.slug}`} className="block h-full">
-      <Card
-        className={cn(
-          "h-full transition-all duration-(--duration-normal)",
-          "hover:shadow-card-hover hover:ring-1 hover:ring-primary/20"
-        )}
-      >
-        <CardHeader className="pb-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="secondary" className="w-fit gap-1">
-              <PathIcon size={12} strokeWidth={2} />
-              {learningPath.shortLabel} {post.pathOrder}
-            </Badge>
-            <Badge variant="outline" className="w-fit gap-1">
-              <Icon size={12} strokeWidth={2} />
-              {post.category}
-            </Badge>
-          </div>
-          <CardTitle className="mt-2 text-base leading-snug font-semibold">
-            {post.title}
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="flex flex-1 flex-col justify-between gap-3">
-          <p className="line-clamp-2 text-sm text-muted-foreground">
-            {post.description}
-          </p>
-          <div className="rounded-md bg-muted/50 p-3 text-xs leading-relaxed text-muted-foreground">
-            <span className="font-medium text-foreground">Outcome:</span>{" "}
-            {post.outcome}
-          </div>
-          {post.concepts.length > 0 && (
-            <div className="flex flex-wrap gap-1">
-              {post.concepts.slice(0, 3).map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full border border-border px-2 py-0.5 text-[10px] text-muted-foreground"
-                >
-                  {tag}
-                </span>
-              ))}
-              {post.concepts.length > 3 && (
-                <span className="text-[10px] text-muted-foreground">
-                  +{post.concepts.length - 3}
-                </span>
-              )}
+    <div className="divide-y">
+      {LIBRARY_PATHS.map((path) => {
+        const guides = getPathGuides(path.key, posts)
+        if (!guides.length) return null
+        const Icon = icons[path.key]
+        return (
+          <section
+            key={path.key}
+            className="grid gap-x-10 gap-y-5 py-9 lg:grid-cols-[17rem_minmax(0,1fr)]"
+          >
+            <div>
+              <h3 className="flex items-center gap-2 text-xl font-bold">
+                <Icon size={20} className="text-primary" />
+                {path.label}
+              </h3>
+              <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                {path.description}
+              </p>
             </div>
-          )}
-          <div className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-            <time dateTime={post.date}>
-              {formatBlogDate(post.date, "short")}
-            </time>
-            <span className="flex items-center gap-1">
-              <Clock size={12} />
-              {post.readingTimeMinutes} min
-            </span>
-            <span className="ml-auto rounded-full bg-primary/10 px-2 py-0.5 font-medium text-primary">
-              {post.level}
-            </span>
-          </div>
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-primary">
-            Read guide
-            <ArrowRight size={12} />
-          </span>
-        </CardContent>
-      </Card>
-    </Link>
+            <ol className="divide-y rounded-xl border bg-card px-4 sm:px-6">
+              {guides.map((post) => (
+                <li key={post.slug}>
+                  <Link
+                    href={"/library/" + post.slug}
+                    className="group grid grid-cols-[auto_1fr_auto] items-baseline gap-x-3 py-4 sm:gap-x-5"
+                  >
+                    <span className="font-mono text-xs text-primary">
+                      {String(post.pathOrder).padStart(2, "0")}
+                    </span>
+                    <span>
+                      <span className="block font-semibold text-balance group-hover:text-primary">
+                        {post.title}
+                      </span>
+                      <span className="mt-1.5 block text-xs text-muted-foreground">
+                        {post.level} · {post.readingTimeMinutes} min ·{" "}
+                        {post.category}
+                      </span>
+                    </span>
+                    <ArrowRight
+                      className="self-center text-primary transition-transform group-hover:translate-x-1"
+                      size={16}
+                    />
+                  </Link>
+                </li>
+              ))}
+            </ol>
+          </section>
+        )
+      })}
+    </div>
   )
 }
 
-interface LibraryIndexContentProps {
-  categories: string[]
-  posts: LibraryGuideMeta[]
-}
-
-export function LibraryIndexContent({
-  categories,
-  posts,
-}: LibraryIndexContentProps) {
+export function LibraryIndexContent({ posts }: { posts: LibraryGuideMeta[] }) {
   return (
-    <LibraryGuideFilter categories={categories} posts={posts}>
-      {(filteredPosts) => (
-        <section aria-label="Filtered library guides" className="space-y-4">
-          <div className="flex items-end justify-between gap-4">
-            <div>
-              <h2 className="text-xl font-semibold tracking-tight">
-                Explore all guides
-              </h2>
-              <p className="mt-1 text-sm text-muted-foreground">
-                Filter by learning path, depth, topic, or the concept you are
-                trying to understand.
-              </p>
-            </div>
-          </div>
-          <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-            {filteredPosts.map((post) => (
-              <PostCard key={post.slug} post={post} />
-            ))}
-          </div>
-        </section>
-      )}
+    <LibraryGuideFilter posts={posts}>
+      {(matches) => <GuideList posts={matches} />}
     </LibraryGuideFilter>
   )
 }

@@ -33,6 +33,8 @@ It asks, **“Which regions of these bytes already exist?”**
 
 A changed 10 GiB checkpoint might contain 8 GiB of familiar chunks. Crab can reuse those chunks and upload only the 2 GiB it cannot prove durable.
 
+<p id="practice"><strong>A nightly exporter started compressing the entire checkpoint.</strong> Compare Insert and Recompress. Which change is more likely to leave the old byte patterns available for reuse?</p>
+
 <DedupBoundaryLab />
 
 ## 1. Content chooses the cut points

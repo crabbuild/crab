@@ -1,0 +1,53 @@
+---
+title: "Why won’t my PR merge after a green build?"
+description: "Read a Crab Server merge panel, match CI reports to a commit and find the one check that needs a retry."
+date: "2026-12-31"
+author: "Crab Team"
+category: "tutorial"
+tags: ["CI","pull requests","branch protection"]
+level: "beginner"
+path: "crab-server"
+order: 1
+concepts: ["commit status","check run","required checks"]
+prerequisites: ["A pull request with a required named check for the repository exercise."]
+outcome: "Find the CI report holding up a merge before rerunning a pipeline."
+diagramType: "Commit history"
+knowledgeCheck:
+  question: "The latest ci/test status passes, but the check run failed on the same head. What now?"
+  options:
+    - "Use the green result from the previous commit"
+    - "Fix or rerun the failed check on the current head"
+    - "Approve the pull request a second time"
+  answer: 1
+  explanation: "When both report types exist for the required name, the latest status and latest check run on that commit must both pass."
+---
+
+import { CheckHistory } from "@/components/library/check-history"
+
+A transit team updates a weekend fare rule. CI passes. Then a reviewer asks for one more test, and the author pushes another commit. The green result is still there. Can the team merge?
+
+<CheckHistory />
+
+## Read the two commits
+
+The first build tested `a21f77e`. The new test lives on `e84b39c`. Run the example on the current commit. Two systems report `ci/test`, and only one finishes successfully. Once the timeout clears, retry the failed run. Leave the passing status alone.
+
+This example isolates one named requirement. A separate approval, unresolved conflict or required pipeline can still block the pull request.
+
+## Find the evidence on your PR
+
+1. Open the [pull request](/docs/server/collaboration/pull-requests). Copy the full head commit ID from the latest push. The example abbreviates IDs for readability.
+2. In the merge panel, record the exact required name and the expected reporter. Open **Checks**. Match the head ID before reading the result.
+3. Follow the failed job to its logs. Retry a transient interruption on that commit. If the test genuinely failed, push the fix and start with the new head.
+
+| What you see | What to check next |
+| --- | --- |
+| Green build beside an older commit | Did the latest push trigger CI? |
+| Passing status and failed check run | Which step failed in the latest run for this name? |
+| Green job from another pipeline | Does the rule require a specific active CI connection? |
+
+## Leave a useful handoff
+
+> Weekend fares, PR #84. The status passed on e84b39c. The check run for ci/test timed out on that same commit. The retry completed and the merge panel now shows ci/test satisfied.
+
+Include the job link and full commit ID in a real handoff. If a status is missing, use the [required checks reference](/docs/server/automation/checks) to inspect the commit status endpoint. For a trusted reporter requirement, review the [connected pipeline](/docs/server/automation/pipelines).

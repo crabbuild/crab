@@ -1,386 +1,160 @@
-import { HeroSurface } from "@/components/marketing/hero-surface"
 import Link from "next/link"
 import { Suspense } from "react"
 import {
   ArrowRight,
   BookOpen,
-  Briefcase,
-  Clock,
-  GitBranch,
-  FlaskConical,
-  Layers,
-  Network,
-  Package,
-  Rocket,
-  Route,
-  Search,
+  Database,
+  TableProperties,
+  FileCheck2,
+  Container,
 } from "lucide-react"
-
-import { LibraryIndexContent } from "@/components/library/library-index-content"
-import { LibraryProgress } from "@/components/library/library-progress"
-import { MarketingLayout } from "@/components/marketing-layout"
-import { Badge } from "@/components/ui/badge"
+import { LibraryJump } from "@/components/library/library-jump"
+import { CheckHistory } from "@/components/library/check-history"
 import {
-  LIBRARY_PATHS,
-  getPathGuides,
-  type LibraryPath,
-  type LibraryPathKey,
-  type LibraryGuideMeta,
-} from "@/lib/library"
+  GuideList,
+  LibraryIndexContent,
+} from "@/components/library/library-index-content"
+import { LibraryProgress } from "@/components/library/library-progress"
+import { HeroSurface } from "@/components/marketing/hero-surface"
+import { StructuredData } from "@/components/structured-data"
+import { LIBRARY_PATHS } from "@/lib/library"
 import { getLibraryGuides } from "@/lib/library-guides"
-import { createPageMetadata } from "@/lib/metadata"
+import { createPageMetadata, SITE_URL } from "@/lib/metadata"
 
 export const metadata = createPageMetadata({
-  title: "Crab Learning Library",
+  title: "Crab Library • Hands-on Git, data and ML guides",
   description:
-    "Technical guides, diagrams, and architecture walkthroughs for learning Crab progressively.",
+    "Practice pull request reviews, SQL analysis, Apache Iceberg migrations and Git LFS verification. Explore Crab Server and CLI guides with interactive examples.",
   path: "/library",
 })
 
-const CATEGORIES: LibraryGuideMeta["category"][] = [
-  "Product",
-  "Tutorial",
-  "Architecture",
-  "Use Case",
-  "Release",
+const labs = [
+  {
+    slug: "reproduce-dataset-sql",
+    icon: Database,
+    topic: "Data Studio",
+    text: "Find the missing 25 sightings in a survey report.",
+    color: "bg-teal-500/10 text-teal-700 dark:text-teal-300",
+  },
+  {
+    slug: "iceberg-schema-review",
+    icon: TableProperties,
+    topic: "Apache Iceberg",
+    text: "Spot a column that changed identity during a migration.",
+    color: "bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  },
+  {
+    slug: "verify-lfs-download",
+    icon: FileCheck2,
+    topic: "Git LFS",
+    text: "Catch a different model hiding behind the same filename.",
+    color: "bg-indigo-500/10 text-indigo-700 dark:text-indigo-300",
+  },
+  {
+    slug: "registry-storage-quota",
+    icon: Container,
+    topic: "Packages",
+    text: "See which container layers fit under the quota.",
+    color: "bg-orange-500/10 text-orange-800 dark:text-orange-300",
+  },
 ]
-
-const pathIcons: Record<LibraryPathKey, typeof BookOpen> = {
-  "start-here": BookOpen,
-  "first-workflow": GitBranch,
-  "ml-workflows": FlaskConical,
-  "core-internals": Network,
-  "advanced-operations": Layers,
-}
-
-const categoryIcons: Record<LibraryGuideMeta["category"], typeof Package> = {
-  Product: Package,
-  Tutorial: BookOpen,
-  Architecture: Network,
-  "Use Case": Briefcase,
-  Release: Rocket,
-}
 
 export default function LibraryIndexPage() {
   const posts = getLibraryGuides()
-
-  if (posts.length === 0) {
-    return (
-      <MarketingLayout>
-        <section className="mx-auto max-w-6xl px-6 py-24">
-          <h1 className="text-4xl font-bold tracking-tight">Crab Library</h1>
-          <p className="mt-4 text-muted-foreground">
-            No learning guides are available yet. Check back soon.
-          </p>
-        </section>
-      </MarketingLayout>
-    )
-  }
-
-  const firstPost = posts[0]
-  const conceptGroups = buildConceptGroups(posts)
-  const totalReadTime = posts.reduce(
-    (minutes, post) => minutes + post.readingTimeMinutes,
-    0
-  )
-
   return (
-    <MarketingLayout>
-      <HeroSurface>
-        <section className="site-width py-10 sm:py-14 lg:py-16">
-          <span className="release-label">
-            <Route size={12} />
-            Crab library · {posts.length} guides
-          </span>
-          <h1 className="site-title max-w-2xl text-balance md:max-lg:max-w-[65vw]">
-            Learn Crab by following the data.
-          </h1>
-          <p className="site-intro max-w-xl md:max-lg:max-w-[65vw]">
-            Follow a large file from your first push to a fresh checkout. Test
-            your understanding at the end of each guide.
-          </p>
-          <div className="site-actions">
-            <Link href={`/library/${firstPost.slug}`} className="site-action">
-              Start the first guide
-              <ArrowRight size={16} />
-            </Link>
-            <Link href="#all-guides" className="text-primary">
-              <Search size={16} />
-              Browse all guides
-            </Link>
+    <>
+      <StructuredData
+        data={{
+          "@context": "https://schema.org",
+          "@type": "CollectionPage",
+          name: "Crab Library",
+          url: SITE_URL + "/library",
+          mainEntity: {
+            "@type": "ItemList",
+            itemListElement: posts.map((post, i) => ({
+              "@type": "ListItem",
+              position: i + 1,
+              name: post.title,
+              url: SITE_URL + "/library/" + post.slug,
+            })),
+          },
+        }}
+      />
+      <HeroSurface variant="split">
+        <section className="site-width grid items-center gap-9 pt-10 md:pb-12 lg:grid-cols-[1fr_0.96fr] lg:gap-16 lg:py-16">
+          <div>
+            <span className="release-label">
+              <BookOpen size={14} />
+              Crab Library · {posts.length} guides
+            </span>
+            <h1 className="site-title max-w-xl text-balance">
+              Learn Crab by solving real problems.
+            </h1>
+            <p className="site-intro">
+              A pull request has a green build. Why can’t it merge? Try the
+              check here, then follow the evidence in Crab Server.
+            </p>
+            <div className="site-actions">
+              <Link className="site-action" href="/library/required-checks">
+                Read the CI guide <ArrowRight size={16} />
+              </Link>
+              <LibraryJump target="all-guides" />
+            </div>
           </div>
-          <p className="mt-4 text-sm text-muted-foreground">
-            {firstPost.title} · {firstPost.readingTimeMinutes} min
-          </p>
+          <div className="w-full max-w-xl">
+            <CheckHistory />
+          </div>
         </section>
       </HeroSurface>
-      <section className="border-b">
-        <div className="site-width py-14">
-          <div className="mb-10 grid items-center gap-x-10 lg:grid-cols-2">
+      <section className="site-width grid gap-x-12 gap-y-8 py-12 lg:grid-cols-[0.8fr_1.5fr] lg:items-center lg:py-16">
+        <div>
+          <p className="section-kicker">Crab Server</p>
+          <h2 className="section-heading">Four more tasks to try.</h2>
+          <p className="mt-4 max-w-md leading-7 text-muted-foreground">
+            Experiment with sample data in your browser. Each guide shows how to
+            check the result in your own repository.
+          </p>
+        </div>
+        <div className="grid gap-x-7 gap-y-2 sm:grid-cols-2">
+          {labs.map(({ slug, icon: Icon, topic, text, color }) => (
+            <Link
+              key={slug}
+              href={"/library/" + slug}
+              className="group border-t pt-5 pb-4 hover:border-primary"
+            >
+              <span className="flex items-center gap-2 text-sm font-semibold">
+                <span className={"rounded-lg p-2 " + color}>
+                  <Icon size={18} />
+                </span>
+                {topic}
+                <ArrowRight
+                  size={16}
+                  className="ml-auto text-primary transition-transform group-hover:translate-x-1"
+                />
+              </span>
+              <span className="mt-3 block text-lg leading-snug font-semibold text-balance group-hover:text-primary">
+                {text}
+              </span>
+            </Link>
+          ))}
+        </div>
+      </section>
+      <section id="all-guides" className="scroll-mt-16 border-t bg-muted/20">
+        <div className="site-width pt-12 pb-20">
+          <div className="mb-9 grid items-end gap-x-8 sm:grid-cols-[1fr_minmax(16rem,22rem)]">
             <div>
               <p className="section-kicker">
-                {LIBRARY_PATHS.length} learning paths · {totalReadTime} min
-                total
+                {LIBRARY_PATHS.length} learning paths
               </p>
-              <h2 className="section-heading">Choose a starting point.</h2>
-              <p className="mt-4 leading-7 text-muted-foreground">
-                Start with the basics or jump to a workflow. This browser
-                remembers the checks you complete.
-              </p>
+              <h2 className="section-heading">All guides</h2>
             </div>
             <LibraryProgress total={posts.length} />
           </div>
-
-          <ol>
-            {LIBRARY_PATHS.map((path, index) => (
-              <LearningPathStep
-                key={path.key}
-                path={path}
-                posts={getPathGuides(path.key, posts)}
-                isLast={index === LIBRARY_PATHS.length - 1}
-              />
-            ))}
-          </ol>
+          <Suspense fallback={<GuideList posts={posts} />}>
+            <LibraryIndexContent posts={posts} />
+          </Suspense>
         </div>
       </section>
-
-      <section>
-        <div className="mx-auto grid max-w-6xl gap-8 px-6 py-16 lg:grid-cols-[22rem_minmax(0,1fr)]">
-          <div>
-            <Badge variant="outline" className="gap-1">
-              <Network size={12} />
-              Concept map
-            </Badge>
-            <h2 className="mt-4 text-2xl font-semibold tracking-tight">
-              Choose by what you need to understand.
-            </h2>
-            <p className="mt-3 text-sm leading-6 text-muted-foreground">
-              Crab spans Git extension points, object storage, deduplication,
-              hydration, and operational safety. These clusters make the system
-              easier to navigate before reading deep internals.
-            </p>
-          </div>
-
-          <div className="grid gap-3 sm:grid-cols-2">
-            {conceptGroups.map((group) => {
-              const Icon = categoryIcons[group.category]
-
-              return (
-                <Link
-                  key={group.category}
-                  href={`/library?category=${encodeURIComponent(group.category)}#all-guides`}
-                  className="rounded-lg border border-border bg-card p-4 transition-all hover:shadow-card-hover hover:ring-1 hover:ring-primary/20"
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="flex h-8 w-8 items-center justify-center rounded-md bg-primary/10 text-primary">
-                      <Icon size={16} />
-                    </span>
-                    <div>
-                      <h3 className="text-sm font-semibold">
-                        {group.category}
-                      </h3>
-                      <p className="text-xs text-muted-foreground">
-                        {group.count} guides
-                      </p>
-                    </div>
-                  </div>
-                  <div className="mt-4 flex flex-wrap gap-1.5">
-                    {group.concepts.map((concept) => (
-                      <span
-                        key={concept}
-                        className="rounded-full border border-border px-2 py-0.5 text-[0.68rem] text-muted-foreground"
-                      >
-                        {concept}
-                      </span>
-                    ))}
-                  </div>
-                </Link>
-              )
-            })}
-          </div>
-        </div>
-      </section>
-
-      <section
-        id="all-guides"
-        className="mx-auto max-w-6xl border-t border-border px-6 py-16 pb-24"
-      >
-        <Suspense
-          fallback={
-            <div className="min-h-80 rounded-lg border border-border" />
-          }
-        >
-          <LibraryIndexContent categories={CATEGORIES} posts={posts} />
-        </Suspense>
-      </section>
-    </MarketingLayout>
+    </>
   )
-}
-
-function LearningPathStep({
-  path,
-  posts,
-  isLast,
-}: {
-  path: LibraryPath
-  posts: LibraryGuideMeta[]
-  isLast: boolean
-}) {
-  const Icon = pathIcons[path.key]
-  const totalMinutes = posts.reduce(
-    (minutes, post) => minutes + post.readingTimeMinutes,
-    0
-  )
-  const pathHref = getPathFilterHref(path.key)
-
-  return (
-    <li className="grid grid-cols-[2.5rem_minmax(0,1fr)] gap-3 pb-5 last:pb-0 sm:grid-cols-[3rem_minmax(0,1fr)] sm:gap-5">
-      <div className="flex flex-col items-center" aria-hidden="true">
-        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-primary/30 bg-background text-sm font-semibold text-primary shadow-sm sm:h-12 sm:w-12">
-          {path.order}
-        </span>
-        {!isLast && <span className="mt-2 w-px flex-1 bg-border" />}
-      </div>
-
-      <article className="overflow-hidden rounded-xl border border-border bg-card shadow-sm lg:grid lg:grid-cols-[18rem_minmax(0,1fr)]">
-        <div className="border-b border-border bg-muted/20 p-5 sm:p-6 lg:border-r lg:border-b-0">
-          <div className="flex items-center justify-between gap-3">
-            <span className="flex h-10 w-10 items-center justify-center rounded-md bg-primary/10 text-primary">
-              <Icon size={18} aria-hidden="true" />
-            </span>
-            <span className="text-[0.68rem] font-semibold tracking-wide text-muted-foreground uppercase">
-              Step {path.order} of {LIBRARY_PATHS.length}
-            </span>
-          </div>
-
-          <h3 className="mt-5 text-xl leading-tight font-semibold">
-            {path.label}
-          </h3>
-          <p className="mt-2 text-sm leading-6 text-muted-foreground">
-            {path.description}
-          </p>
-
-          <div className="mt-5 grid grid-cols-2 gap-4 border-y border-border py-4">
-            <PathMetric label="Guides" value={String(posts.length)} />
-            <PathMetric label="Read time" value={`${totalMinutes} min`} />
-          </div>
-
-          <div className="mt-4 text-[0.68rem] font-semibold tracking-wide text-muted-foreground uppercase">
-            Best for
-          </div>
-          <div className="mt-1 text-sm font-medium text-foreground">
-            {path.audience}
-          </div>
-
-          <Link
-            href={pathHref}
-            className="mt-5 inline-flex items-center gap-1 text-sm font-medium text-primary transition-colors hover:text-primary-hover focus-visible:rounded-sm focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
-          >
-            Explore this path
-            <ArrowRight size={14} aria-hidden="true" />
-          </Link>
-        </div>
-
-        <div className="min-w-0">
-          <div className="border-b border-border px-5 py-4 sm:flex sm:items-center sm:justify-between sm:gap-4 sm:px-6">
-            <div>
-              <div className="text-sm font-semibold text-foreground">
-                Guides in this step
-              </div>
-              <p className="mt-1 text-xs text-muted-foreground">
-                Read from top to bottom for the intended progression.
-              </p>
-            </div>
-            <span className="mt-2 block text-xs font-medium text-muted-foreground sm:mt-0">
-              {posts.length} guide{posts.length === 1 ? "" : "s"}
-            </span>
-          </div>
-
-          <ol className="divide-y divide-border">
-            {posts.map((post, index) => (
-              <li key={post.slug}>
-                <PathPostLink post={post} sequenceNumber={index + 1} />
-              </li>
-            ))}
-          </ol>
-        </div>
-      </article>
-    </li>
-  )
-}
-
-function PathPostLink({
-  post,
-  sequenceNumber,
-}: {
-  post: LibraryGuideMeta
-  sequenceNumber: number
-}) {
-  return (
-    <Link
-      href={`/library/${post.slug}`}
-      className="group grid min-w-0 grid-cols-[2rem_minmax(0,1fr)] gap-3 px-5 py-4 transition-colors hover:bg-muted/50 focus-visible:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none focus-visible:ring-inset sm:grid-cols-[2rem_minmax(0,1fr)_auto] sm:items-center sm:px-6"
-    >
-      <span className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary">
-        {sequenceNumber}
-      </span>
-      <span className="min-w-0">
-        <span className="block text-sm leading-5 font-semibold text-foreground transition-colors group-hover:text-primary">
-          {post.title}
-        </span>
-        <span className="mt-1 block text-xs leading-5 text-muted-foreground">
-          {post.description}
-        </span>
-        <span className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.68rem] font-medium text-muted-foreground sm:hidden">
-          <span>{post.level}</span>
-          <span className="flex items-center gap-1">
-            <Clock size={11} aria-hidden="true" />
-            {post.readingTimeMinutes} min
-          </span>
-        </span>
-      </span>
-      <span className="hidden items-center gap-4 pl-4 text-xs text-muted-foreground sm:flex">
-        <span>{post.level}</span>
-        <span className="flex items-center gap-1 whitespace-nowrap">
-          <Clock size={12} aria-hidden="true" />
-          {post.readingTimeMinutes} min
-        </span>
-        <ArrowRight
-          size={14}
-          className="text-primary transition-transform group-hover:translate-x-0.5"
-          aria-hidden="true"
-        />
-      </span>
-    </Link>
-  )
-}
-
-function getPathFilterHref(path: LibraryPathKey) {
-  return `/library?path=${encodeURIComponent(path)}#all-guides`
-}
-
-function PathMetric({ label, value }: { label: string; value: string }) {
-  return (
-    <div>
-      <div className="text-[0.68rem] font-semibold tracking-wide text-muted-foreground uppercase">
-        {label}
-      </div>
-      <div className="mt-1 text-sm font-semibold text-foreground">{value}</div>
-    </div>
-  )
-}
-
-function buildConceptGroups(posts: LibraryGuideMeta[]) {
-  return CATEGORIES.map((category) => {
-    const categoryPosts = posts.filter((post) => post.category === category)
-    const concepts = Array.from(
-      new Set(categoryPosts.flatMap((post) => post.concepts))
-    ).slice(0, 6)
-
-    return {
-      category,
-      count: categoryPosts.length,
-      concepts,
-    }
-  }).filter((group) => group.count > 0)
 }

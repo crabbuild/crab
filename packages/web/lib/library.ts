@@ -31,6 +31,7 @@ export interface KnowledgeCheckData {
 export type LibraryGuideLevel = "Beginner" | "Intermediate" | "Deep Dive"
 
 export type LibraryPathKey =
+  | "crab-server"
   | "start-here"
   | "first-workflow"
   | "ml-workflows"
@@ -40,7 +41,6 @@ export type LibraryPathKey =
 export interface LibraryPath {
   key: LibraryPathKey
   label: string
-  shortLabel: string
   description: string
   audience: string
   order: number
@@ -48,18 +48,24 @@ export interface LibraryPath {
 
 export const LIBRARY_PATHS: LibraryPath[] = [
   {
-    key: "start-here",
-    label: "Start Here",
-    shortLabel: "Start",
+    key: "crab-server",
+    label: "Crab Server",
     description:
-      "Build the basic Crab mental model before choosing a workflow.",
+      "Check a pull request, reproduce a query and verify a release on a shared server.",
+    audience: "Reviewers, data teams and release engineers",
+    order: 0,
+  },
+  {
+    key: "start-here",
+    label: "CLI fundamentals",
+    description:
+      "Choose between direct bucket access and Git LFS for large files.",
     audience: "New evaluators",
     order: 1,
   },
   {
     key: "first-workflow",
-    label: "First Workflow",
-    shortLabel: "Workflow",
+    label: "First CLI workflow",
     description:
       "Install Crab, publish and retrieve large files, understand its Git integration, and choose what to use next.",
     audience: "Hands-on users",
@@ -68,7 +74,6 @@ export const LIBRARY_PATHS: LibraryPath[] = [
   {
     key: "ml-workflows",
     label: "ML Workflows",
-    shortLabel: "ML",
     description:
       "Build, compare, version, and promote a production ML pipeline.",
     audience: "ML engineers and platform teams",
@@ -77,7 +82,6 @@ export const LIBRARY_PATHS: LibraryPath[] = [
   {
     key: "core-internals",
     label: "Core Internals",
-    shortLabel: "Internals",
     description:
       "Follow the storage, deduplication, cache, and hydration pipeline.",
     audience: "Technical reviewers",
@@ -86,9 +90,8 @@ export const LIBRARY_PATHS: LibraryPath[] = [
   {
     key: "advanced-operations",
     label: "Advanced Operations",
-    shortLabel: "Operate",
     description:
-      "Reason about consistency, cleanup, cost, large repos, and Git LFS migration.",
+      "Diagnose concurrent pushes, plan a migration or work within a disk budget.",
     audience: "Platform and migration teams",
     order: 5,
   },

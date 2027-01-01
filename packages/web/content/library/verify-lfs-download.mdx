@@ -1,0 +1,58 @@
+---
+title: "Verify a Git LFS download before training"
+description: "Compare the bytes of three sample downloads with the reviewed Git LFS pointer. Two have the same size. Only one matches."
+date: "2026-12-31"
+author: "Crab Team"
+category: "tutorial"
+tags: ["Git LFS","model weights","downloads"]
+level: "beginner"
+path: "crab-server"
+order: 4
+concepts: ["SHA-256","file integrity","pinned commit"]
+prerequisites: ["For the terminal example, macOS and a Git clone at the reviewed commit."]
+outcome: "Tell a partial transfer from a different build with the same filename."
+diagramType: "Browser checksum comparison"
+knowledgeCheck:
+  question: "A model has the expected size, but its SHA-256 differs from the reviewed LFS pointer. Should training start?"
+  options:
+    - "Yes, if the filename is unchanged"
+    - "No. Download the payload again from the reviewed commit and verify it."
+    - "Yes, if the preview opens"
+  answer: 1
+  explanation: "Matching byte counts can hide different content. Both size and SHA-256 must agree with the chosen LFS pointer."
+---
+
+import { DownloadVerifier } from "@/components/library/download-verifier"
+
+export const heroExample = <DownloadVerifier />
+
+A training job picked up the latest weights overnight. The team needs yesterday’s reviewed model to reproduce a result. Both downloads have the same name and size.
+
+## Try a one-byte change
+
+The sample uses a tiny text file in place of a checkpoint. **Verify bytes** calculates SHA-256 locally. Select **Reviewed** to compare. The arrow marks a final newline and counts as one byte.
+
+Choose **Save sample** to verify the result independently. On macOS, if the browser saved it to Downloads as `weights.txt`, run these commands. Substitute the actual path if your browser renamed it.
+
+```sh
+wc -c < ~/Downloads/weights.txt
+shasum -a 256 ~/Downloads/weights.txt
+```
+
+The reviewed file has 14 bytes and a digest beginning `f8c3893b`. Compare the entire digest. The newer build has 14 bytes too, but its digest starts with `2a2ab4bd`.
+
+## Verify the real model
+
+1. In Crab Server, open the directory at the reviewed commit. Confirm the storage badge says **Git LFS** and use **Download** for the complete file.
+2. In a clone at that same commit, run the following from the repository root. Replace both paths with your own. Check the commit ID before reading the pointer.
+
+```sh
+git rev-parse HEAD
+git show HEAD:models/model.safetensors
+wc -c < ~/Downloads/model.safetensors
+shasum -a 256 ~/Downloads/model.safetensors
+```
+
+3. Match the byte count against `size` and the full digest against `oid sha256`. Save those values and the commit ID with the training run.
+
+If a multi-gigabyte model arrives as a few lines of text, inspect the download path. You may have saved the pointer itself. For a mismatched digest, keep the file out of training and retrieve the pinned version again. [Native Xet files use a different verification path](/docs/server/integrations/downloads).

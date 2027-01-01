@@ -1,0 +1,61 @@
+---
+title: "Reproduce a survey report in Data Studio"
+description: "Trace a 25-sighting discrepancy to the selected readings, then compare ordered SQL results at the same revision."
+date: "2026-12-31"
+author: "Crab Team"
+category: "tutorial"
+tags: ["SQL","Parquet","datasets","Playground"]
+level: "beginner"
+path: "crab-server"
+order: 2
+concepts: ["Data Studio","reproducibility","scan mode"]
+prerequisites: ["Optional for the walkthrough — a local Crab Playground with sample data."]
+outcome: "Share a dataset query that another analyst can reproduce at a fixed commit."
+diagramType: "Paired bar charts"
+knowledgeCheck:
+  question: "Both analysts get 48 sightings, but the first result starts at Reef instead of Harbour. What should they check?"
+  options:
+    - "Whether the chart uses a different color"
+    - "Whether the table has a new title"
+    - "Whether both queries sort the rows in the same order"
+  answer: 2
+  explanation: "Data Studio compares ordered result values. A matching grand total alone cannot establish that the returned rows match."
+---
+
+import { AnalysisReplay } from "@/components/library/analysis-replay"
+
+<div className="not-prose relative left-1/2 grid w-[min(64rem,calc(100vw-3rem))] -translate-x-1/2 items-center gap-x-10 lg:grid-cols-[0.75fr_1.25fr]">
+  <div>
+    <p className="section-kicker">Survey notebook</p>
+    <p className="my-4 text-3xl font-bold tracking-tight text-balance">48 sightings in the report. 23 in the notebook.</p>
+    <p className="leading-7 text-muted-foreground">The team has six readings across three sites. Clear <strong>Morning only</strong>, then reverse the order. Can you match the original result in both value and order?</p>
+  </div>
+  <AnalysisReplay />
+</div>
+
+Harbour gains eight sightings, Lagoon gains six and Reef gains eleven. Those three evening readings account for the entire difference. In reverse order the total stays at 48, but a row-by-row comparison fails at the first site.
+
+## Run it against the Playground survey
+
+Start [Crab Playground](/docs/server/quickstart). Open the survey, select the Parquet data and open the browser **SQL workbench**. The selected data is available as `data`. Run this query from the full selection.
+
+```sql
+SELECT site, COUNT(*) AS readings, SUM(sightings) AS sightings
+FROM data
+GROUP BY site
+ORDER BY site
+```
+
+| Site | Readings | Sightings |
+| --- | ---: | ---: |
+| Harbour | 2 | 20 |
+| Lagoon | 2 | 10 |
+| Reef | 2 | 18 |
+
+If every count is one, inspect the selected rows before changing the aggregation. A workbench launched from **Analyze & export** works with the loaded selection. Removing a SQL filter cannot bring back rows outside that selection.
+
+## Make the report repeatable
+
+For a dataset split, open [Data Studio](/docs/server/datasets/data-studio) at the chosen Crab commit. Record the configuration, split, execution engine and scan mode. Check for a cap on returned rows. If **SQL edited** appears, choose **Restore SQL** to recover the query that produced the visible result.
+
+After a split query, use **Reproduce analysis**. Remove private literals before sharing an analysis link. Have a teammate with access open the same revision and execute the query. Compare the ordered values before comparing charts. The [SQL guide](/docs/server/datasets/sql) covers sampled and full-split scans.

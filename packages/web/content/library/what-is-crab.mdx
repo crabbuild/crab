@@ -27,12 +27,16 @@ meta:
   audience: "Developers and technical leads evaluating version control for large files."
 ---
 
-Crab is a Git remote helper for repositories that contain large binary files. Git still records commits, trees, and small blobs. Crab stores tracked large-file data in S3, Google Cloud Storage, or Azure Blob Storage, then keeps a compact pointer in Git history.
+[Crab Server](/server) hosts Git repositories on object storage with team access, code review and required checks. Try the [pull request exercise](/library/required-checks) to see how a reviewer uses it.
+
+This guide explores the independent [Crab CLI](/cli). Its Git remote helper talks directly to S3, Google Cloud Storage or Azure Blob Storage. Git records commits, trees and small blobs. Each tracked large file leaves a compact pointer in Git history.
 
 <TakeawayBox title="The mental model">
   One repository keeps one Git history, but ordinary files and tracked large
   files take different storage paths.
 </TakeawayBox>
+
+<p id="practice"><strong>A teammate can see your model commit locally.</strong> Can the training runner fetch it yet? Compare Commit and Push, then check which step changes the shared branch.</p>
 
 <CrabIntroductionWorkbench />
 

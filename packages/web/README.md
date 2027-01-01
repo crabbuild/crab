@@ -43,12 +43,13 @@ Crab Server homepage at `/`. The docs subdomain redirects its root to
 | `/docs/cli/...`     | Fumadocs-rendered CLI documentation                                                |
 | `/blog`             | Featured article and archive from the blog MDX collection                         |
 | `/blog/[slug]`      | Individual metadata-rich blog articles                                             |
-| `/library`          | Ordered learning paths, filters, progress, and knowledge checks                    |
+| `/library`          | Crab Server labs, searchable guides and saved progress                    |
 | `/library/[slug]`   | Individual interactive learning guides                                             |
 | `/changelog`        | Published or repository-backed release entries                                     |
 | `/pricing`          | Storage provider pricing calculator                                                |
 | `/integrations`     | Cloud, CI/CD, machine learning, and version-control integrations                   |
-| `/use-cases`        | Product workflows and use cases                                                    |
+| `/use-cases`        | Interactive team workflows and links to five walkthroughs |
+| `/use-cases/<scenario>` | ML, research, creative, CI and platform examples with setup and verification steps |
 | `/remote-services`  | Remote-helper and cloud object-storage architecture                                |
 | `/auth`             | Crab Auth, credential choices and session checks                                      |
 | `/cache`            | Crab Cache Service and repeat-read calculator                                              |
@@ -272,7 +273,8 @@ knowledgeCheck:
 ---
 ```
 
-- **Learning paths**: `start-here`, `first-workflow`, `core-internals`, `advanced-operations`
+- Learning paths include `crab-server`, `start-here`, `first-workflow`, `ml-workflows`, `core-internals` and `advanced-operations`.
+- Place `id="practice"` on the example or the paragraph that introduces it. The guide header links straight to this exercise. Import guide-specific components directly in the MDX file. To display a self-contained demo beside the title, export its element with `export const heroExample = <MyExample />`.
 
 Both loaders discover `.mdx` files automatically. You do not need a separate registration file. Library guides need complete learning metadata and a valid `knowledgeCheck`.
 

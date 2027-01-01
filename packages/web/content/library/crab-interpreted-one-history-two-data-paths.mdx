@@ -136,6 +136,8 @@ git diff --cached --stat
 
 Git stores `src/train.py` as a normal blob. For the model, the clean filter streams bytes into Crab staging, produces a complete recipe, and returns a compact pointer to Git.
 
+<p id="practice"><strong>A single commit updates training code and a model.</strong> Trace how the two files enter the index. Identify which file needs a local recipe before its pointer can be staged.</p>
+
 <GitArchitecturePlayer story="add" />
 
 The index now contains two ordinary Git blob objects with different content. One blob contains Python source. The other contains the pointer contract that Crab can resolve to the model bytes.

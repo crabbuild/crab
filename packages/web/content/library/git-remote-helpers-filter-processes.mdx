@@ -32,6 +32,8 @@ Crab does not patch Git. Git calls it through two standard extension points:
 - A **filter process** turns a tracked file into a pointer during add, then turns that pointer back into file bytes during checkout.
 - A **remote helper** handles fetch and push for `crab://` remotes.
 
+<p id="practice"><strong>A teammate can stage a model but cannot push it.</strong> Compare Add and Push to identify the two different executables or processes involved before investigating bucket access.</p>
+
 <BlogProcessPlayer story="integration" />
 
 ## Follow one model through Git
