@@ -6,6 +6,10 @@ build recorded one in 14 of 16. The ordering reversed in the new cold series.
 The first pass missed peers still recovering their leases.
 There is no consistent release effect in these runs.
 
+The [shared-disk follow-up](crab-server-fleet-stalls.md) compares the
+recruitment fix with a Cellule journal patch and tests recovery after
+follower stalls.
+
 ## Why first writes vary
 
 1. A Cellule node [recovers its predecessor](https://github.com/crabbuild/cellar/blob/95b8b82e/crates/cellule/node/embedded.rs#L1222-L1268)
