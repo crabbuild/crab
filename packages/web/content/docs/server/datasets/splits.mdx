@@ -33,7 +33,6 @@ For an explicit mapping, commit `crab-datasets.json` at the repository root. Rep
 <GuideExample
   title="Verify the committed inputs"
   kind="shell"
-  flow={["Git tree","Manifest","Split"]}
   examples={[
     ["Manifest","git show HEAD:crab-datasets.json","Run in the repository clone. Check the names against your intended evaluation split."],
     ["Files","git ls-tree -r --name-only HEAD -- data","Every referenced path needs an exact match, including case."],

@@ -1,6 +1,5 @@
-import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import { TechnicalSection } from "@/components/marketing/technical-section"
-import { traces } from "@/lib/traces"
 import {
   ArrowUpRight,
   MailIcon,
@@ -54,7 +53,7 @@ const clients = [
 export default function IntegrationsPage() {
   return (
     <MarketingLayout>
-      <CoastalHero>
+      <HeroSurface variant="split">
         <section className="site-width grid items-center gap-8 py-10 lg:grid-cols-[1.2fr_1fr] lg:gap-16 lg:py-14">
           <div>
             <p className="release-label">Integrations</p>
@@ -90,7 +89,7 @@ export default function IntegrationsPage() {
           </div>
           <CrabServerDiagram />
         </section>
-      </CoastalHero>
+      </HeroSurface>
       <section className="site-width pb-16">
         <div className="mb-7 flex flex-wrap items-end justify-between gap-4 border-t pt-10">
           <h2 className="text-3xl font-bold">Storage and developer tools</h2>
@@ -107,7 +106,6 @@ export default function IntegrationsPage() {
       <TechnicalSection
         heading="Connect automation to the right endpoint"
         description="Use the team server URL for Git and a repository token for transport. GitHub CLI uses a personal access token. The optional Hub listener can have its own address."
-        trace={traces.team}
         href="/docs/server/github-cli"
         action="Set up GitHub CLI"
       />

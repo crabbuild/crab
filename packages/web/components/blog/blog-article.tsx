@@ -1,9 +1,7 @@
 import { SurveyReview } from "@/app/diagrams/survey-review"
 import { GuidePicker } from "@/components/marketing/guide-picker"
 import { PageLink } from "@/components/page-link"
-import { CoastalHero } from "@/components/marketing/coastal-hero"
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import { ArrowLeft } from "lucide-react"
 import Link from "next/link"
 import Image from "next/image"
@@ -17,6 +15,7 @@ import { LargeFileScaleExplorer } from "@/components/blog/large-file-scale-explo
 import { PostByline, PostPreview } from "@/components/blog/post-preview"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { getBlogPosts, type BlogPostMeta } from "@/lib/blog-posts"
+import { cn } from "@/lib/utils"
 
 export function BlogArticle({
   post,
@@ -35,10 +34,16 @@ export function BlogArticle({
   return (
     <MarketingLayout>
       <article className="overflow-clip">
-        <CoastalHero>
+        <HeroSurface>
           <header>
-            <div className="site-width grid items-center gap-9 py-10 lg:grid-cols-[1.12fr_1fr] lg:gap-16 lg:py-14">
-              <div>
+            <div
+              className={cn(
+                "site-width py-10 lg:py-14",
+                post.cover &&
+                  "grid items-center gap-9 lg:grid-cols-[1.12fr_1fr] lg:gap-16"
+              )}
+            >
+              <div className="max-w-2xl md:max-lg:max-w-[65vw]">
                 <Link
                   href="/blog"
                   className="mb-7 inline-flex items-center gap-2 text-sm font-semibold hover:text-primary"
@@ -71,7 +76,7 @@ export function BlogArticle({
               )}
             </div>
           </header>
-        </CoastalHero>
+        </HeroSurface>
         {feature && (
           <div className="site-width [&>figure]:shadow-none">
             <LargeFileScaleExplorer />
@@ -87,15 +92,6 @@ export function BlogArticle({
           <div className="min-w-0">
             <div className="feature-blog-prose prose-neutral dark:prose-invert prose max-w-none prose-headings:scroll-mt-24 prose-img:rounded-xl">
               {children}
-            </div>
-            <div className="mx-auto mt-10 max-w-3xl">
-              <PathTrace
-                {...(feature
-                  ? traces.pointer
-                  : post.tags.includes("playground")
-                    ? traces.survey
-                    : traces.team)}
-              />
             </div>
             {!feature && (
               <section className="mx-auto mt-12 max-w-3xl border-t pt-8">

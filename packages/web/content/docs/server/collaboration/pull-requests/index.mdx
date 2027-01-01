@@ -33,7 +33,6 @@ git commit -m "Document rainfall units"
 <GuideExample
   title="Review before you push"
   kind="shell"
-  flow={["Base tip", "Topic branch", "Review"]}
   examples={[
     ["Commits", "git log --oneline origin/main..HEAD", "Check which commits your topic branch adds to the fetched base."],
     ["Files", "git diff --stat origin/main...HEAD", "Compare against the shared ancestor. Confirm that only intended files changed."],

@@ -1,9 +1,7 @@
-import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import Link from "next/link"
 import { ArrowRight } from "lucide-react"
 
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { CurrentSubjectDiagram } from "@/components/marketing/current-subject-diagram"
 import { MarketingLayout } from "@/components/marketing-layout"
@@ -22,7 +20,7 @@ export default function BlogPage() {
   const [latest, ...archive] = getBlogPosts()
   return (
     <MarketingLayout>
-      <CoastalHero>
+      <HeroSurface>
         <div className="site-width">
           <header className="flex flex-wrap items-end justify-between gap-6 border-b pt-8 pb-7 lg:pt-12">
             <div>
@@ -47,11 +45,11 @@ export default function BlogPage() {
             </section>
           )}
         </div>
-      </CoastalHero>
+      </HeroSurface>
       <div className="site-width pb-16">
         <section
           aria-label="More stories"
-          className="grid gap-10 border-t pt-10 sm:grid-cols-2"
+          className="grid gap-10 pt-10 sm:grid-cols-2"
         >
           {archive.map((post) => (
             <PostPreview key={post.slug} post={post} />
@@ -88,30 +86,24 @@ export default function BlogPage() {
             </div>
             <CurrentSubjectDiagram />
           </TabsContent>
-          <TabsContent
-            value="server"
-            className="grid items-center gap-8 md:grid-cols-2 lg:gap-16"
-          >
-            <div>
-              <p className="text-sm font-semibold text-primary">
-                From the server guides
-              </p>
-              <h2 className="mt-3 text-3xl font-bold sm:text-4xl">
-                Where does a review live?
-              </h2>
-              <p className="site-intro">
-                Leave a comment on a model change. The conversation grows while
-                the Git commit stays the same. See how Cellar connects the two.
-              </p>
-              <Link
-                className="mt-5 inline-flex items-center gap-2 font-semibold hover:text-primary"
-                href="/docs/server/architecture"
-                prefetch={false}
-              >
-                Read the architecture guide <ArrowRight size={16} />
-              </Link>
-            </div>
-            <PathTrace {...traces.architecture} />
+          <TabsContent value="server" className="max-w-2xl">
+            <p className="text-sm font-semibold text-primary">
+              From the server guides
+            </p>
+            <h2 className="mt-3 text-3xl font-bold sm:text-4xl">
+              Where does a review live?
+            </h2>
+            <p className="site-intro">
+              Leave a comment on a model change. The conversation grows while
+              the Git commit stays the same. See how Cellar connects the two.
+            </p>
+            <Link
+              className="mt-5 inline-flex items-center gap-2 font-semibold hover:text-primary"
+              href="/docs/server/architecture"
+              prefetch={false}
+            >
+              Read the architecture guide <ArrowRight size={16} />
+            </Link>
           </TabsContent>
         </Tabs>
       </div>

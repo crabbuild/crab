@@ -1,5 +1,5 @@
 import { Tabs, TabsList, TabsContent, TabsTrigger } from "@/components/ui/tabs"
-import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import { ArrowRight, Braces, GitBranch, Server, Terminal } from "lucide-react"
 import Link from "next/link"
 
@@ -89,7 +89,7 @@ export default function DocsHome() {
   return (
     <>
       <main id="main-content" className="site-page pb-16">
-        <CoastalHero>
+        <HeroSurface variant="split">
           <div className="site-width">
             <section className="grid items-center gap-9 py-9 sm:py-14 lg:grid-cols-[1fr_1.07fr] lg:pt-16">
               <div>
@@ -122,7 +122,7 @@ export default function DocsHome() {
               <BluePlanet />
             </section>
           </div>
-        </CoastalHero>
+        </HeroSurface>
         <div className="site-width">
           <div className="grid gap-10 pt-12 lg:grid-cols-[1.85fr_1fr] lg:gap-[9%]">
             <section>

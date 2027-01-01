@@ -1,5 +1,3 @@
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { CTASection } from "@/components/marketing/cta-section"
@@ -27,7 +25,6 @@ export default function AuthPage() {
           href: "/docs/cli/authentication/self-hosted-auth-server",
         }}
         secondaryCTA={{ label: "Choose a credential", href: "#access" }}
-        diagram={<PathTrace {...traces.auth} />}
       />
       <section
         id="access"

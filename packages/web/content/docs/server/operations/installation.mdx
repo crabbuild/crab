@@ -43,7 +43,6 @@ If startup fails, inspect the service status and logs from the same checkout. Re
 <GuideExample
   title="Manage the setup from the checkout"
   kind="shell"
-  flow={["Setup", "Compose", "Services"]}
   examples={[
     ["Status", "python3 server/deploy/setup.py compose ps", "Once setup finishes, inspect the state of each service."],
     ["Logs", "python3 server/deploy/setup.py compose logs --follow server directory-init proxy", "Follow the application, directory and proxy logs. Redact sensitive details before sharing."],

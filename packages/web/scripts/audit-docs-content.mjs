@@ -115,7 +115,7 @@ for (const file of files) {
   const text = prose(body);
   const words = text === "" ? 0 : text.split(/\s+/).length;
   const contentType = data.meta?.contentType;
-  const hasDiagram = /<(?:DocsPathDiagram|PathTrace|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget|IssueBlockers|RowComparison)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
+  const hasVisual = /<(?:DocsPathDiagram|BluePlanet|GitAccess|MergeGates|MergeHistory|RepositoryMap|SearchExample|ServerPaths|Diagnosis|GuideExample|ProductLab|UploadBudget|IssueBlockers|RowComparison)\b|```mermaid\b|!\[[^\]]*\]\([^)]*\.(?:svg|png|webp|jpg|jpeg)\)/.test(
     body,
   );
   const hasTable = /^\|.+\|$/m.test(body) && /^\|\s*:?-+/m.test(body);
@@ -134,7 +134,7 @@ for (const file of files) {
   if (contentType && words < minimumWords[contentType]) {
     findings.push(`${words}/${minimumWords[contentType]} words`);
   }
-  if (contentType && visualTypes.has(contentType) && !hasDiagram && !hasTable) {
+  if (contentType && visualTypes.has(contentType) && !hasVisual && !hasTable) {
     findings.push("missing visual evidence");
   }
   if (contentType !== "Landing" && !hasExample) findings.push("missing example");
@@ -147,7 +147,7 @@ for (const file of files) {
     section: sectionFor(relativePath),
     contentType: contentType ?? "Unclassified",
     words,
-    hasDiagram,
+    hasVisual,
     hasTable,
     hasCode: code.hasCode,
     findings,

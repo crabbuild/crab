@@ -1,6 +1,4 @@
-import { CoastalHero } from "@/components/marketing/coastal-hero"
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import Link from "next/link"
 import { Suspense } from "react"
 import {
@@ -88,43 +86,34 @@ export default function LibraryIndexPage() {
 
   return (
     <MarketingLayout>
-      <CoastalHero>
-        <section className="text-foreground">
-          <div className="site-width grid items-center gap-10 pt-10 pb-6 sm:pt-14 lg:grid-cols-2 lg:pt-16 lg:pb-9">
-            <div>
-              <span className="release-label">
-                <Route size={12} />
-                Crab library · {posts.length} guides
-              </span>
-              <h1 className="site-title max-w-2xl text-balance">
-                Learn Crab by following the data.
-              </h1>
-              <p className="site-intro max-w-2xl">
-                Follow a large file from your first push to a fresh checkout.
-                Explore each step in a diagram, then test your understanding at
-                the end of each guide.
-              </p>
-              <div className="site-actions">
-                <Link
-                  href={`/library/${firstPost.slug}`}
-                  className="site-action"
-                >
-                  Start the first guide
-                  <ArrowRight size={16} />
-                </Link>
-                <Link href="#all-guides" className="text-primary">
-                  <Search size={16} />
-                  Browse all guides
-                </Link>
-              </div>
-              <p className="mt-4 text-sm text-muted-foreground">
-                {firstPost.title} · {firstPost.readingTimeMinutes} min
-              </p>
-            </div>
-            <PathTrace {...traces.pointer} />
+      <HeroSurface>
+        <section className="site-width py-10 sm:py-14 lg:py-16">
+          <span className="release-label">
+            <Route size={12} />
+            Crab library · {posts.length} guides
+          </span>
+          <h1 className="site-title max-w-2xl text-balance md:max-lg:max-w-[65vw]">
+            Learn Crab by following the data.
+          </h1>
+          <p className="site-intro max-w-xl md:max-lg:max-w-[65vw]">
+            Follow a large file from your first push to a fresh checkout. Test
+            your understanding at the end of each guide.
+          </p>
+          <div className="site-actions">
+            <Link href={`/library/${firstPost.slug}`} className="site-action">
+              Start the first guide
+              <ArrowRight size={16} />
+            </Link>
+            <Link href="#all-guides" className="text-primary">
+              <Search size={16} />
+              Browse all guides
+            </Link>
           </div>
+          <p className="mt-4 text-sm text-muted-foreground">
+            {firstPost.title} · {firstPost.readingTimeMinutes} min
+          </p>
         </section>
-      </CoastalHero>
+      </HeroSurface>
       <section className="border-b">
         <div className="site-width py-14">
           <div className="mb-10 grid items-center gap-x-10 lg:grid-cols-2">

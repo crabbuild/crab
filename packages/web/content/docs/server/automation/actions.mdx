@@ -22,18 +22,9 @@ GET /api/repos/team/field-notes/actions/skipped
 
 Crab reads direct YAML children of `.github/workflows/` on the default branch. Check the reported commit and diagnostics. An individual source over 64 KiB, an unsupported file type or an empty repository can explain a missing workflow.
 
-<PathTrace view="records"
-  title="From source file to required result"
-  steps={[
-    ["File","Discovery","Crab reads workflow files at the default branch tip."],
-    ["Lock","Approval","A signed approval specifies which events and plan the executor may run."],
-    ["Terminal","Execution","Find the tested revision and outcome in Actions or inspect the skipped event."],
-  ]}
-/>
-
 ## Verify execution
 
-Preview the plan and review the [supported actions and approval process](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#inspect-native-workflow-sources) with your operator. Enable pull request updates only where all same-repository branch writers are trusted.
+Preview the plan and review the [supported actions and approval process](https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#inspect-native-workflow-sources) with your operator. The signed approval specifies which events and plan the executor may run. Enable pull request updates only where all same-repository branch writers are trusted.
 
 Open **Actions** and check the skipped events above the run list. A `filtered` event missed a trigger condition. An `unsupported` event identifies a construct the runner cannot execute.
 

@@ -1,5 +1,5 @@
+import { CliReferenceExample } from "@/components/docs/cli-reference-example"
 import { GuideTools } from "@/components/docs/guide-tools"
-import { GuideTrace } from '@/components/docs/guide-trace';
 import { cliSource } from '@/lib/source';
 import { DocsPage, DocsBody } from 'fumadocs-ui/page';
 import { getMDXComponents } from '@/mdx-components';
@@ -37,12 +37,13 @@ export default async function CliDocPage({
         <DocsBody>
           <MDX components={getMDXComponents({})} />
         </DocsBody>
-        <GuideTrace
-          product="cli"
-          slugs={page.slugs}
-          title={page.data.title}
-          description={page.data.description}
-        />
+        {page.slugs[0] === "reference" && (
+          <CliReferenceExample
+            command={page.slugs[1]}
+            title={page.data.title}
+            description={page.data.description}
+          />
+        )}
       </DocsPage>
     </>
   );

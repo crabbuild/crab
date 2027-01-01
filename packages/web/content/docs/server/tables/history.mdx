@@ -15,14 +15,11 @@ A pinned revision link identifies the inputs. It leaves out SQL and results. Dec
 
 Choose **Run in background**. After acknowledgement you can leave the page. If the response disappears, check **Query history → Refresh history** for the original request before starting a second scan.
 
-<PathTrace view="records"
-  title="What does each save action retain?"
-  steps={[
-    ["HardDrive","Save SQL","Keeps a named statement for your account and table in this browser."],
-    ["Lock","History","A private receipt identifies the run. Clear the private SQL option before execution to omit statement text."],
-    ["GitBranch","Team library","A committed SQL file or dashboard travels with the Git revision. Refresh runs queries again."],
-  ]}
-/>
+| Where you save | What it retains |
+| --- | --- |
+| **Save SQL** | A named statement in this browser for your account and table. |
+| **Query history** | A private receipt. Clear the private SQL option before execution to omit the statement text. |
+| **Team library** | A SQL file or dashboard at a Git revision. Refreshing it reruns the queries. |
 
 **View result** loads up to 1,000 rows at a time. A chart or CSV export uses the current page. Use **Load all rows** for a complete result up to 4 MiB or **Download Arrow** for a larger result. Background results expire after 24 hours, including favorites. A favorite retains its receipt and any saved SQL.
 

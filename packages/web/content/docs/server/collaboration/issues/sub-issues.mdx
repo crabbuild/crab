@@ -20,7 +20,6 @@ Use a Markdown task list for steps that belong to the same owner and conversatio
 <GuideExample
   title="Trace a release hierarchy"
   kind="query"
-  flow={["Parent","Children","Progress"]}
   examples={[
     ["Children","is:issue parent-issue:42","Replace 42 with the parent number. Inspect its direct children across states."],
     ["Open subtree","is:issue is:open descendant-of:42","Include deeper levels when looking for unfinished work."],

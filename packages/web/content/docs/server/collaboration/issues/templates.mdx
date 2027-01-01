@@ -9,7 +9,7 @@ meta:
 
 # Issue templates and forms
 
-Commit templates under `.github/ISSUE_TEMPLATE/` on the default branch. **New issue** shows a picker when it finds a template or contact link. An ordinary Markdown template supplies editable text. A YAML form can require an answer before the browser generates the description.
+Commit templates under `.github/ISSUE_TEMPLATE/` on the default branch. **New issue** shows a picker when it finds a template or contact link. An ordinary Markdown template supplies editable text. A YAML form can require answers through text fields, dropdowns or checkboxes before the browser generates the description.
 
 ## Example report template
 
@@ -27,15 +27,6 @@ Which commit and split did you inspect?
 What value did you expect?
 What did you see instead?
 ```
-
-<PathTrace view="records"
-  title="Choose a reporting path"
-  steps={[
-    ["File","Markdown","Use a short checklist when reporters need room for a narrative."],
-    ["Braces","YAML","Use inputs, text areas, dropdowns or checkboxes for consistent fields."],
-    ["GitBranch","From data","Start at the failing revision so the report identifies the source that a reviewer can inspect."],
-  ]}
-/>
 
 Open **New issue** after merging the template. Select **Data error** and verify the prefilled title, questions and label. Unknown labels and assignees are skipped. Check the defaults before submitting.
 

@@ -589,21 +589,6 @@ details.faq-item[open] .faq-chevron {
     --signal: var(--color-orange-500);
   }
   .schematic button {cursor:pointer;}
-  .trace-stage::before {
-    content: "";
-    position:absolute;
-    top:0;
-    height:0;
-    padding-bottom:28.333%;
-    width:33.333%;
-  }
-  .trace-stage:is(:hover, :focus-visible)::before {
-    background: color-mix(in oklch, var(--primary) 6%, transparent);
-    border-radius: 0.75rem;
-  }
-  .trace-stage:first-child::before {left:0}
-  .trace-stage:nth-child(2)::before {left:33.333%}
-  .trace-stage:last-child::before {right:0}
   @media (prefers-reduced-motion:no-preference) {
     .flow-pulse {animation: trace-pulse .7s linear 2;}
   }
@@ -623,7 +608,7 @@ details.faq-item[open] .faq-chevron {
   }
 
   .release-label {
-    @apply inline-flex items-center gap-2 rounded-md bg-primary-muted px-2 py-1 font-mono text-xs font-medium text-primary;
+    @apply inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary-muted px-3 py-1.5 font-mono text-xs font-medium text-primary;
   }
 
   .site-actions {
@@ -657,34 +642,7 @@ details.faq-item[open] .faq-chevron {
 }
 
 @layer components {
-  .coastal-hero {
-    --sky: #c3f0ff;
-    --haze: #a9def8;
-    --cape: #82c8e4;
-    --tide: #48c7dc;
-    --foam: #e4ffff;
-    --mast: #17476b;
-    --flag: #f46032;
-    --sail: #fffdf3;
-    background: linear-gradient(178deg, var(--background) 2%, var(--sky) 98%);
-  }
-
-  .dark .coastal-hero {
-    --sky: #103955;
-    --haze: #185070;
-    --cape: #206688;
-    --tide: #0b5273;
-    --foam: #3d8fa9;
-    --mast: #0b223d;
-    --flag: #ffad73;
-    --sail: #8edffc;
-  }
-
-  .coastal-hero .release-label {
-    @apply rounded-full border border-primary/20 px-3 py-1.5;
-  }
-
-  .night-panel, .coastal-hero .schematic {
+  .night-panel, .site-hero .schematic {
     --card: #0b223d;
     --background: #0b223d;
     --foreground: #f2f8ff;
@@ -697,7 +655,7 @@ details.faq-item[open] .faq-chevron {
     --signal: #ffb27c;
     --wire: #587998;
   }
-  .coastal-hero .schematic {
+  .site-hero .schematic {
     box-shadow: 0 15px 32px -16px rgb(9 47 84 / 38%);
   }
 }

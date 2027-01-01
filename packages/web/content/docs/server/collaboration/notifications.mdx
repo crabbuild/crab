@@ -22,15 +22,6 @@ Open a request from **Unread**, then **Save** it while you wait for changes. Aft
 | Saved | Bookmarks retained until you unsave them |
 | Done | Activity completed during the last 90 days |
 
-<PathTrace view="records"
-  title="How activity reaches the inbox"
-  steps={[
-    ["Users","Activity","A review request, assignment or mention can notify you about a discussion."],
-    ["Lock","Access","The inbox checks your current repository access before displaying an item."],
-    ["File","Thread","One row opens the latest contribution while retaining the strongest notification reason."],
-  ]}
-/>
-
-If a conversation seems missing, clear the repository and reason filters. A personal mention can take precedence over a review request in the displayed reason. Look in **Done** and use **Move to inbox** to restore an item with its current read state.
+If a conversation seems missing, clear the repository and reason filters. The inbox only shows items you can still access. A personal mention can take precedence over a review request in the displayed reason. Look in **Done** and use **Move to inbox** to restore an item with its current read state.
 
 If the source link is unavailable, confirm your [current team membership](/docs/server/access/teams). For planned work that needs a shared view, use [Projects](/docs/server/collaboration/projects).

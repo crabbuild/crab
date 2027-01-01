@@ -22,6 +22,27 @@ const queue = ["/"]
 const fragments = []
 const failures = []
 
+// Check the demos where readers can change a graph or sample. Requiring a
+// button and an SVG on every page encouraged redundant selectors in prose.
+const demoPages = new Set([
+  "/",
+  "/server",
+  "/cli",
+  "/models",
+  "/datasets",
+  "/tables",
+  "/packages",
+  "/cache",
+  "/remote-services",
+  "/integrations",
+  "/docs",
+  "/docs/server/architecture",
+  "/docs/server/collaboration/merging",
+  "/docs/server/tables/compare",
+  "/blog/reading-a-survey-in-git",
+  "/blog/git-for-large-files-at-any-scale",
+])
+
 try {
   await checkWorker()
   const sitemap = await (await fetch(origin + "/sitemap.xml")).text()
@@ -157,13 +178,47 @@ async function checkPage(path) {
 
   const html = await response.text()
   if (published.has(path)) {
-    // Scope to the article so navigation icons and menu buttons cannot pass.
     const main = html.match(/<main\b[^>]*>([\s\S]*?)<\/main>/)?.[1] ?? ""
-    if (!/<svg [^>]*role="img"|<img [^>]*src="[^"]+\.svg"/.test(main)) {
-      failures.push(`${path} is missing a diagram`)
+    if (!/<h1\b/.test(main)) failures.push(`${path} is missing its title`)
+    if (
+      path.startsWith("/docs/") &&
+      !/<article\b[\s\S]*?<h1\b[\s\S]*?<p\b[\s\S]*?<h2\b/.test(main)
+    ) {
+      failures.push(`${path} is missing its guide content`)
     }
-    if (!/<button [^>]*aria-(pressed|haspopup|selected)=/.test(main)) {
-      failures.push(`${path} is missing an interactive example`)
+    if (
+      /<figcaption[^>]*>Review this guide|Select a step ·|<svg [^>]*aria-label="[^"]+ selected in [^"]+"/.test(
+        main
+      )
+    ) {
+      failures.push(`${path} includes a redundant step selector`)
+    }
+    if (
+      path.startsWith("/library/") &&
+      !/role="radiogroup"[\s\S]*?<input type="radio"/.test(main)
+    ) {
+      failures.push(`${path} is missing its knowledge check`)
+    }
+    if (
+      path.startsWith("/docs/cli/reference") &&
+      !/<pre\b[^>]*>crab[^<]* --help<\/pre>/.test(main)
+    ) {
+      failures.push(`${path} is missing its CLI help example`)
+    }
+    if (path === "/pricing" && !main.includes('id="calc-repo-size"')) {
+      failures.push(`${path} is missing the cost calculator`)
+    }
+    if (demoPages.has(path)) {
+      if (!/<svg [^>]*role="img"[^>]*aria-label="[^"]+"/.test(main)) {
+        failures.push(`${path} is missing a labelled diagram`)
+      }
+      if (
+        !/<button [^>]*aria-(pressed|selected)=|<input [^>]*type="range"|role="status"[\s\S]*?<button /.test(
+          main
+        )
+      ) {
+        failures.push(`${path} is missing its demo controls`)
+      }
     }
   }
   pages.set(path, attributes(html, "id"))

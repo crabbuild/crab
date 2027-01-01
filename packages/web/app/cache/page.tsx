@@ -1,5 +1,3 @@
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { CTASection } from "@/components/marketing/cta-section"
@@ -26,7 +24,6 @@ export default function CachePage() {
           href: "/docs/cli/cache-service/quickstart",
         }}
         secondaryCTA={{ label: "Estimate repeat reads", href: "#reads" }}
-        diagram={<PathTrace {...traces.cache} />}
       />
       <section
         id="reads"

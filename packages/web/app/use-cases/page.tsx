@@ -1,6 +1,5 @@
 import { GuideChoices } from "@/components/marketing/guide-choices"
 import { TechnicalSection } from "@/components/marketing/technical-section"
-import { traces } from "@/lib/traces"
 import type { LucideIcon } from "lucide-react"
 import {
   ArrowRight,
@@ -293,7 +292,6 @@ export default function UseCasesPage() {
       <TechnicalSection
         heading="Can a teammate repeat your run?"
         description="Use a model evaluation as a test. Keep the code, the exact inputs and the metrics connected so another person can explain a change in accuracy."
-        trace={traces.experiment}
         href="/library/ml-model-evaluation"
         action="Walk through an evaluation"
       />

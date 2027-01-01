@@ -29,15 +29,6 @@ snapshot = snapshot_download("team/model", revision="COMMIT_SHA")
 print(snapshot)
 ```
 
-<PathTrace view="network"
-  title="How a Hub download finds a file"
-  steps={[
-    ["Terminal","Hub client","The endpoint selects the Crab listener. The repository ID selects an owner and project."],
-    ["KeyRound","Account","A Crab personal access token authenticates private requests for that account."],
-    ["Boxes","Snapshot","The revision fixes the tree. The client can reuse chunks it already holds for Xet transfers."],
-  ]}
-/>
-
-Compare the file list and model card with the commit in **Code**. For a dataset, pass `--repo-type dataset` and follow the [dataset workflow](/docs/server/datasets). Use a separate environment without Crab credentials for the public Hub.
+For Xet transfers, the client can reuse chunks it already holds. Compare the file list and model card with the commit in **Code**. For a dataset, pass `--repo-type dataset` and follow the [dataset workflow](/docs/server/datasets). Use a separate environment without Crab credentials for the public Hub.
 
 Uploads create repository commits and remain subject to branch policy. Spaces, hosted inference and collections are outside the listener's scope. See the [listener configuration](https://github.com/crabbuild/crab/blob/main/server/docs/huggingface.md#enable-the-listener).

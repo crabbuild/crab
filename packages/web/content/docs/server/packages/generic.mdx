@@ -18,7 +18,6 @@ In a directory containing the original `tool.tar.gz`, set `URL` to the full file
 <GuideExample
   title="Inspect a release file"
   kind="shell"
-  flow={["HTTP GET","Bytes","Compare"]}
   examples={[
     ["Range","curl -fsS -H \"Authorization: Bearer $CRAB_PKG_TOKEN\" --range 0-63 \"$URL\" | od -An -tx1","Inspect the first 64 bytes of the test archive."],
     ["Download","curl -fsS -H \"Authorization: Bearer $CRAB_PKG_TOKEN\" \"$URL\" -o received.tar.gz","Save a separate copy in the test directory."],

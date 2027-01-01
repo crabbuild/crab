@@ -1,4 +1,3 @@
-import Image from "next/image"
 import Link from "next/link"
 import { ArrowRight } from "lucide-react"
 import { MarketingLayout } from "@/components/marketing-layout"
@@ -7,7 +6,6 @@ import { TechnicalSection } from "@/components/marketing/technical-section"
 import { GuideChoices } from "@/components/marketing/guide-choices"
 import { CTASection } from "@/components/marketing/cta-section"
 import { CONTACT_URL, createPageMetadata } from "@/lib/metadata"
-import { traces } from "@/lib/traces"
 
 export const metadata = createPageMetadata({
   title: "About Crab",
@@ -30,16 +28,6 @@ export default function AboutUsPage() {
             icon: ArrowRight,
           }}
           secondaryCTA={{ label: "Talk to us", href: CONTACT_URL }}
-          diagram={
-            <Image
-              src="/coast/cargo.webp"
-              width={1120}
-              height={590}
-              alt=""
-              loading="eager"
-              className="w-full rounded-2xl"
-            />
-          }
         />
       </div>
       <section
@@ -74,7 +62,6 @@ export default function AboutUsPage() {
         <TechnicalSection
           heading="How we build Crab"
           description="Git gives files a history. Git LFS and Xet handle large content. Cellar keeps conversations and decisions with the repository. One Rust binary serves the browser, Git clients and APIs."
-          trace={traces.architecture}
           href="/docs/server/architecture"
           action="Explore the architecture"
         />

@@ -26,15 +26,6 @@ Compare the result with the expected default branch and commit. A repository tok
 
 **Deletion removes the repository and its private forks from the active catalog.** The confirmation in **Settings → General → Danger Zone** requires the full name. Organization policy can restrict who may delete a project.
 
-<PathTrace view="records"
-  title="What survives an organization restore"
-  steps={[
-    ["FolderGit2","Identity","Restoring preserves the repository UUID, Git refs and collaboration history."],
-    ["Users","Team grants","An owner must assign the intended team grants again."],
-    ["Lock","Execution","Review the executor before approving Actions again."],
-  ]}
-/>
-
 An organization owner can restore an eligible repository within 90 days under **Settings → Deleted repositories**. The original repository and fork names must be available. An individually deleted fork cannot be restored independently.
 
-Check refs, review history, [team access](/docs/server/access/teams) and [Actions approval](/docs/server/automation/actions). Catalog deletion does not purge the object store. Keep a separate [recovery plan](/docs/server/operations/recovery).
+Restoring preserves the repository UUID, Git refs and collaboration history. An owner must reassign [team grants](/docs/server/access/teams). Review the executor before [approving Actions again](/docs/server/automation/actions). Catalog deletion does not purge the object store. Keep a separate [recovery plan](/docs/server/operations/recovery).

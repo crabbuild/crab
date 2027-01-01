@@ -1,7 +1,6 @@
 import { SurveyReview } from "@/app/diagrams/survey-review"
 import { GuideChoices } from "@/components/marketing/guide-choices"
 import { TechnicalSection } from "@/components/marketing/technical-section"
-import { traces } from "@/lib/traces"
 import {
   ArrowRight,
   Database,
@@ -11,7 +10,6 @@ import {
   Server,
   Users,
 } from "lucide-react"
-import Image from "next/image"
 import Link from "next/link"
 
 import { MarketingLayout } from "@/components/marketing-layout"
@@ -60,16 +58,6 @@ export default function ServerPage() {
           icon: ArrowRight,
         }}
         secondaryCTA={{ label: "Plan a deployment", href: "#deployment" }}
-        diagram={
-          <Image
-            src="/coast/beacon.webp"
-            alt=""
-            width={1120}
-            height={591}
-            loading="eager"
-            className="aspect-[1.65] w-full rounded-2xl object-cover"
-          />
-        }
       />
       <section className="border-y bg-muted/40">
         <div className="site-width grid gap-9 py-12 md:grid-cols-3 lg:gap-14 lg:py-16">
@@ -106,8 +94,7 @@ export default function ServerPage() {
       </section>
       <TechnicalSection
         heading="Keep the review with the change"
-        description="Git keeps the files and their history in object storage. Cellar holds issues and reviews for each repository. Select a stage to see how they work together."
-        trace={traces.review}
+        description="Git keeps the files and their history in object storage. Cellar holds issues and reviews for each repository."
         href="/docs/server/architecture"
         action="See Git and Cellar together"
       />

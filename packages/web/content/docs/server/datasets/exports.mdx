@@ -13,14 +13,11 @@ Start from **Rows → Analyze & export**. Check the commit, filters and projecte
 
 ## Choose the export scope
 
-<PathTrace view="records"
-  title="Select the rows to download"
-  steps={[
-    ["Table","This page","Reuse the displayed rows without fetching the rest of the view."],
-    ["Braces","All matches","Read from the first match. Narrow filters if the selection exceeds 1,000 rows, ten requests or 8 MiB of JSON Lines."],
-    ["Server","Background","Queue the viewer selection and reopen export history to retrieve the completed files."],
-  ]}
-/>
+| Scope | What you get |
+| --- | --- |
+| **This page** | The rows already on screen, with no further requests. |
+| **All matches** | Rows from the first match, up to 1,000 rows, ten requests or 8 MiB of JSON Lines. Narrow the filters if you reach a limit. |
+| **Background export** | A queued job for administrators. Retrieve completed files from export history. |
 
 For a local copy, choose JSONL to keep nested values and exact integers. CSV protects formula-like text with an apostrophe. **Analyze in SQL** opens the selection as a local relation with inferred types.
 

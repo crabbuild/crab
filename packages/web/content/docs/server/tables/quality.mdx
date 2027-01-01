@@ -15,16 +15,7 @@ Start with **Profile → Profile column** on a supported scalar field. This can 
 
 1. Open **Quality & access → Settings** as an administrator. Enable **Schedule server checks** and select the branch. The available fields follow that branch even when you opened a historical snapshot.
 2. Select a column, minimum row count and null threshold. **Test rule** runs a foreground scan at the displayed commit. Adjust thresholds against those counts before saving.
-3. Save and open **Checks**. Follow the commit link for the new result. A policy change stays pending until a run evaluates it.
-
-<PathTrace view="records"
-  title="Which result answers your question?"
-  steps={[
-    ["ChartColumn","Profile","Measure repeated and missing values on one snapshot."],
-    ["GitBranch","Comparison","Check the candidate against row count, null rate and optional uniqueness rules."],
-    ["Server","Monitor","Review the latest scheduled branch checks. Watch alerts appear in Tables while the watch is active."],
-  ]}
-/>
+3. Save and open **Checks**. Follow the commit link for the new result. A policy change stays pending until a run evaluates it. Watch the table to see alerts in **Tables**.
 
 ## Review a proposed change
 

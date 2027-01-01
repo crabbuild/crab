@@ -29,7 +29,9 @@ export function PostPreview({
       className={cn(
         "group block",
         featured &&
-          "grid items-center gap-7 md:grid-cols-[1.25fr_1fr] lg:gap-14"
+          (post.cover
+            ? "grid items-center gap-7 md:grid-cols-[1.25fr_1fr] lg:gap-14"
+            : "max-w-xl md:max-lg:max-w-[65vw]")
       )}
     >
       {post.cover && (
@@ -44,7 +46,7 @@ export function PostPreview({
           />
         </div>
       )}
-      <div className={cn(!featured && "mt-5")}>
+      <div className={cn(post.cover && !featured && "mt-5")}>
         <PostByline post={post} />
         <h2
           className={cn(

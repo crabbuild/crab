@@ -62,11 +62,6 @@ export default function TermsOfServicePage() {
       lastUpdated={LAST_UPDATED}
       summaryItems={summaryItems}
       sectionLinks={sectionLinks}
-      diagram={{title:"Find the terms for your use",steps:[
-        ["Braces","Software","Start with Software license for the terms covering the open-source code."],
-        ["Cloud","Infrastructure","Read Customer data and Responsibilities for the sections covering storage and access."],
-        ["Users","Services","See Enterprise services and Support and diagnostics for information about optional services."]
-      ]}}
     >
       <LegalSection id="acceptance" title="1. Acceptance of terms">
         <p>

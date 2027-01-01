@@ -4,7 +4,6 @@ import { examples } from "./examples"
 import { notFound } from "next/navigation"
 import { ArrowRight, ArrowUpRight } from "lucide-react"
 import { BluePlanet } from "@/app/diagrams/blue-planet"
-import { PathTrace } from "@/app/diagrams/path-trace"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { ProductLab } from "@/components/marketing/product-lab"
 import { MarketingLayout } from "@/components/marketing-layout"
@@ -48,32 +47,24 @@ export default async function ProductPage({ params }: Props) {
         diagram={data ? <BluePlanet /> : <ProductLab product={product} />}
       />
       <section id="example" className="border-y bg-muted/35">
-        <div className="site-width grid items-center gap-10 py-12 lg:grid-cols-[1.1fr_1fr] lg:gap-20 lg:py-16">
-          {data ? (
-            <ProductLab product={product} />
-          ) : (
-            <PathTrace {...item.trace} />
-          )}
-          <div
-            className={
-              product === "tables" || product === "models"
-                ? "lg:order-first"
-                : undefined
-            }
-          >
+        <div className="site-width grid gap-5 py-12 lg:grid-cols-2 lg:gap-16 lg:py-16">
+          {data && <ProductLab product={product} />}
+          <div className={data ? "grid content-center gap-5" : "contents"}>
             <h2 className="text-3xl font-bold">
               Working with {item.name.toLowerCase()}
             </h2>
-            <p className="mt-5 leading-7">{item.use}</p>
-            <p className="mt-4 border-l-2 border-primary pl-4 text-sm leading-6 text-muted-foreground">
-              {item.limit}
-            </p>
-            <a
-              className="mt-6 inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
-              href={`https://github.com/crabbuild/crab/blob/main/server/docs/${item.reference}`}
-            >
-              {item.referenceLabel} <ArrowUpRight size={16} />
-            </a>
+            <div>
+              <p className="leading-7">{item.use}</p>
+              <p className="mt-4 border-l-2 border-primary pl-4 text-sm leading-6 text-muted-foreground">
+                {item.limit}
+              </p>
+              <a
+                className="mt-6 inline-flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
+                href={`https://github.com/crabbuild/crab/blob/main/server/docs/${item.reference}`}
+              >
+                {item.referenceLabel} <ArrowUpRight size={16} />
+              </a>
+            </div>
           </div>
         </div>
       </section>

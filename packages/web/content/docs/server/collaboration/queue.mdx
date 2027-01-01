@@ -24,7 +24,6 @@ To test a ready change separately, open **Checks → Prepare merge candidate**. 
 <GuideExample
   title="Check a candidate locally"
   kind="shell"
-  flow={["Base + topic", "Candidate", "CI result"]}
   examples={[
     ["Fetch", "git fetch origin refs/crab/merge-queue/42", "Replace 42 with the number of a pull request that already has a prepared candidate."],
     ["Parents", "git show --no-patch --format='%H %P' FETCH_HEAD", "Compare the first ID with Candidate checks. The remaining IDs are its parents."],

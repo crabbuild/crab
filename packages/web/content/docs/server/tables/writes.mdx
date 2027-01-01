@@ -17,14 +17,7 @@ Use a writable test branch in a development build that includes **Table actions*
 2. Commit the change. Choose **Data pull request** and check everything on the branch. The review includes unrelated changes on the same branch.
 3. Under **Files changed → Tables only**, expand **Iceberg table changes**. Check schema IDs, snapshot totals and [quality rules](/docs/server/tables/quality) before merging.
 
-<PathTrace view="history"
-  title="What survives a schema edit?"
-  steps={[
-    ["Table","Rename","A field keeps its ID while clients may need a new name."],
-    ["Braces","Drop and add","Reusing a name gives the new field a different ID. Review migrations before proceeding."],
-    ["GitBranch","Restore","The branch gains a commit pointing to retained data under the current schema."],
-  ]}
-/>
+A rename preserves the field ID. Dropping the field and adding one with the same name assigns a new ID. Check clients that depend on the old name or ID.
 
 ## Restore a snapshot
 

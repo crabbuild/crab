@@ -9,22 +9,13 @@ meta:
 
 # Dataset profiles and duplicates
 
-Open **Profile → Quality report** for the split at a known good commit. Check the coverage before treating a field as complete. The report uses the loaded profile. Fields outside it remain unknown.
+Open **Profile → Quality report** for the split at a known good commit. Check coverage and look for mixed types, such as a numeric field that now contains text. The report uses the loaded profile. Fields outside it remain unknown.
 
 ## Inspect a candidate split
 
 1. Choose **Missing limit** to flag fields above the permitted percentage of absent or null values. Open a flagged field for its observed types and counts.
 2. Choose **Check duplicates**. Match complete records or a non-null scalar key. Follow example row links before deciding which records need correction.
 3. After the scan succeeds, use **Download report**. The JSON records the pinned inputs, coverage, limit and duplicate counts without the duplicate row values.
-
-<PathTrace view="records"
-  title="Investigate a broken training input"
-  steps={[
-    ["Braces","Schema","A newly mixed numeric and text field can break a typed reader."],
-    ["ChartColumn","Coverage","Separate an absent field from one outside the measured profile."],
-    ["Layers","Duplicate","A repeated document ID can point to two different source rows. Inspect both before deleting data."],
-  ]}
-/>
 
 Small local checks fit 10,000 rows, 100 pages and 16 MiB. Larger or sharded splits use the server. Check access and scan cost before starting.
 

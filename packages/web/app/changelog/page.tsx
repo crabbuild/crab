@@ -1,6 +1,4 @@
 import { GuidePicker } from "@/components/marketing/guide-picker"
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { ChangelogEntry } from "@/components/changelog/changelog-entry"
@@ -22,7 +20,6 @@ export default function ChangelogPage() {
       <HeroSection
         label="Release notes"
         headline="Changelog"
-        diagram={<PathTrace {...traces.releases} />}
         subheadline="Try the v2 alpha in Playground or use the stable CLI for direct storage. Each entry links to its release notes."
         primaryCTA={{
           label: "Try Playground",

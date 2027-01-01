@@ -25,18 +25,9 @@ git ls-remote --heads --tags origin
 | Source data | Destination |
 | --- | --- |
 | Branches, tags and default branch | Imported with reachable Git history |
-| LFS pointers | Payloads copied and verified before refs appear |
+| LFS pointers | Crab checks payload size and SHA-256 digest before publishing refs |
 | Provider pull request refs and notes | Outside the external Git selection |
 | GitHub.com issues and pull requests | Optional separate job |
-
-<PathTrace view="network"
-  title="What an import publishes"
-  steps={[
-    ["GitBranch","Source refs","Crab records the selected branches and tags and keeps that selection when a job resumes."],
-    ["Boxes","File data","Crab verifies the size and SHA-256 digest of referenced LFS objects before publishing refs."],
-    ["FileCheck","Catalog","The Git repository can be ready while the separate GitHub discussion import is still running."],
-  ]}
-/>
 
 ## Start the transfer
 

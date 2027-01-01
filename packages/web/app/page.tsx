@@ -26,10 +26,11 @@ import { getBlogPosts } from "@/lib/blog-posts"
 import { TeamWorkflows } from "@/components/marketing/team-workflows"
 import { CrabServerDiagram } from "./diagrams/crab-server"
 import { SurveyReview } from "./diagrams/survey-review"
+import { RepositoryWave } from "./diagrams/repository-wave"
 import { RepositoryMap } from "./diagrams/repository-map"
 import { TransferLab } from "./diagrams/transfer-lab"
 import { ProductExplorer } from "@/components/marketing/product-explorer"
-import styles from "./home.module.css"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 
 const tools = [
   { name: "Git & Git LFS", icon: GitFork, href: "/docs/server/git" },
@@ -82,7 +83,7 @@ const operations = [
 export default function HomePage() {
   return (
     <MarketingLayout>
-      <section className={styles.coast}>
+      <HeroSurface variant="home">
         <div className="site-width">
           <Link
             href="/changelog"
@@ -95,11 +96,11 @@ export default function HomePage() {
             Git for large files <br />
             at any scale.
           </h1>
-          <p className="mx-auto mt-5 max-w-[31rem] text-[1.0625rem] leading-relaxed text-pretty min-[54rem]:mx-0 min-[54rem]:max-w-[min(44vw,31rem)] lg:text-lg xl:text-xl">
+          <p className="mx-auto mt-5 max-w-[31rem] text-[1.0625rem] leading-relaxed text-pretty text-muted-foreground min-[54rem]:mx-0 min-[54rem]:max-w-[min(44vw,31rem)] lg:text-lg xl:text-xl">
             Review code, model weights and datasets in one pull request. Crab
             Server keeps the files on object storage you control.
           </p>
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-3 text-sm font-semibold sm:text-base min-[54rem]:justify-start max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_svg]:hidden">
+          <div className="mt-7 flex flex-wrap items-center justify-center gap-3 text-sm font-semibold sm:text-base min-[54rem]:justify-start min-[54rem]:max-lg:text-sm max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_svg]:hidden">
             <Link
               href="#playground"
               className="inline-flex items-center gap-2 rounded-lg bg-[#0b223d] px-4 py-3 text-white hover:bg-[#155280] dark:bg-white dark:text-[#0b223d] dark:hover:bg-sky-100"
@@ -108,13 +109,14 @@ export default function HomePage() {
             </Link>
             <Link
               href="#review"
-              className="inline-flex items-center gap-2 rounded-lg border border-current/25 bg-white/35 px-4 py-3 hover:bg-white/50 dark:bg-[#172346] dark:hover:bg-[#29395e]"
+              className="inline-flex items-center gap-2 rounded-lg border border-current/20 bg-background/70 px-4 py-3 hover:border-primary hover:bg-background"
             >
               <GitPullRequest size={17} /> See a data review
             </Link>
           </div>
         </div>
-      </section>
+        <RepositoryWave />
+      </HeroSurface>
 
       <nav className="border-b" aria-label="Supported tools and formats">
         <div className="site-width grid grid-cols-2 items-center gap-x-3 gap-y-4 py-6 sm:grid-cols-3 sm:py-7 lg:flex lg:justify-between">

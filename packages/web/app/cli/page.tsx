@@ -1,5 +1,4 @@
 import { TechnicalSection } from "@/components/marketing/technical-section"
-import { traces } from "@/lib/traces"
 import { ArrowRight } from "lucide-react"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { HeroSection } from "@/components/marketing/hero-section"
@@ -55,7 +54,6 @@ export default function CliPage() {
       <TechnicalSection
         heading="Choose when to fetch the bytes"
         description="Inspect a repository with a lazy checkout, then hydrate just the paths your task needs. This keeps the first read small when most of the data can wait."
-        trace={traces.pointer}
         href="/docs/cli/daily-workflow/hydrating-files"
         action="Read the hydration guide"
       />

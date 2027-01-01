@@ -1,6 +1,5 @@
 import { PageLink } from "@/components/page-link"
-import { CoastalHero } from "@/components/marketing/coastal-hero"
-import { PathTrace } from "@/app/diagrams/path-trace"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import type { Metadata } from "next"
 import { notFound } from "next/navigation"
 import Link from "next/link"
@@ -137,7 +136,7 @@ export default async function LibraryGuidePage({
     <MarketingLayout>
       <StructuredData data={structuredData} />
       <article className="relative border-b border-border min-[1400px]:[&_.wide-article-visual]:relative min-[1400px]:[&_.wide-article-visual]:left-1/2 min-[1400px]:[&_.wide-article-visual]:max-w-5xl min-[1400px]:[&_.wide-article-visual]:-translate-x-1/2">
-        <CoastalHero>
+        <HeroSurface variant="guide">
           <section className="mx-auto max-w-3xl px-5 py-10 sm:px-6 lg:px-8 lg:pt-14">
             <nav className="mb-8">
               <Link
@@ -205,7 +204,7 @@ export default async function LibraryGuidePage({
               )}
             </header>
           </section>
-        </CoastalHero>
+        </HeroSurface>
 
         <div className="mt-10 px-4 min-[1400px]:contents sm:px-6">
           <aside
@@ -272,21 +271,6 @@ export default async function LibraryGuidePage({
               <MDX components={getMDXComponents({})} />
             </div>
             <div className="mx-auto max-w-[44rem]">
-              <div className="my-10">
-                <PathTrace
-                  title="Review this guide"
-                  steps={[
-                    [
-                      "FolderGit2",
-                      "Starting point",
-                      currentPost.prerequisites.join(" · ") ||
-                        learningPath.audience,
-                    ],
-                    ["Layers", "Concepts", currentPost.concepts.join(" · ")],
-                    ["FileCheck", "Check yourself", currentPost.outcome],
-                  ]}
-                />
-              </div>
               <KnowledgeCheck
                 key={currentPost.slug}
                 slug={currentPost.slug}

@@ -20,7 +20,6 @@ Create a Maven registry. Copy the Maven endpoint and server ID from **CLI & CI S
 <GuideExample
   title="Inspect the resolved coordinate"
   kind="shell"
-  flow={["Producer","POM + JAR","Build"]}
   examples={[
     ["Deploy","mvn deploy","This publishes the configured artifacts. Verify the distribution repository first."],
     ["Maven","mvn dependency:tree -Dincludes=org.ocean:survey","Run in a consumer declaring this dependency."],

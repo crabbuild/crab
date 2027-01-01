@@ -1,5 +1,3 @@
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { HeroSection } from "@/components/marketing/hero-section"
 import { MarketingLayout } from "@/components/marketing-layout"
 import { CTASection } from "@/components/marketing/cta-section"
@@ -27,7 +25,6 @@ export default function RemoteServicesPage() {
           href: "/docs/cli/getting-started/first-repository",
         }}
         secondaryCTA={{ label: "Compare storage URLs", href: "#providers" }}
-        diagram={<PathTrace {...traces.direct} />}
       />
       <section
         id="providers"

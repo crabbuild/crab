@@ -210,7 +210,7 @@ Follow these conventions:
 - Reserve `mermaid` fences for sequence diagrams. Preview them in the local MDX renderer.
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
 
-Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). For a flow, use [PathTrace](app/diagrams/path-trace.tsx). Choose a focused interactive diagram for comparisons such as [merge history](app/diagrams/merge-history.tsx).
+Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). Keep short instructions in the text and compare options in a table. Use an interactive diagram when a choice changes the result, as in [merge history](app/diagrams/merge-history.tsx).
 
 The Server and CLI sidebars follow `content/docs/server/meta.json` and `content/docs/cli/meta.json`. The Server tree expands `...collaboration` so Issues, Pull requests and Projects appear at the top level while existing URLs stay intact. Put the section overview first in its `meta.json` as `index` to make the sidebar label searchable. Map the top-level slug to an icon in `components/docs/docs-sidebar-icons.tsx`.
 
@@ -243,8 +243,8 @@ The index highlights the newest article. Up to three recent posts appear on the 
 - **Audience**: a short description of the intended reader
 - **Tags**: one or more topic labels
 - **Reading time**: calculated automatically; do not add it to frontmatter
-- **Cover** (optional) sets an illustration path under `public/`, such as `cover: "/coast/survey.webp"`. Use a landscape WebP near 1.9:1.
-- **Feature layout**: set `presentation: "feature"` for articles that need the interactive large-file scale explorer below the cover
+- **Cover** (optional) sets a path to a landscape WebP under `public/` (about 1.9:1). Omit `cover` to use the shared wave background.
+- **Feature layout**: set `presentation: "feature"` for articles that need the interactive large-file scale explorer below the header
 
 ## Author Library guides
 
