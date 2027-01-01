@@ -1,5 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { PatchDiff, type DiffLineAnnotation } from "@pierre/diffs/react";
+import type { DiffLineAnnotation } from "@pierre/diffs/react";
+import { PatchDiff } from "./LazyEditors";
 import type { SelectedLineRange } from "@pierre/diffs";
 import { FileCode2 } from "lucide-react";
 import { parsePatch, type ParsedFile, type ParsedHunk } from "../lib/parse-patch";

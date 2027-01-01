@@ -1,3 +1,7 @@
+import { Welcome } from "../../src/components/Welcome";
+import { TelemetryOptInModal } from "../../src/components/TelemetryOptInModal";
+import { PatchDiff, MultiFileDiff } from "../../src/components/LazyEditors";
+import { diffOptions } from "../../src/lib/diffTheme";
 import { PasteConfirmDialog } from "../../src/components/PasteConfirmDialog";
 import type { PasteAnalysis } from "../../src/lib/terminal-paste-guard";
 import { useEffect, useState } from "react";
@@ -310,6 +314,26 @@ function StartupModeFixture() {
     <Button onClick={() => publishMode?.({ daemonReady: false, breakerOpen: false, configuredMode: "in-process" })}>Normal ready</Button>
   </main>;
 }
+function FirstRunFixture() {
+  const { update } = useSettings();
+  return <>
+    <Welcome />
+    <TelemetryOptInModal />
+    <Button onClick={() => update("welcomeSeen", false)}>Show welcome tour</Button>
+  </>;
+}
+
+function ControlScene() {
+  const params = new URLSearchParams(location.search);
+  if (params.has("welcome")) return <FirstRunFixture />;
+  if (params.has("diff")) return <>
+    <PatchDiff options={diffOptions("dark")} patch={"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+updated\n"} />
+    <MultiFileDiff options={diffOptions("dark")} oldFile={{ name: "b.txt", contents: "before" }}
+      newFile={{ name: "b.txt", contents: "after" }} />
+  </>;
+  return <Fixture />;
+}
+
 const startupMode = new URLSearchParams(location.search).has("startup-mode");
 if (startupMode) {
   window.crab = {
@@ -324,4 +348,4 @@ if (startupMode) {
 }
 createRoot(document.getElementById("root")!).render(startupMode
   ? <PtyModeProvider><StartupModeFixture /></PtyModeProvider>
-  : <StoreProvider><SettingsProvider><FixtureTheme><Fixture /></FixtureTheme></SettingsProvider></StoreProvider>);
+  : <StoreProvider><SettingsProvider><FixtureTheme><ControlScene /></FixtureTheme></SettingsProvider></StoreProvider>);

@@ -13,3 +13,27 @@ export function CodeEditor(props: ComponentProps<typeof Code>) {
 export function MergeEditor(props: ComponentProps<typeof Merge>) {
   return <Suspense fallback={loading}><Merge {...props} /></Suspense>;
 }
+
+// Both diff renderers need their themes before first paint. Load them together
+// on first use so empty workspaces and terminal windows skip the highlighter.
+async function loadDiffs() {
+  const [renderers] = await Promise.all([
+    import("@pierre/diffs/react"),
+    import("@pierre/diffs").then(({ preloadHighlighter }) =>
+      preloadHighlighter({ themes: ["pierre-dark", "pierre-light"], langs: [] }),
+    ),
+  ]);
+  return renderers;
+}
+
+const Patch = lazy(() => loadDiffs().then(m => ({ default: m.PatchDiff })));
+const Files = lazy(() => loadDiffs().then(m => ({ default: m.MultiFileDiff })));
+const loadingDiff = <div role="status" className="p-3 text-xs text-muted-foreground">Loading diff…</div>;
+
+export function PatchDiff(props: ComponentProps<typeof Patch>) {
+  return <Suspense fallback={loadingDiff}><Patch {...props} /></Suspense>;
+}
+
+export function MultiFileDiff(props: ComponentProps<typeof Files>) {
+  return <Suspense fallback={loadingDiff}><Files {...props} /></Suspense>;
+}
