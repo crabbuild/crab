@@ -6,6 +6,9 @@ not establish a sustained Fleet regression. Build A is the earlier local
 release. Build B matches Crab `e6b0c1953e1`. Both acknowledged durable
 log appends without waiting for asynchronous installation.
 
+The [restart follow-up](crab-server-fleet-startup.md) measures peer lease
+timing and tests earlier recruitment in a local Cellule build.
+
 ## Results
 
 All 6,912 timed pushes and 1,536 warmup pushes reached the asynchronous
