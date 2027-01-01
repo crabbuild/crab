@@ -112,6 +112,9 @@ async fn replay_precedes_expiration_and_does_not_repeat_rejected_writes() {
             let replay = receipts::execute(&mut tx, request(1), id, true, |_, _| unreachable!())?;
             assert_eq!(serde_json::to_vec(&replay)?, serde_json::to_vec(&rejected)?);
             assert!(matches!(receipts::execute(&mut tx, request(2), id, false, |_, _| unreachable!()), Err(Error::RequestConflict)));
+            // The probe delegates to real repository initialization next. Its
+            // partial identity table would make that path skip schema creation.
+            storage.rollback()?;
             Ok(())
         })
     }))).await;
