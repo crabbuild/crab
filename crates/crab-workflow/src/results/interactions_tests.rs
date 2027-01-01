@@ -39,6 +39,21 @@ fn linked_coordinates_require_equal_labels_scales_and_domains() {
 }
 
 #[test]
+fn hover_uses_the_encoded_reference_for_literal_column_names() {
+    let mut spec = line();
+    spec["encoding"]["x"]["field"] = json!(r"epoch\.step\[0\]");
+    let limits = BTreeMap::from([("epoch.step[0]".into(), bounds()["step"])]);
+    let axis = augment(&mut spec, &limits, &BTreeSet::new())
+        .unwrap()
+        .unwrap();
+    assert_eq!(axis.field, "epoch.step[0]");
+    assert_eq!(
+        spec["layer"][1]["params"][0]["select"]["fields"][0],
+        spec["encoding"]["x"]["field"]
+    );
+}
+
+#[test]
 fn authored_parameters_survive_and_reserved_names_fail_visibly() {
     let mut spec = line();
     augment(&mut spec, &bounds(), &BTreeSet::new()).unwrap();

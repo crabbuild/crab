@@ -161,9 +161,11 @@ pub(super) fn augment(
         let field = serde_json::to_string(&field).map_err(crate::WorkflowError::ResultsJson)?;
         transforms.push(json!({"filter":format!("!isValid(crab_domain) || (datum[{field}] >= crab_domain[0] && datum[{field}] <= crab_domain[1])")}));
     }
+    // Vega-Lite parses selection fields as paths just like encodings. Using
+    // the raw column name here loses the cursor for literal dots and brackets.
     let mut point = json!({"mark":{"type":"point","opacity":0,"aria":false,"clip":true},
         "transform":transforms,
-        "params":[{"name":"crab_hover","select":{"type":"point","fields":[field],"nearest":true,"on":"pointerover","clear":"pointerout"}}]});
+        "params":[{"name":"crab_hover","select":{"type":"point","fields":[reference],"nearest":true,"on":"pointerover","clear":"pointerout"}}]});
     if scalar_cursor {
         point["encoding"] =
             json!({"y":{"value":0},"color":{"value":"transparent"},"strokeDash":{"value":[]}});
