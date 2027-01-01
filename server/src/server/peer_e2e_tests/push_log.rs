@@ -1436,18 +1436,47 @@ async fn a_steady_push_leaves_its_repository_writes_to_the_worker() {
     wait_for_origin(&requests, &repo, "refs/heads/main", &second).await;
     let third = commit(&path, "third").await;
     requests.take();
-    // Installation supplies the proof without a read back from storage.
+    // This provider gives no checksum receipt. The installer must read back
+    // exactly its own leaf before advancing the head or acknowledging Git.
     requests.hold_reads(REPOSITORY);
-    success(&path, &["push", &url(&host), "main"]).await;
-    requests.release();
+    let mut pending = PendingPushes::default();
+    pending.start(&repo, &path, &url(&host), &["main"]).await;
+    let mut work = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            work.extend(
+                requests
+                    .take()
+                    .into_iter()
+                    .filter(|(_, key)| key.starts_with(REPOSITORY)),
+            );
+            if work.iter().any(|(verb, _)| *verb == "GET") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(work.as_slice(), [("PUT", leaf), ("GET", proof)] if leaf.contains(LEAVES) && leaf == proof),
+        "{work:#?}"
+    );
+    assert_eq!(
+        origin_tip(&requests, &repo, "refs/heads/main").await,
+        Some(second)
+    );
+    pending.release(&requests).await;
     assert_eq!(
         origin_tip(&requests, &repo, "refs/heads/main").await,
         Some(third)
     );
     let mut writes = requests.take();
-    writes.retain(|(verb, path)| *verb == "PUT" && path.starts_with(REPOSITORY));
-    // One leaf and one head.
-    assert_eq!(writes.len(), 2, "{writes:#?}");
+    writes.retain(|(_, path)| path.starts_with(REPOSITORY));
+    assert!(
+        matches!(writes.as_slice(), [("PUT", head)] if head.contains(HEADS)),
+        "{writes:#?}"
+    );
 
     // Pushes that arrive while the worker writes share the next run and head.
     requests.hold(LEAVES);
@@ -1528,10 +1557,14 @@ async fn a_push_finds_what_it_builds_on_at_its_owner() {
     success(&path, &["commit", "--all", "-m", "change"]).await;
     requests.take();
     push(&path, &url(&host), ["main".to_owned()]).await;
-    let mut reads = requests.take();
-    let is_immutable = |path: &str| path.starts_with(REPOSITORY) && !path.starts_with(REFS);
-    reads.retain(|(verb, path)| *verb == "GET" && is_immutable(path));
-    assert!(reads.is_empty(), "{reads:#?}");
+    // The client waits through installation. Its only immutable read must
+    // verify the leaf it just wrote, never fetch any of the old history.
+    let mut immutable = requests.take();
+    immutable.retain(|(_, path)| path.starts_with(REPOSITORY) && !path.starts_with(REFS));
+    assert!(
+        matches!(immutable.as_slice(), [("PUT", leaf), ("GET", proof)] if leaf.contains(LEAVES) && leaf == proof),
+        "{immutable:#?}"
+    );
     drop(maintenance);
     host.stop(ShutdownMode::Preserve).await;
 }
