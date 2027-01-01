@@ -34,6 +34,7 @@ Crab Server homepage at `/`. The docs subdomain redirects its root to
 | ------------------- | ---------------------------------------------------------------------------------- |
 | `/`                 | Crab homepage and local Playground demo                                            |
 | `/models`, `/datasets`, `/tables`, `/packages` | Interactive examples and client guides for Crab Server |
+| `/playground`       | Local Docker demo, sample projects and the link to the full quickstart |
 | `/server`           | Crab Server deployment and client overview                                                          |
 | `/cli`              | Crab CLI installation, remote setup, hydration and mounts           |
 | `/docs`             | Server, CLI and Rust SDK task finder                                                         |

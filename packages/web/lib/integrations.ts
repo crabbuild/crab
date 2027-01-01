@@ -1,39 +1,68 @@
-export type IntegrationCategory = "cloud" | "ci-cd" | "ml" | "vcs"
+export type IntegrationCategory = "cloud" | "ci-cd" | "ml" | "vcs" | "clients"
 
 export interface Integration {
   id: string
   name: string
   description: string
   category: IntegrationCategory
-  icon: string
+  icon:
+    | "Bot"
+    | "Cloud"
+    | "Code"
+    | "Container"
+    | "Database"
+    | "FlaskConical"
+    | "GitBranch"
+    | "Laptop"
+    | "LineChart"
   href: string
 }
 
-/**
- * Returns integrations matching the given category. When category is an
- * empty string, returns all integrations unchanged.
- */
 export function filterIntegrations(
   category: string,
-  integrations: Integration[]
-): Integration[] {
-  if (!category) return integrations
-  return integrations.filter((i) => i.category === category)
+  integrations: Integration[],
+  query: string
+) {
+  const term = query.trim().toLowerCase()
+  return integrations.filter(
+    (item) =>
+      (!category || item.category === category) &&
+      `${item.name} ${item.description}`.toLowerCase().includes(term)
+  )
 }
 
 export const categoryLabels: Record<IntegrationCategory, string> = {
-  cloud: "Cloud Providers",
+  clients: "Git clients",
+  cloud: "Cloud storage",
   "ci-cd": "CI/CD",
-  ml: "ML Frameworks",
-  vcs: "Version Control",
+  ml: "ML tools",
+  vcs: "Editors",
 }
 
 export const integrations: Integration[] = [
   {
+    id: "git-lfs",
+    name: "Git & Git LFS",
+    description:
+      "Clone over HTTPS. Track weights and datasets with Git LFS and verify a push in the repository browser.",
+    category: "clients",
+    icon: "GitBranch",
+    href: "/docs/server/git",
+  },
+  {
+    id: "gh",
+    name: "GitHub CLI",
+    description:
+      "Sign in to the Crab Server host with gh. Inspect the diff and review a pull request in your terminal.",
+    category: "clients",
+    icon: "Code",
+    href: "/docs/server/github-cli",
+  },
+  {
     id: "aws-s3",
     name: "AWS S3",
     description:
-      "Store repositories in Amazon S3 with intelligent tiering, cross-region replication, and IAM-based access control.",
+      "Set up AWS credentials for a direct S3 remote. Preview the bucket and repository prefix before writing.",
     category: "cloud",
     icon: "Cloud",
     href: "/docs/cli/authentication/aws-credentials",
@@ -42,7 +71,7 @@ export const integrations: Integration[] = [
     id: "gcs",
     name: "Google Cloud Storage",
     description:
-      "Use GCS buckets as your Crab remote with multi-region redundancy and fine-grained IAM permissions.",
+      "Configure a Google Cloud identity for Crab CLI and verify access to the repository’s bucket.",
     category: "cloud",
     icon: "Cloud",
     href: "/docs/cli/authentication/gcp-credentials",
@@ -51,7 +80,7 @@ export const integrations: Integration[] = [
     id: "azure-blob",
     name: "Azure Blob Storage",
     description:
-      "Connect to Azure Blob containers with support for hot, cool, and archive tiers via Crab remotes.",
+      "Choose a storage account and container. Verify the Azure identity your CLI will use to read and publish files.",
     category: "cloud",
     icon: "Cloud",
     href: "/docs/cli/authentication/azure-credentials",
@@ -60,46 +89,46 @@ export const integrations: Integration[] = [
     id: "github-actions",
     name: "GitHub Actions",
     description:
-      "Automate large-file workflows in CI with crab push/pull steps, caching, and dedup-aware artifact uploads.",
+      "Prepare a runner, hydrate the fixtures a job needs and verify the selected revision before the test starts.",
     category: "ci-cd",
     icon: "GitBranch",
-    href: "https://docs.github.com/en/actions",
+    href: "/docs/cli/guides/ci-cd-integration",
   },
   {
     id: "gitlab-ci",
     name: "GitLab CI",
     description:
-      "Integrate Crab into GitLab pipelines for efficient large-file handling with shared runner caching.",
+      "Run Crab CLI in a pipeline. Give checkout jobs read access and reserve publishing for the release job.",
     category: "ci-cd",
     icon: "GitBranch",
-    href: "https://docs.gitlab.com/ee/ci/",
+    href: "https://docs.gitlab.com/ci/quick_start/",
   },
   {
     id: "dvc",
     name: "DVC",
     description:
-      "Migrate from DVC to Crab or use both side-by-side — Crab reads DVC-tracked pointer files natively.",
+      "Preview a DVC pipeline migration, inspect the source inventory and review unsupported stages before cutover.",
     category: "ml",
     icon: "Database",
-    href: "https://dvc.org/doc",
+    href: "/docs/cli/guides/migrating-from-dvc",
   },
   {
     id: "mlflow",
     name: "MLflow",
     description:
-      "Version ML artifacts alongside code using Crab's chunk-level dedup, then log runs to MLflow tracking.",
+      "Log the model commit, dataset revision and split with a run so another researcher can retrieve the same inputs.",
     category: "ml",
     icon: "FlaskConical",
-    href: "https://mlflow.org/docs/latest/index.html",
+    href: "https://mlflow.org/docs/latest/ml/tracking/",
   },
   {
     id: "wandb",
     name: "Weights & Biases",
     description:
-      "Track experiments with W&B while Crab handles large model checkpoints and dataset versioning.",
+      "Record the Crab commit in your run configuration. Use the pinned revision to load the evaluated checkpoint.",
     category: "ml",
     icon: "LineChart",
-    href: "https://docs.wandb.ai/",
+    href: "https://docs.wandb.ai/models/track/config",
   },
   {
     id: "huggingface",
@@ -108,33 +137,33 @@ export const integrations: Integration[] = [
       "Use the Hugging Face CLI to transfer models and datasets when the server has the optional Hub listener enabled.",
     category: "ml",
     icon: "Bot",
-    href: "/docs/server/datasets",
+    href: "/docs/server/integrations/hugging-face",
   },
   {
     id: "vscode",
     name: "VS Code",
     description:
-      "Use Crab seamlessly from VS Code's integrated terminal and source control panel with full Git UX.",
+      "Review a Git diff in the editor and use the integrated terminal to hydrate a tracked file before opening it.",
     category: "vcs",
     icon: "Code",
-    href: "https://code.visualstudio.com/",
+    href: "https://code.visualstudio.com/docs/sourcecontrol/overview",
   },
   {
     id: "jetbrains",
     name: "JetBrains IDEs",
     description:
-      "IntelliJ, PyCharm, and other JetBrains IDEs work with Crab via standard Git integration — no plugins needed.",
+      "Open a local clone in IntelliJ IDEA or PyCharm. Use the IDE’s Git tools for code changes and the terminal for large files.",
     category: "vcs",
     icon: "Laptop",
-    href: "https://www.jetbrains.com/",
+    href: "https://www.jetbrains.com/help/idea/using-git-integration.html",
   },
   {
     id: "docker",
     name: "Docker",
     description:
-      "Build container images with large assets managed by Crab — hydrate only what the build needs.",
+      "Run Crab Playground locally with Docker Compose. Test a Git review with sample repositories and local storage.",
     category: "ci-cd",
     icon: "Container",
-    href: "https://docs.docker.com/",
+    href: "/playground",
   },
 ]

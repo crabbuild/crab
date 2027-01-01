@@ -20,6 +20,8 @@
   Content-Type: text/plain; charset=utf-8
   Cache-Control: public, max-age=3600, s-maxage=86400
   X-Content-Type-Options: nosniff
+/product-images/:product
+  Content-Type: image/png
 /opengraph-image
   Content-Type: image/png
 /twitter-image

@@ -12,7 +12,7 @@ export function IntegrationGrid({ integrations }: IntegrationGridProps) {
   return (
     <IntegrationFilter integrations={integrations}>
       {(filtered) => (
-        <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        <div className="grid gap-x-10 sm:grid-cols-2 lg:grid-cols-3 lg:gap-x-14">
           {filtered.map((integration) => (
             <IntegrationCard key={integration.id} integration={integration} />
           ))}

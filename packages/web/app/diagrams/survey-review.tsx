@@ -116,7 +116,11 @@ function BranchGraph({ stage }: { stage: Stage }) {
   )
 }
 
-export function SurveyReview() {
+export function SurveyReview({
+  showChanges = false,
+}: {
+  showChanges?: boolean
+}) {
   const [stage, setStage] = useState<Stage>("blocked")
   const { status, detail, action, icon: Icon, next } = stages[stage]
   const blocked = stage === "blocked"
@@ -185,6 +189,37 @@ export function SurveyReview() {
             })}
           </tbody>
         </table>
+        {showChanges && (
+          <details className="group border-t border-white/15 text-sm">
+            <summary className="cursor-pointer pt-3 text-(--sky) hover:underline">
+              Inspect changed rows
+            </summary>
+            <div
+              className="mt-3 overflow-hidden rounded-lg border border-white/15 font-mono text-xs sm:text-sm"
+              aria-live="polite"
+            >
+              <p className="bg-white/5 px-3 py-2 text-white/70">
+                site,period,sightings
+              </p>
+              {blocked && (
+                <p className="bg-orange-400/10 px-3 py-1.5 text-(--fail)">
+                  − Lagoon,evening,6
+                </p>
+              )}
+              <p className="bg-orange-400/10 px-3 py-1.5 text-(--fail)">
+                − Reef,evening,11
+              </p>
+              <p className="bg-emerald-400/10 px-3 py-1.5 text-(--pass)">
+                + Reef,evening,14
+              </p>
+            </div>
+            <p className="mt-2 text-xs leading-5 text-white/75">
+              {blocked
+                ? "The Reef correction also deletes a Lagoon reading."
+                : "The Lagoon reading is unchanged. Only Reef’s evening count differs."}
+            </p>
+          </details>
+        )}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-4 border-t border-white/20 pt-5">
           <div role="status" aria-atomic="true" className="min-w-44 flex-1">
             <p

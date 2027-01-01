@@ -22,19 +22,25 @@ const queue = ["/"]
 const fragments = []
 const failures = []
 
-// Check the demos where readers can change a graph or sample. Requiring a
-// button and an SVG on every page encouraged redundant selectors in prose.
-const demoPages = new Set([
-  "/",
+const productPages = new Set([
   "/server",
+  "/playground",
+  "/auth",
   "/cli",
   "/models",
   "/datasets",
   "/tables",
   "/packages",
   "/cache",
-  "/remote-services",
   "/integrations",
+])
+
+// Check the demos where readers can change a graph or sample. Requiring a
+// button and an SVG on every page encouraged redundant selectors in prose.
+const demoPages = new Set([
+  ...productPages,
+  "/",
+  "/remote-services",
   "/docs",
   "/docs/server/architecture",
   "/docs/server/collaboration/merging",
@@ -207,6 +213,18 @@ async function checkPage(path) {
     }
     if (path === "/pricing" && !main.includes('id="calc-repo-size"')) {
       failures.push(`${path} is missing the cost calculator`)
+    }
+    if (productPages.has(path)) {
+      // Count the surrounding section once, even when a demo has its own sections.
+      let depth = 0
+      let sections = 0
+      for (const [, closing] of main.matchAll(/<(\/?)section\b/g)) {
+        if (!closing && depth === 0) sections++
+        depth += closing ? -1 : 1
+      }
+      if (sections < 10) {
+        failures.push(`${path} has only ${sections} top-level product sections`)
+      }
     }
     if (demoPages.has(path)) {
       if (!/<svg [^>]*role="img"[^>]*aria-label="[^"]+"/.test(main)) {

@@ -4,14 +4,20 @@ import { useState } from "react"
 
 export function CacheReads() {
   const [workers, setWorkers] = useState(6)
+  const [size, setSize] = useState(2)
   const [warm, setWarm] = useState(false)
   const misses = warm ? 0 : 1
-  const saved = (workers - misses) * 2
+  const saved = (workers - misses) * size
   return (
-    <figure className="rounded-2xl border bg-card p-5 sm:p-7">
+    <figure
+      id="reads"
+      className="night-panel rounded-2xl border bg-card p-5 text-foreground shadow-xl shadow-sky-950/10 sm:p-7"
+    >
       <figcaption className="flex flex-wrap items-center justify-between gap-2 text-sm font-semibold">
         <label htmlFor="workers">CI workers</label>
-        <span className="font-mono">{workers} × 2 GiB</span>
+        <span className="font-mono">
+          {workers} × {size} GiB
+        </span>
       </figcaption>
       <input
         id="workers"
@@ -22,6 +28,20 @@ export function CacheReads() {
         onChange={(event) => setWorkers(event.currentTarget.valueAsNumber)}
         className="mt-3 w-full cursor-pointer accent-primary"
       />
+      <label className="mt-3 flex items-center justify-between gap-2 text-sm font-semibold">
+        File size
+        <select
+          value={size}
+          onChange={(e) => setSize(Number(e.target.value))}
+          className="cursor-pointer rounded-lg border bg-muted px-3 py-2 font-mono text-sm"
+        >
+          {[1, 2, 4, 10, 40].map((value) => (
+            <option key={value} value={value}>
+              {value} GiB
+            </option>
+          ))}
+        </select>
+      </label>
       <label className="mt-3 flex cursor-pointer items-center gap-2 text-sm">
         <input
           type="checkbox"
@@ -90,18 +110,24 @@ export function CacheReads() {
         <div className="flex flex-wrap gap-x-5">
           <span>
             <span className="mr-2 inline-block size-2 rounded-full bg-orange-500" />
-            Origin · {misses * 2} GiB
+            Origin · {misses * size} GiB
           </span>
           <span>
             <span className="mr-2 inline-block size-2 rounded-full bg-primary" />
             Cache · {saved} GiB
           </span>
         </div>
-        <p className="mt-3 border-t pt-4 font-semibold">
-          {saved} GiB less traffic from origin out of {workers * 2} GiB
-          requested.
+        <p className="mt-4 flex flex-wrap items-baseline gap-x-2 border-t pt-4">
+          <strong className="text-3xl font-bold tracking-tight">
+            {saved} GiB
+          </strong>
+          <span>saved at origin · {workers * size} GiB requested</span>
         </p>
       </div>
+      <p className="mt-3 text-xs leading-5 text-muted-foreground">
+        Example with sequential reads, empty local caches and no eviction.
+        Counts payload bytes only.
+      </p>
     </figure>
   )
 }

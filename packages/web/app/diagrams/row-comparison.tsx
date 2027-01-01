@@ -29,7 +29,7 @@ export function RowComparison() {
             type="button"
             aria-pressed={paired === (i === 1)}
             onClick={() => setPaired(i === 1)}
-            className="guide-choice font-mono"
+            className="guide-choice rounded-lg border px-3 py-2 font-mono text-sm font-medium hover:border-primary aria-pressed:bg-primary aria-pressed:text-primary-foreground"
           >
             {label}
           </button>

@@ -80,25 +80,6 @@
   text-wrap: balance;
 }
 
-.docs-site .guide-choice {
-  background: var(--card);
-  color: var(--foreground);
-  overflow-wrap: anywhere;
-  padding: .5rem .8rem;
-  border: 1px solid var(--border);
-  border-radius: .5rem;
-  font-size: .855rem;
-  font-weight: 550;
-}
-.docs-site .guide-choice:hover {
-  border-color: var(--primary);
-}
-.docs-site .guide-choice[aria-pressed="true"] {
-  border-color: var(--primary);
-  background: var(--primary);
-  color: var(--primary-foreground);
-}
-
 .docs-site .prose[data-guide="Tutorial"] > ol {
   counter-reset: guide-step;
   list-style: none;

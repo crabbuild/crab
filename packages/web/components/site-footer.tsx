@@ -9,7 +9,7 @@ const footerGroups = [
     title: "Product",
     links: [
       { label: "Crab Server", href: "/server" },
-      { label: "Crab Playground", href: "/docs/server/quickstart" },
+      { label: "Crab Playground", href: "/playground" },
       { label: "Crab CLI", href: "/cli" },
       { label: "Models", href: "/models" },
       { label: "Datasets", href: "/datasets" },

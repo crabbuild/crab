@@ -72,7 +72,7 @@ export const productNavItems: MegaMenuGroupProps["items"] = [
     icon: Rocket,
     name: "Crab Playground",
     description: "Try Crab Server locally with one Docker command",
-    href: "/docs/server/quickstart",
+    href: "/playground",
   },
   {
     icon: Terminal,

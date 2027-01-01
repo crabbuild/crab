@@ -632,8 +632,34 @@ details.faq-item[open] .faq-chevron {
   }
 }
 
+:is(.docs-site, .site-page) .guide-choice {
+  cursor: pointer;
+  background: var(--card);
+  color: var(--foreground);
+  overflow-wrap: anywhere;
+  padding: .5rem .8rem;
+  border: 1px solid var(--border);
+  border-radius: .5rem;
+  font-size: .855rem;
+  font-weight: 550;
+}
+:is(.docs-site, .site-page) .guide-choice:hover {
+  border-color: var(--primary);
+}
+:is(.docs-site, .site-page) .guide-choice[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+
 .site-page [id] {
   scroll-margin-top: 6rem;
+}
+
+@media (min-width: 64rem) {
+  .site-page:has(.product-nav) [id] {
+    scroll-margin-top: 9rem;
+  }
 }
 
 .site-page :focus-visible, .site-header :focus-visible, .site-footer :focus-visible {
