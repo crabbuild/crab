@@ -456,14 +456,14 @@ impl GeneratedPack {
         scratch: &crab_git::incoming_pack::ScratchSpace,
         cancel: &CancellationToken,
     ) -> Result<Self> {
-        use crab_git::incoming_pack::{ReceiveLimits, quarantine};
+        use crab_git::incoming_pack::{ReceiveLimits, verify_staged};
 
         let invalid = || Error::Corrupt {
             stage: crate::CorruptionStage::PackEntry,
         };
+        let started = Instant::now();
         let object_count = u32::try_from(selected.len()).map_err(|_| invalid())?;
-        let mut missing: HashSet<_> = selected.iter().copied().collect();
-        if size < PACK_FRAME_BYTES || missing.is_empty() || missing.len() != selected.len() {
+        if size < PACK_FRAME_BYTES || selected.is_empty() {
             return Err(invalid());
         }
         let space = ResponseSpace::new(Some(disk));
@@ -489,9 +489,9 @@ impl GeneratedPack {
         if remaining != 0 || hash.finalize().as_bytes() != &content_hash {
             return Err(invalid());
         }
+        let staged = Instant::now();
         // A correct digest can still describe extra objects. Resolve even
         // forward deltas from this file alone, with no repository lookups.
-        file.rewind().map_err(io_error)?;
         let limits = ReceiveLimits {
             max_pack_bytes: size,
             max_objects: object_count,
@@ -499,29 +499,18 @@ impl GeneratedPack {
             max_inflated_bytes: 1 << 30,
             max_delta_depth: 50,
         };
-        let pack = quarantine(
-            &mut file,
-            scratch,
-            limits,
-            || cancel.is_cancelled(),
-            |_, _| Ok(None),
-        );
+        let verified = verify_staged(&mut file, scratch, limits, selected, || {
+            cancel.is_cancelled()
+        });
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let pack =
-            pack.map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
-        // Quarantine indexes distinct IDs. Check the raw count as well so
-        // a repeated entry cannot stand in for a missing object.
-        if pack.received_objects() != object_count
-            || pack.objects().any(|object| !missing.remove(&object.oid))
-            || !missing.is_empty()
-        {
-            return Err(invalid());
-        }
-        let mut checksum = [0; 20];
-        file.seek(SeekFrom::End(-20)).map_err(io_error)?;
-        file.read_exact(&mut checksum).map_err(io_error)?;
+        let verified = verified
+            .map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let checksum = verified.as_bytes().try_into().map_err(|_| invalid())?;
+        tracing::debug!(target: "crab_remote_git::pack",
+            transfer_us = (staged - started).as_micros() as u64,
+            verify_us = staged.elapsed().as_micros() as u64, "Git response verified");
         Ok(Self {
             file: Arc::new(file),
             space,

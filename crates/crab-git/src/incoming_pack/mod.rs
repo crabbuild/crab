@@ -558,9 +558,116 @@ where
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git quarantine phase completed"
     );
+    // The spools go away with the quarantine. A kept pack can outlive it.
+    let directory = space.directory(space.path(), "crab-objects-");
+    let mut state = Quarantine::new(&directory, limits, cancelled);
+    let (version, checksum, count) = read_entries(&mut pack, size, limits, &mut state)?;
+    let started = Instant::now();
+    state.decode_all()?;
+    while !state.waiting.is_empty() {
+        // A ref delta can refer forward within the pack. Only now is it safe
+        // to request external bases without mistaking a later entry for one.
+        let mut unresolved = state.waiting.keys().copied().collect::<Vec<_>>();
+        unresolved.sort_unstable();
+        let outside = [state.continued_commits(), unresolved.clone()].concat();
+        let mut found = false;
+        for oid in &unresolved {
+            state.check()?;
+            // An earlier base can yield further ones, which then need no lookup.
+            if !state.waiting.contains_key(oid) {
+                continue;
+            }
+            let base = lookup(oid, &outside)
+                .map_err(|source| IncomingPackError::BaseLookup { oid: *oid, source })?;
+            let Some(base) = base else { continue };
+            state.decode_from(*oid, base)?;
+            found = true;
+        }
+        if !found {
+            return match unresolved.first() {
+                Some(oid) => Err(IncomingPackError::MissingBase(*oid)),
+                None => Err(IncomingPackError::Invalid("unresolvable delta graph")),
+            };
+        }
+    }
+    tracing::info!(
+        phase = "resolve",
+        objects = state.objects.len(),
+        inflated_work_bytes = state.inflated_bytes,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "Git quarantine phase completed"
+    );
+    // Version 3 differs in name only, but no Git writes it.
+    let (decoded, objects) = if version == 2 && state.can_keep(count as usize, size - 20) {
+        let pack = ClientPack {
+            directory: received,
+            body: pack.finish()?,
+            size,
+            checksum,
+        };
+        let (pack, objects) = state.keep(pack, count as usize)?;
+        (Decoded::Kept(Box::new(pack)), objects)
+    } else {
+        let (body, objects) = state.spool_all()?;
+        (Decoded::Received(body), objects)
+    };
+    Ok(IncomingPack {
+        directory,
+        decoded,
+        objects,
+        received_objects: count,
+    })
+}
+
+/// Verify a private, already staged response against its complete authorized selection.
+///
+/// The caller holds the file exclusively until verification succeeds. No thin
+/// bases, external lookups or duplicate entries are accepted.
+pub fn verify_staged(
+    file: &mut (impl Read + Seek),
+    space: &ScratchSpace,
+    limits: ReceiveLimits,
+    selected: &[ObjectId],
+    cancelled: impl Fn() -> bool,
+) -> Result<ObjectId> {
+    let size = file.seek(SeekFrom::End(0))?;
+    if size < 32 || size > limits.max_pack_bytes {
+        return Err(IncomingPackError::Invalid("invalid staged pack size"));
+    }
+    // Unlike receive, the response already has a charged private file. Resolve
+    // from that file without copying it or preparing another publishable pack.
+    let directory = space.verification_directory();
+    let mut state = Quarantine::new(&directory, limits, cancelled);
+    let (_, checksum, count) = read_entries(file, size, limits, &mut state)?;
+    if count as usize != selected.len() {
+        return Err(IncomingPackError::Invalid("unexpected response count"));
+    }
+    state.decode_all()?;
+    if let Some(oid) = state.waiting.keys().next() {
+        return Err(IncomingPackError::MissingBase(*oid));
+    }
+    // The map folds repeated IDs. Require both raw and distinct counts, then
+    // consume the set so a duplicate in the selection cannot hide an extra ID.
+    if state.objects.len() != selected.len()
+        || selected
+            .iter()
+            .any(|oid| state.objects.remove(oid).is_none())
+    {
+        return Err(IncomingPackError::Invalid("unexpected response objects"));
+    }
+    state.check()?;
+    Ok(checksum)
+}
+
+fn read_entries(
+    pack: &mut (impl Read + Seek),
+    size: u64,
+    limits: ReceiveLimits,
+    state: &mut Quarantine<impl Fn() -> bool>,
+) -> Result<(u8, ObjectId, u32)> {
     pack.rewind()?;
     let started = Instant::now();
-    let checksum = verify_checksum(&mut pack, size, &cancelled)?;
+    let checksum = verify_checksum(pack, size, &state.cancelled)?;
     tracing::info!(
         phase = "checksum",
         bytes = size,
@@ -577,15 +684,12 @@ where
     if count > limits.max_objects {
         return Err(IncomingPackError::Limit("object count"));
     }
-    // The spools go away with the quarantine. A kept pack can outlive it.
-    let directory = space.directory(space.path(), "crab-objects-");
-    let mut state = Quarantine::new(&directory, limits, cancelled);
     // The smallest entry has a header of one byte and an empty stream of eight.
     let entries = u64::from(count).min(size / 9);
     state.entries.try_reserve(entries as usize)?;
     // Exclude the trailer from decompression. A valid checksum alone does not
     // prove the declared entry count or the boundary of the last zlib stream.
-    let mut input = BufReader::new(pack.take(size - 20 - 12));
+    let mut input = BufReader::with_capacity(64 * 1024, pack.take(size - 20 - 12));
     let mut offset = 12;
     let mut inflated = 0;
     let mut inflater = Inflater::new();
@@ -642,61 +746,7 @@ where
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git quarantine phase completed"
     );
-    let started = Instant::now();
-    state.decode_all()?;
-    while !state.waiting.is_empty() {
-        // A ref delta can refer forward within the pack. Only now is it safe
-        // to request external bases without mistaking a later entry for one.
-        let mut unresolved = state.waiting.keys().copied().collect::<Vec<_>>();
-        unresolved.sort_unstable();
-        let outside = [state.continued_commits(), unresolved.clone()].concat();
-        let mut found = false;
-        for oid in &unresolved {
-            state.check()?;
-            // An earlier base can yield further ones, which then need no lookup.
-            if !state.waiting.contains_key(oid) {
-                continue;
-            }
-            let base = lookup(oid, &outside)
-                .map_err(|source| IncomingPackError::BaseLookup { oid: *oid, source })?;
-            let Some(base) = base else { continue };
-            state.decode_from(*oid, base)?;
-            found = true;
-        }
-        if !found {
-            return match unresolved.first() {
-                Some(oid) => Err(IncomingPackError::MissingBase(*oid)),
-                None => Err(IncomingPackError::Invalid("unresolvable delta graph")),
-            };
-        }
-    }
-    tracing::info!(
-        phase = "resolve",
-        objects = state.objects.len(),
-        inflated_work_bytes = state.inflated_bytes,
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-        "Git quarantine phase completed"
-    );
-    // Version 3 differs in name only, but no Git writes it.
-    let (decoded, objects) = if header[7] == 2 && state.can_keep(count as usize, size - 20) {
-        let pack = ClientPack {
-            directory: received,
-            body: input.into_inner().into_inner().finish()?,
-            size,
-            checksum,
-        };
-        let (pack, objects) = state.keep(pack, count as usize)?;
-        (Decoded::Kept(Box::new(pack)), objects)
-    } else {
-        let (body, objects) = state.spool_all()?;
-        (Decoded::Received(body), objects)
-    };
-    Ok(IncomingPack {
-        directory,
-        decoded,
-        objects,
-        received_objects: count,
-    })
+    Ok((header[7], checksum, count))
 }
 
 fn read_header(

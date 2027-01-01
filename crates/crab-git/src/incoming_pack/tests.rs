@@ -365,6 +365,48 @@ fn generated_corruption_fails_full_and_delta_preparation_without_retaining_outpu
 }
 
 #[test]
+fn staged_verification_needs_no_second_pack_and_releases_scratch() {
+    let temp = tempfile::tempdir().unwrap();
+    let body = b"hello";
+    let mut file = Cursor::new(pack(&[(Header::Blob, body.to_vec())]));
+    let expected = object_id(Kind::Blob, body);
+    // Two five-byte spools fit, but another copy of the wire pack cannot.
+    let space = ScratchSpace::new(temp.path(), 10);
+    for _ in 0..2 {
+        let hash = verify_staged(&mut file, &space, limits(), &[expected], || false).unwrap();
+        assert_eq!(
+            hash.as_bytes(),
+            &file.get_ref()[file.get_ref().len() - 20..]
+        );
+    }
+    let denied = ScratchSpace::new(temp.path(), 4);
+    assert!(verify_staged(&mut file, &denied, limits(), &[expected], || false).is_err());
+    assert_eq!(entries(temp.path()), 0);
+}
+
+#[test]
+fn staged_verification_requires_exact_unique_ids_and_charges_delta_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = object_id(Kind::Blob, b"a");
+    let tip = object_id(Kind::Blob, b"ab");
+    let delta = append(b"a", b'b');
+    let mut budget = limits();
+    budget.max_inflated_bytes = delta.len() as u64 + 3;
+    let mut file = Cursor::new(pack(&[
+        (Header::RefDelta { base_id: base }, delta),
+        (Header::Blob, b"a".to_vec()),
+    ]));
+    let space = ScratchSpace::new(temp.path(), limits());
+    verify_staged(&mut file, &space, budget, &[base, tip], || false).unwrap();
+    assert!(verify_staged(&mut file, &space, budget, &[base, base], || false).is_err());
+    budget.max_inflated_bytes -= 1;
+    assert!(matches!(
+        verify_staged(&mut file, &space, budget, &[base, tip], || false),
+        Err(IncomingPackError::Limit("total inflated bytes"))
+    ));
+}
+
+#[test]
 fn resolves_forward_ref_deltas_and_cleans_private_spools() {
     let temp = tempfile::tempdir().unwrap();
     let ref_delta = |base: &[u8], byte| {
