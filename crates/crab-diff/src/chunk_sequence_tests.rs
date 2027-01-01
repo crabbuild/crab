@@ -200,3 +200,27 @@ fn staged_sequence_records_source_in_metrics() {
     assert_eq!(metrics.new_source, ChunkSequenceSourceKind::Staged);
     assert_eq!(metrics.added_chunks, 1);
 }
+
+#[test]
+fn dense_matching_selects_the_same_occurrences_as_sparse_matching() {
+    let chunks = |len, seed: u32| {
+        let mut value = seed;
+        (0..len)
+            .map(|_| {
+                value = value.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((value >> 30) as u8, 1)
+            })
+            .collect::<Vec<_>>()
+    };
+    for len in [1, 63, 64, 65, 127, 128, 129, 257] {
+        for seed in 0..8 {
+            let old = sequence(ChunkSequenceSourceKind::Committed, &chunks(len + 2, seed));
+            let new = sequence(ChunkSequenceSourceKind::Committed, &chunks(len, seed + 1));
+            assert_eq!(
+                unanchored_lcs_matches(&old.spans, &new.spans),
+                hunt_szymanski_lcs(&old.spans, &new.spans),
+                "len={len} seed={seed}"
+            );
+        }
+    }
+}

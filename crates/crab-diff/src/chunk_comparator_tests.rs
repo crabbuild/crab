@@ -198,3 +198,52 @@ fn contiguous_changed_ranges_merged() {
     // Two contiguous changed segments should merge into one range.
     assert_eq!(report.changed_byte_ranges, vec![(100, 500)]);
 }
+
+#[test]
+fn packed_rows_preserve_term_ties_and_ranges_across_word_boundaries() {
+    // A scalar reference preserves the choice of occurrence, including ties
+    // where two valid LCS lengths would produce different byte ranges.
+    for len in [1, 2, 63, 64, 65, 127, 128, 129, 257] {
+        let old: Vec<_> = (0..len).map(|i| make_entry(i % 7, 0, 1, 1)).collect();
+        let new: Vec<_> = (0..len + 5)
+            .map(|i| make_entry((i * 3) % 9, 0, 1, 1))
+            .collect();
+        let mut table = vec![vec![0; new.len() + 1]; old.len() + 1];
+        for (i, left) in old.iter().enumerate() {
+            for (j, right) in new.iter().enumerate() {
+                table[i + 1][j + 1] = if segment_key(left) == segment_key(right) {
+                    table[i][j] + 1
+                } else {
+                    table[i][j + 1].max(table[i + 1][j])
+                };
+            }
+        }
+        let (mut i, mut j) = (old.len(), new.len());
+        let mut expected = Vec::new();
+        while i > 0 && j > 0 {
+            if segment_key(&old[i - 1]) == segment_key(&new[j - 1]) {
+                expected.push((j - 1, i - 1));
+                i -= 1;
+                j -= 1;
+            } else if table[i - 1][j] >= table[i][j - 1] {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+        }
+        expected.reverse();
+        assert_eq!(
+            exact_matches(&new, &old, segment_key, TieBreak::Diagonal),
+            expected,
+            "len={len}"
+        );
+    }
+}
+
+#[test]
+fn exact_limit_pairs_the_last_duplicate_even_with_uneven_inputs() {
+    let mut old = vec![make_entry(1, 0, 1, 1); LCS_SEGMENT_CEILING - 1];
+    old.last_mut().unwrap().unpacked_segment_bytes = 9;
+    let report = compare_terms("repeated", &old, &[make_entry(1, 0, 1, 9)], 8199, 9);
+    assert_eq!(report.unchanged_bytes, 9);
+}

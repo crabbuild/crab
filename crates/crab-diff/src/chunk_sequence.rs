@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use crab_xet::hash::MerkleHash;
 use tracing::debug;
 
-use crate::ordered_match::greedy_ordered_matches;
+use crate::ordered_match::{LCS_SEGMENT_CEILING, TieBreak, exact_matches, greedy_ordered_matches};
 use crate::types::{
     ChunkDiffMetrics, ChunkDiffReport, ChunkSequenceSourceKind, FileStatus, SegmentDiff,
     SegmentStatus,
@@ -87,15 +87,11 @@ const EXACT_MATCH_PAIR_CEILING: usize = 2_000_000;
 /// Compare two chunk sequences and produce a diff report.
 #[must_use]
 pub fn compare_sequences(path: &str, old: &ChunkSequence, new: &ChunkSequence) -> ChunkDiffReport {
-    let old_size = old.file_size;
-    let new_size = new.file_size;
-
-    if old.spans.is_empty() && !new.spans.is_empty() {
-        return build_added_report(path, old, new);
-    }
-    if !old.spans.is_empty() && new.spans.is_empty() {
-        return build_deleted_report(path, old, new);
-    }
+    let (status, old_size, new_size) = match (old.spans.is_empty(), new.spans.is_empty()) {
+        (true, false) => (FileStatus::Added, 0, new.file_size),
+        (false, true) => (FileStatus::Deleted, old.file_size, 0),
+        _ => (FileStatus::Modified, old.file_size, new.file_size),
+    };
 
     let matches = lcs_matches(&old.spans, &new.spans);
     let mut old_status = vec![SegmentStatus::Removed; old.spans.len()];
@@ -107,54 +103,6 @@ pub fn compare_sequences(path: &str, old: &ChunkSequence, new: &ChunkSequence) -
 
     let metrics = build_metrics(old, new, &old_status, &new_status);
     let segment_details = build_chunk_details(&old.spans, &old_status, &new.spans, &new_status);
-    report_from_metrics(
-        path,
-        FileStatus::Modified,
-        metrics,
-        segment_details,
-        old_size,
-        new_size,
-    )
-}
-
-fn build_added_report(path: &str, old: &ChunkSequence, new: &ChunkSequence) -> ChunkDiffReport {
-    let new_status = vec![SegmentStatus::Added; new.spans.len()];
-    let old_status = Vec::new();
-    let metrics = build_metrics(old, new, &old_status, &new_status);
-    let segment_details = build_chunk_details(&[], &old_status, &new.spans, &new_status);
-    report_from_metrics(
-        path,
-        FileStatus::Added,
-        metrics,
-        segment_details,
-        0,
-        new.file_size,
-    )
-}
-
-fn build_deleted_report(path: &str, old: &ChunkSequence, new: &ChunkSequence) -> ChunkDiffReport {
-    let old_status = vec![SegmentStatus::Removed; old.spans.len()];
-    let new_status = Vec::new();
-    let metrics = build_metrics(old, new, &old_status, &new_status);
-    let segment_details = build_chunk_details(&old.spans, &old_status, &[], &new_status);
-    report_from_metrics(
-        path,
-        FileStatus::Deleted,
-        metrics,
-        segment_details,
-        old.file_size,
-        0,
-    )
-}
-
-fn report_from_metrics(
-    path: &str,
-    status: FileStatus,
-    metrics: ChunkDiffMetrics,
-    segment_details: Vec<SegmentDiff>,
-    old_size: u64,
-    new_size: u64,
-) -> ChunkDiffReport {
     ChunkDiffReport {
         path: path.to_owned(),
         status,
@@ -277,12 +225,22 @@ fn lcs_matches(old: &[ChunkSpan], new: &[ChunkSpan]) -> Vec<(usize, usize)> {
 }
 
 fn unanchored_lcs_matches(old: &[ChunkSpan], new: &[ChunkSpan]) -> Vec<(usize, usize)> {
-    if old.is_empty() || new.is_empty() || !has_shared_chunk(old, new) {
+    if old.is_empty() || new.is_empty() {
         return Vec::new();
     }
 
     let potential_matches = potential_match_pairs(old, new);
+    if potential_matches == 0 {
+        return Vec::new();
+    }
     if potential_matches <= EXACT_MATCH_PAIR_CEILING {
+        // Repeated chunks can create millions of match nodes even in a
+        // small file. Prefer packed rows when they cost fewer words than pairs.
+        if old.len() + new.len() <= LCS_SEGMENT_CEILING
+            && old.len() * new.len().div_ceil(64) <= potential_matches
+        {
+            return exact_matches(old, new, |span| span.chunk_hash, TieBreak::EarliestColumn);
+        }
         return hunt_szymanski_lcs(old, new);
     }
 
@@ -294,12 +252,6 @@ fn unanchored_lcs_matches(old: &[ChunkSpan], new: &[ChunkSpan]) -> Vec<(usize, u
         "using bounded greedy chunk sequence diff for highly repetitive file"
     );
     greedy_ordered_matches(old, new, |span| span.chunk_hash)
-}
-
-fn has_shared_chunk(old: &[ChunkSpan], new: &[ChunkSpan]) -> bool {
-    let old_hashes: std::collections::HashSet<MerkleHash> =
-        old.iter().map(|span| span.chunk_hash).collect();
-    new.iter().any(|span| old_hashes.contains(&span.chunk_hash))
 }
 
 fn potential_match_pairs(old: &[ChunkSpan], new: &[ChunkSpan]) -> usize {
@@ -336,7 +288,7 @@ fn hunt_szymanski_lcs(old: &[ChunkSpan], new: &[ChunkSpan]) -> Vec<(usize, usize
         };
 
         for &new_idx in positions.iter().rev() {
-            let length_idx = lower_bound(&tails, new_idx);
+            let length_idx = tails.partition_point(|&index| index < new_idx);
             let prev = if length_idx == 0 {
                 None
             } else {
@@ -368,20 +320,6 @@ fn hunt_szymanski_lcs(old: &[ChunkSpan], new: &[ChunkSpan]) -> Vec<(usize, usize
     }
     matches.reverse();
     matches
-}
-
-fn lower_bound(items: &[usize], target: usize) -> usize {
-    let mut left = 0usize;
-    let mut right = items.len();
-    while left < right {
-        let mid = left + (right - left) / 2;
-        if items[mid] < target {
-            left = mid + 1;
-        } else {
-            right = mid;
-        }
-    }
-    left
 }
 
 fn changed_ranges(
