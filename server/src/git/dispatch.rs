@@ -1,6 +1,6 @@
 //! One-use Cell owner offers and bounded, verified peer responses.
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -13,6 +13,8 @@ use axum::{
     response::Response,
     routing::post,
 };
+use cellule::fleet::management::NodeView;
+use crab_coordination::read_retention_runtime::RetainedRead;
 use crab_remote_git::GeneratedPack;
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::{
@@ -23,8 +25,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
     GitError,
+    assembly::Binding,
     retention::{self, WORK_LIMIT},
-    snapshot::{Frame, MAX_FRAME},
+    snapshot::{Claim, Frame, Header, MAX_FRAME, Snapshot},
 };
 use crate::{metrics::AssemblyEvent, peer::tls::PeerTlsIdentity, server::Server};
 
@@ -38,8 +41,23 @@ const MAX_RESPONSE: u64 = 256 << 20;
 const BUSY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 const FAILED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
+// A worker may keep a recently adopted claim for a short burst. This
+// absolute window never slides on access. The worker's retention session
+// owns renewal, cancellation and release, including during shutdown.
+const HOLD: Duration = Duration::from_secs(8);
+const MAX_HELD: usize = 16;
+
+struct Held {
+    header: Header,
+    sources: blake3::Hash,
+    retained: RetainedRead,
+    expires: Instant,
+}
+
 pub(crate) struct Dispatch {
     pending: Mutex<HashSet<blake3::Hash>>,
+    hint: Mutex<Option<(Instant, Binding, Claim)>>,
+    held: Arc<Mutex<HashMap<String, Held>>>,
     slots: Arc<Semaphore>,
 }
 
@@ -47,8 +65,60 @@ impl Dispatch {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
             pending: Mutex::default(),
+            hint: Mutex::default(),
+            held: Arc::default(),
             slots: Arc::new(Semaphore::new(slots)),
         }
+    }
+
+    pub(super) fn hint(&self, binding: Binding) -> Option<Claim> {
+        let hint = self.hint.lock().unwrap_or_else(PoisonError::into_inner);
+        let (expires, prior, claim) = hint.as_ref()?;
+        (*prior == binding && Instant::now() < *expires).then(|| claim.clone())
+    }
+
+    pub(super) fn keep(&self, snapshot: &Snapshot, retained: RetainedRead) {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if held.len() >= MAX_HELD {
+            return;
+        }
+        let expires = Instant::now() + HOLD;
+        let key = snapshot.header.claim.owner.clone();
+        let entry = Held {
+            header: snapshot.header.clone(),
+            sources: snapshot.sources,
+            retained,
+            expires,
+        };
+        held.insert(key.clone(), entry);
+        let entries = Arc::downgrade(&self.held);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(expires).await;
+            if let Some(entries) = entries.upgrade() {
+                entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&key);
+            }
+        });
+    }
+
+    fn retained(&self, snapshot: &Snapshot) -> Result<Option<RetainedRead>, StatusCode> {
+        let mut header = snapshot.header.clone();
+        if header.reuse.take().is_none() {
+            return Ok(None);
+        }
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = held
+            .get(&header.claim.owner)
+            .filter(|entry| Instant::now() < entry.expires)
+            .ok_or(StatusCode::PRECONDITION_FAILED)?;
+        if entry.header != header || entry.sources != snapshot.sources {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        // Stay alive across confirmation and generation. Timed eviction must
+        // not close a live reader, and a lost lease still fails at pin().
+        Ok(Some(entry.retained.clone()))
     }
 
     fn register(&self, id: blake3::Hash) -> Result<Pending<'_>, GitError> {
@@ -120,6 +190,7 @@ fn endpoint(address: &str, path: &str) -> Option<String> {
 }
 
 pub(super) enum Outcome {
+    Miss,
     Local,
     Lost,
     Verified(GeneratedPack),
@@ -168,16 +239,16 @@ fn envelope(
     Ok((size, header(response, DIGEST)?))
 }
 
-pub(super) async fn offer(
+pub(super) async fn target(
     server: &Server,
-    frame: &Frame,
     cancel: &CancellationToken,
-) -> Result<Outcome, GitError> {
+) -> Result<Option<NodeView>, GitError> {
+    let started = Instant::now();
     let Some(fleet) = &server.iceberg.fleet else {
-        return Ok(Outcome::Local);
+        return Ok(None);
     };
     if server.billing.is_some() || !server.accepts_query_work() {
-        return Ok(Outcome::Local);
+        return Ok(None);
     }
 
     // The shared Fleet observation excludes expired, draining and pressured
@@ -187,9 +258,21 @@ pub(super) async fn offer(
         () = cancel.cancelled() => return Err(GitError::Cancelled),
         peers = fleet.peers() => peers,
     };
-    let Some(peer) = peers.into_iter().next() else {
+    tracing::debug!(target: "crab_server::git::assembly",
+        placement_us = started.elapsed().as_micros() as u64, "Git peer discovery finished");
+    Ok(peers.into_iter().next())
+}
+
+pub(super) async fn offer(
+    server: &Server,
+    peer: &NodeView,
+    frame: &Frame,
+    cancel: &CancellationToken,
+) -> Result<Outcome, GitError> {
+    let fleet = server.iceberg.fleet.as_ref().ok_or(GitError::Busy)?;
+    if !server.accepts_query_work() {
         return Ok(Outcome::Local);
-    };
+    }
     // Verification inflates objects on the owner. Share CPU and memory
     // admission with inbound builds and never queue holding a peer slot.
     let Ok(slot) = server.pack_dispatch.slots.clone().try_acquire_owned() else {
@@ -208,6 +291,7 @@ pub(super) async fn offer(
     tracing::debug!(target: "crab_server::git::assembly",
             frame_bytes = body.len(), "Git peer assembly offered");
     server.metrics.assembly(AssemblyEvent::Offered);
+    let offered = Instant::now();
     let send = fleet.client.post(address).body(body).send();
     let response = tokio::select! {
         biased;
@@ -221,6 +305,9 @@ pub(super) async fn offer(
         Err(_) => return Err(GitError::Busy),
     };
     let unclaimed = pending.dispatch.take(&id);
+    if response.status() == StatusCode::PRECONDITION_FAILED && unclaimed {
+        return Ok(Outcome::Miss);
+    }
     if response.status() == BUSY && unclaimed {
         server.metrics.assembly(AssemblyEvent::Refused);
         return Ok(Outcome::Local);
@@ -229,6 +316,8 @@ pub(super) async fn offer(
         return Err(GitError::Busy);
     }
     let (size, hash) = envelope(&response, id)?;
+    tracing::debug!(target: "crab_server::git::assembly",
+        dispatch_us = offered.elapsed().as_micros() as u64, "Git peer returned headers");
     let reservation = server
         .local_staging
         .reserve(1, cancel)
@@ -246,20 +335,31 @@ pub(super) async fn offer(
         .take_until(stop.clone().cancelled_owned());
     let reader = tokio_util::io::StreamReader::new(Box::pin(stream));
     let reader = tokio_util::io::SyncIoBridge::new(reader);
-    let pack = tokio::task::spawn_blocking(move || {
+    let (pack, header) = tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        let selected = frame.decode()?.selection.objects;
-        Ok::<_, GitError>(GeneratedPack::verify_response(
+        let snapshot = frame.decode()?;
+        let pack = GeneratedPack::verify_response(
             reader,
             size,
             *hash.as_bytes(),
-            &selected,
+            &snapshot.selection.objects,
             disk,
             &scratch,
             &stop,
-        )?)
+        )?;
+        Ok::<_, GitError>((pack, snapshot.header))
     })
     .await??;
+    // The issuer remembers no lease, only a short-lived hint after exact
+    // verification. Starting its clock at dispatch leaves room for transit.
+    if header.reuse.is_none() {
+        let mut hint = server
+            .pack_dispatch
+            .hint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *hint = Some((offered + HOLD / 2, header.binding, header.claim));
+    }
     Ok(Outcome::Verified(pack))
 }
 
@@ -332,6 +432,7 @@ async fn receive(
         expected,
         bytes: body.to_vec(),
     };
+    let admitting = Instant::now();
     let admission = async {
         let snapshot = tokio::task::spawn_blocking(move || frame.decode())
             .await
@@ -348,6 +449,7 @@ async fn receive(
         retention::verify_issuer(&server, &entry, header)
             .await
             .map_err(|_| StatusCode::FORBIDDEN)?;
+        let retained = server.pack_dispatch.retained(&snapshot)?;
         // The builder charges actual pack growth separately through PackSpace.
         let scratch = server
             .local_staging
@@ -356,6 +458,7 @@ async fn receive(
         // A fleet may share a TLS certificate. Only the proven Cell owner's
         // live producer can confirm this exact offer, once, on its own listener.
         let url = endpoint(&header.issuer.node.advertise, CONFIRM).ok_or(FAILED)?;
+        let checking = Instant::now();
         let reply = fleet
             .client
             .post(url)
@@ -366,11 +469,15 @@ async fn receive(
         if reply.status() != StatusCode::NO_CONTENT {
             return Err(StatusCode::FORBIDDEN);
         }
-        Ok((snapshot, scratch))
+        tracing::debug!(target: "crab_server::git::assembly",
+            admission_us = (checking - admitting).as_micros() as u64,
+            confirm_us = checking.elapsed().as_micros() as u64, "Git worker admitted offer");
+        Ok((snapshot, scratch, retained))
     };
-    let (snapshot, scratch) = timeout_at(deadline.min(Instant::now() + ADMISSION), admission)
-        .await
-        .map_err(|_| FAILED)??;
+    let (snapshot, scratch, retained) =
+        timeout_at(deadline.min(Instant::now() + ADMISSION), admission)
+            .await
+            .map_err(|_| FAILED)??;
     if Instant::now() >= deadline || cancel.is_cancelled() {
         return Err(FAILED);
     }
@@ -379,7 +486,7 @@ async fn receive(
     let stop = cancel.clone().drop_guard();
     let mut task = tokio::spawn(async move {
         let held = (slot, transfer, scratch);
-        let build = retention::build(&server, snapshot, &cancel);
+        let build = retention::build(&server, snapshot, retained, &cancel);
         tokio::pin!(build);
         let pack = tokio::select! {
             biased;

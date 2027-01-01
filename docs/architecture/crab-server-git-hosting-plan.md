@@ -319,15 +319,15 @@ eligible full clones. An eligible peer builds once and the owner verifies
 the result as described in M3.3 and M3.4. It writes private reader records.
 Use an isolated qualification store. Incremental fetches, edge readers,
 native selections and unsupported captures keep the ordinary builder.
-Only the elected producer registers a claim. No worker runs in a Cell
-transaction.
+Only the elected producer can register a claim or ask for reuse. Workers
+run outside Cell transactions.
 
 1. Check the selection binding, current placement and Repository Cell owner.
    Observe the repository and global GC barriers. A sweep may have finished
    since the client listed its tip. Recheck the original root and complete
    settled listing within those barriers. Decline a changed capture or more
    than 256 listed heads or 64 runs. Never replace the selected view.
-2. Register the original checkpoint and run inventory with the existing
+2. On a cold attempt, register the original checkpoint and run inventory with the existing
    [reader claim](../../crates/crab-metadata/src/capsule_protocol/read_capture.rs).
    Validate both barriers after registration. A crossing sweep fails the
    attempt before worker reads. A later sweep marks the claim's sources.
@@ -341,6 +341,8 @@ transaction.
    the issuer through the Repository Cell. It conditionally renews the
    issued revision using provider time. Only one worker can adopt it.
    The issuer has no renewal task that could release a successor's claim.
+   A reuse request instead takes a reference to the already adopted lease
+   after checking the exact sources and prior claim on that worker.
 5. Pin the worker claim before reopening immutable sources. Resolve linked
    history without consulting current heads, activations or the live root.
    Check the state digest and ordered run hashes before generation.
@@ -351,14 +353,34 @@ transaction.
    before issuing a claim. Cleanup can take longer. A crash or abandoned transfer leaves the claim
    to expire under the existing provider TTL and GC quarantine.
 
+**Bursts against one snapshot.** A worker can hold up to 16 successful
+adoptions for eight seconds each. Hits never extend that window. Each
+job pins its own read through cancellation and drain, even if the cache
+entry expires. Shutdown and lease loss invalidate outstanding pins.
+
+After verifying a fresh pack, the owner remembers one claim as a hint
+for four seconds from dispatch. It still checks both GC barriers, the
+current root and settled listing, the Repository Cell and each grant.
+The worker matches the full header including issuer incarnation, placement,
+catalog epoch, revision and inventory, plus a digest of the encoded root
+and heads. A new nonce binds every reuse to a fresh single-use confirmation.
+The selected objects can differ and always require independent verification.
+
+Only an unconfirmed HTTP 412 on reuse permits one fresh checkpoint and
+offer for the same selection. A mismatch, lost pin or failed verification
+fails closed. A local build cannot adopt a reused revision. On refusal or
+definite transport loss it needs its own fresh claim.
+
 The [one-run test](../../server/src/git/retention_tests.rs)
 budgets 8 GETs, 1 HEAD, 1 LIST and 6 PUTs through release in memory.
 Compared with a local claim, transfer adds a claim GET, a reusable clock
 PUT and HEAD, and a conditional renewal PUT. The existing page covers up
 to 64 runs. Zero runs omit the page. Excludes immutable source and pack
 reads, Cell lookups, pagination, retries and periodic renewals. No idle
-repository polling. Compare `frame_bytes` with `bytes` in the
-`Git retained local assembly completed` trace.
+repository polling. Reuse keeps the barrier and freshness reads and skips
+reader-record writes and provider clock probing. A miss can repeat those
+reads once. Compare `frame_bytes` with `bytes` in the
+`Git retained assembly completed` trace.
 
 **Process qualification.** Use the isolated loopback RustFS Fleet fixture
 and its `CRAB_HTTP_CELL_TEST_*` settings. From the repository root, after
@@ -410,7 +432,8 @@ jobs, permits or completion records.
 1. The elected owner chooses one peer from the existing Fleet observation
    of live leases, protocol compatibility, pressure and memory use. A
    billed deployment, unavailable delegation or no candidate keeps the
-   build local. The owner reserves a slot for verification before dispatch.
+   build local without creating a transferable claim or reading fresh refs.
+   The owner reserves a slot for verification before dispatch.
 2. POST the retained frame to `/internal/git/assembly/v2` over mutual TLS.
    The 40-byte prefix carries an absolute expiry and a job digest binding
    the full frame, including its unique claim revision, to the worker name
@@ -491,7 +514,11 @@ Measure peer traffic and owner CPU including the cost of verification.
 The [owner verifier](../../crates/crab-remote-git/src/pack.rs) charges the
 response file until the last reader drops it. The local staging ledger also
 admits quarantine scratch. The [Git decoder](../../crates/crab-git/src/incoming_pack/mod.rs)
-checks the trailer, entry boundaries and delta graph without fetching bases.
+reads the staged file directly. It checks the trailer, entry boundaries
+and delta graph without fetching bases, copying the pack or preparing a
+second artifact. Two transient spools keep up to 16 MiB each in memory
+and spill larger inputs to the staging volume. Scratch admission charges
+buffered bytes too.
 Both the entry count and distinct reconstructed IDs must match the owner's
 frame. The original verified file goes to the shared pack and sideband paths.
 The owner does no second generation on success.
@@ -520,6 +547,20 @@ independent of how many clients finish downloading. The worker counts
 `worker_cancelled` when it observes a stop during generation. This
 precedes draining reads and releasing the claim. A cancellation count
 alone does not prove cleanup.
+
+#### Profile peer assembly
+
+With `--trace-fetch`, read `assembly_phases` for the count and p50, p95 and
+p99 milliseconds across both nodes. Background requests and worker retries
+can change the sample count. Do not sum overlapping intervals.
+
+| Field | What it measures |
+| --- | --- |
+| `retention` | Owner snapshot checks and any registration. Fresh registrations also report `barriers`, `freshness` and `checkpoint`. |
+| `placement`, `dispatch` | Peer discovery, then time from offer to response headers. Dispatch includes the worker phases. |
+| `admission`, `confirm` | Worker decode and admission, then the single-use owner callback. |
+| `worker_proof`, `adopt` or `reuse`, `reopen`, `pack`, `worker_recheck` | Authority, retention, pinned source opening, generation and the final worker authority check. |
+| `transfer`, `verify` | Response staging and digest check, then staged file validation through exact ID comparison. |
 
 #### Prove remote execution
 

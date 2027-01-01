@@ -1,6 +1,9 @@
 //! Transfer one private claim to a worker. Only the issuing Cell owner can serve the result.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use crab_coordination::{
     read_retention::ReadRetentionLease,
@@ -80,12 +83,19 @@ async fn checkpoint(
     }
     // The client may have listed the tip before a completed sweep. Check
     // freshness inside the two barriers, then register the original view.
+    let started = Instant::now();
     let capture = Capture::observe(server, layout).await?;
+    let observed = Instant::now();
     if !view.git_capture_is_current(layout, MAX_HEADS).await? {
         return Ok(None);
     }
     let lookup = view.pointer_catalog_lookup(layout, MAX_CATALOG_BYTES)?;
+    let checked = Instant::now();
     let (owner, lease) = capture.checkpoint(layout, view, &lookup).await?;
+    tracing::debug!(target: "crab_server::git::assembly",
+        barriers_us = (observed - started).as_micros() as u64,
+        freshness_us = (checked - observed).as_micros() as u64,
+        checkpoint_us = checked.elapsed().as_micros() as u64, "Git snapshot checkpoint");
     // No issuer-side renewal task. The one-use revision remains active even
     // if the issuer exits between dispatch and the worker's conditional write.
     Ok(Some(Claim {
@@ -161,6 +171,7 @@ async fn issue(
     access: Access,
     view: &CapsuleRepositoryView,
     job: Prepared,
+    prior: Option<Claim>,
 ) -> Result<Option<Frame>, GitError> {
     if view.capsule_run_pointers().len() > MAX_RUNS {
         return Ok(None);
@@ -169,21 +180,45 @@ async fn issue(
     let (binding, selection) = job
         .into_wire(access, placement, view.git_capture_digest())
         .ok_or(GitError::Busy)?;
+    let started = Instant::now();
     let issuer = verify_owner(server, entry, access).await?;
+    let proved = Instant::now();
     let selected = view.clone();
     let sources =
         tokio::task::spawn_blocking(move || Sources::encode(&selected, &selection)).await??;
     let Some(sources) = sources else {
         return Ok(None);
     };
-    let Some(claim) = checkpoint(server, &entry.layout, view).await? else {
-        return Ok(None);
+    let encoded = Instant::now();
+    let (claim, reuse) = if let Some(prior) = prior {
+        // A hint cannot establish freshness. Preserve both GC barriers and the
+        // original settled view check. Only a worker still holding the exact
+        // private claim can accept this nonce, before it reads any sources.
+        let capture = Capture::observe(server, &entry.layout).await?;
+        if !view
+            .git_capture_is_current(&entry.layout, MAX_HEADS)
+            .await?
+        {
+            return Ok(None);
+        }
+        capture.validate().await?;
+        (prior, Some(uuid::Uuid::now_v7()))
+    } else {
+        let Some(claim) = checkpoint(server, &entry.layout, view).await? else {
+            return Ok(None);
+        };
+        (claim, None)
     };
+    tracing::debug!(target: "crab_server::git::assembly",
+        owner_proof_us = (proved - started).as_micros() as u64,
+        encode_us = (encoded - proved).as_micros() as u64,
+        retention_us = encoded.elapsed().as_micros() as u64, "Git snapshot retained");
     Ok(Some(sources.seal(
         binding,
         issuer,
         entry.ownership_epoch,
         claim,
+        reuse,
     )?))
 }
 
@@ -214,6 +249,7 @@ async fn generate(
     snapshot: &Snapshot,
     stop: &CancellationToken,
 ) -> Result<GeneratedPack, GitError> {
+    let started = Instant::now();
     let view = snapshot.reopen(entry).await?;
     let selection = &snapshot.selection;
     let options = upload_pack_repository_options()?.without_ref_namespace(ACTIONS_EVENTS);
@@ -226,6 +262,7 @@ async fn generate(
         stop,
     )
     .await?;
+    let opened = Instant::now();
     let pack = reader
         .generate_pack_with_bases(
             &selection.objects,
@@ -236,6 +273,9 @@ async fn generate(
             stop,
         )
         .await?;
+    tracing::debug!(target: "crab_server::git::assembly",
+        reopen_us = (opened - started).as_micros() as u64,
+        pack_us = opened.elapsed().as_micros() as u64, "Git worker generated pack");
     if pack.object_count() as usize != selection.objects.len() {
         return Err(GitError::Busy);
     }
@@ -248,12 +288,13 @@ async fn worker(
     cancel: &CancellationToken,
 ) -> Result<GeneratedPack, GitError> {
     let snapshot = tokio::task::spawn_blocking(move || frame.decode()).await??;
-    build(server, snapshot, cancel).await
+    build(server, snapshot, None, cancel).await
 }
 
 pub(super) async fn build(
     server: &Server,
     snapshot: Snapshot,
+    prior: Option<RetainedRead>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedPack, GitError> {
     let header = &snapshot.header;
@@ -261,17 +302,33 @@ pub(super) async fn build(
         .repositories
         .by_id(header.binding.repository)
         .ok_or(GitError::Busy)?;
+    let started = Instant::now();
     verify_issuer(server, &entry, header).await?;
+    let checked = Instant::now();
     if cancel.is_cancelled() {
         return Err(GitError::Cancelled);
     }
-    let retained = adopt(&server.content_retention, &entry.layout, &header.claim).await?;
-    run_pinned(&retained, cancel, async |stop| {
+    let retained = match (prior, header.reuse) {
+        (Some(retained), Some(_)) => retained,
+        (None, None) => adopt(&server.content_retention, &entry.layout, &header.claim).await?,
+        _ => return Err(GitError::Busy),
+    };
+    tracing::debug!(target: "crab_server::git::assembly",
+        worker_proof_us = (checked - started).as_micros() as u64,
+        reused = header.reuse.is_some(), adopt_us = checked.elapsed().as_micros() as u64, "Git worker adopted claim");
+    let pack = run_pinned(&retained, cancel, async |stop| {
         let pack = generate(server, &entry, &snapshot, &stop).await?;
+        let recheck = Instant::now();
         verify_issuer(server, &entry, header).await?;
+        tracing::debug!(target: "crab_server::git::assembly",
+            worker_recheck_us = recheck.elapsed().as_micros() as u64, "Git worker checked owner");
         Ok(pack)
     })
-    .await
+    .await?;
+    if header.reuse.is_none() && !server.owns_repository(&header.issuer) {
+        server.pack_dispatch.keep(&snapshot, retained);
+    }
+    Ok(pack)
 }
 
 pub(super) async fn execute(
@@ -283,22 +340,38 @@ pub(super) async fn execute(
     cancel: &CancellationToken,
 ) -> Result<Option<GeneratedPack>, GitError> {
     run_until_stopped(cancel, &server.cancellation, async |stop| {
-        let Some(frame) = issue(server, entry, access, view, job.clone()).await? else {
+        // Without a peer, the local builder can use its live view. Issuing a
+        // transferable claim here would make a cached clone wait on the origin.
+        let Some(peer) = super::dispatch::target(server, &stop).await? else {
             return Ok(None);
         };
+        let hint = server.pack_dispatch.hint(job.binding);
+        let mut reused = hint.is_some();
+        let Some(mut frame) = issue(server, entry, access, view, job.clone(), hint).await? else {
+            return Ok(None);
+        };
+        let mut outcome = super::dispatch::offer(server, &peer, &frame, &stop).await?;
+        // An expired or evicted hint can miss only before confirmation. Try
+        // the same selection once with its own checkpoint. Never re-adopt a
+        // worker's revision or retry a failed verification.
+        if reused && matches!(outcome, Outcome::Miss) && !stop.is_cancelled() {
+            frame = issue(server, entry, access, view, job.clone(), None)
+                .await?.ok_or(GitError::Busy)?;
+            reused = false;
+            outcome = super::dispatch::offer(server, &peer, &frame, &stop).await?;
+        }
         let frame_bytes = frame.bytes.len();
-        let (pack, event) = match super::dispatch::offer(server, &frame, &stop).await? {
+        let (pack, event) = match outcome {
             Outcome::Verified(pack) => (pack, Some(AssemblyEvent::Completed)),
-            Outcome::Local => (worker(server, frame, &stop).await?, None),
-            Outcome::Lost => {
-                // Confirmation may have raced the disconnect. Never reuse
-                // that claim or switch to a newer capture on a retry.
+            Outcome::Local if !reused => (worker(server, frame, &stop).await?, None),
+            Outcome::Local | Outcome::Lost => {
                 if stop.is_cancelled() {
                     return Err(GitError::Cancelled);
                 }
-                let fresh = issue(server, entry, access, view, job).await?.ok_or(GitError::Busy)?;
+                let fresh = issue(server, entry, access, view, job, None).await?.ok_or(GitError::Busy)?;
                 (worker(server, fresh, &stop).await?, Some(AssemblyEvent::Rebuilt))
             }
+            Outcome::Miss => return Err(GitError::Busy),
         };
         verify_owner(server, entry, access).await?;
         if let Some(event) = event {

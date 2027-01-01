@@ -423,6 +423,34 @@ def fetch_trace(lines):
     return result
 
 
+def assembly_phases(lines):
+    """Aggregate stage timings across both nodes. Dispatch includes worker time."""
+    phases = {
+        b"Git snapshot retained": ("owner_proof", "encode", "retention"),
+        b"Git snapshot checkpoint": ("barriers", "freshness", "checkpoint"),
+        b"Git peer discovery finished": ("placement",),
+        b"Git peer returned headers": ("dispatch",),
+        b"Git worker admitted offer": ("admission", "confirm"),
+        b"Git worker adopted claim": ("worker_proof", "adopt"),
+        b"Git worker generated pack": ("reopen", "pack"),
+        b"Git worker checked owner": ("worker_recheck",),
+        b"Git response verified": ("transfer", "verify"),
+    }
+    samples = {}
+    for line in lines:
+        for label, fields in phases.items():
+            if label not in line:
+                continue
+            for field in fields:
+                value = re.search(rb"\b" + field.encode() + rb"_us=(\d+)\b", line)
+                if not value:
+                    raise ValueError(f"Missing assembly timing for {field}")
+                name = "reuse" if field == "adopt" and b"reused=true" in line else field
+                samples.setdefault(name, []).append(int(value[1]) / 1000)
+            break
+    return {name: dict(count=len(values), ms=percentiles(values)) for name, values in samples.items()}
+
+
 def assembly_trace(lines, routes, *, required):
     """Count owner and worker events in the same window as the producers, without job or repository IDs."""
     events = Counter()
@@ -506,7 +534,9 @@ def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anony
         metrics.update(upload_pack_http_200=len(uploads), upload_pack_ms=percentiles(uploads))
     if trace is not None:
         length = os.fstat(trace.fileno()).st_size - start_offset
-        metrics["fetch_trace"] = fetch_trace(os.pread(trace.fileno(), length, start_offset).splitlines())
+        lines = os.pread(trace.fileno(), length, start_offset).splitlines()
+        metrics["fetch_trace"] = fetch_trace(lines)
+        metrics["assembly_phases"] = assembly_phases(lines)
     return metrics
 
 
@@ -599,6 +629,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             counts.update(server_events(lines))
             if args.trace_fetch:
                 metrics["fetch_trace"] = fetch_trace(lines)
+                metrics["assembly_phases"] = assembly_phases(lines)
                 metrics["assembly_events"] = assembly_trace(
                     lines, metrics["fetch_trace"], required=args.require_remote_assembly)
             durations = traffic.storage_ms[storage_start:]
@@ -800,7 +831,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
     if args.append_requests is not None:
         env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
     if args.trace_fetch:
-        env["RUST_LOG"] += ",crab_server::git::assembly=debug"
+        env["RUST_LOG"] += ",crab_server::git::assembly=debug,crab_remote_git::pack=debug"
     if args.trace_replication or args.append_requests is not None:
         env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
     with (

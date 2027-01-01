@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import qualify_forgemark
 from benchmark_forgemark import (
-    accepted_groups, assembly_trace, backend, benchmark, failure_counts, fetch_trace, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
+    accepted_groups, assembly_phases, assembly_trace, backend, benchmark, failure_counts, fetch_trace, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
     receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
@@ -39,6 +39,23 @@ class PushCostsTest(unittest.TestCase):
         ):
             hosted(None, {}, None, scenario=None, run_client=None, args=args)
         self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
+    def test_assembly_trace_separates_reuse_transfer_and_verification(self):
+        summary = assembly_phases([
+            b"Git worker adopted claim worker_proof_us=10 reused=false adopt_us=28000",
+            b"Git worker adopted claim worker_proof_us=24 reused=true adopt_us=1",
+            b"Git response verified transfer_us=4000 verify_us=10500 private_us=19",
+            b"unrelated request transfer_us=100",
+        ])
+        self.assertEqual(summary, {
+            "worker_proof": dict(count=2, ms=[0.01, 0.024, 0.024]),
+            "adopt": dict(count=1, ms=[28.0] * 3),
+            "reuse": dict(count=1, ms=[0.001] * 3),
+            "transfer": dict(count=1, ms=[4.0] * 3),
+            "verify": dict(count=1, ms=[10.5] * 3),
+        })
+        with self.assertRaisesRegex(ValueError, "verify"):
+            assembly_phases([b"Git response verified transfer_us=1"])
 
     def test_remote_assembly_requires_verified_generation_for_each_producer(self):
         phases = [b'Git fetch phase completed route="local" phase="write" elapsed_us=40']

@@ -72,12 +72,16 @@ async fn issuer_process() {
         })
         .await
         .unwrap();
-        let frame = issue(server, &entry, access, &view, job)
+        let frame = issue(server, &entry, access, &view, job, None)
             .await
             .unwrap()
             .unwrap();
         let cancel = CancellationToken::new();
-        let Outcome::Verified(pack) = crate::git::dispatch::offer(server, &frame, &cancel)
+        let target = crate::git::dispatch::target(server, &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let Outcome::Verified(pack) = crate::git::dispatch::offer(server, &target, &frame, &cancel)
             .await
             .unwrap()
         else {
@@ -109,7 +113,7 @@ async fn issuer_process() {
         issuer.stop(ShutdownMode::Preserve).await;
         return;
     }
-    let frame = issue(server, &entry, access, &view, job)
+    let frame = issue(server, &entry, access, &view, job, None)
         .await
         .unwrap()
         .unwrap();
@@ -309,20 +313,23 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     let transfers = &worker_server.transfer_admission;
     let capacity = transfers.local_capacity();
     let full = transfers.local.try_acquire_many(capacity as u32).unwrap();
-    let frame = issue(server, &entry, access, &view, job.clone())
+    let frame = issue(server, &entry, access, &view, job.clone(), None)
         .await
         .unwrap()
         .unwrap();
     let cancel = CancellationToken::new();
+    let target = dispatch::target(server, &cancel).await.unwrap().unwrap();
     assert!(matches!(
-        dispatch::offer(server, &frame, &cancel).await.unwrap(),
+        dispatch::offer(server, &target, &frame, &cancel)
+            .await
+            .unwrap(),
         Outcome::Local
     ));
     drop(full);
     // Leave the owner's object cache cold until after the remote success.
     let declined = frame;
 
-    let frame = issue(server, &entry, access, &view, job.clone())
+    let frame = issue(server, &entry, access, &view, job.clone(), None)
         .await
         .unwrap()
         .unwrap();
@@ -339,7 +346,10 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
         assert!(transfers.available_permits() < capacity);
         cancel.cancel();
     };
-    let (result, ()) = tokio::join!(dispatch::offer(server, &frame, &cancel), disconnect);
+    let (result, ()) = tokio::join!(
+        dispatch::offer(server, &target, &frame, &cancel),
+        disconnect
+    );
     assert!(matches!(result, Err(GitError::Cancelled)));
     requests.release();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -362,7 +372,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
             .any(|(verb, path)| *verb == "GET" && path.ends_with(run.as_ref()))
     };
     owner_reads.take();
-    let pack = execute(server, &entry, access, &view, job, &cancel)
+    let pack = execute(server, &entry, access, &view, job.clone(), &cancel)
         .await
         .unwrap()
         .unwrap();
@@ -382,6 +392,55 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
             .any(|line| line == r#"crab_git_assembly_events_total{event="rebuilt_local"} 0"#)
     );
     drop(pack);
+    // A second authenticated job can borrow this worker's live lease, but
+    // must not adopt the same provider revision again, even after eviction.
+    let hint = server.pack_dispatch.hint(job.binding).unwrap();
+    let mut other_epoch = job.binding;
+    other_epoch.epoch += 1;
+    assert!(server.pack_dispatch.hint(other_epoch).is_none());
+    let offer = async || {
+        issue(
+            server,
+            &entry,
+            access,
+            &view,
+            job.clone(),
+            Some(hint.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    requests.take();
+    owner_reads.take();
+    let second = offer().await;
+    let third = offer().await;
+    assert_ne!(second.expected, third.expected);
+    assert!(matches!(
+        dispatch::offer(server, &target, &second, &cancel)
+            .await
+            .unwrap(),
+        Outcome::Verified(_)
+    ));
+    assert!(worker(server, second, &cancel).await.is_err());
+    for (verb, path) in owner_reads.take().into_iter().chain(requests.take()) {
+        assert!(
+            !(verb == "PUT" && path.contains("/v2/readers/")),
+            "unexpected registration"
+        );
+    }
+    let mut wrong = hint.clone();
+    wrong.owner = blake3::hash(b"absent").to_hex().to_string();
+    let missing = issue(server, &entry, access, &view, job.clone(), Some(wrong))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        dispatch::offer(server, &target, &missing, &cancel)
+            .await
+            .unwrap(),
+        Outcome::Miss
+    ));
     // The unconfirmed job still allows local adoption. This positive
     // control also proves the recorder would see an owner rebuild.
     drop(worker(server, declined, &cancel).await.unwrap());

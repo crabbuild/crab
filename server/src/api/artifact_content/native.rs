@@ -73,7 +73,7 @@ impl Capture {
         })
     }
 
-    async fn validate(&self) -> Result<(), ReadError> {
+    pub(crate) async fn validate(&self) -> Result<(), ReadError> {
         tokio::try_join!(self.repository.validate(), self.global.validate())?;
         Ok(())
     }

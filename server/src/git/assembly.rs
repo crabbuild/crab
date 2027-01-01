@@ -117,7 +117,7 @@ pub(super) struct Selection {
 pub(super) struct Prepared {
     pub(super) bytes: usize,
     #[cfg(feature = "git-assembly-qualification")]
-    binding: Binding,
+    pub(super) binding: Binding,
     #[cfg(feature = "git-assembly-qualification")]
     wire: bytes::Bytes,
 }

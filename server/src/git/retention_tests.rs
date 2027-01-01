@@ -155,7 +155,7 @@ async fn worker_reopens_after_issuer_shutdown_and_repack_without_live_ref_reads(
         .layout
         .capsule_path(view.capsule_run_pointers()[0].hash());
     let job = prepare(&entry, access, &view, objects.clone()).await;
-    let frame = issue(&server, &entry, access, &view, job)
+    let frame = issue(&server, &entry, access, &view, job, None)
         .await
         .unwrap()
         .unwrap();
@@ -212,7 +212,7 @@ async fn a_missing_retained_run_cannot_be_replaced_by_the_repacked_tip() {
     let view = open(layout).await;
     let path = layout.capsule_path(view.capsule_run_pointers()[0].hash());
     let job = prepare(&entry, access, &view, objects).await;
-    let frame = issue(&server, &entry, access, &view, job)
+    let frame = issue(&server, &entry, access, &view, job, None)
         .await
         .unwrap()
         .unwrap();
@@ -236,7 +236,7 @@ async fn worker_rejects_damaged_frames_and_stale_proofs_before_adoption() {
     let objects = publish(&entry.layout).await;
     let view = open(&entry.layout).await;
     let job = prepare(&entry, access, &view, objects).await;
-    let frame = issue(&server, &entry, access, &view, job)
+    let frame = issue(&server, &entry, access, &view, job, None)
         .await
         .unwrap()
         .unwrap();
@@ -462,10 +462,17 @@ async fn handoff_fences_the_old_result_even_with_a_live_claim() {
     let view = open(&entry.layout).await;
     let job = prepare(&entry, access, &view, objects.clone()).await;
     let cancel = CancellationToken::new();
-    let pack = execute(&server, &entry, access, &view, job, &cancel)
+    assert!(
+        execute(&server, &entry, access, &view, job.clone(), &cancel)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let frame = issue(&server, &entry, access, &view, job, None)
         .await
         .unwrap()
         .unwrap();
+    let pack = worker(&server, frame, &cancel).await.unwrap();
     assert_eq!(pack.object_count() as usize, objects.len());
     drop(pack);
     let stale = Access::Owner {

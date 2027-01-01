@@ -26,20 +26,23 @@ const MAX_HEADER: usize = 16 << 10;
 pub(super) const MAX_FRAME: usize = 8 + MAX_HEADER + MAX_BODY;
 const MAGIC: &[u8; 4] = b"CGS\x01";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Claim {
     pub(super) owner: String,
     pub(super) revision: ReadRetentionRevision,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Header {
     pub(super) binding: Binding,
     pub(super) issuer: OwnerProof,
     pub(super) catalog_epoch: u32,
     pub(super) claim: Claim,
+    // Each reuse is a new authenticated offer, even for equal selections
+    // within one clock tick. It can never consume the old provider revision.
+    pub(super) reuse: Option<uuid::Uuid>,
     e_tag: Option<String>,
     version: Option<String>,
     heads: usize,
@@ -110,12 +113,14 @@ impl Sources {
         issuer: OwnerProof,
         catalog_epoch: u32,
         claim: Claim,
+        reuse: Option<uuid::Uuid>,
     ) -> Result<Frame, GitError> {
         let header = Header {
             binding,
             issuer,
             catalog_epoch,
             claim,
+            reuse,
             e_tag: self.tag.e_tag,
             version: self.tag.version,
             heads: self.heads,
@@ -157,6 +162,7 @@ fn field<'a>(input: &mut &'a [u8], max: usize) -> Result<&'a [u8], GitError> {
 pub(super) struct Snapshot {
     pub(super) header: Header,
     pub(super) selection: Selection,
+    pub(super) sources: blake3::Hash,
     root: RootSnapshot,
     heads: Vec<CapsuleRefHead>,
 }
@@ -168,7 +174,7 @@ impl Frame {
         }
         let mut body = self.bytes.strip_prefix(MAGIC).ok_or(GitError::Busy)?;
         let encoded = field(&mut body, MAX_HEADER)?;
-        let mut header: Header = serde_json::from_slice(encoded).map_err(crate::Error::from)?;
+        let header: Header = serde_json::from_slice(encoded).map_err(crate::Error::from)?;
         // Nested Cell proofs also travel in other protocols. Require their exact
         // encoding here so an older worker cannot silently ignore added fields.
         if serde_json::to_vec(&header).map_err(crate::Error::from)? != encoded
@@ -179,9 +185,10 @@ impl Frame {
         {
             return Err(GitError::Busy);
         }
+        let sources = body;
         let tag = ETag {
-            e_tag: header.e_tag.take(),
-            version: header.version.take(),
+            e_tag: header.e_tag.clone(),
+            version: header.version.clone(),
         };
         let root = RootSnapshot::from_provider_observation(
             Bytes::copy_from_slice(field(&mut body, MAX_BODY)?),
@@ -204,6 +211,9 @@ impl Frame {
         Ok(Snapshot {
             header,
             selection,
+            // Compare the exact encoded root and heads before reading a retained
+            // run. Only the selected objects may change between these offers.
+            sources: blake3::hash(&sources[..sources.len() - body.len()]),
             root,
             heads,
         })
