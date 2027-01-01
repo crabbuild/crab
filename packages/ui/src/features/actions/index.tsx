@@ -75,6 +75,7 @@ import {
   Package,
   GitBranch,
   GitCommitHorizontal,
+  Network,
   Workflow,
 } from "lucide-react";
 import { Link } from "@/components/navigation/link";
@@ -300,12 +301,14 @@ function WorkflowForm({
   form: defaultForm,
   submission,
   change,
+  onPreview,
 }: Props & {
   path: string;
   commit: string;
   form?: DispatchForm;
   submission?: Submission;
   change: ReturnType<typeof dispatchJournal>["change"];
+  onPreview?: (plan: Preview, event: string) => void;
 }) {
   const [ref, setRef] = useState(submission?.body.ref ?? "");
   const refs = useRequest<Refs>(
@@ -484,6 +487,7 @@ function WorkflowForm({
           return;
         }
         setPreview(plan);
+        onPreview?.(plan, event);
         return;
       }
       if (!request || response.status !== 202) throw new Error();
@@ -966,6 +970,76 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   const form = selected ? discovery?.dispatch_forms[selected] : undefined;
   const commit = submission?.body.expected_commit ?? discovery?.commit;
   const manual = !!(form && "inputs" in form);
+  const [inlinePreview, setInlinePreview] = useState<{
+    path: string;
+    plan: Preview;
+    event: string;
+    selectedJob?: string;
+  }>();
+  const [visualizing, setVisualizing] = useState(false);
+  const [visualizeError, setVisualizeError] = useState<string>();
+  const captureVisualize = useRequestLifetime({
+    scope: repo.id,
+    route: true,
+    reset: () => setVisualizing(false),
+  });
+  async function visualizeSelected() {
+    if (!selected || !commit) return;
+    const filename = selected.split("/").at(-1);
+    if (!filename) return;
+    const event = manual ? "workflow_dispatch" : "push";
+    const body = manual
+      ? { event: "workflow_dispatch", inputs: {} }
+      : { event: "push", branch: "main" };
+    const lifetime = captureVisualize();
+    setVisualizing(true);
+    setVisualizeError(undefined);
+    try {
+      const response = await lifetime.fetch(
+        endpoint(
+          repo,
+          `actions/workflows/${encodeURIComponent(filename)}/plan`,
+        ),
+        {
+          method: "POST",
+          headers: headers(repo, csrf),
+          body: JSON.stringify(body),
+        },
+      );
+      if (!lifetime.current()) return;
+      if (response.status === 422) {
+        const detail = await lifetime.read(() => response.json());
+        if (!lifetime.current()) return;
+        setVisualizeError(
+          [detail?.reason, detail?.remediation].filter(Boolean).join(" ") ||
+            "This workflow cannot be previewed with default event settings. Try Preview workflow options.",
+        );
+        return;
+      }
+      if (!response.ok) {
+        setVisualizeError(
+          `Could not load workflow graph (HTTP ${response.status}).`,
+        );
+        return;
+      }
+      const plan: Preview = await lifetime.read(() => response.json());
+      if (!lifetime.current()) return;
+      setInlinePreview({
+        path: selected,
+        plan,
+        event,
+        selectedJob: plan.jobs[0]?.id,
+      });
+    } catch {
+      if (lifetime.current()) {
+        setVisualizeError("Could not load workflow graph.");
+      }
+    } finally {
+      if (lifetime.current()) setVisualizing(false);
+    }
+  }
+  const activePreview =
+    selected && inlinePreview?.path === selected ? inlinePreview : undefined;
   return (
     <RepositoryWorkspace
       label="Actions navigation"
@@ -1147,50 +1221,111 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                       "Preview which jobs run for an event."
                     )}
                   </span>
-                  <Popover key={selected} defaultOpen={!!submission}>
-                    <PopoverTrigger asChild>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        aria-label={
-                          submission
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={visualizing}
+                      onClick={visualizeSelected}
+                    >
+                      <Network data-icon="inline-start" size={14} />
+                      {visualizing ? "Loading graph…" : "Visualize workflow"}
+                    </Button>
+                    <Popover key={selected} defaultOpen={!!submission}>
+                      <PopoverTrigger asChild>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          aria-label={
+                            submission
+                              ? "Review saved submission"
+                              : manual
+                                ? "Run workflow options"
+                                : "Preview workflow options"
+                          }
+                        >
+                          {submission
                             ? "Review saved submission"
                             : manual
-                              ? "Run workflow options"
-                              : "Preview workflow options"
-                        }
+                              ? "Run workflow"
+                              : "Preview workflow"}{" "}
+                          <ChevronDown size={14} />
+                        </Button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        aria-label="Workflow options"
+                        align="end"
+                        collisionPadding={12}
+                        className="max-h-[min(76vh,var(--radix-popover-content-available-height))] w-[min(23rem,calc(100vw-24px))] overflow-y-auto p-0 shadow-xl"
                       >
-                        {submission
-                          ? "Review saved submission"
-                          : manual
-                            ? "Run workflow"
-                            : "Preview workflow"}{" "}
-                        <ChevronDown size={14} />
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverContent
-                      aria-label="Workflow options"
-                      align="end"
-                      collisionPadding={12}
-                      className="max-h-[min(76vh,var(--radix-popover-content-available-height))] w-[min(23rem,calc(100vw-24px))] overflow-y-auto p-0 shadow-xl"
-                    >
-                      <WorkflowForm
-                        repo={repo}
-                        csrf={csrf}
-                        path={selected}
-                        commit={commit}
-                        form={form}
-                        submission={submission}
-                        change={change}
-                      />
-                    </PopoverContent>
-                  </Popover>
+                        <WorkflowForm
+                          repo={repo}
+                          csrf={csrf}
+                          path={selected}
+                          commit={commit}
+                          form={form}
+                          submission={submission}
+                          change={change}
+                          onPreview={(plan, event) => {
+                            setVisualizeError(undefined);
+                            setInlinePreview({
+                              path: selected,
+                              plan,
+                              event,
+                              selectedJob: plan.jobs[0]?.id,
+                            });
+                          }}
+                        />
+                      </PopoverContent>
+                    </Popover>
+                  </div>
                 </div>
               ) : (
                 <p className="text-sm text-muted-foreground">
                   Dispatch requires write access to an active repository.
                 </p>
               ))}
+            {selected && visualizeError && (
+              <p
+                role="alert"
+                className="rounded-lg border border-destructive/30 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+              >
+                {visualizeError}
+              </p>
+            )}
+            {activePreview && (
+              <div className="grid min-w-0 gap-2">
+                {activePreview.plan.matched &&
+                activePreview.plan.jobs.length > 0 ? (
+                  <JobGraph
+                    jobs={activePreview.plan.jobs}
+                    selected={
+                      activePreview.plan.jobs.find(
+                        (j) => j.id === activePreview.selectedJob,
+                      ) ?? activePreview.plan.jobs[0]
+                    }
+                    select={(jobId) =>
+                      setInlinePreview((prev) =>
+                        prev ? { ...prev, selectedJob: jobId } : prev,
+                      )
+                    }
+                    workflowPath={activePreview.path}
+                    trigger={activePreview.event}
+                    mode="preview"
+                  />
+                ) : (
+                  <p
+                    role="status"
+                    className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground"
+                  >
+                    This event ({activePreview.event}) does not match{" "}
+                    {activePreview.path.split("/").at(-1)}. Open{" "}
+                    <strong>Preview workflow</strong> to pick another event or
+                    branch.
+                  </p>
+                )}
+              </div>
+            )}
             {!before && !filters.narrowed && (
               <Skipped repo={repo} workflow={selectedPath} />
             )}
@@ -1901,6 +2036,24 @@ function Run({ repo, csrf, id }: Props & { id: string }) {
                           selected={selected}
                           executing={data.executor_jobs}
                           select={selectJob}
+                          workflowPath={data.run.path}
+                          trigger={
+                            data.run.pull
+                              ? typeof data.run.pull.activity === "object"
+                                ? "merge_group"
+                                : "pull_request"
+                              : data.run.schedule
+                                ? "schedule"
+                                : data.run.push
+                                  ? "push"
+                                  : "workflow_dispatch"
+                          }
+                          waitingJobs={data.waiting_jobs}
+                          reusedJobs={data.reused_jobs}
+                          onFocusJob={(name) => {
+                            selectJob(name);
+                            expand(true);
+                          }}
                         />
                       )}
                       {!!failedJobs.length && (
