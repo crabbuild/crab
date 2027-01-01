@@ -17,17 +17,10 @@ Open **Browse datasets** in the catalog or visit `/-/datasets`. Combine filters 
 2. Select a revision, configuration and split. Open **Dataset card** for the description. The upstream commit recorded under **Import provenance** can differ from the Crab commit.
 3. Expand **Dataset overview** in **Rows**. Check the row count and converted Parquet size. A dash means no measurement is available. **Files only** means the split has no viewer.
 
-<PathTrace view="records"
-  title="Pick a Data Studio view"
-  steps={[
-    ["Table","Rows","Inspect a source record, follow a media path or check class labels at this commit."],
-    ["Database","SQL","Aggregate the selected data. Check the engine and scan mode before interpreting totals."],
-    ["Braces","Python","Prototype an analysis against the browser sample, then copy a full-split loader for your training job."],
-  ]}
-/>
-
 ## Verify preparation
 
 If a split is preparing, inspect the revision, attempt and verified shard count. Readers can choose **Check status**. A retrying worker resumes automatically. After cancellation or failure, a writer can **Retry preparation** at the same commit. A source error needs a corrected commit.
+
+Check the SQL engine and scan mode before interpreting totals. Python runs on a browser sample. For training, copy the loader for the full split.
 
 Copy the adjacent commit link before sharing your [row view](/docs/server/datasets/rows), [SQL result](/docs/server/datasets/sql) or [Python sample](/docs/server/datasets/python). A teammate needs repository access to open it.

@@ -13,7 +13,7 @@ concepts:
   ["parameter diff", "metric diff", "precision-recall curve", "review evidence"]
 prerequisites: ["Run an ML experiment sweep without dirtying your workspace"]
 outcome: "Produce reviewable evidence that connects model inputs, scalar outcomes, and curve behavior across revisions."
-diagramType: "Interactive metric matrix"
+diagramType: "Interactive fraud review threshold"
 knowledgeCheck:
   question: "Why should a model review include both parameter and metric diffs?"
   options:
@@ -28,9 +28,17 @@ meta:
   audience: "ML reviewers and CI owners evaluating candidate quality."
 ---
 
+import { ModelReview } from "@/app/use-cases/model-review"
+
 The best recall in a sweep is not automatically the best production model. Fraud systems trade recall against customer friction, precision, latency, and policy thresholds. Review should connect the exact inputs to scalar metrics and curve behavior.
 
-<MlExperimentSweepExplorer />
+A reviewer can inspect eight payments per shift. Lower the cutoff from 60 to 56 on this sample of 20 purchases. How many extra fraud cases would you catch, and how many extra reviews would that require?
+
+<div id="practice" className="not-prose my-7">
+  <ModelReview />
+</div>
+
+At 56 the queue grows from seven to nine. One of the two extra purchases is fraud. Pair the new recall with the staffing cost in your review.
 
 ## Declare stable evidence paths
 

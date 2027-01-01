@@ -20,7 +20,6 @@ A CI connection asks a provider to start a configured build for a ready pull req
 <GuideExample
   title="Follow a candidate build"
   kind="shell"
-  flow={["Candidate", "CI runner", "Checks"]}
   examples={[
     ["Fetch", "git fetch origin refs/crab/merge-queue/42", "Use a prepared candidate and the actual pull request number. The input is separate from your pinned pipeline definition."],
     ["Verify", "git show --no-patch --format='%H %P' FETCH_HEAD", "Compare the fetched commit with the candidate SHA in Checks. Stop if the comparison has changed."],

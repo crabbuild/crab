@@ -24,15 +24,6 @@ git ls-remote origin refs/heads/docs/survey
 
 Compare the returned ID with `git rev-parse HEAD`. The first push creates the branch. Edit and commit your changes, then run `git push` again. Select the branch in **Code** and [compare it with the base](/docs/server/collaboration/pull-requests).
 
-<PathTrace view="history"
-  title="From a commit to a shared branch"
-  steps={[
-    ["FileCheck","Commit","A commit ID selects the exact snapshot that you tested."],
-    ["GitBranch","Topic branch","A branch name can move as you push more commits."],
-    ["Lock","Ref policy","Crab checks matching rules before publishing the new tip."],
-  ]}
-/>
-
 ## Ref changes
 
 | Operation | Guard |

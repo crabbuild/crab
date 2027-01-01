@@ -14,18 +14,11 @@ Use an organization for repositories that should remain with a team when contrib
 ## Create a workspace
 
 1. Choose **New organization** from the **+** menu or open `/-/organizations/new`.
-2. Choose a handle, display name and description. Check the handle carefully. It becomes the public namespace, and creating the organization makes you its first owner.
+2. Choose a handle, display name and description. Check the handle carefully. Creating the organization makes you its first owner.
 3. Invite a teammate by their public username. Have them accept the invitation using the intended account.
 4. In **Settings → Member privileges**, review who can create repositories and which visibility choices they can use.
 
-<PathTrace view="records"
-  title="Who owns the project?"
-  steps={[
-    ["Users","Organization","The public handle defines the namespace. The organization UUID identifies it to APIs."],
-    ["KeyRound","Membership","An accepted invitation creates membership with the assigned role."],
-    ["FolderGit2","Repository","Base permissions, team grants and direct grants determine project access."],
-  ]}
-/>
+Use the organization UUID for API calls. The handle identifies the public namespace.
 
 ## Choose the default access
 

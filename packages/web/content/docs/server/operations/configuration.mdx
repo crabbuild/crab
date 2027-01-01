@@ -27,7 +27,6 @@ Use the installed server binary with the deployment configuration and workload c
 <GuideExample
   title="Check the service before starting"
   kind="shell"
-  flow={["Config", "Workload", "Storage root"]}
   examples={[
     ["Storage", "crab-server --config /etc/crab/server.toml storage-probe", "Check that the deployment identity can access the configured root."],
     ["Capacity", "crab-server --config /etc/crab/server.toml cells capacity --json", "Review the startup budget before allocating workloads."],

@@ -25,7 +25,6 @@ Check the name, version and publish configuration in `package.json`. Set `REGIST
 <GuideExample
   title="Check the package before releasing"
   kind="shell"
-  flow={["Files","Tarball","Lockfile"]}
   examples={[
     ["Inspect","npm pack --dry-run","Inspect included files and remove secrets or private test fixtures before publishing."],
     ["Publish","npm publish --registry=\"$REGISTRY\"","Use a write token and confirm the target registry first."],

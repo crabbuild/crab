@@ -18,7 +18,6 @@ The native routes below use a sample repository. Substitute the actual full comm
 <GuideExample
   title="Follow check run requests"
   kind="request"
-  flow={["Scanner", "Check run", "Review"]}
   examples={[
     ["Create", "POST /api/repos/team/field-notes/check-runs", "Record the returned run ID and keep the exact commit sent by your scanner."],
     ["Update", "PATCH /api/repos/team/field-notes/commits/{sha}/check-runs/{id}", "Substitute the full revision and the run ID. Use the same reporter for the update."],

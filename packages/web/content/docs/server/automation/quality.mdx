@@ -15,16 +15,7 @@ Start with a trusted revision. Decide what change is unacceptable and choose a t
 
 Open **Datasets → Profile → Quality report** on a complete, nonempty profile with explicit JSONL or Parquet paths. Under **Require a quality check**, choose the allowed increase in missing values and maximum decrease in rows. Run the duplicate check first if uniqueness matters.
 
-Review the downloaded workflow before committing it to the default branch. With an approved [Crab Actions](/docs/server/automation/actions) runner, preview the pull request and schedule plans separately. Require the approved workflow identity and open a test change that removes a field. Verify that the merge is blocked, then restore the field and check the new result.
-
-<PathTrace
-  title="From trusted baseline to decision"
-  steps={[
-    ["ChartColumn","Baseline","Review field coverage, row counts and missing values on a known good revision."],
-    ["Table","Candidate","Run the approved rules against the proposed data. Keep rule changes under separate review."],
-    ["Lock","Policy","Confirm that a failed check actually blocks the target branch."],
-  ]}
-/>
+Review the downloaded workflow separately from the proposed data before committing it to the default branch. With an approved [Crab Actions](/docs/server/automation/actions) runner, preview the pull request and schedule plans separately. Require the approved workflow identity and open a test change that removes a field. Verify that the merge is blocked, then restore the field and check the new result.
 
 ## Table rules
 

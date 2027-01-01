@@ -35,6 +35,8 @@ meta:
 
 This cookbook closes the loop on the fraud-detection series. It covers every **public** command form exposed by the current Rust CLI under `run`, `repro`, `stage`, `freeze`, `unfreeze`, `workflow`, `exp`, `queue`, `params`, `metrics`, `plots`, and `artifacts`.
 
+<p id="practice"><strong>A colleague sends an experiment ID and asks for the measured improvement.</strong> Look up the experiment comparison command first, then find the evidence commands for reviewing the recorded metrics.</p>
+
 <WorkflowCommandAtlas />
 
 `crab data workflow checkpoint` is deliberately absent. It is a hidden stage-to-supervisor control protocol, not a user command. Aliases such as `crab exp list` → `crab exp ls` and `crab exp branch` → `crab exp promote` do not add a second behavior boundary.

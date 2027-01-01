@@ -15,14 +15,7 @@ Under **Settings & Policy**, check the committed payload quota, current usage an
 
 A pause blocks uploads, tag changes, yanks, deletes, restores and retention. Coordinate with maintainers before enabling it. Under **Pause content writes**, save the change. Reload to verify **Writes paused**. Pull a known digest and allow in-flight requests to settle. A previously committed write can report success after the pause.
 
-<PathTrace view="records"
-  title="Why did publication stop?"
-  steps={[
-    ["Lock","Policy","Confirm token scope, original lifetime and the registry’s pause state."],
-    ["Database","Quota","Compare committed usage with the configured limit. A retry that reuses existing bytes can still fit."],
-    ["Package","Version","Inspect the version and file digest. A published coordinate cannot be overwritten with different bytes."],
-  ]}
-/>
+If a publish fails while writes are enabled, check the token scope and original lifetime, then compare the new bytes with the remaining quota. A retry can reuse existing bytes, but you cannot replace a published file with different content at the same coordinate.
 
 ## Recover a version
 

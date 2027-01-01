@@ -26,7 +26,6 @@ Each route is relative to `/api/repos/{owner}/{name}/`. Browser writes require a
 <GuideExample
   title="Choose a file request"
   kind="request"
-  flow={["File data", "Head check", "Commit"]}
   examples={[
     ["Create", "POST /api/repos/team/field-notes/contents", "Provide the branch, expected head, message, request UUID and a hex-encoded path with the new content."],
     ["Edit", "PATCH /api/repos/team/field-notes/contents", "Capture the version being edited. If another writer changed the branch, refresh before submitting a different edit."],

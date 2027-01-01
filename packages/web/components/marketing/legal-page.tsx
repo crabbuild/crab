@@ -1,12 +1,11 @@
 import { CONTACT_URL } from "@/lib/metadata"
-import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import type { ReactNode } from "react"
 import Link from "next/link"
 import type { LucideIcon } from "lucide-react"
 import { ArrowRight } from "lucide-react"
 
 import { MarketingLayout } from "@/components/marketing-layout"
-import { PathTrace, type Trace } from "@/app/diagrams/path-trace"
 import { Button } from "@/components/ui/button"
 
 interface SummaryItem {
@@ -27,7 +26,6 @@ interface LegalPageProps {
   lastUpdated?: string
   summaryItems: SummaryItem[]
   sectionLinks: SectionLink[]
-  diagram: Trace
   children: ReactNode
 }
 
@@ -38,12 +36,11 @@ export function LegalPage({
   lastUpdated,
   summaryItems,
   sectionLinks,
-  diagram,
   children,
 }: LegalPageProps) {
   return (
     <MarketingLayout>
-      <CoastalHero>
+      <HeroSurface variant="split">
         <section>
           <div className="site-width grid gap-10 py-10 sm:py-14 md:grid-cols-[minmax(0,1fr)_18rem] lg:pt-16">
             <div>
@@ -75,7 +72,7 @@ export function LegalPage({
             </aside>
           </div>
         </section>
-      </CoastalHero>
+      </HeroSurface>
 
       <section className="border-b">
         <div className="site-width grid gap-8 py-10 md:grid-cols-3">
@@ -97,9 +94,6 @@ export function LegalPage({
 
       <section className="mx-auto grid max-w-7xl gap-10 px-6 pt-16 pb-24 md:grid-cols-[minmax(0,1fr)_18rem]">
         <article className="max-w-3xl min-w-0">
-          <div className="mb-10">
-            <PathTrace {...diagram} />
-          </div>
           {children}
         </article>
         <aside className="h-fit rounded-lg border bg-card p-5 shadow-sm md:sticky md:top-24">

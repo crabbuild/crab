@@ -18,7 +18,6 @@ Replace the sample host and project. These reads use the personal access token c
 <GuideExample
   title="Read from your Crab host"
   kind="shell"
-  flow={["gh", "Crab host", "API response"]}
   examples={[
     ["Account", "gh api --hostname git.example.com user --jq .login", "Confirm the user on the selected host before relying on a private repository result."],
     ["Repository", "gh api --hostname git.example.com repos/team/field-notes --jq .default_branch", "Use your project path and check the branch name against Code."],

@@ -24,15 +24,13 @@ Developer ── HTTPS ──→ Crab Server ──→ Object storage
 
 | Decision | Operator responsibility |
 | --- | --- |
-| Public endpoint | Choose a canonical HTTPS origin for browser sign-in, Git and API clients. Keep management endpoints private. |
+| Public endpoint | Choose a canonical HTTPS origin for browser sign-in, Git and API clients. Keep management endpoints private and use mutual TLS for operator access. |
 | Storage | Configure Amazon S3, Google Cloud Storage or Azure Blob Storage for repository data. Give storage credentials to the server. |
 | Identity | Configure OIDC or GitHub OAuth and register callback URLs for the chosen origin. |
 | Repository access | Assign organization roles, grant team access and set rules for protected branches. |
 | Recovery | Plan persistence and recovery for both repository objects and the collaboration state managed by Cellar. |
 
 Follow the [deployment runbook](https://github.com/crabbuild/crab/blob/main/server/deploy/README.md) for the server configuration and the [sign-in reference](https://github.com/crabbuild/crab/blob/main/server/docs/sign-in.md) for identity provider setup.
-
-<PathTrace view="network" title="Which listener gets the request?" steps={[["Users","Team","The public HTTPS origin handles browser sign-in, Git and application API requests."],["Server","Service","Keep the management listener on the private network. Use mutual TLS for operator access."],["Cloud","Storage","Grant the workload access to its storage root. Developers authenticate to the server."]]} />
 
 ## Verify access before onboarding a team
 

@@ -18,7 +18,6 @@ The examples assume a survey with `site` and `count` columns. For the join, firs
 <GuideExample
   title="Query the selected snapshot"
   kind="query"
-  flow={["Snapshot","SELECT","Result"]}
   examples={[
     ["Sample","SELECT * FROM data LIMIT 10","Check column names before aggregating."],
     ["Per site","SELECT site, SUM(count) AS sightings\nFROM data GROUP BY site ORDER BY site","Expect one result for each distinct site."],

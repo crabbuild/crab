@@ -32,9 +32,11 @@ Promotion answers a narrow question: which immutable model version should a huma
 
 It does not retrain, copy payload bytes, edit the version manifest, or prove model quality.
 
+<p id="practice"><strong>Two release managers pick different models.</strong> Choose a production candidate and simulate the other manager publishing first. Which version must you read again before trying to promote yours?</p>
+
 <ArtifactPromotionLab />
 
-Choose a candidate, switch between `staging` and `production`, then simulate a concurrent label change. The lab previews the exact compare-and-swap boundary without changing a real registry.
+The preview uses sample versions. Moving the production label in this example leaves the real registry untouched.
 
 ## 1. Read current canonical state
 

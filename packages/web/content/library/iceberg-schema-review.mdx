@@ -1,0 +1,47 @@
+---
+title: "Review an Iceberg column rename"
+description: "The shipping report expects a depot column. Can it still run after the warehouse team renames that field or creates a replacement?"
+date: "2026-12-31"
+author: "Crab Team"
+category: "use-case"
+tags: ["Iceberg","SQL","schema migration"]
+level: "intermediate"
+path: "crab-server"
+order: 3
+concepts: ["field IDs","snapshot comparison","row keys"]
+prerequisites: ["For a real comparison, use two retained versions of the same Iceberg table."]
+outcome: "Distinguish a rename from a replacement and check row changes separately."
+diagramType: "Field identity map"
+knowledgeCheck:
+  question: "The target still has a depot column, but its ID changed from 2 to 4. Can the old projection be inferred?"
+  options:
+    - "No. The original ID disappeared, so review the replacement manually."
+    - "Yes. A matching name is enough."
+    - "Yes. The number of columns is unchanged."
+  answer: 0
+  explanation: "Schema comparison follows field IDs. A new ID can carry a different meaning even if its name matches an old column."
+---
+
+import { IcebergFieldMap } from "@/app/diagrams/iceberg-field-map"
+
+export const heroExample = <IcebergFieldMap />
+
+The dispatch dashboard groups shipments by `depot`. A warehouse team wants the column called `hub` and moves it after `units`. The dashboard still expects the old name and order.
+
+## Trace the field across the change
+
+In the rename, field 2 still identifies the same column. A projection can place `hub` second and alias it as `depot`. In the replacement, ask where the new values came from and how older records were populated. That question matters even when every heading looks familiar.
+
+## Inspect both revisions in Crab Server
+
+Open **Compare** on the [Iceberg table](/docs/server/tables). Select **From** and **To**. If either commit contains more than one retained snapshot, select the intended snapshot on each side. Use **Copy link** to preserve the exact pair.
+
+Under **Schema**, review **Migration preview → Needs review**. If the original top-level IDs survived, inspect **Copy SQL**. Verify the target types and any nested fields separately. The sample assumes a table called `shipments` and compatible field types.
+
+## Check what one row represents
+
+Suppose order `A17` ships in two boxes. With only `order_id` as a key, two real rows collide. Look for a stable `box_id` and verify that the pair is unique and non-null on **both** sides. If the table lacks a reliable key, resolve that before interpreting changes.
+
+Choose **Rows → Compare rows**. This starts a separate scan. The shared comparison link itself opens metadata. Reconcile additions, removals and edits with the proposed migration. For a pure rename with unchanged records, investigate any unexpected value changes before updating the dashboard.
+
+See [schema and row comparisons](/docs/server/tables/compare) for scan limits and download options.

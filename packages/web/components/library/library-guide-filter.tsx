@@ -1,10 +1,9 @@
 "use client"
 
-import { useState, useMemo } from "react"
-import { useSearchParams, useRouter } from "next/navigation"
-import { Search, Tag, X } from "lucide-react"
+import { useState, type ReactNode } from "react"
+import { useSearchParams } from "next/navigation"
+import { Search } from "lucide-react"
 
-import { cn } from "@/lib/utils"
 import {
   LIBRARY_PATHS,
   LIBRARY_LEVELS,
@@ -16,247 +15,123 @@ import {
   type LibraryGuideMeta,
 } from "@/lib/library"
 
-interface LibraryGuideFilterProps {
-  categories: string[]
-  posts: LibraryGuideMeta[]
-  children: (filteredPosts: LibraryGuideMeta[]) => React.ReactNode
-}
-
 export function LibraryGuideFilter({
-  categories,
   posts,
   children,
-}: LibraryGuideFilterProps) {
-  const searchParams = useSearchParams()
-  const router = useRouter()
-
-  const activeCategory = searchParams.get("category") ?? "All"
-  const activeTag = searchParams.get("tag") ?? ""
-  const activePath = searchParams.get("path") ?? "All"
-  const activeLevel = searchParams.get("level") ?? "All"
+}: {
+  posts: LibraryGuideMeta[]
+  children: (filteredPosts: LibraryGuideMeta[]) => ReactNode
+}) {
+  const params = useSearchParams()
   const [query, setQuery] = useState("")
+  const path = params.get("path") || "All"
+  const level = params.get("level") || "All"
+  const category = params.get("category") || "All"
+  const tag = params.get("tag") || ""
+  const tags = Array.from(
+    new Set(posts.flatMap((p) => [...p.tags, ...p.concepts]))
+  ).sort()
+  const categories = Array.from(new Set(posts.map((p) => p.category))).sort()
+  const matches = searchPosts(
+    query,
+    filterByTag(
+      tag,
+      filterByCategory(
+        category,
+        filterByLevel(level, filterByPath(path, posts))
+      )
+    )
+  )
 
-  const filteredPosts = useMemo(() => {
-    let result = filterByPath(activePath, posts)
-    result = filterByLevel(activeLevel, result)
-    result = filterByCategory(activeCategory, result)
-    result = filterByTag(activeTag || undefined, result)
-    return searchPosts(query, result)
-  }, [activeCategory, activeLevel, activePath, activeTag, query, posts])
-
-  // Collect all unique tags from posts
-  const allTags = useMemo(() => {
-    const tagSet = new Set<string>()
-    posts.forEach((post) => post.tags.forEach((t) => tagSet.add(t)))
-    return Array.from(tagSet).sort()
-  }, [posts])
-
-  const allCategories = ["All", ...categories]
-
-  function updateParams(
-    category: string,
-    tag: string,
-    path: string,
-    level: string
-  ) {
-    const params = new URLSearchParams()
-    if (path !== "All") params.set("path", path)
-    if (level !== "All") params.set("level", level)
-    if (category !== "All") params.set("category", category)
-    if (tag) params.set("tag", tag)
-    const qs = params.toString()
-    router.replace(qs ? `/library?${qs}` : "/library", { scroll: false })
+  function update(key?: string, value?: string) {
+    const next = new URLSearchParams(key ? params.toString() : "")
+    if (key) {
+      if (value && value !== "All") next.set(key, value)
+      else next.delete(key)
+    } else setQuery("")
+    window.history.replaceState(
+      null,
+      "",
+      `/library${next.size ? "?" + next : ""}#all-guides`
+    )
   }
-
-  function handleCategoryChange(category: string) {
-    updateParams(category, activeTag, activePath, activeLevel)
-  }
-
-  function handlePathChange(path: string) {
-    updateParams(activeCategory, activeTag, path, activeLevel)
-  }
-
-  function handleLevelChange(level: string) {
-    updateParams(activeCategory, activeTag, activePath, level)
-  }
-
-  function handleTagChange(tag: string) {
-    const newTag = tag === activeTag ? "" : tag
-    updateParams(activeCategory, newTag, activePath, activeLevel)
-  }
-
-  function clearTag() {
-    updateParams(activeCategory, "", activePath, activeLevel)
-  }
-
   return (
-    <div className="space-y-8">
-      <div className="grid gap-5 rounded-lg border border-border bg-card p-4 shadow-sm lg:grid-cols-[minmax(0,1fr)_18rem] lg:p-5">
-        <div className="space-y-5">
-          <FilterGroup label="Learning path">
-            <FilterButton
-              active={activePath === "All"}
-              onClick={() => handlePathChange("All")}
-            >
-              All paths
-            </FilterButton>
-            {LIBRARY_PATHS.map((path) => (
-              <FilterButton
-                key={path.key}
-                active={activePath === path.key}
-                onClick={() => handlePathChange(path.key)}
-              >
-                {path.shortLabel}
-              </FilterButton>
-            ))}
-          </FilterGroup>
-
-          <FilterGroup label="Depth">
-            <FilterButton
-              active={activeLevel === "All"}
-              onClick={() => handleLevelChange("All")}
-            >
-              Any depth
-            </FilterButton>
-            {LIBRARY_LEVELS.map((level) => (
-              <FilterButton
-                key={level}
-                active={activeLevel === level}
-                onClick={() => handleLevelChange(level)}
-              >
-                {level}
-              </FilterButton>
-            ))}
-          </FilterGroup>
-
-          <FilterGroup label="Category">
-            {allCategories.map((category) => (
-              <FilterButton
-                key={category}
-                active={activeCategory === category}
-                onClick={() => handleCategoryChange(category)}
-              >
-                {category}
-              </FilterButton>
-            ))}
-          </FilterGroup>
-        </div>
-
-        <div className="space-y-4">
-          <div className="relative">
-            <Search
-              className="absolute top-1/2 left-3 -translate-y-1/2 text-muted-foreground"
-              size={16}
-            />
-            <input
-              type="search"
-              placeholder="Search concepts, guides, tags..."
-              aria-label="Search library guides"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              className={cn(
-                "min-h-11 w-full rounded-md border border-border bg-background py-2.5 pr-4 pl-9 text-sm",
-                "placeholder:text-muted-foreground",
-                "focus:ring-2 focus:ring-ring focus:outline-none"
-              )}
-            />
-          </div>
-
-          <div className="text-xs text-muted-foreground">
-            Showing{" "}
-            <span className="font-medium text-foreground">
-              {filteredPosts.length}
-            </span>{" "}
-            of {posts.length} guides
-          </div>
-        </div>
-      </div>
-
-      {activeTag && (
-        <div className="flex items-center gap-2">
-          <Tag size={14} className="text-muted-foreground" />
-          <span className="text-sm text-muted-foreground">
-            Filtered by tag:
-          </span>
-          <button
-            onClick={clearTag}
-            className="inline-flex min-h-11 items-center gap-1 rounded-full bg-primary/10 px-3 py-2 text-xs font-medium text-primary transition-colors hover:bg-primary/20"
+    <>
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-[minmax(12rem,2fr)_repeat(4,minmax(0,1fr))]">
+        <label className="relative col-span-2 lg:col-span-1">
+          <Search
+            size={17}
+            className="absolute top-1/2 left-4 -translate-y-1/2 text-muted-foreground"
+          />
+          <input
+            type="search"
+            aria-label="Search library guides"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Search guides and concepts"
+            className="min-h-12 w-full rounded-lg border bg-card pr-3 pl-11 text-sm"
+          />
+        </label>
+        {[
+          {
+            key: "path",
+            label: "All paths",
+            value: path,
+            options: LIBRARY_PATHS.map((p) => p.key),
+          },
+          {
+            key: "level",
+            label: "Any depth",
+            value: level,
+            options: LIBRARY_LEVELS,
+          },
+          {
+            key: "category",
+            label: "Categories",
+            value: category,
+            options: categories,
+          },
+          { key: "tag", label: "All topics", value: tag, options: tags },
+        ].map(({ key, label, value, options }) => (
+          <select
+            key={key}
+            aria-label={"Filter by " + key}
+            value={value}
+            onChange={(e) => update(key, e.target.value)}
+            className="min-h-12 w-full min-w-0 cursor-pointer truncate rounded-lg border bg-card px-3 text-sm"
           >
-            {activeTag}
-            <X size={12} />
+            <option value={key === "tag" ? "" : "All"}>{label}</option>
+            {options.map((option) => (
+              <option key={option} value={option}>
+                {key === "path"
+                  ? LIBRARY_PATHS.find((p) => p.key === option)?.label
+                  : option}
+              </option>
+            ))}
+          </select>
+        ))}
+      </div>
+      <div className="mt-3 flex min-h-9 items-center justify-between gap-2 text-sm text-muted-foreground">
+        <span role="status">
+          Showing {matches.length} of {posts.length} guides
+        </span>
+        {(query || params.size > 0) && (
+          <button
+            type="button"
+            className="cursor-pointer py-2 font-semibold text-primary hover:underline"
+            onClick={() => update()}
+          >
+            Clear filters
           </button>
-        </div>
-      )}
-
-      {!activeTag && allTags.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Tag size={14} className="mr-1 text-muted-foreground" />
-          {allTags.map((tag) => (
-            <button
-              key={tag}
-              onClick={() => handleTagChange(tag)}
-              className="min-h-11 rounded-full border border-border px-2.5 py-2 text-xs text-muted-foreground transition-colors hover:border-primary/50 hover:text-primary"
-            >
-              {tag}
-            </button>
-          ))}
-        </div>
-      )}
-
-      <div
-        key={`${activePath}-${activeLevel}-${activeCategory}-${activeTag}`}
-        className="animate-in duration-300 fade-in"
-      >
-        {filteredPosts.length === 0 ? (
-          <p className="py-12 text-center text-muted-foreground">
-            No guides match these filters. Clear a filter or try another
-            concept.
-          </p>
-        ) : (
-          children(filteredPosts)
         )}
       </div>
-    </div>
-  )
-}
-
-function FilterGroup({
-  label,
-  children,
-}: {
-  label: string
-  children: React.ReactNode
-}) {
-  return (
-    <div className="space-y-2">
-      <div className="text-xs font-semibold tracking-wide text-muted-foreground uppercase">
-        {label}
-      </div>
-      <div className="flex flex-wrap items-center gap-2">{children}</div>
-    </div>
-  )
-}
-
-function FilterButton({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean
-  onClick: () => void
-  children: React.ReactNode
-}) {
-  return (
-    <button
-      onClick={onClick}
-      className={cn(
-        "min-h-11 rounded-full px-3 py-2 text-xs font-medium transition-colors duration-(--duration-fast) sm:text-sm",
-        active
-          ? "bg-primary text-primary-foreground"
-          : "bg-muted text-muted-foreground hover:bg-muted/80 hover:text-foreground"
+      {matches.length ? (
+        children(matches)
+      ) : (
+        <p className="py-12 text-center text-muted-foreground">
+          No guides match. Clear a filter or try a different search.
+        </p>
       )}
-    >
-      {children}
-    </button>
+    </>
   )
 }

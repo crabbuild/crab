@@ -1,4 +1,4 @@
-import { CoastalHero } from "@/components/marketing/coastal-hero"
+import { HeroSurface } from "@/components/marketing/hero-surface"
 import type { LucideIcon } from "lucide-react"
 import Link from "next/link"
 import { cn } from "@/lib/utils"
@@ -23,17 +23,17 @@ export function HeroSection({
   diagram,
 }: HeroSectionProps) {
   return (
-    <CoastalHero>
+    <HeroSurface variant={diagram ? "split" : "page"}>
       <section
         className={cn(
-          "site-width pt-10 pb-6 sm:pt-14 lg:pt-16 lg:pb-9",
+          "site-hero site-width py-10 sm:py-14 lg:py-16",
           diagram && "grid items-center gap-10 lg:grid-cols-2"
         )}
       >
-        <div>
+        <div className="max-w-2xl md:max-lg:max-w-[65vw]">
           <p className="release-label">{label}</p>
-          <h1 className="site-title max-w-4xl text-balance">{headline}</h1>
-          <p className="site-intro max-w-2xl">{subheadline}</p>
+          <h1 className="site-title text-balance">{headline}</h1>
+          <p className="site-intro max-w-xl">{subheadline}</p>
           {primaryCTA && (
             <div className="site-actions">
               <Link
@@ -55,6 +55,6 @@ export function HeroSection({
         </div>
         {diagram && <div className="min-w-0">{diagram}</div>}
       </section>
-    </CoastalHero>
+    </HeroSurface>
   )
 }

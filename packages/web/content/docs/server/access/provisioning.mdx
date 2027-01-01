@@ -22,18 +22,9 @@ scim_token_file = "/run/secrets/crab-scim-token"
 
 Configure the provider with the public HTTPS URL ending in `/scim/v2`. Map `externalId` to the exact case-sensitive OIDC `sub`. Profile names and email addresses cannot substitute for the subject. Provision the owner before the next login.
 
-<PathTrace view="network"
-  title="How a directory group reaches a repository"
-  steps={[
-    ["KeyRound","OIDC subject","SCIM externalId must match the exact subject signed for the Crab application."],
-    ["Users","Group","The directory supplies a roster of provisioned user IDs."],
-    ["FolderGit2","Team","A linked organization team applies its existing repository grants to the synchronized roster."],
-  ]}
-/>
-
 ## Link a directory group
 
-An organization owner opens **Teams → Settings → Identity provider group** and chooses an existing SCIM group.
+An organization owner opens **Teams → Settings → Identity provider group** and chooses an existing SCIM group. The team’s existing repository grants apply to the synchronized roster.
 
 | Enrollment | Effect |
 | --- | --- |

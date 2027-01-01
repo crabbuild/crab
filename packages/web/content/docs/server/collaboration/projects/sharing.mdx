@@ -15,14 +15,11 @@ Open the organization's **Projects** tab for work across repositories. Organizat
 
 Open **Manage access** as a project administrator. Check the base role, direct grant and active team memberships. A current direct grant takes precedence over the base. Team membership can add access. Choosing **No access** for the base hides the plan from members without a grant.
 
-<PathTrace view="network"
-  title="Choose a project role"
-  steps={[
-    ["File","Read","Follow shared work within the permissions of the linked repositories."],
-    ["Table","Write","Edit planning data and saved views. A separate source grant controls repository edits."],
-    ["Lock","Admin","Manage project access and archive or reopen the project."],
-  ]}
-/>
+| Project role | What it allows |
+| --- | --- |
+| Read | Follow work in repositories you can access. |
+| Write | Edit planning data and saved views. Editing a linked issue also requires permission in its repository. |
+| Admin | Manage access, archive the project or reopen it. |
 
 The organization owner can change **Settings → Project policy → Default Project access**. Review the affected projects first. New projects and projects inheriting the default receive the change. An explicit base role stays in place.
 

@@ -15,14 +15,7 @@ Open **History → Analyze files** for a snapshot. The histogram comes from mani
 
 The planner considers unpartitioned, unsorted Iceberg v2 Parquet tables with up to 4,096 live files, no deletes and no encryption. It considers up to four groups of 128 files and 128 MiB each on the current snapshot.
 
-<PathTrace view="records"
-  title="A month of full scans"
-  steps={[
-    ["File","Before","100 files × 30 full scans gives 3,000 file opens under a one-GET-per-file estimate."],
-    ["Layers","After","Combining them into two files gives 60 file opens for the same scans."],
-    ["ChartColumn","Difference","The estimate saves 2,940 opens. Retained snapshots may still reference the original files."],
-  ]}
-/>
+At one GET per file, 30 full scans of 100 files require 3,000 GETs. Compacting to two files cuts that to 60. Older snapshots may still reference the original files.
 
 Enter the expected number of monthly full scans and an optional price per thousand GETs. Compare that estimate with observed reads in [Query profile](/docs/server/tables/sql). Pruning, range reads, caching and rewrite traffic can change the result.
 

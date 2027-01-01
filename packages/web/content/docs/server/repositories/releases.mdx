@@ -19,15 +19,6 @@ A release combines a Git tag, a target commit, Markdown notes and optional downl
 
 To group the notes, commit `.github/release.yml` on the target revision. If both YAML extensions exist, Crab prefers `.yml`.
 
-<PathTrace view="history"
-  title="How a release names a snapshot"
-  steps={[
-    ["GitBranch","Previous tag","Pick the start of the history to include in generated notes."],
-    ["FileCheck","Target","The selected commit fixes the end of the range and the release configuration."],
-    ["Package","Release","Publishing links notes and assets to the verified Git tag."],
-  ]}
-/>
-
 ## Verify the published tag
 
 An existing tag must resolve to the selected commit. When publishing with a new name, Crab creates a lightweight tag. In a clone, substitute your release name and compare the resulting commit ID with the release page.

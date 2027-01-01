@@ -18,7 +18,6 @@ Use a clean project directory with `pyproject.toml`, the build frontend and Twin
 <GuideExample
   title="Build, publish and read back"
   kind="shell"
-  flow={["Build","Upload","Index"]}
   examples={[
     ["Build","python -m build","Review the wheel and source archive before upload."],
     ["Publish","TWINE_PASSWORD=\"$CRAB_PKG_TOKEN\" twine upload --repository-url \"$UPLOAD_URL\" -u crab dist/*","Twine needs the upload endpoint."],

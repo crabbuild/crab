@@ -27,6 +27,8 @@ meta:
   audience: "Developers trying Crab for the first time."
 ---
 
+import { TrackCheck } from "@/components/library/cli-practice"
+
 This tutorial connects an existing Git repository to an S3 path and tracks model files. You will push one commit and verify it from a fresh clone. Replace the sample names with resources you control.
 
 <FlowSteps
@@ -118,6 +120,8 @@ git commit -m "Track model files with Crab"
 
 The generated `.gitattributes` rule sends matching files through Crab's clean and smudge integration. Files that do not match remain ordinary Git blobs.
 
+<TrackCheck />
+
 ## Inspect the repository configuration
 
 Before adding a large file, review the state that setup created. This separates configuration errors from data-transfer errors later in the tutorial.
@@ -141,8 +145,6 @@ Copy a model into the repository, then let `crab ship` stage, commit, and push t
 cp /path/to/model-v1.safetensors models/model-v1.safetensors
 crab ship models/model-v1.safetensors -m "Add model v1"
 ```
-
-<FirstRepositoryDiagram />
 
 Crab stages the file through its filter, then uploads new large-file data and metadata. It pushes the Git objects and moves the remote ref after every dependency is durable.
 

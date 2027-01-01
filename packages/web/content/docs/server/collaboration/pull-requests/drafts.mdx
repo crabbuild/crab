@@ -18,7 +18,6 @@ Choose **Draft** for ongoing work. A draft accepts reviews and discussion but ca
 <GuideExample
   title="Find work at each stage"
   kind="query"
-  flow={["Draft","Review","Queue"]}
   examples={[
     ["Drafts","is:pr is:open draft:true author:@me","Find proposals you still need to mark ready."],
     ["Ready","is:pr is:open draft:false base:main","Find non-draft changes targeting main. Each still needs to meet merge policy."],

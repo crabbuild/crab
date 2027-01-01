@@ -33,6 +33,10 @@ meta:
   audience: "ML engineers evaluating Crab Workflow and artifact management."
 ---
 
+import { TrainingPlan } from "@/components/library/ml-practice"
+
+export const heroExample = <TrainingPlan />
+
 Imagine a payments team retrains a fraud classifier every week. The source code is small, but the transaction snapshot, feature table, and model are large. Reviewers need to know which data and parameters produced a model, while CI should avoid repeating an unchanged two-hour training job.
 
 This series uses that same system from first pipeline run through production promotion:
@@ -43,7 +47,7 @@ transactions.csv → raw.csv → features.csv → fraud-model.pkl → metrics + 
 
 Crab keeps the workflow declaration and small evidence in Git, large bytes in object storage, and reusable stage results in a content-addressed cache. No separate Crab data server sits between the team and its bucket.
 
-<MlWorkflowCacheExplorer />
+An analyst who needs refreshed features can stop after 24 minutes in the example above. Training and evaluation add another 126 minutes. Plan the target before booking time on a training machine.
 
 ## 1. Create the project boundary
 

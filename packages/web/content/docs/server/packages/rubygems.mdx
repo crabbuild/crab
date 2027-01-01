@@ -18,7 +18,6 @@ From the library directory, inspect the gemspec, including its packaged files, v
 <GuideExample
   title="From gemspec to lockfile"
   kind="shell"
-  flow={["Gemspec","Gem","Bundle"]}
   examples={[
     ["Build","gem build ocean-survey.gemspec","Inspect the generated filename. Platform-specific gems can include an extra suffix."],
     ["Publish","GEM_HOST_API_KEY=\"$CRAB_PKG_TOKEN\" gem push --host \"$GEM_REGISTRY\" ocean-survey-1.0.0.gem","Use the exact filename produced by the build."],

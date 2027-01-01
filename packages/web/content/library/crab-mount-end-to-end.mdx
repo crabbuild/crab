@@ -54,6 +54,8 @@ Use the console below as a map for the rest of the guide. Switch between a cold
 read, the first write, a successful publication, and a recoverable failure to
 see which state changes at each boundary.
 
+<p id="practice"><strong>An editor can see a change on the mounted drive, but a collaborator cannot.</strong> Compare First write with Commit + push, then inspect Failure / retry before deciding whether the edit is durable.</p>
+
 <MountLifecycleConsole />
 
 ## Start by choosing the operating mode

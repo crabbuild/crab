@@ -59,6 +59,7 @@ const guideSchema = pageSchema.extend({
   level: z.enum(["beginner", "intermediate", "deep-dive"]).optional(),
   path: z
     .enum([
+      "crab-server",
       "start-here",
       "first-workflow",
       "ml-workflows",

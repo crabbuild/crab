@@ -1,5 +1,3 @@
-import { PathTrace } from "@/app/diagrams/path-trace"
-import { traces } from "@/lib/traces"
 import { GuideChoices } from "@/components/marketing/guide-choices"
 import { PULL_NORMALIZATION } from "@/lib/pricing-calculator"
 import { HeroSection } from "@/components/marketing/hero-section"
@@ -116,7 +114,6 @@ export default function PricingPage() {
           label: "Install the CLI",
           href: "/docs/cli/getting-started/installation",
         }}
-        diagram={<PathTrace {...traces.cost} />}
       />
 
       <GuideChoices

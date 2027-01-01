@@ -15,14 +15,11 @@ An organization owner creates a registry and chooses its ecosystem. Team sign-in
 
 In **Packages → Access Tokens**, issue separate expiring tokens for publishing and consuming. Save the secret immediately in your CI secret store. The token list retains only metadata.
 
-<PathTrace view="network"
-  title="Which scope does the client need?"
-  steps={[
-    ["KeyRound","Read","Download a pinned package into a consumer build."],
-    ["Package","Write","Publish artifacts and update supported tags. Keep this token out of install-only jobs."],
-    ["Lock","Admin","Adds protocol deletes where supported. Reserve for controlled maintenance."],
-  ]}
-/>
+| Job | Token scope |
+| --- | --- |
+| Install a pinned package | **Read** |
+| Publish artifacts or update supported tags | **Write** |
+| Delete artifacts through a protocol that supports deletion | **Admin** |
 
 ## Verify rotation
 

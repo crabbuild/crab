@@ -34,6 +34,7 @@ Crab Server homepage at `/`. The docs subdomain redirects its root to
 | ------------------- | ---------------------------------------------------------------------------------- |
 | `/`                 | Crab homepage and local Playground demo                                            |
 | `/models`, `/datasets`, `/tables`, `/packages` | Interactive examples and client guides for Crab Server |
+| `/playground`       | Local Docker demo, sample projects and the link to the full quickstart |
 | `/server`           | Crab Server deployment and client overview                                                          |
 | `/cli`              | Crab CLI installation, remote setup, hydration and mounts           |
 | `/docs`             | Server, CLI and Rust SDK task finder                                                         |
@@ -42,12 +43,13 @@ Crab Server homepage at `/`. The docs subdomain redirects its root to
 | `/docs/cli/...`     | Fumadocs-rendered CLI documentation                                                |
 | `/blog`             | Featured article and archive from the blog MDX collection                         |
 | `/blog/[slug]`      | Individual metadata-rich blog articles                                             |
-| `/library`          | Ordered learning paths, filters, progress, and knowledge checks                    |
+| `/library`          | Crab Server labs, searchable guides and saved progress                    |
 | `/library/[slug]`   | Individual interactive learning guides                                             |
 | `/changelog`        | Published or repository-backed release entries                                     |
 | `/pricing`          | Storage provider pricing calculator                                                |
 | `/integrations`     | Cloud, CI/CD, machine learning, and version-control integrations                   |
-| `/use-cases`        | Product workflows and use cases                                                    |
+| `/use-cases`        | Interactive team workflows and links to five walkthroughs |
+| `/use-cases/<scenario>` | ML, research, creative, CI and platform examples with setup and verification steps |
 | `/remote-services`  | Remote-helper and cloud object-storage architecture                                |
 | `/auth`             | Crab Auth, credential choices and session checks                                      |
 | `/cache`            | Crab Cache Service and repeat-read calculator                                              |
@@ -210,7 +212,7 @@ Follow these conventions:
 - Reserve `mermaid` fences for sequence diagrams. Preview them in the local MDX renderer.
 - **Escape prose syntax when needed**: Angle brackets and curly braces can be interpreted by MDX, so escape them when they are literal text
 
-Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). For a flow, use [PathTrace](app/diagrams/path-trace.tsx). Choose a focused interactive diagram for comparisons such as [merge history](app/diagrams/merge-history.tsx).
+Run `npm run audit:docs-content -- --strict` to check CLI and Server articles. Use [GuideExample](components/docs/guide-example.tsx) for copyable commands, as in [Create a repository](content/docs/server/repositories/create.mdx). Keep short instructions in the text and compare options in a table. Use an interactive diagram when a choice changes the result, as in [merge history](app/diagrams/merge-history.tsx).
 
 The Server and CLI sidebars follow `content/docs/server/meta.json` and `content/docs/cli/meta.json`. The Server tree expands `...collaboration` so Issues, Pull requests and Projects appear at the top level while existing URLs stay intact. Put the section overview first in its `meta.json` as `index` to make the sidebar label searchable. Map the top-level slug to an icon in `components/docs/docs-sidebar-icons.tsx`.
 
@@ -243,8 +245,8 @@ The index highlights the newest article. Up to three recent posts appear on the 
 - **Audience**: a short description of the intended reader
 - **Tags**: one or more topic labels
 - **Reading time**: calculated automatically; do not add it to frontmatter
-- **Cover** (optional) sets an illustration path under `public/`, such as `cover: "/coast/survey.webp"`. Use a landscape WebP near 1.9:1.
-- **Feature layout**: set `presentation: "feature"` for articles that need the interactive large-file scale explorer below the cover
+- **Cover** (optional) sets a path to a landscape WebP under `public/` (about 1.9:1). Omit `cover` to use the shared wave background.
+- **Feature layout**: set `presentation: "feature"` for articles that need the interactive large-file scale explorer below the header
 
 ## Author Library guides
 
@@ -271,7 +273,8 @@ knowledgeCheck:
 ---
 ```
 
-- **Learning paths**: `start-here`, `first-workflow`, `core-internals`, `advanced-operations`
+- Learning paths include `crab-server`, `start-here`, `first-workflow`, `ml-workflows`, `core-internals` and `advanced-operations`.
+- Place `id="practice"` on the example or the paragraph that introduces it. The guide header links straight to this exercise. Import guide-specific components directly in the MDX file. To display a self-contained demo beside the title, export its element with `export const heroExample = <MyExample />`.
 
 Both loaders discover `.mdx` files automatically. You do not need a separate registration file. Library guides need complete learning metadata and a valid `knowledgeCheck`.
 

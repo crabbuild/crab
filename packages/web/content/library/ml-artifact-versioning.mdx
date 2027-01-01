@@ -34,11 +34,11 @@ meta:
   audience: "ML engineers turning reviewed workflow outputs into durable model versions."
 ---
 
+import { RetrievalPlan } from "@/components/library/ml-practice"
+
+export const heroExample = <RetrievalPlan />
+
 A successful `train` stage proves reproducible production of `models/fraud-model.pkl`. Artifact versioning adds another boundary: it captures those clean bytes under an immutable content-addressed manifest that consumers can retrieve later.
-
-<ArtifactPromotionLab />
-
-Use the lab to inspect the separation now; the next guide performs the promotion step.
 
 ## Declare the model once
 

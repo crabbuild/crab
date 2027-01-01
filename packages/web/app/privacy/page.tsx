@@ -57,11 +57,6 @@ export default function PrivacyPage() {
       lastUpdated={LAST_UPDATED}
       summaryItems={summaryItems}
       sectionLinks={sectionLinks}
-      diagram={{title:"Find the relevant privacy section",steps:[
-        ["HardDrive","Local use","See CLI data for the settings and state stored on a workstation."],
-        ["Cloud","Storage","See Crab architecture for the relationship between a client and the configured storage provider."],
-        ["Users","Support","See Information collected and Disclosure before sharing logs or diagnostic files."]
-      ]}}
     >
       <LegalSection id="introduction" title="1. Introduction and scope">
         <p>

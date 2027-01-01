@@ -15,14 +15,7 @@ In **Conversation**, choose **Resolve conflicts**. Check the repository names, b
 
 Suppose the pull request changes a unit to millimeters while the base adds the sampling date. A correct result can require both edits. Inspect the surrounding lines before choosing a side.
 
-<PathTrace view="records"
-  title="Which lines survive?"
-  steps={[
-    ["GitBranch","Keep head","Take the contributor’s lines from the source branch."],
-    ["FolderGit2","Keep base","Take the target branch’s lines for this conflict."],
-    ["Braces","Keep both","Start with the head lines followed by the base lines. Remove duplicate text and check the final meaning."],
-  ]}
-/>
+**Keep head** takes the contributor’s lines. **Keep base** takes the target branch’s lines. **Keep both** puts the head lines first. Remove duplicates and verify the combined result.
 
 Use **Next conflict** and **Previous conflict** to navigate. Edit the combined result directly if necessary. Remove the markers and choose **Mark as resolved** for each file. Editing a resolved file requires marking it again. Binary and structural conflicts need Git.
 

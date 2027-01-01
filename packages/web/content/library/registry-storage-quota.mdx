@@ -1,0 +1,57 @@
+---
+title: "Will the next container image fit?"
+description: "Estimate the new bytes in an OCI release, account for shared layers and diagnose a package registry quota failure in Crab Server."
+date: "2026-12-31"
+author: "Crab Team"
+category: "use-case"
+tags: ["OCI","packages","quota","Docker"]
+level: "intermediate"
+path: "crab-server"
+order: 5
+concepts: ["registry storage","blob digest","manifest"]
+prerequisites: ["For the live check, access to the organization’s registry settings and OCI image inspector."]
+outcome: "Estimate the incremental storage for an image before publishing a release."
+diagramType: "Interactive storage budget"
+knowledgeCheck:
+  question: "A 96 MiB application layer fits the remaining 96 MiB exactly. What else does this new image need?"
+  options:
+    - "Another copy of every shared layer"
+    - "Space for its new manifest and any other new blobs"
+    - "A new name for the same image tag"
+  answer: 1
+  explanation: "The example includes a new 2 KiB manifest. A matching blob digest is counted once within a registry. Manifest bodies count per image and digest."
+---
+
+import { RegistryBudget } from "@/components/library/registry-budget"
+
+A delivery team is releasing a new routing worker. The registry already holds **768 MiB**. The next image has a 320 MiB base, a 128 MiB runtime and 96 MiB of application code. The release engineer has 192 MiB of headroom.
+
+## Make the release fit
+
+The base is already present. The new app includes all other new blob bytes in this simplified budget. Rebuilding the runtime gives it a different digest. Try reusing the existing runtime, then include debug symbols. Each scenario adds a new 2 KiB manifest.
+
+<RegistryBudget />
+
+**Try the boundary.** Turn off both options and set the quota to 864 MiB. The application fills the remaining 96 MiB exactly. The manifest alone pushes the release over by 2 KiB.
+
+## Check the registry before retrying
+
+| Evidence | Where to look |
+| --- | --- |
+| Existing usage and write pause | Registry **Settings & Policy** |
+| Bytes you expect to reuse | Compare layer digests within this registry |
+| New image identity | Copy the manifest digest from the image inspector |
+
+Crab counts each blob digest once per registry. Matching layer names tell you little about the bytes inside. OCI manifest bodies count per image and digest. Include new configuration blobs and each platform’s content when estimating a real multi-platform image.
+
+A 403 after staging can indicate a quota problem. Also check the write pause and publisher token scope and lifetime. Removing a tag can leave the underlying content in storage. Read the [registry recovery guide](/docs/server/packages/retention) before changing retention.
+
+## Verify the published image
+
+After an approved release, copy the full image path into `IMAGE` and the inspected manifest digest, including `sha256:`, into `DIGEST`. On a signed-in consumer with read access, run this command.
+
+```sh
+docker pull "$IMAGE@$DIGEST"
+```
+
+Compare the reported digest with the one you recorded and refresh committed usage. Use the [OCI publishing guide](/docs/server/packages/oci) for a complete test release.

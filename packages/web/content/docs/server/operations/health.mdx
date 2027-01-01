@@ -25,7 +25,6 @@ Use the deployment's management configuration and replace the sample repository.
 <GuideExample
   title="Choose an operator check"
   kind="shell"
-  flow={["Operator", "Private mTLS", "Live node"]}
   examples={[
     ["Capacity", "crab-server --config /etc/crab/server.toml cells capacity --json --live", "Check current admission limits on a running node."],
     ["Metrics", "crab-server --config /etc/crab/server.toml cells metrics", "Inspect transfer and admission rejections in the Prometheus samples."],

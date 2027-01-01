@@ -20,7 +20,6 @@ From a clean project directory, confirm the package ID and version in the projec
 <GuideExample
   title="Publish a .NET library"
   kind="shell"
-  flow={["Pack","V3 feed","Restore"]}
   examples={[
     ["Pack","dotnet pack -c Release -o ./nupkgs","Check the filename before uploading."],
     ["Push","dotnet nuget push ./nupkgs/Ocean.Survey.1.0.0.nupkg --source OceanFeed --api-key \"$CRAB_PKG_TOKEN\"","Keep the publishing job private and avoid command tracing."],

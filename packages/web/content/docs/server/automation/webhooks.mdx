@@ -24,7 +24,6 @@ Use a public HTTPS destination without embedded credentials or a fragment on aut
 <GuideExample
   title="Read a sample delivery"
   kind="request"
-  flow={["Crab Server", "Signed event", "Receiver"]}
   examples={[
     ["Event", "X-Crab-Event: push", "Use the event family to choose the payload handler after verification."],
     ["Identity", "X-Crab-Delivery: 77e07f34-3fb0-4a57-815d-f7412de283d5", "A delivery ID identifies the event across attempts. Record it before repeating any downstream work."],

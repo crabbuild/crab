@@ -27,6 +27,8 @@ meta:
   audience: "Teams evaluating or migrating large-file version control."
 ---
 
+import { CheckpointGrowth } from "@/components/library/cli-practice"
+
 Both tools keep an 8 GB model out of ordinary Git blobs. The difference starts after Git stores the pointer: **Git LFS transfers a complete file object through an LFS endpoint; Crab splits the file into reusable chunks and transfers them to your bucket.**
 
 <LfsComparisonDiagram />
@@ -91,9 +93,11 @@ The [Git LFS pointer specification](https://github.com/git-lfs/git-lfs/blob/main
 
 Crab hashes chunks inside the file. Chunks already proven in the remote do not need another upload.
 
-<ChunkReuseDiagram />
+Compare the default with a rewrite that changes all 8 GB. Run both scenarios for a month of daily checkpoints.
 
-| Illustrative result | Git LFS | Crab |
+<CheckpointGrowth />
+
+| Default example | Git LFS | Crab |
 | --- | ---: | ---: |
 | Version 1 data | 8 GB | 8 GB |
 | New data for version 2 | 8 GB | about 0.5 GB |

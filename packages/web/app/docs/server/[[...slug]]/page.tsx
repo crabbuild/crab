@@ -1,7 +1,6 @@
 import { IssueBlockers } from "@/app/diagrams/issue-blockers"
 import { RowComparison } from "@/app/diagrams/row-comparison"
 import { UploadBudget } from "@/app/diagrams/upload-budget"
-import { PathTrace } from "@/app/diagrams/path-trace"
 import { GuideTools } from "@/components/docs/guide-tools"
 import { BluePlanet } from "@/app/diagrams/blue-planet"
 import { GitAccess } from "@/app/diagrams/git-access"
@@ -49,7 +48,6 @@ export default async function ServerDocPage({
             components={getMDXComponents({
               IssueBlockers,
               RowComparison,
-              PathTrace,
               UploadBudget,
               BluePlanet,
               GitAccess,

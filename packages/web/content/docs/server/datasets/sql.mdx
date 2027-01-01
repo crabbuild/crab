@@ -18,7 +18,6 @@ Try the [Playground survey](/docs/server/quickstart) or substitute your own fiel
 <GuideExample
   title="Count readings or sightings"
   kind="query"
-  flow={["Survey","DuckDB","Totals"]}
   examples={[
     ["Readings","SELECT site, COUNT(*) AS readings\nFROM data GROUP BY site ORDER BY site","One row per site, with the number of source records."],
     ["Sightings","SELECT site, SUM(sightings) AS total\nFROM data GROUP BY site ORDER BY site","A single reading can report several sightings. Look for Harbour in the Playground survey."],

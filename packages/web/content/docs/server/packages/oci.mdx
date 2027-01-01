@@ -18,7 +18,6 @@ Run the examples from a trusted Docker build directory. Set `HOST` to the regist
 <GuideExample
   title="Publish once and consume by digest"
   kind="shell"
-  flow={["Docker","Manifest","Consumer"]}
   examples={[
     ["Sign in","printf '%s' \"$CRAB_PKG_TOKEN\" | docker login \"$HOST\" -u crab --password-stdin","Use a write token on the publisher and a read token on the consumer."],
     ["Publish","docker build -t \"$IMAGE:1.0.0\" .\ndocker push \"$IMAGE:1.0.0\"","Check the digest reported by the push."],
