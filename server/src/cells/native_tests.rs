@@ -1159,7 +1159,7 @@ async fn exercise_signed_executor(expire: bool) {
         repository::actions::{
             Lookup,
             permits::{Assignment, Evidence, ExecutorPermit, Receipt},
-            reports::Report,
+            reports::{LEASE_MS, Report},
         },
     };
     use cellule::sdk::containers::{SandboxAllocation, SandboxAllocationState};
@@ -1280,12 +1280,9 @@ jobs:
     );
     let signed = |sequence, result| {
         let mut report = Report {
-            valid_until_ms: unix_now_ms().unwrap()
-                + if expire && sequence == 1 {
-                    2000
-                } else {
-                    60_000
-                },
+            // A heartbeat must extend the current lease. A shorter signed
+            // deadline is rejected before the expiry alarm can be exercised.
+            valid_until_ms: unix_now_ms().unwrap() + LEASE_MS,
             assignment: assignment.clone(),
             sequence,
             result,
@@ -1306,12 +1303,15 @@ jobs:
     let mut altered = signed(1, None);
     altered.result = Some(Default::default());
     assert!(matches!(send(altered).await, Err(Error::RequestConflict)));
-    assert!(send(signed(1, None)).await.unwrap().output.is_some());
+    let until = send(signed(1, None)).await.unwrap().output.unwrap();
     assert!(matches!(
         send(signed(1, None)).await,
         Err(Error::RequestConflict)
     ));
     if expire {
+        // Wait for the accepted deadline before polling for alarm delivery.
+        let remaining = u64::try_from(until - unix_now_ms().unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(remaining)).await;
         tokio::time::timeout(Duration::from_secs(15), async {
             while lookup().await.permitted.contains(&0) {
                 tokio::time::sleep(Duration::from_millis(50)).await;
