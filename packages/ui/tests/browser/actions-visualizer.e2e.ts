@@ -227,6 +227,37 @@ async function setupRoutes(page: import("@playwright/test").Page) {
         },
       });
     }
+    if (path.endsWith("/blob")) {
+      const pathHex = url.searchParams.get("path_hex") ?? "";
+      if (pathHex.endsWith("63692d706970656c696e652e796d6c")) {
+        return route.fulfill({
+          contentType: "text/plain",
+          body: `name: CI Pipeline
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check formatting
+        run: |
+          cargo fmt --check
+          cargo clippy -- -D warnings
+  test:
+    needs: lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run unit tests
+        run: cargo test --workspace
+`,
+        });
+      }
+      return route.fulfill({ status: 404, body: "" });
+    }
     if (path.endsWith("/star")) {
       return route.fulfill({
         json: { count: 0, starred: false, version: 0 },
@@ -291,18 +322,28 @@ test("workflow visualizer renders matrix groups, critical path, filters, and tim
   await expect(graph.getByRole("button", { name: "Reset zoom" })).toBeVisible();
 });
 
-test("workflow detail page visualizes plan DAG inline", async ({ page }) => {
+test("workflow detail page automatically visualizes YAML definition and steps", async ({
+  page,
+}) => {
   await page.setViewportSize({ width: 1440, height: 960 });
   await setupRoutes(page);
 
   await page.goto(
     "/acme/ripgrep/actions?workflow=.github%2Fworkflows%2Fci-pipeline.yml",
   );
-  await page.getByRole("button", { name: "Visualize workflow" }).click();
   const graph = page.getByRole("region", { name: "Job graph" });
   await expect(graph).toBeVisible();
-  await expect(graph.getByText("Preview")).toBeVisible();
-  await expect(
-    graph.getByRole("button", { name: "Matrix build (4 jobs)" }),
-  ).toBeVisible();
+  await expect(graph.getByText("Definition")).toBeVisible();
+
+  const steps = graph.getByRole("region", { name: "Job steps" });
+  await expect(steps).toBeVisible();
+  await expect(steps.getByText("Check formatting")).toBeVisible();
+
+  // Expand a multi-line run step to inspect its full script.
+  await steps.getByRole("button", { name: /Check formatting/ }).click();
+  await expect(steps.getByText("cargo clippy -- -D warnings")).toBeVisible();
+
+  // Clicking another job in the DAG switches the step flow panel.
+  await graph.getByRole("button", { name: "test" }).click();
+  await expect(steps.getByText("Run unit tests")).toBeVisible();
 });

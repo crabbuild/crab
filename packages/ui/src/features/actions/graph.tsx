@@ -9,17 +9,20 @@ import {
 } from "react";
 import {
   Ban,
+  Box,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   CircleDashed,
   CircleX,
   Clock3,
+  FileCode2,
   GanttChart,
   Layers,
   LoaderCircle,
   Minus,
   Network,
+  Play,
   Plus,
   Route,
   Scan,
@@ -29,6 +32,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
+import { Link } from "@/components/navigation/link";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ButtonGroup } from "@/components/ui/button-group";
@@ -50,6 +54,7 @@ import {
   type StatusBucket,
   type Timings,
 } from "./graph-layout";
+import type { WorkflowJobMeta } from "./workflow-yaml";
 
 export type { Job, Timings };
 
@@ -147,6 +152,223 @@ const FILTER_ORDER: StatusBucket[] = [
   "skipped",
 ];
 
+function JobStepsPanel({
+  meta,
+  selectedJobId,
+}: {
+  meta: WorkflowJobMeta;
+  selectedJobId: string;
+}) {
+  const [expandedSteps, setExpandedSteps] = useState<Set<number>>(
+    () => new Set(),
+  );
+
+  useEffect(() => {
+    setExpandedSteps(new Set());
+  }, [selectedJobId]);
+
+  const toggleStep = (index: number) => {
+    setExpandedSteps((prev) => {
+      const next = new Set(prev);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  };
+
+  return (
+    <div
+      role="region"
+      aria-label="Job steps"
+      className="border-t bg-background"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-4 py-2.5 text-xs">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Workflow size={14} className="shrink-0 text-info" aria-hidden />
+          <strong className="truncate font-semibold text-foreground">
+            {meta.displayName}
+          </strong>
+          {meta.displayName !== meta.id && (
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {meta.id}
+            </span>
+          )}
+          <Badge variant="secondary" className="h-5 font-mono text-[10px]">
+            {meta.runner}
+          </Badge>
+          {meta.environment && (
+            <Badge variant="outline" className="h-5 text-[10px] font-normal">
+              env: {meta.environment}
+            </Badge>
+          )}
+          {meta.permissions && (
+            <Badge
+              variant="outline"
+              className="h-5 font-mono text-[10px] font-normal"
+            >
+              {meta.permissions}
+            </Badge>
+          )}
+          {meta.ifCondition && (
+            <Badge
+              variant="outline"
+              className="h-5 max-w-[20rem] truncate font-mono text-[10px] font-normal"
+              title={`if: ${meta.ifCondition}`}
+            >
+              if: {meta.ifCondition}
+            </Badge>
+          )}
+        </div>
+        <span className="text-[11px] text-muted-foreground tabular-nums">
+          {meta.uses
+            ? "Reusable workflow"
+            : `${meta.steps.length} ${meta.steps.length === 1 ? "step" : "steps"}`}
+        </span>
+      </div>
+
+      {meta.uses && meta.steps.length === 0 ? (
+        <div className="flex items-center gap-2 px-4 py-3 text-xs text-muted-foreground">
+          <Play size={13} className="shrink-0" aria-hidden />
+          <span>Calls reusable workflow</span>
+          <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+            {meta.uses}
+          </code>
+        </div>
+      ) : meta.steps.length === 0 ? (
+        <p className="px-4 py-3 text-xs text-muted-foreground">
+          No steps defined in this job.
+        </p>
+      ) : (
+        <ol className="relative px-4 py-3">
+          {meta.steps.map((step, idx) => {
+            const isLast = idx === meta.steps.length - 1;
+            const isMultiline = Boolean(step.run && step.run.includes("\n"));
+            const hasDetails = isMultiline || step.withEntries.length > 0;
+            const expanded = expandedSteps.has(step.index);
+
+            return (
+              <li
+                key={`${step.index}-${step.name}`}
+                className={"relative flex gap-3 " + (isLast ? "" : "pb-2.5")}
+              >
+                {/* Vertical connector line between numbered step nodes */}
+                {!isLast && (
+                  <span
+                    aria-hidden
+                    className="absolute top-6 bottom-0 left-[11px] w-px bg-border"
+                  />
+                )}
+                <span
+                  aria-hidden
+                  className="relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full border border-border/90 bg-card font-mono text-[10px] font-medium text-muted-foreground tabular-nums"
+                >
+                  {step.index}
+                </span>
+                <div className="min-w-0 flex-1 rounded-lg border border-border/75 bg-card transition-colors hover:border-foreground/20">
+                  <button
+                    type="button"
+                    aria-expanded={hasDetails ? expanded : undefined}
+                    disabled={!hasDetails}
+                    onClick={() => hasDetails && toggleStep(step.index)}
+                    className={
+                      "flex w-full min-w-0 items-center justify-between gap-3 px-3 py-2 text-left text-xs " +
+                      (hasDetails ? "cursor-pointer" : "cursor-default")
+                    }
+                  >
+                    <span className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                      {step.kind === "action" ? (
+                        <Box
+                          size={13}
+                          className="shrink-0 text-info"
+                          aria-hidden
+                        />
+                      ) : (
+                        <Terminal
+                          size={13}
+                          className="shrink-0 text-muted-foreground"
+                          aria-hidden
+                        />
+                      )}
+                      <span className="truncate font-medium text-foreground">
+                        {step.name}
+                      </span>
+                      {step.ifCondition && (
+                        <Badge
+                          variant="outline"
+                          className="h-4 max-w-[16rem] truncate font-mono text-[10px] font-normal text-muted-foreground"
+                          title={`if: ${step.ifCondition}`}
+                        >
+                          if: {step.ifCondition}
+                        </Badge>
+                      )}
+                    </span>
+
+                    <span className="flex shrink-0 items-center gap-1.5">
+                      {step.kind === "action" && step.uses ? (
+                        <code className="max-w-[18rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                          {step.uses}
+                        </code>
+                      ) : (
+                        !expanded &&
+                        step.summary && (
+                          <code className="max-w-[20rem] truncate font-mono text-[10px] text-muted-foreground">
+                            {step.summary}
+                          </code>
+                        )
+                      )}
+                      {hasDetails &&
+                        (expanded ? (
+                          <ChevronDown
+                            size={13}
+                            className="shrink-0 text-muted-foreground"
+                            aria-hidden
+                          />
+                        ) : (
+                          <ChevronRight
+                            size={13}
+                            className="shrink-0 text-muted-foreground"
+                            aria-hidden
+                          />
+                        ))}
+                    </span>
+                  </button>
+
+                  {expanded && hasDetails && (
+                    <div className="grid gap-2 border-t bg-muted/30 px-3 py-2.5 text-[11px]">
+                      {step.withEntries.length > 0 && (
+                        <div className="grid gap-1">
+                          {step.withEntries.map(([key, value]) => (
+                            <div
+                              key={key}
+                              className="grid grid-cols-[minmax(88px,auto)_1fr] items-start gap-2"
+                            >
+                              <span className="font-mono text-muted-foreground">
+                                {key}:
+                              </span>
+                              <pre className="m-0 overflow-x-auto whitespace-pre-wrap break-words font-mono text-foreground">
+                                {value}
+                              </pre>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      {isMultiline && step.run && (
+                        <pre className="m-0 max-h-60 overflow-auto rounded-md border bg-background px-2.5 py-2 font-mono text-[11px] leading-relaxed text-foreground">
+                          {step.run}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </div>
+  );
+}
+
 export function JobGraph({
   jobs,
   executing,
@@ -154,8 +376,13 @@ export function JobGraph({
   selected,
   select,
   workflowPath,
+  workflowTitle,
   trigger,
+  triggers,
   mode = "run",
+  jobMeta,
+  workflowHref,
+  totalSteps,
   waitingJobs,
   reusedJobs,
   onFocusJob,
@@ -166,8 +393,13 @@ export function JobGraph({
   selected: Job;
   select: (id: string) => void;
   workflowPath?: string;
+  workflowTitle?: string;
   trigger?: string;
-  mode?: "run" | "preview";
+  triggers?: string[];
+  mode?: "run" | "preview" | "definition";
+  jobMeta?: Record<string, WorkflowJobMeta>;
+  workflowHref?: string;
+  totalSteps?: number;
   waitingJobs?: Record<string, string>;
   reusedJobs?: Record<string, number>;
   onFocusJob?: (id: string) => void;
@@ -273,16 +505,24 @@ export function JobGraph({
 
   const normalizedQuery = query.trim().toLowerCase();
   const isFiltered = statusFilter !== "all" || normalizedQuery.length > 0;
+  const isDefinition = mode === "definition";
+  const isSingleNodeGraph =
+    layout.stages.length === 1 && layout.nodes.length === 1;
   const distinctBuckets = useMemo(
     () => FILTER_ORDER.filter((b) => (jobBucketCounts.get(b) ?? 0) > 0),
     [jobBucketCounts],
   );
   const showFilterBar =
-    distinctBuckets.length >= 2 || jobs.length >= 6 || matrixGroups.length > 0;
-  const canvasHeight = Math.min(
-    520,
-    Math.max(180, Math.ceil(layout.graphHeight) + 28),
-  );
+    !isDefinition &&
+    (distinctBuckets.length >= 2 ||
+      jobs.length >= 6 ||
+      matrixGroups.length > 0);
+  const canvasHeight = isSingleNodeGraph
+    ? Math.max(112, Math.ceil(layout.graphHeight) + 4)
+    : Math.min(520, Math.max(180, Math.ceil(layout.graphHeight) + 28));
+  const selectedMeta = jobMeta?.[selected.id];
+  const triggerList =
+    triggers && triggers.length > 0 ? triggers : trigger ? [trigger] : [];
   const graphSignature = useMemo(
     () => jobs.map((j) => j.id).join("\0"),
     [jobs],
@@ -526,12 +766,31 @@ export function JobGraph({
               Preview
             </Badge>
           )}
-          {trigger && (
+          {isDefinition && (
+            <Badge variant="outline" className="font-mono text-[11px]">
+              Definition
+            </Badge>
+          )}
+          {workflowTitle && workflowTitle !== workflowFile && (
+            <span className="truncate text-xs text-muted-foreground">
+              {workflowTitle}
+            </span>
+          )}
+          {triggerList.slice(0, 3).map((t) => (
+            <Badge
+              key={t}
+              variant="secondary"
+              className="font-mono text-[11px] font-normal"
+            >
+              on: {t}
+            </Badge>
+          ))}
+          {triggerList.length > 3 && (
             <Badge
               variant="secondary"
               className="font-mono text-[11px] font-normal"
             >
-              on: {trigger}
+              +{triggerList.length - 3} more
             </Badge>
           )}
           <span className="text-xs text-muted-foreground tabular-nums">
@@ -540,42 +799,59 @@ export function JobGraph({
             {jobs.length === 1 ? "job" : "jobs"}
             {matrixGroups.length > 0 &&
               ` · ${matrixGroups.length} ${matrixGroups.length === 1 ? "matrix" : "matrices"}`}
+            {totalSteps !== undefined &&
+              ` · ${totalSteps} ${totalSteps === 1 ? "step" : "steps"}`}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <div
-            role="tablist"
-            aria-label="Visualizer view"
-            className="inline-flex items-center rounded-md border bg-background p-0.5"
-          >
+          {workflowHref && (
             <Button
-              type="button"
-              role="tab"
-              aria-selected={view === "graph"}
-              variant={view === "graph" ? "secondary" : "ghost"}
+              asChild
+              variant="ghost"
               size="xs"
-              className="h-6 gap-1 px-2 text-xs"
-              onClick={() => setView("graph")}
+              className="h-7 gap-1 px-2 text-xs"
             >
-              <Network size={12} aria-hidden />
-              Graph
+              <Link href={workflowHref}>
+                <FileCode2 size={12} aria-hidden />
+                View YAML
+              </Link>
             </Button>
-            <Button
-              type="button"
-              role="tab"
-              aria-selected={view === "timeline"}
-              variant={view === "timeline" ? "secondary" : "ghost"}
-              size="xs"
-              className="h-6 gap-1 px-2 text-xs"
-              onClick={() => setView("timeline")}
+          )}
+          {!isDefinition && (
+            <div
+              role="tablist"
+              aria-label="Visualizer view"
+              className="inline-flex items-center rounded-md border bg-background p-0.5"
             >
-              <GanttChart size={12} aria-hidden />
-              Timeline
-            </Button>
-          </div>
+              <Button
+                type="button"
+                role="tab"
+                aria-selected={view === "graph"}
+                variant={view === "graph" ? "secondary" : "ghost"}
+                size="xs"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => setView("graph")}
+              >
+                <Network size={12} aria-hidden />
+                Graph
+              </Button>
+              <Button
+                type="button"
+                role="tab"
+                aria-selected={view === "timeline"}
+                variant={view === "timeline" ? "secondary" : "ghost"}
+                size="xs"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => setView("timeline")}
+              >
+                <GanttChart size={12} aria-hidden />
+                Timeline
+              </Button>
+            </div>
+          )}
 
-          {groups.length >= 3 && (
+          {!isDefinition && groups.length >= 3 && layout.stages.length >= 2 && (
             <Button
               type="button"
               variant={showCritical ? "secondary" : "outline"}
@@ -782,24 +1058,25 @@ export function JobGraph({
               }}
             >
               {/* Stage column headers */}
-              {layout.stages.map((stage) => (
-                <div
-                  key={stage.stage}
-                  className="pointer-events-none absolute flex items-center justify-between text-[11px]"
-                  style={{
-                    left: stage.x,
-                    top: CANVAS_PAD_TOP,
-                    width: stage.width,
-                  }}
-                >
-                  <span className="font-medium text-muted-foreground/75">
-                    Stage {stage.stage + 1}
-                  </span>
-                  <span className="text-muted-foreground/60 tabular-nums">
-                    {stage.jobCount} {stage.jobCount === 1 ? "job" : "jobs"}
-                  </span>
-                </div>
-              ))}
+              {!isSingleNodeGraph &&
+                layout.stages.map((stage) => (
+                  <div
+                    key={stage.stage}
+                    className="pointer-events-none absolute flex items-center justify-between text-[11px]"
+                    style={{
+                      left: stage.x,
+                      top: CANVAS_PAD_TOP,
+                      width: stage.width,
+                    }}
+                  >
+                    <span className="font-medium text-muted-foreground/75">
+                      Stage {stage.stage + 1}
+                    </span>
+                    <span className="text-muted-foreground/60 tabular-nums">
+                      {stage.jobCount} {stage.jobCount === 1 ? "job" : "jobs"}
+                    </span>
+                  </div>
+                ))}
 
               {/* Edge SVG layer */}
               <svg
@@ -907,9 +1184,17 @@ export function JobGraph({
                       }
                     >
                       <span className="flex min-w-0 items-center gap-2">
-                        <StatusIcon state={leg.state} size={16} />
+                        {isDefinition ? (
+                          <Box
+                            size={15}
+                            className="shrink-0 text-info"
+                            aria-hidden
+                          />
+                        ) : (
+                          <StatusIcon state={leg.state} size={16} />
+                        )}
                         <strong className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-tight text-foreground">
-                          {group.label}
+                          {jobMeta?.[leg.job.id]?.displayName ?? group.label}
                         </strong>
                         {durText && (
                           <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
@@ -921,8 +1206,12 @@ export function JobGraph({
                         <span className="truncate font-mono">
                           {leg.job.runner}
                         </span>
-                        <span className="shrink-0 capitalize">
-                          {displayStateText(leg.state)}
+                        <span className="shrink-0 tabular-nums">
+                          {isDefinition
+                            ? jobMeta?.[leg.job.id]?.uses
+                              ? "reusable"
+                              : `${jobMeta?.[leg.job.id]?.steps.length ?? 0} ${jobMeta?.[leg.job.id]?.steps.length === 1 ? "step" : "steps"}`
+                            : displayStateText(leg.state)}
                         </span>
                       </span>
                     </button>
@@ -935,8 +1224,12 @@ export function JobGraph({
                 const failedCount = group.counts.failed;
                 const runningCount = group.counts.running;
                 const durText = formatDurationMs(group.durationMs);
-                const summaryText =
-                  failedCount > 0
+                const firstMeta = group.legs[0]
+                  ? jobMeta?.[group.legs[0].job.id]
+                  : undefined;
+                const summaryText = isDefinition
+                  ? `${total} matrix jobs · ${firstMeta?.steps.length ?? 0} ${firstMeta?.steps.length === 1 ? "step" : "steps"}`
+                  : failedCount > 0
                     ? `${failedCount} failed · ${passedCount}/${total} passed`
                     : runningCount > 0
                       ? `${runningCount} running · ${passedCount}/${total} passed`
@@ -976,7 +1269,15 @@ export function JobGraph({
                       style={{ height: MATRIX_HEADER_HEIGHT }}
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
-                        <StatusIcon state={group.state} size={15} />
+                        {isDefinition ? (
+                          <Layers
+                            size={14}
+                            className="shrink-0 text-info"
+                            aria-hidden
+                          />
+                        ) : (
+                          <StatusIcon state={group.state} size={15} />
+                        )}
                         <strong className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-tight text-foreground">
                           {group.label}
                         </strong>
@@ -1010,33 +1311,35 @@ export function JobGraph({
                         )}
                       </span>
 
-                      {/* Proportional multi-segment status bar */}
-                      <span
-                        className="flex h-1 w-full overflow-hidden rounded-full bg-muted"
-                        aria-hidden
-                      >
-                        {(
-                          [
-                            "success",
-                            "failed",
-                            "running",
-                            "queued",
-                            "blocked",
-                            "cancelled",
-                            "skipped",
-                          ] as StatusBucket[]
-                        ).map((b) => {
-                          const count = group.counts[b];
-                          if (!count) return null;
-                          return (
-                            <span
-                              key={b}
-                              className={bucketBarClass(b)}
-                              style={{ width: `${(count / total) * 100}%` }}
-                            />
-                          );
-                        })}
-                      </span>
+                      {/* Proportional multi-segment status bar (run/preview modes only) */}
+                      {!isDefinition && (
+                        <span
+                          className="flex h-1 w-full overflow-hidden rounded-full bg-muted"
+                          aria-hidden
+                        >
+                          {(
+                            [
+                              "success",
+                              "failed",
+                              "running",
+                              "queued",
+                              "blocked",
+                              "cancelled",
+                              "skipped",
+                            ] as StatusBucket[]
+                          ).map((b) => {
+                            const count = group.counts[b];
+                            if (!count) return null;
+                            return (
+                              <span
+                                key={b}
+                                className={bucketBarClass(b)}
+                                style={{ width: `${(count / total) * 100}%` }}
+                              />
+                            );
+                          })}
+                        </span>
+                      )}
 
                       <span className="truncate font-mono text-[10px] text-muted-foreground/85">
                         {group.dimensionKeys.length > 0
@@ -1316,81 +1619,85 @@ export function JobGraph({
         </div>
       )}
 
-      {/* Compact Inline Job Inspector Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/25 px-3.5 py-2 text-xs">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <StatusIcon state={selectedState} size={14} />
-          <strong className="truncate font-mono text-[12px] text-foreground">
-            {selected.id}
-          </strong>
-          <Badge variant="outline" className="h-5 text-[11px] capitalize">
-            {displayStateText(selectedState)}
-          </Badge>
-          <span className="font-mono text-[11px] text-muted-foreground">
-            {selected.runner}
-          </span>
-          {selectedTiming && (
-            <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
-              {duration(selectedTiming)}
+      {/* Visual Job Steps Flow Panel in definition mode, or Inspector Strip in run/preview mode */}
+      {isDefinition && selectedMeta ? (
+        <JobStepsPanel meta={selectedMeta} selectedJobId={selected.id} />
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/25 px-3.5 py-2 text-xs">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <StatusIcon state={selectedState} size={14} />
+            <strong className="truncate font-mono text-[12px] text-foreground">
+              {selected.id}
+            </strong>
+            <Badge variant="outline" className="h-5 text-[11px] capitalize">
+              {displayStateText(selectedState)}
+            </Badge>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              {selected.runner}
             </span>
-          )}
-          {selectedMatrixEntries.map(([k, v]) => (
-            <Badge
-              key={k}
-              variant="secondary"
-              className="h-5 font-mono text-[10px] font-normal"
-            >
-              {k}={formatMatrixValue(v)}
-            </Badge>
-          ))}
-          {selected.continue_on_error && (
-            <Badge variant="outline" className="h-5 text-[10px] font-normal">
-              continue-on-error
-            </Badge>
-          )}
-          {waitingJobs?.[selected.id] && (
-            <Badge variant="outline" className="h-5 text-[10px] font-normal">
-              waiting: {waitingJobs[selected.id]}
-            </Badge>
-          )}
-          {reusedJobs?.[selected.id] !== undefined && (
-            <Badge variant="outline" className="h-5 text-[10px] font-normal">
-              reused attempt #{reusedJobs[selected.id]}
-            </Badge>
-          )}
-          <span className="text-[11px] text-muted-foreground tabular-nums">
-            {selectedLineage.upstreamCount} upstream ·{" "}
-            {selectedLineage.downstreamCount} downstream
-          </span>
-        </div>
+            {selectedTiming && (
+              <span className="font-mono text-[11px] text-muted-foreground tabular-nums">
+                {duration(selectedTiming)}
+              </span>
+            )}
+            {selectedMatrixEntries.map(([k, v]) => (
+              <Badge
+                key={k}
+                variant="secondary"
+                className="h-5 font-mono text-[10px] font-normal"
+              >
+                {k}={formatMatrixValue(v)}
+              </Badge>
+            ))}
+            {selected.continue_on_error && (
+              <Badge variant="outline" className="h-5 text-[10px] font-normal">
+                continue-on-error
+              </Badge>
+            )}
+            {waitingJobs?.[selected.id] && (
+              <Badge variant="outline" className="h-5 text-[10px] font-normal">
+                waiting: {waitingJobs[selected.id]}
+              </Badge>
+            )}
+            {reusedJobs?.[selected.id] !== undefined && (
+              <Badge variant="outline" className="h-5 text-[10px] font-normal">
+                reused attempt #{reusedJobs[selected.id]}
+              </Badge>
+            )}
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              {selectedLineage.upstreamCount} upstream ·{" "}
+              {selectedLineage.downstreamCount} downstream
+            </span>
+          </div>
 
-        <div className="flex items-center gap-1.5">
-          {selectedBucket === "failed" && onFocusJob && (
-            <Button
-              type="button"
-              size="xs"
-              variant="destructive"
-              className="h-6 gap-1 px-2 text-xs"
-              onClick={() => onFocusJob(selected.id)}
-            >
-              <Terminal size={12} aria-hidden />
-              Inspect failure
-            </Button>
-          )}
-          {selectedBucket !== "failed" && onFocusJob && (
-            <Button
-              type="button"
-              size="xs"
-              variant="outline"
-              className="h-6 gap-1 px-2 text-xs"
-              onClick={() => onFocusJob(selected.id)}
-            >
-              <Terminal size={12} aria-hidden />
-              Focus logs
-            </Button>
-          )}
+          <div className="flex items-center gap-1.5">
+            {selectedBucket === "failed" && onFocusJob && (
+              <Button
+                type="button"
+                size="xs"
+                variant="destructive"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => onFocusJob(selected.id)}
+              >
+                <Terminal size={12} aria-hidden />
+                Inspect failure
+              </Button>
+            )}
+            {selectedBucket !== "failed" && onFocusJob && (
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                className="h-6 gap-1 px-2 text-xs"
+                onClick={() => onFocusJob(selected.id)}
+              >
+                <Terminal size={12} aria-hidden />
+                Focus logs
+              </Button>
+            )}
+          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 }

@@ -37,6 +37,7 @@ import {
   type Job,
   type Timings,
 } from "./graph";
+import { parseWorkflowYaml, workflowDefinitionToJobs } from "./workflow-yaml";
 import { RunFilters, useFilters } from "./filters";
 import { InputFields, enteredInputs, type DispatchForm } from "./inputs";
 import { Logs } from "./logs";
@@ -48,7 +49,7 @@ import {
   recoveredRun,
   type Submission,
 } from "./dispatch";
-import { useContext, useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -976,6 +977,12 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     event: string;
     selectedJob?: string;
   }>();
+  const [definitionOpen, setDefinitionOpen] = useState(true);
+  const [definitionState, setDefinitionState] = useState<{
+    key: string;
+    text: string;
+    selectedJob?: string;
+  }>();
   const [visualizing, setVisualizing] = useState(false);
   const [visualizeError, setVisualizeError] = useState<string>();
   const captureVisualize = useRequestLifetime({
@@ -983,7 +990,49 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
     route: true,
     reset: () => setVisualizing(false),
   });
+  const definitionKey =
+    selected && commit && !workflows.get(selected)
+      ? `${repo.id}:${commit}:${selected}`
+      : undefined;
+
+  useEffect(() => {
+    if (!definitionKey || !selected || !commit) return;
+    const controller = new AbortController();
+    fetch(
+      endpoint(repo, "blob", {
+        rev: commit,
+        path_hex: encodePath(selected),
+      }),
+      { signal: controller.signal },
+    )
+      .then((response) => (response.ok ? response.text() : ""))
+      .then((text) => {
+        if (!controller.signal.aborted && text.trim()) {
+          setDefinitionState({ key: definitionKey, text });
+        }
+      })
+      .catch(() => {
+        // Leave fallback plan preview available if blob fetch fails.
+      });
+    return () => controller.abort();
+  }, [definitionKey, repo, commit, selected]);
+
+  const parsedDefinition = useMemo(() => {
+    if (!selected || !definitionKey || definitionState?.key !== definitionKey) {
+      return null;
+    }
+    const def = parseWorkflowYaml(definitionState.text, selected);
+    if (!def) return null;
+    return { def, ...workflowDefinitionToJobs(def, selected) };
+  }, [definitionKey, definitionState, selected]);
+
   async function visualizeSelected() {
+    if (parsedDefinition) {
+      setInlinePreview(undefined);
+      setVisualizeError(undefined);
+      setDefinitionOpen((open) => !open);
+      return;
+    }
     if (!selected || !commit) return;
     const filename = selected.split("/").at(-1);
     if (!filename) return;
@@ -1040,6 +1089,15 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
   }
   const activePreview =
     selected && inlinePreview?.path === selected ? inlinePreview : undefined;
+  const activeDefinition =
+    parsedDefinition && definitionOpen && !activePreview
+      ? parsedDefinition
+      : undefined;
+  const definitionSelectedJob = activeDefinition
+    ? (activeDefinition.jobs.find(
+        (j) => j.id === definitionState?.selectedJob,
+      ) ?? activeDefinition.jobs[0])
+    : undefined;
   return (
     <RepositoryWorkspace
       label="Actions navigation"
@@ -1229,7 +1287,11 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                       onClick={visualizeSelected}
                     >
                       <Network data-icon="inline-start" size={14} />
-                      {visualizing ? "Loading graph…" : "Visualize workflow"}
+                      {visualizing
+                        ? "Loading graph…"
+                        : activeDefinition
+                          ? "Hide graph"
+                          : "Visualize workflow"}
                     </Button>
                     <Popover key={selected} defaultOpen={!!submission}>
                       <PopoverTrigger asChild>
@@ -1293,8 +1355,51 @@ function Overview({ repo, csrf, before }: Props & { before?: string }) {
                 {visualizeError}
               </p>
             )}
+            {activeDefinition &&
+              definitionSelectedJob &&
+              selected &&
+              commit && (
+                <JobGraph
+                  jobs={activeDefinition.jobs}
+                  selected={definitionSelectedJob}
+                  select={(jobId) =>
+                    setDefinitionState((prev) =>
+                      prev ? { ...prev, selectedJob: jobId } : prev,
+                    )
+                  }
+                  workflowPath={selected}
+                  workflowTitle={activeDefinition.def.name}
+                  triggers={activeDefinition.def.triggers}
+                  jobMeta={activeDefinition.jobMeta}
+                  totalSteps={activeDefinition.totalSteps}
+                  workflowHref={repoHref(repo, {
+                    rev: commit,
+                    path: encodePath(selected),
+                    kind: "Blob",
+                  })}
+                  mode="definition"
+                />
+              )}
             {activePreview && (
               <div className="grid min-w-0 gap-2">
+                {parsedDefinition && (
+                  <div className="flex items-center justify-between text-xs text-muted-foreground">
+                    <span>
+                      Showing simulated event plan ({activePreview.event}).
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        setInlinePreview(undefined);
+                        setDefinitionOpen(true);
+                      }}
+                    >
+                      Show workflow definition
+                    </Button>
+                  </div>
+                )}
                 {activePreview.plan.matched &&
                 activePreview.plan.jobs.length > 0 ? (
                   <JobGraph
