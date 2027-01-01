@@ -385,6 +385,63 @@ fn staged_verification_needs_no_second_pack_and_releases_scratch() {
 }
 
 #[test]
+fn staged_verification_hashes_the_exact_body_once_even_on_short_reads() {
+    struct Short {
+        file: Cursor<Vec<u8>>,
+        read: usize,
+    }
+    impl Seek for Short {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+    impl Read for Short {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let len = out.len().min(7);
+            let n = self.file.read(&mut out[..len])?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = vec![7; 128 * 1024];
+    let ids = [object_id(Kind::Blob, &data), object_id(Kind::Tree, &[])];
+    // Exactly one inflated spool fits. Reversing the selection is legal.
+    let space = ScratchSpace::new(temp.path(), data.len() as u64);
+    let bytes = pack(&[(Header::Tree, vec![]), (Header::Blob, data)]);
+    let mut input = Short {
+        file: Cursor::new(bytes),
+        read: 0,
+    };
+    verify_staged(&mut input, &space, limits(), &ids, || false).unwrap();
+    assert_eq!(input.read, input.file.get_ref().len());
+    assert!(verify_staged(&mut input, &space, limits(), &[ids[0]; 2], || false).is_err());
+    *input.file.get_mut().last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        verify_staged(&mut input, &space, limits(), &ids, || false),
+        Err(IncomingPackError::Invalid("pack checksum mismatch"))
+    ));
+}
+
+#[test]
+fn staged_spill_keeps_exact_ids_and_releases_scratch_after_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let space = ScratchSpace::new(temp.path(), 40 << 20);
+    let mut budget = limits();
+    budget.max_inflated_bytes = 17 << 20;
+    let blobs: Vec<_> = (0..17).map(|i| (Header::Blob, vec![i; 1 << 20])).collect();
+    let mut ids: Vec<_> = blobs
+        .iter()
+        .map(|(_, data)| object_id(Kind::Blob, data))
+        .collect();
+    let mut file = Cursor::new(pack(&blobs));
+    verify_staged(&mut file, &space, budget, &ids, || false).unwrap();
+    ids[16] = object_id(Kind::Blob, b"other");
+    assert!(verify_staged(&mut file, &space, budget, &ids, || false).is_err());
+    assert_eq!(entries(temp.path()), 0);
+}
+
+#[test]
 fn staged_verification_requires_exact_unique_ids_and_charges_delta_results() {
     let temp = tempfile::tempdir().unwrap();
     let base = object_id(Kind::Blob, b"a");

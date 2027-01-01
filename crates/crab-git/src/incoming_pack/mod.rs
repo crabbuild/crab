@@ -561,7 +561,18 @@ where
     // The spools go away with the quarantine. A kept pack can outlive it.
     let directory = space.directory(space.path(), "crab-objects-");
     let mut state = Quarantine::new(&directory, limits, cancelled);
-    let (version, checksum, count) = read_entries(&mut pack, size, limits, &mut state)?;
+    // Reject a corrupt push before inflating any attacker-controlled entries.
+    pack.rewind()?;
+    let started = Instant::now();
+    let checksum = verify_checksum(&mut pack, size, &state.cancelled)?;
+    tracing::info!(
+        phase = "checksum",
+        bytes = size,
+        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "Git quarantine phase completed"
+    );
+    pack.rewind()?;
+    let (version, count) = read_entries(&mut pack, size, limits, &mut state)?;
     let started = Instant::now();
     state.decode_all()?;
     while !state.waiting.is_empty() {
@@ -638,43 +649,43 @@ pub fn verify_staged(
     // from that file without copying it or preparing another publishable pack.
     let directory = space.verification_directory();
     let mut state = Quarantine::new(&directory, limits, cancelled);
-    let (_, checksum, count) = read_entries(file, size, limits, &mut state)?;
+    // Hash the staged bytes that the bounded parser actually reads. Its
+    // length limit keeps the trailer out of both the inflater and the hash.
+    file.rewind()?;
+    let mut body = PackBody {
+        file,
+        hash: Sha1::new(),
+    };
+    let (_, count) = read_entries(&mut body, size, limits, &mut state)?;
+    let checksum = check_trailer(body.file, body.hash)?;
     if count as usize != selected.len() {
         return Err(IncomingPackError::Invalid("unexpected response count"));
     }
-    state.decode_all()?;
-    if let Some(oid) = state.waiting.keys().next() {
-        return Err(IncomingPackError::MissingBase(*oid));
-    }
-    // The map folds repeated IDs. Require both raw and distinct counts, then
-    // consume the set so a duplicate in the selection cannot hide an extra ID.
-    if state.objects.len() != selected.len()
-        || selected
-            .iter()
-            .any(|oid| state.objects.remove(oid).is_none())
-    {
-        return Err(IncomingPackError::Invalid("unexpected response objects"));
-    }
+    state.verify_ids(selected)?;
     state.check()?;
     Ok(checksum)
 }
 
+struct PackBody<'a, R> {
+    file: &'a mut R,
+    hash: Sha1,
+}
+
+impl<R: Read> Read for PackBody<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.file.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
 fn read_entries(
-    pack: &mut (impl Read + Seek),
+    pack: &mut impl Read,
     size: u64,
     limits: ReceiveLimits,
     state: &mut Quarantine<impl Fn() -> bool>,
-) -> Result<(u8, ObjectId, u32)> {
-    pack.rewind()?;
-    let started = Instant::now();
-    let checksum = verify_checksum(pack, size, &state.cancelled)?;
-    tracing::info!(
-        phase = "checksum",
-        bytes = size,
-        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
-        "Git quarantine phase completed"
-    );
-    pack.rewind()?;
+) -> Result<(u8, u32)> {
+    state.check()?;
     let mut header = [0; 12];
     pack.read_exact(&mut header)?;
     if &header[..4] != b"PACK" || !matches!(&header[4..8], [0, 0, 0, 2] | [0, 0, 0, 3]) {
@@ -746,7 +757,7 @@ fn read_entries(
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
         "Git quarantine phase completed"
     );
-    Ok((header[7], checksum, count))
+    Ok((header[7], count))
 }
 
 fn read_header(
@@ -857,6 +868,10 @@ fn verify_checksum(
         hash.update(&buffer[..count]);
         remaining -= count as u64;
     }
+    check_trailer(file, hash)
+}
+
+fn check_trailer(file: &mut impl Read, hash: Sha1) -> Result<ObjectId> {
     let mut trailer = [0; 20];
     file.read_exact(&mut trailer)?;
     if hash.finalize()[..] != trailer {

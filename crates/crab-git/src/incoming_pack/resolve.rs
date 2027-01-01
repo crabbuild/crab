@@ -1,6 +1,10 @@
 //! Decodes the entries of a received pack, each delta soon after its base.
 
-use std::{collections::BTreeSet, num::NonZeroU32, thread};
+use std::{
+    collections::{BTreeSet, HashSet},
+    num::NonZeroU32,
+    thread,
+};
 
 use super::{
     changes::Changes,
@@ -227,6 +231,50 @@ impl<C: Fn() -> bool> Quarantine<C> {
             None => {}
         }
         self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Verify the whole authorized set without preparing objects for publication.
+    pub(super) fn verify_ids(&mut self, selected: &[ObjectId]) -> Result<()> {
+        let invalid = || IncomingPackError::Invalid("unexpected response objects");
+        let mut missing: HashSet<_> = selected.iter().copied().collect();
+        if missing.len() != selected.len() {
+            return Err(invalid());
+        }
+        // A buffered pack of full objects needs neither a second decoded
+        // spool nor a receive graph. A single delta requires the full resolver,
+        // including forward references and its depth and work budgets.
+        if let Some(bytes) = self.inflated.get_ref().buffered_bytes()
+            && self.entries.iter().all(|entry| entry.kind.is_some())
+        {
+            let mut rest = bytes;
+            for entry in &self.entries {
+                self.check()?;
+                let (data, tail) = rest.split_at_checked(entry.size).ok_or_else(invalid)?;
+                let kind = entry.kind.ok_or_else(invalid)?;
+                if !missing.remove(&object_id(kind, data)) {
+                    return Err(invalid());
+                }
+                rest = tail;
+            }
+            if !rest.is_empty() {
+                return Err(invalid());
+            }
+        } else {
+            self.decode_all()?;
+            if let Some(oid) = self.waiting.keys().next() {
+                return Err(IncomingPackError::MissingBase(*oid));
+            }
+            for oid in self.objects.keys() {
+                if !missing.remove(oid) {
+                    return Err(invalid());
+                }
+            }
+        }
+        // The resolver folds repeated IDs. The caller also checks the raw count.
+        if !missing.is_empty() {
+            return Err(invalid());
+        }
         Ok(())
     }
 

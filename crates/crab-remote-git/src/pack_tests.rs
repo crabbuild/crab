@@ -1412,6 +1412,45 @@ fn a_matching_peer_digest_cannot_authorize_other_objects_or_invalid_packs() {
 }
 
 #[test]
+fn response_staging_batches_fragmented_reads_and_rejects_a_valid_prefix() {
+    struct Fragments<'a>(&'a [u8]);
+    impl Read for Fragments<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(4093);
+            self.0.read(&mut buf[..len])
+        }
+    }
+    let mut data = vec![0; 512 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    let oid = blob_oid(&data);
+    let entry = valid_packed_entry(oid, Header::Blob, &data, None);
+    let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    bytes.extend_from_slice(&entry.bytes);
+    bytes.extend(Sha1::digest(&bytes));
+    let size = bytes.len() as u64;
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let disk = Disk::new(size);
+    let scratch = crab_git::incoming_pack::ScratchSpace::new(disk.directory(), data.len() as u64);
+    let verify = |body: &[u8]| {
+        GeneratedPack::verify_response(
+            Fragments(body),
+            size,
+            hash,
+            &[oid],
+            disk.clone(),
+            &scratch,
+            &CancellationToken::new(),
+        )
+    };
+    let pack = verify(&bytes).unwrap();
+    assert_strict_pack(&pack);
+    drop(pack);
+    bytes.push(0);
+    assert!(verify(&bytes).is_err());
+    assert_eq!(disk.used(), 0);
+}
+
+#[test]
 fn response_staging_rejects_length_digest_budget_and_cancellation_failures() {
     let bytes = response_fixture(&[(3, b"hello")]);
     let size = bytes.len() as u64;

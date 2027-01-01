@@ -258,7 +258,14 @@ impl ScratchFile {
 
     /// Whether no byte was ever written to a disk.
     pub(super) fn is_in_memory(&self) -> bool {
-        matches!(self.storage, Storage::Memory { .. })
+        self.buffered_bytes().is_some()
+    }
+
+    pub(super) fn buffered_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Memory { bytes, .. } => Some(bytes.get_ref()),
+            Storage::File { .. } => None,
+        }
     }
 
     /// Returns the number of bytes written, which can be less than reserved.

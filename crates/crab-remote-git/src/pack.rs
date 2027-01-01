@@ -473,20 +473,28 @@ impl GeneratedPack {
         let mut file = space.file().map_err(io_error)?;
         let mut hash = blake3::Hasher::new();
         let mut remaining = size;
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
+        // SyncIoBridge drives all short TLS reads for a block in one
+        // runtime entry. Bound every write by the charged Content-Length.
+        let mut buffer = vec![0; size.min(256 << 10) as usize];
+        while remaining != 0 {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let n = reader.read(&mut buffer).map_err(io_error)?;
-            if n == 0 {
-                break;
+            let n = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..n];
+            let read = reader.read_exact(chunk);
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            remaining = remaining.checked_sub(n as u64).ok_or_else(invalid)?;
-            file.write_all(&buffer[..n]).map_err(io_error)?;
-            hash.update(&buffer[..n]);
+            read.map_err(io_error)?;
+            file.write_all(chunk).map_err(io_error)?;
+            hash.update(chunk);
+            remaining -= n as u64;
         }
-        if remaining != 0 || hash.finalize().as_bytes() != &content_hash {
+        // A matching prefix never proves that the peer sent exactly one pack.
+        if reader.read(&mut [0]).map_err(io_error)? != 0
+            || hash.finalize().as_bytes() != &content_hash
+        {
             return Err(invalid());
         }
         let staged = Instant::now();
