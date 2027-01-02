@@ -1,5 +1,9 @@
 use super::*;
 
+#[cfg(not(feature = "gix-pathmatch"))]
+use super::tracked::{matches_any_pattern, parse_crab_patterns};
+
+#[cfg(not(feature = "gix-pathmatch"))]
 #[test]
 fn parse_crab_patterns_extracts_filter_lines() {
     let dir = tempfile::tempdir().unwrap();
@@ -13,6 +17,7 @@ fn parse_crab_patterns_extracts_filter_lines() {
     assert_eq!(patterns, vec!["*.bin"]);
 }
 
+#[cfg(not(feature = "gix-pathmatch"))]
 #[test]
 fn parse_crab_patterns_empty_when_no_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -20,6 +25,7 @@ fn parse_crab_patterns_empty_when_no_file() {
     assert!(patterns.is_empty());
 }
 
+#[cfg(not(feature = "gix-pathmatch"))]
 #[test]
 fn matches_star_ext() {
     assert!(matches_any_pattern(
@@ -32,6 +38,7 @@ fn matches_star_ext() {
     ));
 }
 
+#[cfg(not(feature = "gix-pathmatch"))]
 #[test]
 fn matches_double_star() {
     assert!(matches_any_pattern(

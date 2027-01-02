@@ -11,17 +11,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-#[cfg(not(feature = "gix-worktree"))]
-use std::process::Command;
 
 use serde::Serialize;
-use tracing::debug;
 
+use super::tracked;
 use crate::core::error::Result;
 use crate::core::output::{OutputMode, emit_json};
 use crate::core::style::CliStyle;
-use crate::engine::pointer::{self, HydrationState};
-use crab_types::pointer::Pointer;
 
 // ---------------------------------------------------------------------------
 // Unified status types
@@ -76,108 +72,49 @@ pub(crate) struct GitStatusEntry {
     pub(crate) state: GitState,
 }
 
-/// Parse `git status --porcelain=v2` output into per-file git states.
-///
-/// Porcelain v2 format:
-/// - `1 <XY> ...` — ordinary changed entry (tracked)
-/// - `2 <XY> ...` — renamed/copied entry
-/// - `u <XY> ...` — unmerged entry
-/// - `? <path>` — untracked
-///
-/// We extract the XY codes to determine staged vs unstaged state.
+// With -z Git leaves paths unquoted, so Unicode names match the worktree walk.
+// Rename/copy records carry an extra NUL-delimited source path.
 fn parse_git_porcelain_v2(output: &str) -> Vec<GitStatusEntry> {
     let mut entries = Vec::new();
-
-    for line in output.lines() {
-        if line.starts_with('?') {
-            // Untracked: "? <path>"
-            if let Some(path) = line.get(2..) {
+    let mut records = output.split_terminator('\0');
+    while let Some(line) = records.next() {
+        if let Some(path) = line.strip_prefix("? ") {
+            entries.push(GitStatusEntry {
+                path: path.to_owned(),
+                state: GitState::Untracked,
+            });
+            continue;
+        }
+        let fields = match line.as_bytes().first() {
+            Some(b'1') => 9,
+            Some(b'2') => {
+                records.next();
+                10
+            }
+            Some(b'u') => 11,
+            _ => continue,
+        };
+        let Some(path) = line.splitn(fields, ' ').nth(fields - 1) else {
+            continue;
+        };
+        let Some(&[x, y]) = line.as_bytes().get(2..4) else {
+            continue;
+        };
+        for (code, state) in [(x, GitState::Staged), (y, GitState::Unstaged)] {
+            if !matches!(code, b'.' | b'?') {
                 entries.push(GitStatusEntry {
                     path: path.to_owned(),
-                    state: GitState::Untracked,
-                });
-            }
-        } else if line.starts_with('1') || line.starts_with('2') || line.starts_with('u') {
-            // Tracked change: "1 XY <sub> <mH> <mI> <mW> <hH> <hI> <path>"
-            // or renamed:     "2 XY <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>"
-            let parts: Vec<&str> = line.splitn(2, ' ').collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let rest = parts[1];
-            // XY is the first two characters of rest
-            if rest.len() < 2 {
-                continue;
-            }
-            let xy = &rest[..2];
-            let x = xy.as_bytes()[0]; // index (staged) state
-            let y = xy.as_bytes()[1]; // worktree (unstaged) state
-
-            // Extract path — for type 1/u it's the last space-delimited field,
-            // for type 2 it's after the last space before the tab.
-            let path = extract_path_from_porcelain_line(line);
-            let Some(path) = path else { continue };
-
-            // A file can be both staged and unstaged (e.g., partially staged).
-            // We emit separate entries for each state.
-            if x != b'.' && x != b'?' {
-                entries.push(GitStatusEntry {
-                    path: path.clone(),
-                    state: GitState::Staged,
-                });
-            }
-            if y != b'.' && y != b'?' {
-                entries.push(GitStatusEntry {
-                    path,
-                    state: GitState::Unstaged,
+                    state,
                 });
             }
         }
-        // Ignore header lines (# branch.oid, etc.)
     }
-
     entries
 }
 
-/// Extract the file path from a porcelain v2 line (type 1, 2, or u).
-fn extract_path_from_porcelain_line(line: &str) -> Option<String> {
-    let first_char = line.as_bytes().first()?;
-    match first_char {
-        b'1' | b'u' => {
-            // Format: "1 XY sub mH mI mW hH hI path"
-            // 9 space-separated fields, path is the 9th (index 8)
-            let fields: Vec<&str> = line.splitn(9, ' ').collect();
-            if fields.len() == 9 {
-                Some(fields[8].to_owned())
-            } else {
-                None
-            }
-        }
-        b'2' => {
-            // Format: "2 XY sub mH mI mW hH hI Xscore path\torigPath"
-            // The 8th field is Xscore (e.g., R100), and the 9th+ is "path\torigPath"
-            let fields: Vec<&str> = line.splitn(9, ' ').collect();
-            if fields.len() == 9 {
-                // The 9th field is "Xscore path\torigPath" — we need to skip the score
-                let remainder = fields[8];
-                // The score is the first space-delimited token (e.g., "R100")
-                // followed by "path\torigPath"
-                let after_score = remainder.split_once(' ')?.1;
-                // Take the part before the tab (new path)
-                let path = after_score.split('\t').next()?;
-                Some(path.to_owned())
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Run `git status --porcelain=v2` in the given directory.
 fn run_git_status_porcelain_v2(root: &Path) -> Result<Vec<GitStatusEntry>> {
     let output = std::process::Command::new("git")
-        .args(["status", "--porcelain=v2"])
+        .args(["status", "--porcelain=v2", "-z"])
         .current_dir(root)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -258,88 +195,54 @@ pub(crate) fn merge_status(
 
 /// Render unified status as grouped text output.
 fn render_unified_text(entries: &[UnifiedEntry], summary: &CrabSummary, style: &CliStyle) {
-    let staged: Vec<&UnifiedEntry> = entries
-        .iter()
-        .filter(|e| e.git_state == Some(GitState::Staged))
-        .collect();
-    let unstaged: Vec<&UnifiedEntry> = entries
-        .iter()
-        .filter(|e| e.git_state == Some(GitState::Unstaged))
-        .collect();
-    let untracked: Vec<&UnifiedEntry> = entries
-        .iter()
-        .filter(|e| e.git_state == Some(GitState::Untracked))
-        .collect();
-    let crab_only: Vec<&UnifiedEntry> = entries
-        .iter()
-        .filter(|e| e.git_state.is_none() && e.crab_state.is_some())
-        .collect();
-
-    if !staged.is_empty() {
-        println!("{}", style.ok(&format!("Staged ({}):", staged.len())));
-        for e in &staged {
-            let crab_tag = crab_state_tag(e.crab_state);
-            println!("  {} {}", crab_tag, e.path);
-        }
-        println!();
-    }
-
-    if !unstaged.is_empty() {
-        println!("{}", style.warn(&format!("Unstaged ({}):", unstaged.len())));
-        for e in &unstaged {
-            let crab_tag = crab_state_tag(e.crab_state);
-            println!("  {} {}", crab_tag, e.path);
-        }
-        println!();
-    }
-
-    if !untracked.is_empty() {
-        println!("Untracked ({}):", untracked.len());
-        for e in &untracked {
-            println!("  {}", e.path);
-        }
-        println!();
-    }
-
-    if !crab_only.is_empty() {
-        println!("Crab Hydration ({}):", crab_only.len());
-        for e in &crab_only {
-            let state_str = match e.crab_state {
-                Some(CrabState::Pointer) => "pointer",
-                Some(CrabState::Hydrated) => "hydrated",
-                Some(CrabState::Modified) => "modified",
-                None => "unknown",
-            };
-            println!("  [{}] {} ({})", state_str, e.path, format_bytes(e.size));
-        }
-        println!();
-    }
-
-    // Always print crab summary.
-    println!("Crab summary:");
-    println!("  Tracked:  {}", summary.total_tracked);
+    println!("{}", style.bold("Working tree"));
     println!(
-        "  Pointer:  {} ({})",
+        "  Tracked {}    Hydrated {}    Pointers {}    Modified {}",
+        summary.total_tracked,
+        summary.hydrated_count,
         summary.pointer_count,
+        summary.modified_count
+    );
+    println!(
+        "  {} hydrated    {} available to hydrate",
+        format_bytes(summary.hydrated_bytes),
         format_bytes(summary.pointer_bytes)
     );
-    println!(
-        "  Hydrated: {} ({})",
-        summary.hydrated_count,
-        format_bytes(summary.hydrated_bytes)
-    );
-    if summary.modified_count > 0 {
-        println!("  Modified: {}", summary.modified_count);
-    }
-}
 
-/// Format a crab state as a short tag for inline display.
-fn crab_state_tag(state: Option<CrabState>) -> &'static str {
-    match state {
-        Some(CrabState::Pointer) => "[P]",
-        Some(CrabState::Hydrated) => "[H]",
-        Some(CrabState::Modified) => "[M]",
-        None => "   ",
+    for (group, title) in [
+        (Some(GitState::Staged), "Staged"),
+        (Some(GitState::Unstaged), "Unstaged"),
+        (Some(GitState::Untracked), "Untracked"),
+        (None, "Crab files"),
+    ] {
+        let rows = entries.iter().filter(|e| e.git_state == group);
+        let count = rows.clone().count();
+        if count == 0 {
+            continue;
+        }
+        println!("\n{} ({count})", style.bold(title));
+        for e in rows {
+            if let Some(state) = e.crab_state {
+                let label = match state {
+                    CrabState::Hydrated => "hydrated",
+                    CrabState::Modified => "modified",
+                    CrabState::Pointer => "pointer",
+                };
+                println!(
+                    "  {label:<9} {:>11}  {}",
+                    format_bytes(e.size),
+                    tracked::display_path(&e.path)
+                );
+            } else {
+                println!("  {}", tracked::display_path(&e.path));
+            }
+        }
+    }
+    if summary.pointer_count > 0 {
+        println!(
+            "\n{}",
+            style.dim("Run `crab hydrate <path>` to download a file.")
+        );
     }
 }
 
@@ -362,7 +265,12 @@ pub fn render_unified_porcelain(entries: &[UnifiedEntry]) {
             Some(CrabState::Modified) => 'M',
             None => '.',
         };
-        println!("{}{} {}", git_code, crab_code, entry.path);
+        println!(
+            "{}{} {}",
+            git_code,
+            crab_code,
+            tracked::display_path(&entry.path)
+        );
     }
 }
 
@@ -370,88 +278,24 @@ pub fn render_unified_porcelain(entries: &[UnifiedEntry]) {
 // Collect crab hydration entries from tree walk
 // ---------------------------------------------------------------------------
 
-/// Walk the tree and collect crab hydration state per file.
-fn collect_crab_entries(
-    root: &Path,
-    classifier: &TrackedClassifier,
-) -> Result<Vec<(String, CrabState, u64)>> {
+fn classify(file: &tracked::File) -> (CrabState, u64) {
+    if let Some(ptr) = &file.pointer {
+        (CrabState::Pointer, ptr.size)
+    } else if file.modified() {
+        (CrabState::Modified, file.disk_size)
+    } else {
+        (CrabState::Hydrated, file.disk_size)
+    }
+}
+
+fn collect_crab_entries(root: &Path) -> Result<Vec<(String, CrabState, u64)>> {
     let mut entries = Vec::new();
-    collect_crab_entries_recursive(root, root, classifier, &mut entries)?;
+    tracked::walk(root, true, |path, file| {
+        let (state, size) = classify(&file);
+        entries.push((path.to_string_lossy().into_owned(), state, size));
+    })?;
     Ok(entries)
 }
-
-fn collect_crab_entries_recursive(
-    root: &Path,
-    dir: &Path,
-    classifier: &TrackedClassifier,
-    entries: &mut Vec<(String, CrabState, u64)>,
-) -> Result<()> {
-    let dir_entries = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-
-    for entry in dir_entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
-            }
-            collect_crab_entries_recursive(root, &path, classifier, entries)?;
-            continue;
-        }
-
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let Ok(rel_path) = path.strip_prefix(root) else {
-            continue;
-        };
-
-        if !classifier.is_tracked(rel_path) {
-            continue;
-        }
-
-        let rel_str = rel_path.to_string_lossy().into_owned();
-
-        if pointer::is_working_tree_pointer(&path)? {
-            let contents = std::fs::read(&path)?;
-            match Pointer::parse(&contents) {
-                Ok(ptr) => {
-                    entries.push((rel_str, CrabState::Pointer, ptr.size));
-                }
-                Err(e) => {
-                    debug!(path = %rel_path.display(), error = %e, "pointer parse failed");
-                }
-            }
-        } else {
-            let meta = std::fs::metadata(&path)?;
-            let file_size = meta.len();
-            let state = match read_committed_pointer(root, rel_path) {
-                Some(ptr) => match pointer::detect_hydration_state(&path, &ptr) {
-                    Ok(HydrationState::Modified) => CrabState::Modified,
-                    Ok(HydrationState::Pointer) => CrabState::Pointer,
-                    _ => CrabState::Hydrated,
-                },
-                None => CrabState::Hydrated,
-            };
-            entries.push((rel_str, state, file_size));
-        }
-    }
-
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
-// Public entry point (unified)
-// ---------------------------------------------------------------------------
 
 /// Run the unified status command that merges git and crab state.
 pub fn run_unified_status(porcelain: bool, mode: OutputMode) -> Result<()> {
@@ -461,47 +305,20 @@ pub fn run_unified_status(porcelain: bool, mode: OutputMode) -> Result<()> {
 
 /// Unified status implementation that accepts an explicit root directory.
 pub fn run_unified_status_in(root: &Path, porcelain: bool, mode: OutputMode) -> Result<()> {
-    let style = match mode {
-        OutputMode::Json => {
-            // `crab storage status --json` is a stable structured-output contract
-            // documented as schema `status`. Keep the unified view for
-            // human/porcelain output until a separate JSON schema ships.
-            return run_status_in(root, porcelain, mode);
-        }
-        OutputMode::Text | OutputMode::Jsonl => CliStyle::resolve(mode),
-    };
-
-    // Collect git status entries.
-    let git_entries = run_git_status_porcelain_v2(root)?;
-
-    // Collect crab hydration entries.
-    let classifier = TrackedClassifier::open(root)?;
-    let crab_entries = if classifier.is_empty() {
-        Vec::new()
-    } else {
-        collect_crab_entries(root, &classifier)?
-    };
-
-    // Merge both sources.
-    let (entries, summary) = merge_status(git_entries, &crab_entries);
-
-    match mode {
-        OutputMode::Text | OutputMode::Jsonl => {
-            if porcelain {
-                render_unified_porcelain(&entries);
-            } else {
-                render_unified_text(&entries, &summary, &style);
-            }
-        }
-        OutputMode::Json => return run_status_in(root, porcelain, mode),
+    // JSON has a stable hydration-only schema. It never needs Git status.
+    if mode == OutputMode::Json {
+        return run_status_in(root, porcelain, mode);
     }
-
+    let git_entries = run_git_status_porcelain_v2(root)?;
+    let crab_entries = collect_crab_entries(root)?;
+    let (entries, summary) = merge_status(git_entries, &crab_entries);
+    if porcelain {
+        render_unified_porcelain(&entries);
+    } else {
+        render_unified_text(&entries, &summary, &CliStyle::resolve(mode));
+    }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Legacy status types and implementation (preserved)
-// ---------------------------------------------------------------------------
 
 /// Accumulated statistics from a working-tree scan.
 #[derive(Debug, Default)]
@@ -516,13 +333,6 @@ struct StatusStats {
     hydrated_count: u64,
     /// Sum of on-disk sizes for hydrated files.
     hydrated_size: u64,
-}
-
-/// Per-file entry collected during the tree walk for JSON output.
-struct FileEntry {
-    path: String,
-    state: &'static str,
-    bytes: u64,
 }
 
 /// JSON payload for `crab storage status --json`.
@@ -561,471 +371,63 @@ pub fn run_status(porcelain: bool, mode: OutputMode) -> Result<()> {
 
 /// Status implementation that accepts an explicit root directory.
 pub fn run_status_in(root: &Path, porcelain: bool, mode: OutputMode) -> Result<()> {
-    let classifier = TrackedClassifier::open(root)?;
-
-    if classifier.is_empty() {
+    let mut files = Vec::new();
+    let mut modified = 0;
+    let stats = scan_status(root, |path, state, bytes| {
+        let (tag, name) = match state {
+            CrabState::Pointer => ('P', "pointer"),
+            CrabState::Hydrated => ('H', "hydrated"),
+            CrabState::Modified => {
+                modified += 1;
+                ('M', "modified")
+            }
+        };
         if mode == OutputMode::Json {
-            let payload = StatusPayload {
-                total_tracked: 0,
-                hydrated: 0,
-                pointer: 0,
-                modified: 0,
-                files: Vec::new(),
-            };
-            emit_json("status", "1.0", payload)?;
-            return Ok(());
+            files.push(StatusEntry {
+                path: path.to_string_lossy().into_owned(),
+                state: name.to_owned(),
+                bytes,
+            });
+        } else if porcelain {
+            println!("{tag} {}", tracked::display_path(&path.to_string_lossy()));
         }
-        println!("No crab-tracked patterns found in .gitattributes");
-        return Ok(());
-    }
-
-    debug!(kind = %TrackedClassifier::kind(), "loaded crab-tracked classifier");
-
-    let mut stats = StatusStats::default();
-    let mut file_entries: Vec<FileEntry> = Vec::new();
-
-    let collect_files = mode == OutputMode::Json;
-    walk_tree(
-        root,
-        root,
-        &classifier,
-        &mut stats,
-        porcelain,
-        collect_files,
-        &mut file_entries,
-    )?;
+    })?;
 
     if mode == OutputMode::Json {
-        let mut hydrated_count: u64 = 0;
-        let mut pointer_count: u64 = 0;
-        let mut modified_count: u64 = 0;
-
-        let entries: Vec<StatusEntry> = file_entries
-            .into_iter()
-            .map(|fe| {
-                match fe.state {
-                    "hydrated" => hydrated_count += 1,
-                    "pointer" => pointer_count += 1,
-                    "modified" => modified_count += 1,
-                    _ => {}
-                }
-                StatusEntry {
-                    path: fe.path,
-                    state: fe.state.to_owned(),
-                    bytes: fe.bytes,
-                }
-            })
-            .collect();
-
-        let payload = StatusPayload {
-            total_tracked: stats.total_tracked,
-            hydrated: hydrated_count,
-            pointer: pointer_count,
-            modified: modified_count,
-            files: entries,
-        };
-        emit_json("status", "1.0", payload)?;
+        emit_json(
+            "status",
+            "1.0",
+            StatusPayload {
+                total_tracked: stats.total_tracked,
+                hydrated: stats.hydrated_count - modified,
+                pointer: stats.pointer_count,
+                modified,
+                files,
+            },
+        )?;
     } else if !porcelain {
         print_summary(&stats);
-        // Mirror status section: check if crab.toml has a [mirror] config.
         print_mirror_status(root)?;
     }
-
     Ok(())
 }
 
-/// Per-site classifier used by `walk_tree` to decide whether a file is
-/// crab-tracked.
-///
-/// Under `gix-pathmatch`, this wraps the consolidated
-/// [`core::attrs::TrackedClassifier`] which parses `.gitattributes`
-/// through `gix_attributes::Search`. The legacy path parses
-/// `.gitattributes` in-line and keeps the simple suffix-matching
-/// helper for backwards compatibility while the flag rolls out.
-#[cfg(feature = "gix-pathmatch")]
-struct TrackedClassifier(crate::core::attrs::TrackedClassifier);
-
-#[cfg(not(feature = "gix-pathmatch"))]
-struct TrackedClassifier {
-    patterns: Vec<String>,
-}
-
-impl TrackedClassifier {
-    fn open(root: &Path) -> Result<Self> {
-        #[cfg(feature = "gix-pathmatch")]
-        {
-            Ok(TrackedClassifier(
-                crate::core::attrs::TrackedClassifier::open(root, "crab")?,
-            ))
+fn scan_status(root: &Path, mut visit: impl FnMut(&Path, CrabState, u64)) -> Result<StatusStats> {
+    let mut stats = StatusStats::default();
+    tracked::walk(root, true, |path, file| {
+        let (state, bytes) = classify(&file);
+        stats.total_tracked += 1;
+        if state == CrabState::Pointer {
+            stats.pointer_count += 1;
+            stats.pointer_size += bytes;
+        } else {
+            // The plain summary counts all resident bytes, including modified files.
+            stats.hydrated_count += 1;
+            stats.hydrated_size += bytes;
         }
-        #[cfg(not(feature = "gix-pathmatch"))]
-        {
-            Ok(TrackedClassifier {
-                patterns: parse_gitattributes_globs_legacy(root)?,
-            })
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        #[cfg(feature = "gix-pathmatch")]
-        {
-            // The reader-backed classifier always advertises "not empty"
-            // — walks fall through with zero matches on a repo without
-            // `.gitattributes`, so the no-output message would suppress
-            // otherwise-informative traces. The UX difference is the
-            // classifier reports "no patterns" vs "no matches"; both
-            // are honest.
-            false
-        }
-        #[cfg(not(feature = "gix-pathmatch"))]
-        {
-            self.patterns.is_empty()
-        }
-    }
-
-    fn kind() -> &'static str {
-        #[cfg(feature = "gix-pathmatch")]
-        {
-            "gix-attributes"
-        }
-        #[cfg(not(feature = "gix-pathmatch"))]
-        {
-            "legacy-glob"
-        }
-    }
-
-    fn is_tracked(&self, rel_path: &Path) -> bool {
-        let rel_str = rel_path.to_string_lossy();
-        #[cfg(feature = "gix-pathmatch")]
-        {
-            self.0.is_tracked(&rel_str)
-        }
-        #[cfg(not(feature = "gix-pathmatch"))]
-        {
-            let _ = rel_str;
-            matches_any_pattern_legacy(rel_path, &self.patterns)
-        }
-    }
-
-    /// Test-only constructor that builds a classifier from an
-    /// in-memory pattern list.
-    ///
-    /// Under `gix-pathmatch`, this composes a temporary `.gitattributes`
-    /// body and opens an `AttrsReader` against a fresh tempdir so the
-    /// matching semantics stay identical to production. Not public —
-    /// production code always opens from an actual repo root.
-    #[cfg(test)]
-    fn from_patterns_for_test(patterns: Vec<String>) -> Self {
-        #[cfg(feature = "gix-pathmatch")]
-        {
-            use std::io::Write;
-            // Leak the tempdir — tests are short-lived, and the
-            // AttrsReader borrows paths embedded in the Search. A
-            // proper test fixture would own the tempdir; here we opt
-            // for brevity.
-            let dir = tempfile::tempdir().expect("create tempdir for test classifier");
-            let ga = dir.path().join(".gitattributes");
-            let mut f = std::fs::File::create(&ga).expect("create attrs");
-            for p in &patterns {
-                writeln!(f, "{} filter=crab", p).expect("write attrs");
-            }
-            f.flush().ok();
-            let inner = crate::core::attrs::TrackedClassifier::open(dir.path(), "crab")
-                .expect("open classifier");
-            // Intentionally leak the dir so paths in the reader remain
-            // valid for the test's lifetime.
-            std::mem::forget(dir);
-            TrackedClassifier(inner)
-        }
-        #[cfg(not(feature = "gix-pathmatch"))]
-        {
-            TrackedClassifier { patterns }
-        }
-    }
-}
-
-/// Parse `.gitattributes` in `root` and return glob patterns that have
-/// `filter=crab`.
-///
-/// Legacy fallback for builds without the `gix-pathmatch` feature. Once
-/// the feature flips default-on, this helper goes away along with the
-/// three other copies of it across crab.
-#[cfg(not(feature = "gix-pathmatch"))]
-fn parse_gitattributes_globs_legacy(root: &Path) -> Result<Vec<String>> {
-    let ga_path = root.join(".gitattributes");
-    let content = match std::fs::read_to_string(&ga_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-    };
-
-    let globs = content
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim();
-            !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.contains("filter=crab")
-        })
-        .filter_map(|line| {
-            // The glob is the first whitespace-delimited token on the line.
-            line.split_whitespace().next().map(String::from)
-        })
-        .collect();
-
-    Ok(globs)
-}
-
-/// Check whether a filename matches any of the tracked glob patterns.
-///
-/// Uses simple suffix matching: `*.ext` matches files ending in `.ext`.
-/// `**` patterns match any path. Legacy helper used only when
-/// `gix-pathmatch` is disabled; the consolidated matcher lives in
-/// [`crate::core::attrs`].
-#[cfg(not(feature = "gix-pathmatch"))]
-fn matches_any_pattern_legacy(rel_path: &Path, patterns: &[String]) -> bool {
-    let path_str = rel_path.to_string_lossy();
-
-    for pattern in patterns {
-        if pattern == "*" || pattern == "**" || pattern == "**/*" {
-            return true;
-        }
-        // Simple `*.ext` suffix matching.
-        if let Some(suffix) = pattern.strip_prefix('*')
-            && path_str.ends_with(suffix)
-        {
-            return true;
-        }
-        // Exact match.
-        if *pattern == *path_str {
-            return true;
-        }
-    }
-    false
-}
-
-/// Recursively walk the directory tree starting at `dir`, collecting
-/// hydration statistics for crab-tracked files.
-fn walk_tree(
-    root: &Path,
-    dir: &Path,
-    classifier: &TrackedClassifier,
-    stats: &mut StatusStats,
-    porcelain: bool,
-    collect_files: bool,
-    file_entries: &mut Vec<FileEntry>,
-) -> Result<()> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            debug!(dir = %dir.display(), "skipping unreadable directory");
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-
-        // Skip hidden directories (.git, .crab, etc.).
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str.starts_with('.') {
-                continue;
-            }
-            walk_tree(
-                root,
-                &path,
-                classifier,
-                stats,
-                porcelain,
-                collect_files,
-                file_entries,
-            )?;
-            continue;
-        }
-
-        if !file_type.is_file() {
-            continue;
-        }
-
-        let Ok(rel_path) = path.strip_prefix(root) else {
-            continue;
-        };
-
-        if !classifier.is_tracked(rel_path) {
-            continue;
-        }
-
-        process_tracked_file(
-            root,
-            &path,
-            rel_path,
-            stats,
-            porcelain,
-            collect_files,
-            file_entries,
-        )?;
-    }
-
-    Ok(())
-}
-
-/// Try to read the committed pointer blob for a tracked file from HEAD.
-///
-/// Under the `gix-worktree` feature this navigates HEAD → tree → blob
-/// in-process through `gix_odb::Handle` and `gix_object::FindExt`,
-/// avoiding the per-file `git show HEAD:<path>` shellout that the
-/// legacy path used. A 10k-pointer repo that previously paid 10k
-/// fork+exec costs now pays a single ODB open plus N in-process
-/// tree lookups. Returns `Some(Pointer)` when the committed blob is a
-/// valid crab pointer, `None` otherwise (no git repo, no commits,
-/// file not in HEAD, or committed blob isn't a pointer).
-#[cfg(feature = "gix-worktree")]
-fn read_committed_pointer(root: &Path, rel_path: &Path) -> Option<Pointer> {
-    read_committed_pointer_via_gix(root, rel_path)
-}
-
-/// Legacy shellout path for builds without `gix-worktree`.
-///
-/// Kept for one release cycle after the feature flips default-on, at
-/// which point Task 25 deletes it along with the feature flag.
-#[cfg(not(feature = "gix-worktree"))]
-fn read_committed_pointer(root: &Path, rel_path: &Path) -> Option<Pointer> {
-    let rev_path = format!("HEAD:{}", rel_path.display());
-    let output = Command::new("git")
-        .args(["show", &rev_path])
-        .current_dir(root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Pointer::parse(&output.stdout).ok()
-}
-
-/// In-process committed-pointer lookup using `gix-ref` + `gix-odb` +
-/// `gix-object` tree navigation.
-///
-/// Returns `None` on any failure — missing repo, missing HEAD, missing
-/// path in the tree, or a committed blob that's not a valid pointer.
-/// The status command is best-effort: a failed lookup means the file
-/// is reported as "hydrated" (same semantics as the pre-adoption
-/// shellout that also returned `None` on error).
-#[cfg(feature = "gix-worktree")]
-fn read_committed_pointer_via_gix(root: &Path, rel_path: &Path) -> Option<Pointer> {
-    use gix_object::FindExt;
-
-    let ctx = crate::git::worktree::WorktreeContext::resolve_from_path(root).ok()?;
-
-    let head_sha = crab_git::ref_resolve::resolve_ref_at(&ctx.per_worktree_git_dir, "HEAD").ok()?;
-    let commit_oid = gix_hash::ObjectId::from_hex(head_sha.as_bytes()).ok()?;
-
-    // Open the ODB at the common git object directory — same handle the existing
-    // `vfs::engine::OdbReader` uses, but we don't need the blob cache
-    // here. Single lookup is cheap enough to open per-call.
-    let odb = gix_odb::at(ctx.objects_dir()).ok()?;
-
-    // HEAD → commit → tree.
-    let mut buf = Vec::new();
-    let commit = odb.find_commit(&commit_oid, &mut buf).ok()?;
-    let tree_oid = commit.tree();
-
-    // Navigate the tree by path. gix's `lookup_entry` takes any
-    // iterator of `PartialEq<BStr>` components; `BString` implements
-    // the bound so convert components on the way in. Tree entries are
-    // always stored with `/`, so we split on `/` regardless of the
-    // host filesystem separator.
-    let mut tree_buf = Vec::new();
-    let tree = odb.find_tree_iter(&tree_oid, &mut tree_buf).ok()?;
-    let rel_str = rel_path.to_string_lossy();
-    let components: Vec<bstr::BString> = rel_str
-        .split('/')
-        .map(|s| bstr::BString::from(s.as_bytes()))
-        .collect();
-    let mut lookup_buf = Vec::new();
-    let entry = tree
-        .lookup_entry(&odb, &mut lookup_buf, components.into_iter())
-        .ok()??;
-
-    // Pull the blob bytes and parse as a crab pointer.
-    let mut blob_buf = Vec::new();
-    let blob = odb.find_blob(&entry.oid, &mut blob_buf).ok()?;
-    Pointer::parse(blob.data).ok()
-}
-
-/// Inspect a single tracked file and update stats accordingly.
-fn process_tracked_file(
-    root: &Path,
-    abs_path: &Path,
-    rel_path: &Path,
-    stats: &mut StatusStats,
-    porcelain: bool,
-    collect_files: bool,
-    file_entries: &mut Vec<FileEntry>,
-) -> Result<()> {
-    stats.total_tracked += 1;
-
-    if pointer::is_working_tree_pointer(abs_path)? {
-        // File is a pointer — read it to get the original size.
-        let contents = std::fs::read(abs_path)?;
-        match Pointer::parse(&contents) {
-            Ok(ptr) => {
-                stats.pointer_count += 1;
-                stats.pointer_size += ptr.size;
-
-                if collect_files {
-                    file_entries.push(FileEntry {
-                        path: rel_path.to_string_lossy().into_owned(),
-                        state: "pointer",
-                        bytes: ptr.size,
-                    });
-                }
-
-                if porcelain {
-                    println!("P {}", rel_path.display());
-                }
-            }
-            Err(e) => {
-                debug!(path = %rel_path.display(), error = %e, "pointer parse failed");
-            }
-        }
-    } else {
-        let meta = std::fs::metadata(abs_path)?;
-        let file_size = meta.len();
-        stats.hydrated_count += 1;
-        stats.hydrated_size += file_size;
-
-        // Determine whether the file is cleanly hydrated or modified
-        // (size differs from the committed pointer).
-        let state = match read_committed_pointer(root, rel_path) {
-            Some(ptr) => match pointer::detect_hydration_state(abs_path, &ptr) {
-                Ok(HydrationState::Modified) => "modified",
-                _ => "hydrated",
-            },
-            None => "hydrated",
-        };
-
-        if collect_files {
-            file_entries.push(FileEntry {
-                path: rel_path.to_string_lossy().into_owned(),
-                state,
-                bytes: file_size,
-            });
-        }
-
-        if porcelain {
-            let tag = if state == "modified" { "M" } else { "H" };
-            println!("{tag} {}", rel_path.display());
-        }
-    }
-
-    Ok(())
+        visit(path, state, bytes);
+    })?;
+    Ok(stats)
 }
 
 /// Format a byte count as a human-readable string (e.g. "1.23 GB").

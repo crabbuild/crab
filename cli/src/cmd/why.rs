@@ -4,6 +4,7 @@
 //! `filter=crab` rules), its current hydration state, and pointer
 //! metadata when applicable.
 
+use super::tracked::matches_pattern;
 use std::path::Path;
 
 use serde::Serialize;
@@ -11,8 +12,7 @@ use serde::Serialize;
 use crate::core::error::{CrabError, Result};
 use crate::core::output::{OutputMode, emit_json};
 use crate::core::style::CliStyle;
-use crate::engine::pointer::{self, HydrationState};
-use crab_types::pointer::{Pointer, hex_encode};
+use crab_types::pointer::hex_encode;
 
 /// JSON schema name for `crab why --json` output.
 pub const WHY_SCHEMA: &str = "why";
@@ -62,7 +62,7 @@ pub fn run_why(file: &str, mode: OutputMode) -> Result<()> {
     let (tracked, tracking_rule) = check_tracking(&cwd, rel_path);
 
     let analysis = if tracked {
-        analyze_file(&file_path, &cwd, rel_path)?
+        analyze_file(&cwd, rel_path)?
     } else {
         FileAnalysis {
             hydration_state: None,
@@ -110,7 +110,11 @@ fn check_tracking(root: &Path, rel_path: &Path) -> (bool, Option<String>) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if !trimmed.contains("filter=crab") {
+        if !trimmed
+            .split_whitespace()
+            .skip(1)
+            .any(|attr| attr == "filter=crab")
+        {
             continue;
         }
 
@@ -127,117 +131,26 @@ fn check_tracking(root: &Path, rel_path: &Path) -> (bool, Option<String>) {
     (false, None)
 }
 
-/// Simple glob matching for `.gitattributes` patterns.
-///
-/// Supports `*.ext` suffix matching, `**` / `*` catch-all, and exact
-/// match. This mirrors the legacy matching used elsewhere in the
-/// codebase.
-fn matches_pattern(pattern: &str, path: &str) -> bool {
-    if pattern == "*" || pattern == "**" || pattern == "**/*" {
-        return true;
-    }
-
-    // `*.ext` suffix matching.
-    if let Some(suffix) = pattern.strip_prefix('*')
-        && path.ends_with(suffix)
-    {
-        return true;
-    }
-
-    // `dir/**` prefix matching.
-    if let Some(prefix) = pattern.strip_suffix("/**")
-        && (path.starts_with(prefix) || path.starts_with(&format!("{prefix}/")))
-    {
-        return true;
-    }
-
-    // Exact match.
-    pattern == path
-}
-
 /// Analyze a tracked file's hydration state and pointer metadata.
-fn analyze_file(abs_path: &Path, root: &Path, rel_path: &Path) -> Result<FileAnalysis> {
-    let meta = std::fs::metadata(abs_path)?;
-    let on_disk_size = meta.len();
-
-    // Check if the file is currently a pointer on disk.
-    if pointer::is_working_tree_pointer(abs_path)? {
-        let contents = std::fs::read(abs_path)?;
-        match Pointer::parse(&contents) {
-            Ok(ptr) => {
-                let info = PointerInfo {
-                    file_hash: hex_encode(&ptr.file_hash),
-                    original_size: ptr.size,
-                    shard_hint: ptr.shard_hint.map(|h| hex_encode(&h)),
-                };
-                return Ok(FileAnalysis {
-                    hydration_state: Some("pointer"),
-                    pointer_metadata: Some(info),
-                    on_disk_size: Some(on_disk_size),
-                    size_matches_pointer: None,
-                });
-            }
-            Err(_) => {
-                return Ok(FileAnalysis {
-                    hydration_state: Some("pointer"),
-                    pointer_metadata: None,
-                    on_disk_size: Some(on_disk_size),
-                    size_matches_pointer: None,
-                });
-            }
-        }
-    }
-
-    // File is not a pointer — check committed pointer to determine
-    // hydrated vs modified.
-    let committed_pointer = read_committed_pointer(root, rel_path);
-
-    match committed_pointer {
-        Some(ptr) => {
-            let state = match pointer::detect_hydration_state(abs_path, &ptr)? {
-                HydrationState::Pointer => "pointer",
-                HydrationState::Hydrated => "hydrated",
-                HydrationState::Modified => "modified",
-            };
-            let matches = on_disk_size == ptr.size;
-            Ok(FileAnalysis {
-                hydration_state: Some(state),
-                pointer_metadata: None,
-                on_disk_size: Some(on_disk_size),
-                size_matches_pointer: Some(matches),
-            })
-        }
-        None => {
-            // No committed pointer — file is hydrated (or newly added).
-            Ok(FileAnalysis {
-                hydration_state: Some("hydrated"),
-                pointer_metadata: None,
-                on_disk_size: Some(on_disk_size),
-                size_matches_pointer: None,
-            })
-        }
-    }
-}
-
-/// Read the committed pointer blob for a tracked file from HEAD.
-///
-/// Returns `Some(Pointer)` when the committed blob is a valid crab
-/// pointer, `None` otherwise.
-fn read_committed_pointer(root: &Path, rel_path: &Path) -> Option<Pointer> {
-    let rev_path = format!("HEAD:{}", rel_path.display());
-    let output = std::process::Command::new("git")
-        .args(["show", &rev_path])
-        .current_dir(root)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Pointer::parse(&output.stdout).ok()
+fn analyze_file(root: &Path, rel_path: &Path) -> Result<FileAnalysis> {
+    let file = super::tracked::inspect_file(root, rel_path)?;
+    let state = if file.pointer.is_some() {
+        "pointer"
+    } else if file.modified() {
+        "modified"
+    } else {
+        "hydrated"
+    };
+    Ok(FileAnalysis {
+        hydration_state: Some(state),
+        pointer_metadata: file.pointer.map(|ptr| PointerInfo {
+            file_hash: hex_encode(&ptr.file_hash),
+            original_size: ptr.size,
+            shard_hint: ptr.shard_hint.map(|h| hex_encode(&h)),
+        }),
+        on_disk_size: Some(file.disk_size),
+        size_matches_pointer: file.committed_size.map(|size| size == file.disk_size),
+    })
 }
 
 /// Render the `WhyResult` as human-readable text output.
