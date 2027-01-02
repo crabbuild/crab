@@ -101,7 +101,7 @@ export function CommunitySection() {
           {cards.map((card) => (
             <Reveal key={card.title}>
               <article
-                className="glass glow-on-hover flex h-full flex-col rounded-card p-card"
+                className="flex h-full flex-col rounded-card border bg-card p-card hover:border-primary"
               >
                 {/* Icon */}
                 <div

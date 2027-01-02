@@ -1,7 +1,7 @@
 import { usePathname } from "next/navigation"
 import styles from "./wave.module.css"
 
-const rows = 48
+const rows = 32
 const home = { shift: 0, peak: 123, shoulder: 236, depth: 60, tail: 359 }
 
 function waveProfile(pathname: string) {
@@ -22,7 +22,7 @@ function waveProfile(pathname: string) {
   }
 }
 
-// Each dotted curve is one row of the surface. Shift the two crests in
+// Each curve is one row of the surface. Shift the two crests in
 // opposite directions to give the wave depth without rendering individual dots.
 function contour(i: number, wave: typeof home) {
   const bend = Math.round(wave.depth * Math.sin((i * Math.PI) / 72))
@@ -57,14 +57,13 @@ export function WaveDots() {
         fill="none"
         stroke="url(#wave-dots)"
         strokeLinecap="round"
-        strokeDasharray=".01 6.5"
+        strokeWidth="1.25"
       >
         {Array.from({ length: rows }, (_, i) => (
           <path
             key={i}
-            d={contour(i * 1.5, wave)}
-            opacity={(0.4 + i / 94).toFixed(2)}
-            strokeWidth={(1.7 + i / 38).toFixed(2)}
+            d={contour(i * (72 / rows), wave)}
+            opacity={(0.24 + i / 70).toFixed(2)}
           />
         ))}
       </g>

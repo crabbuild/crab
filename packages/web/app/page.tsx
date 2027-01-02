@@ -88,29 +88,29 @@ export default function HomePage() {
           <Link
             href="/changelog"
             prefetch={false}
-            className="inline-flex items-center gap-2 rounded-full border border-current/15 bg-white/35 px-3 py-1.5 text-[.8125rem] font-semibold hover:bg-white/60 dark:bg-white/10 dark:hover:bg-white/20"
+            className="release-label hover:underline hover:underline-offset-4"
           >
             <span className="size-2 rounded-full bg-[#f04b23]" /> Crab Server v2
             alpha <ArrowRight size={14} />
           </Link>
-          <h1 className="mt-5 text-[clamp(1.75rem,9.5vw,4.5rem)] leading-[1.02] font-bold tracking-[-.06em] min-[54rem]:text-[clamp(2.6rem,5.15vw,4.8rem)]">
+          <h1 className="mt-6 text-[clamp(1.8rem,9.8vw,4.5rem)] leading-[1.05] font-semibold tracking-[-.055em] min-[54rem]:text-[clamp(2.6rem,5.15vw,4.7rem)]">
             Git for code, <br />
-            models and data.
+            <span className="text-primary">models and data.</span>
           </h1>
           <p className="mx-auto mt-5 max-w-[31rem] text-[1.0625rem] leading-relaxed text-pretty text-muted-foreground min-[54rem]:mx-0 min-[54rem]:max-w-[min(44vw,31rem)] lg:text-lg xl:text-xl">
             Review a training script, its dataset and model weights in one pull
             request. Crab Server keeps them in your object storage.
           </p>
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-3 text-sm font-semibold sm:text-base min-[54rem]:justify-start min-[54rem]:max-lg:text-sm max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_svg]:hidden">
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3 font-semibold min-[54rem]:justify-start max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_a]:text-sm max-[26rem]:[&_svg]:hidden">
             <a
               href="#playground"
-              className="inline-flex items-center gap-2 rounded-lg bg-[#0b223d] px-4 py-3 text-white hover:bg-[#155280] dark:bg-white dark:text-[#0b223d] dark:hover:bg-sky-100"
+              className="site-action"
             >
               Try Playground <ArrowRight size={17} />
             </a>
             <a
               href="#review"
-              className="inline-flex items-center gap-2 rounded-lg border border-current/20 bg-background/70 px-4 py-3 hover:border-primary hover:bg-background"
+              className="inline-flex min-h-12 items-center gap-2 rounded-lg border bg-card px-4 py-3 text-[.9375rem] hover:border-primary hover:text-primary"
             >
               <GitPullRequest size={17} /> See a data review
             </a>
@@ -120,7 +120,7 @@ export default function HomePage() {
       </HeroSurface>
 
       <nav className="border-b" aria-label="Supported tools and formats">
-        <div className="site-width grid grid-cols-2 items-center gap-x-3 gap-y-4 py-6 sm:grid-cols-3 sm:py-7 lg:flex lg:justify-between">
+        <div className="site-width grid grid-cols-2 items-center gap-x-3 gap-y-4 py-6 sm:grid-cols-3 sm:py-8 lg:flex lg:justify-between">
           <span className="section-kicker col-span-full w-full text-center text-muted-foreground lg:w-auto">
             Works with
           </span>
