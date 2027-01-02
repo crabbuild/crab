@@ -107,6 +107,8 @@ try {
     assert.equal(requests.length, before + 1);
     const input = JSON.parse(raw);
     assert.deepEqual(input, {
+      // Publishing checks the fresh repository's initial policy. Drafts do not.
+      ...(draft ? {} : { policy_version: 0 }),
       request_id: input.request_id,
       tag_name: tag,
       target_oid: head,
