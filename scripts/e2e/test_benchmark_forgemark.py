@@ -42,12 +42,18 @@ class PushCostsTest(unittest.TestCase):
 
     def test_assembly_trace_separates_reuse_transfer_and_verification(self):
         summary = assembly_phases([
+            b"Git registration wait registration_wait_us=17500",
+            b"Git response staging stage_create_us=20 peer_read_us=2700 stage_write_us=900",
             b"Git worker adopted claim worker_proof_us=10 reused=false adopt_us=28000",
             b"Git worker adopted claim worker_proof_us=24 reused=true adopt_us=1",
             b"Git response verified transfer_us=4000 verify_us=10500 private_us=19",
             b"unrelated request transfer_us=100",
         ])
         self.assertEqual(summary, {
+            "registration_wait": dict(count=1, ms=[17.5] * 3),
+            "stage_create": dict(count=1, ms=[0.02] * 3),
+            "peer_read": dict(count=1, ms=[2.7] * 3),
+            "stage_write": dict(count=1, ms=[0.9] * 3),
             "worker_proof": dict(count=2, ms=[0.01, 0.024, 0.024]),
             "adopt": dict(count=1, ms=[28.0] * 3),
             "reuse": dict(count=1, ms=[0.001] * 3),

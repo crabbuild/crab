@@ -470,7 +470,11 @@ impl GeneratedPack {
         if !space.try_grow_to(size)? {
             return Err(Error::ResponseSpaceBusy);
         }
+        let create = Instant::now();
         let mut file = space.file().map_err(io_error)?;
+        let create = create.elapsed();
+        let mut reads = Duration::ZERO;
+        let mut writes = Duration::ZERO;
         let mut hash = blake3::Hasher::new();
         let mut remaining = size;
         // SyncIoBridge drives all short TLS reads for a block in one
@@ -482,12 +486,16 @@ impl GeneratedPack {
             }
             let n = remaining.min(buffer.len() as u64) as usize;
             let chunk = &mut buffer[..n];
+            let reading = Instant::now();
             let read = reader.read_exact(chunk);
+            reads += reading.elapsed();
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             read.map_err(io_error)?;
+            let writing = Instant::now();
             file.write_all(chunk).map_err(io_error)?;
+            writes += writing.elapsed();
             hash.update(chunk);
             remaining -= n as u64;
         }
@@ -516,9 +524,16 @@ impl GeneratedPack {
         let verified = verified
             .map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
         let checksum = verified.as_bytes().try_into().map_err(|_| invalid())?;
+        let verified_at = Instant::now();
+        // These are nested in transfer. Buffered writes measure caller stall,
+        // not eventual device flush or the worker's own staging time.
+        tracing::debug!(target: "crab_remote_git::pack",
+            stage_create_us = create.as_micros() as u64,
+            peer_read_us = reads.as_micros() as u64,
+            stage_write_us = writes.as_micros() as u64, "Git response staging");
         tracing::debug!(target: "crab_remote_git::pack",
             transfer_us = (staged - started).as_micros() as u64,
-            verify_us = staged.elapsed().as_micros() as u64, "Git response verified");
+            verify_us = (verified_at - staged).as_micros() as u64, "Git response verified");
         Ok(Self {
             file: Arc::new(file),
             space,

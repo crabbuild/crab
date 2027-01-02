@@ -426,6 +426,8 @@ def fetch_trace(lines):
 def assembly_phases(lines):
     """Aggregate stage timings across both nodes. Dispatch includes worker time."""
     phases = {
+        b"Git registration wait": ("registration_wait",),
+        b"Git response staging": ("stage_create", "peer_read", "stage_write"),
         b"Git snapshot retained": ("owner_proof", "encode", "retention"),
         b"Git snapshot checkpoint": ("barriers", "freshness", "checkpoint"),
         b"Git peer discovery finished": ("placement",),

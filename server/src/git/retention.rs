@@ -345,20 +345,21 @@ pub(super) async fn execute(
         let Some(peer) = super::dispatch::target(server, &stop).await? else {
             return Ok(None);
         };
-        let hint = server.pack_dispatch.hint(job.binding);
+        let (hint, opening) = server.pack_dispatch.registration(job.binding, &peer, None, &stop).await?;
         let mut reused = hint.is_some();
-        let Some(mut frame) = issue(server, entry, access, view, job.clone(), hint).await? else {
+        let Some(mut frame) = issue(server, entry, access, view, job.clone(), hint.clone()).await? else {
             return Ok(None);
         };
-        let mut outcome = super::dispatch::offer(server, &peer, &frame, &stop).await?;
+        let mut outcome = super::dispatch::offer(server, &peer, &frame, opening, &stop).await?;
         // An expired or evicted hint can miss only before confirmation. Try
         // the same selection once with its own checkpoint. Never re-adopt a
         // worker's revision or retry a failed verification.
         if reused && matches!(outcome, Outcome::Miss) && !stop.is_cancelled() {
+            let (_, opening) = server.pack_dispatch.registration(job.binding, &peer, hint.as_ref(), &stop).await?;
             frame = issue(server, entry, access, view, job.clone(), None)
                 .await?.ok_or(GitError::Busy)?;
             reused = false;
-            outcome = super::dispatch::offer(server, &peer, &frame, &stop).await?;
+            outcome = super::dispatch::offer(server, &peer, &frame, opening, &stop).await?;
         }
         let frame_bytes = frame.bytes.len();
         let (pack, event) = match outcome {

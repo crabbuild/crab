@@ -1,10 +1,86 @@
 # Crab Server peer Git assembly on RustFS
 
-**Keep pack generation local by default.** Across both comparisons,
+**Keep pack generation local by default.** In these measurements,
 delegating a distinct pack increased owner CPU versus local generation. The
 [M3 gate](../architecture/crab-server-git-hosting-plan.md#m34-verify-before-releasing-bytes)
 requires at least 25% less CPU per successful fetch including verification
 and at most 10% higher p95 for both first pack byte and completion.
+
+## Forwarded latency and snapshot registration
+
+On 2027-01-02 we repeated the untraced three-build comparison on the
+shared Mac. Each route rotated all six build orders with 120 distinct
+selections per build. [Per-round measurements](git-assembly-latency-rustfs.csv)
+include warm repeats. The local and previous peer controls came from the
+January 1 comparison. The new qualification release used the current embedded
+UI. The benchmark exercised Git only. The first 12 SHA-256 digits for local,
+previous and new binaries were `4542121c4967`, `12f4694c6535` and `51f26e8ab3a6`.
+
+| Route | Build | Owner CPU ms/fetch | Fetches/s | First pack byte p95 ms | Completion p95 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Direct | Local | 26.70 | 73.96 | 24.47 | 113.15 |
+| Direct | Previous peer | 54.91 | 14.56 | 860.50 | 866.36 |
+| Direct | New peer | 55.62 | 20.12 | 347.44 | 356.70 |
+| Forwarded | Local | 29.84 | 77.81 | 24.17 | 58.89 |
+| Forwarded | Previous peer | 59.62 | 10.91 | 856.60 | 867.41 |
+| Forwarded | New peer | 57.66 | 12.69 | 721.17 | 747.36 |
+
+Forwarded completion p95 fell 13.8% and improved in four of six rounds.
+Warm forwarded completion p95 moved from 31.79 to 32.32 ms. Direct cold
+CPU rose 1.3%. All 1,440 timed responses passed the checks below, including
+480 distinct peer fetches with verified remote execution and zero rebuilds.
+The earlier 4,288 ms p95 was a separate run under different load.
+
+Rounds 6–11 repeated the forwarded comparison on a quieter host, alternating
+the two peer builds. Completion p95 fell from 799.26 to 244.89 ms and
+improved in five pairs. First pack byte p95 fell from 781.77 to 234.43 ms.
+Throughput rose from 16.77 to 24.41 fetches/s. Owner CPU changed little,
+from 54.44 to 54.05 ms/fetch. All 480 additional responses passed, including
+240 distinct remote builds. Report this repeat separately because host load
+changed and it had no local control.
+
+### Separating checkpoint and staging costs
+
+The [issuer](../../server/src/git/dispatch.rs) now groups concurrent
+registrations by Cell binding and worker incarnation. Only a verified
+opener publishes a hint. The fixed seven-second window starts at dispatch.
+Every selection still gets a new offer, worker pin and exact object check.
+The [protocol](../architecture/crab-server-git-hosting-plan.md) specifies
+expiry, cancellation and the independent checkpoint path.
+
+Separate [forwarded traces](git-assembly-checkpoints-rustfs.csv) alternated
+8.5 seconds of idle time with immediate follow-ups. Each burst used four
+new selections and then repeated them to check cache hits. Both builds
+passed all 704 timed responses combined. After the idle period the previous
+build created 88 checkpoints in 22 bursts. The new build created 22.
+Median checkpoint time fell from 318.66 to 73.64 ms. New registration wait
+p95 was 278.56 ms after expiry and 0.05 ms on immediate follow-ups.
+
+| Forwarded selections | Per build | Previous completion p95 ms | New completion p95 ms |
+| --- | ---: | ---: | ---: |
+| After expiry, all trials | 88 | 1,246.03 | 527.63 |
+| Immediate, all trials | 88 | 524.28 | 357.55 |
+| After expiry, paired trials without extra writer | 32 | 1,048.67 | 527.63 |
+| After expiry, paired trials with extra writer | 32 | 1,168.99 | 1,137.53 |
+| Immediate, paired trials without extra writer | 32 | 296.00 | 371.75 |
+| Immediate, paired trials with extra writer | 32 | 329.43 | 277.53 |
+
+Trials 0–1 were baseline diagnostics with six bursts per deployment. Trials
+2–5 alternated build order and writer presence across eight bursts each.
+Every burst first timed a 256 KiB scratch write and sync outside the fetch.
+The optional companion wrote and synced 256 KiB on the same volume, sleeping
+50 ms between writes, up to 32 times during the burst. The CSV reports
+means for phase timings and maxima for client latency per burst. Checkpoint
+means include only fresh registrations. Empty cells indicate no sample.
+
+The previous build's slowest burst took 4.10 s. Its preflight sync took
+41 ms. Checkpoint and worker adoption averaged 946 and 1,081 ms, and
+transfer averaged 930 ms. On the new build the slowest burst took 1.17 s
+with a competing writer. Staging writes averaged 1.56 ms, peer reads
+15.81 ms and verification 623 ms. These elapsed times include scheduling
+and buffered I/O. They cannot isolate device service time. Profile staged
+reads and inflation under contention before attributing the remaining tail
+to disk. The immediate paired results still vary in both directions.
 
 ## Owner CPU after batching peer reads
 
@@ -37,7 +113,7 @@ Two previous-build setups for the fourth direct round failed before timing,
 one during the seed push and one when the probe ran locally. Fresh isolated
 deployments completed that round. No timed sample was discarded.
 
-### Forwarded latency remains unresolved
+### Earlier forwarded outlier
 
 One revised deployment took nearly 15 seconds for five four-client bursts.
 The largest two took about five seconds each. The slowdown remains in the

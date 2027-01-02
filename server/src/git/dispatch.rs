@@ -18,7 +18,7 @@ use crab_coordination::read_retention_runtime::RetainedRead;
 use crab_remote_git::GeneratedPack;
 use futures_util::{StreamExt, TryStreamExt};
 use tokio::{
-    sync::Semaphore,
+    sync::{Mutex as AsyncMutex, OwnedMutexGuard, Semaphore},
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -47,6 +47,25 @@ const FAILED: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 const HOLD: Duration = Duration::from_secs(8);
 const MAX_HELD: usize = 16;
 
+// Limit head-of-line blocking behind a large or stalled first selection.
+// On timeout the caller can still issue its own independent checkpoint.
+const OPEN_WAIT: Duration = Duration::from_secs(1);
+
+#[derive(PartialEq, Eq, Hash)]
+struct Destination {
+    binding: Binding,
+    worker: String,
+    generation: String,
+}
+
+pub(super) struct Hint {
+    expires: Instant,
+    claim: Claim,
+}
+
+type Slot = Arc<AsyncMutex<Option<Hint>>>;
+pub(super) type Opening = OwnedMutexGuard<Option<Hint>>;
+
 struct Held {
     header: Header,
     sources: blake3::Hash,
@@ -56,7 +75,7 @@ struct Held {
 
 pub(crate) struct Dispatch {
     pending: Mutex<HashSet<blake3::Hash>>,
-    hint: Mutex<Option<(Instant, Binding, Claim)>>,
+    hints: Mutex<HashMap<Destination, Slot>>,
     held: Arc<Mutex<HashMap<String, Held>>>,
     slots: Arc<Semaphore>,
 }
@@ -65,16 +84,73 @@ impl Dispatch {
     pub(crate) fn new(slots: usize) -> Self {
         Self {
             pending: Mutex::default(),
-            hint: Mutex::default(),
+            hints: Mutex::default(),
             held: Arc::default(),
             slots: Arc::new(Semaphore::new(slots)),
         }
     }
 
-    pub(super) fn hint(&self, binding: Binding) -> Option<Claim> {
-        let hint = self.hint.lock().unwrap_or_else(PoisonError::into_inner);
-        let (expires, prior, claim) = hint.as_ref()?;
-        (*prior == binding && Instant::now() < *expires).then(|| claim.clone())
+    fn slot(&self, binding: Binding, peer: &NodeView) -> Option<Slot> {
+        let key = Destination {
+            binding,
+            worker: peer.id.clone(),
+            generation: peer.generation.clone(),
+        };
+        let mut hints = self.hints.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = hints.get(&key) {
+            return Some(slot.clone());
+        }
+        if hints.len() >= MAX_HELD {
+            hints.retain(|_, slot| {
+                Arc::strong_count(slot) > 1
+                    || slot.try_lock().is_ok_and(|state| {
+                        state
+                            .as_ref()
+                            .is_some_and(|hint| Instant::now() < hint.expires)
+                    })
+            });
+            if hints.len() >= MAX_HELD {
+                return None;
+            }
+        }
+        let slot = Slot::default();
+        hints.insert(key, slot.clone());
+        Some(slot)
+    }
+
+    // Only a cold opener keeps the async guard through verification. A failed
+    // or cancelled opener drops an empty slot. Hits never serialize pack work.
+    pub(super) async fn registration(
+        &self,
+        binding: Binding,
+        peer: &NodeView,
+        rejected: Option<&Claim>,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<Claim>, Option<Opening>), GitError> {
+        let Some(slot) = self.slot(binding, peer) else {
+            return Ok((None, None));
+        };
+        let started = Instant::now();
+        let result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(GitError::Cancelled),
+            result = timeout(OPEN_WAIT, slot.lock_owned()) => result,
+        };
+        tracing::debug!(target: "crab_server::git::assembly",
+            registration_wait_us = started.elapsed().as_micros() as u64, "Git registration wait");
+        let Ok(mut state) = result else {
+            return Ok((None, None));
+        };
+        if let Some(hint) = state.as_ref().filter(|hint| Instant::now() < hint.expires) {
+            match rejected {
+                None => return Ok((Some(hint.claim.clone()), None)),
+                // A late miss must not erase a newer verified registration.
+                Some(old) if *old != hint.claim => return Ok((None, None)),
+                Some(_) => {}
+            }
+        }
+        *state = None;
+        Ok((None, Some(state)))
     }
 
     pub(super) fn keep(&self, snapshot: &Snapshot, retained: RetainedRead) {
@@ -267,6 +343,7 @@ pub(super) async fn offer(
     server: &Server,
     peer: &NodeView,
     frame: &Frame,
+    opening: Option<Opening>,
     cancel: &CancellationToken,
 ) -> Result<Outcome, GitError> {
     let fleet = server.iceberg.fleet.as_ref().ok_or(GitError::Busy)?;
@@ -352,13 +429,14 @@ pub(super) async fn offer(
     .await??;
     // The issuer remembers no lease, only a short-lived hint after exact
     // verification. Starting its clock at dispatch leaves room for transit.
-    if header.reuse.is_none() {
-        let mut hint = server
-            .pack_dispatch
-            .hint
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        *hint = Some((offered + HOLD / 2, header.binding, header.claim));
+    if let Some(mut state) = opening {
+        if header.reuse.is_some() {
+            return Err(GitError::Busy);
+        }
+        *state = Some(Hint {
+            expires: offered + HOLD - Duration::from_secs(1),
+            claim: header.claim,
+        });
     }
     Ok(Outcome::Verified(pack))
 }

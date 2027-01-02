@@ -81,9 +81,10 @@ async fn issuer_process() {
             .await
             .unwrap()
             .unwrap();
-        let Outcome::Verified(pack) = crate::git::dispatch::offer(server, &target, &frame, &cancel)
-            .await
-            .unwrap()
+        let Outcome::Verified(pack) =
+            crate::git::dispatch::offer(server, &target, &frame, None, &cancel)
+                .await
+                .unwrap()
         else {
             panic!("a peer must complete this job")
         };
@@ -298,6 +299,8 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     };
     let objects = publish(&entry.layout).await;
     let view = open(&entry.layout).await;
+    let count = objects.len() as u32;
+    let smaller = prepare(&entry, access, &view, objects[1..].to_vec()).await;
     let job = prepare(&entry, access, &view, objects).await;
     let peer = start("worker", Store::new(requests.clone())).await;
     let worker_server = peer.server.as_ref().unwrap();
@@ -320,7 +323,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     let cancel = CancellationToken::new();
     let target = dispatch::target(server, &cancel).await.unwrap().unwrap();
     assert!(matches!(
-        dispatch::offer(server, &target, &frame, &cancel)
+        dispatch::offer(server, &target, &frame, None, &cancel)
             .await
             .unwrap(),
         Outcome::Local
@@ -347,7 +350,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
         cancel.cancel();
     };
     let (result, ()) = tokio::join!(
-        dispatch::offer(server, &target, &frame, &cancel),
+        dispatch::offer(server, &target, &frame, None, &cancel),
         disconnect
     );
     assert!(matches!(result, Err(GitError::Cancelled)));
@@ -365,39 +368,77 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     let run = entry
         .layout
         .capsule_path(view.capsule_run_pointers()[0].hash());
-    let read_run = || {
-        owner_reads
-            .take()
+    let read_run = |reads: &[(&str, String)]| {
+        reads
             .iter()
             .any(|(verb, path)| *verb == "GET" && path.ends_with(run.as_ref()))
     };
     owner_reads.take();
-    let pack = execute(server, &entry, access, &view, job.clone(), &cancel)
+    // Race two selections while the first worker is still reading the source.
+    // They must create one claim but verify two different packs.
+    requests.take();
+    requests.hold_reads("v2/capsules/");
+    let release = async {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            requests.arrival("GET", "v2/capsules/"),
+        )
         .await
-        .unwrap()
         .unwrap();
+        requests.release();
+    };
+    let (full, partial, ()) = tokio::join!(
+        execute(server, &entry, access, &view, job.clone(), &cancel),
+        execute(server, &entry, access, &view, smaller, &cancel),
+        release,
+    );
+    assert_eq!(full.unwrap().unwrap().object_count(), count);
+    assert_eq!(partial.unwrap().unwrap().object_count(), count - 1);
+    let reads = owner_reads.take();
     assert!(
-        !read_run(),
+        !read_run(&reads),
         "owner read the source pack during remote assembly"
+    );
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|(verb, path)| {
+                *verb == "PUT" && path.contains("/v2/readers/") && path.ends_with("/claim")
+            })
+            .count(),
+        1
     );
     let report = server.metrics.render(Default::default());
     assert!(
         report
             .lines()
-            .any(|line| line == r#"crab_git_assembly_events_total{event="completed_remote"} 1"#)
+            .any(|line| line == r#"crab_git_assembly_events_total{event="completed_remote"} 2"#)
     );
     assert!(
         report
             .lines()
             .any(|line| line == r#"crab_git_assembly_events_total{event="rebuilt_local"} 0"#)
     );
-    drop(pack);
-    // A second authenticated job can borrow this worker's live lease, but
+    // Another authenticated job can borrow this worker's live lease, but
     // must not adopt the same provider revision again, even after eviction.
-    let hint = server.pack_dispatch.hint(job.binding).unwrap();
+    let hint = server
+        .pack_dispatch
+        .registration(job.binding, &target, None, &cancel)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
     let mut other_epoch = job.binding;
     other_epoch.epoch += 1;
-    assert!(server.pack_dispatch.hint(other_epoch).is_none());
+    assert!(
+        server
+            .pack_dispatch
+            .registration(other_epoch, &target, None, &cancel)
+            .await
+            .unwrap()
+            .0
+            .is_none()
+    );
     let offer = async || {
         issue(
             server,
@@ -417,7 +458,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     let third = offer().await;
     assert_ne!(second.expected, third.expected);
     assert!(matches!(
-        dispatch::offer(server, &target, &second, &cancel)
+        dispatch::offer(server, &target, &second, None, &cancel)
             .await
             .unwrap(),
         Outcome::Verified(_)
@@ -436,7 +477,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
         .unwrap()
         .unwrap();
     assert!(matches!(
-        dispatch::offer(server, &target, &missing, &cancel)
+        dispatch::offer(server, &target, &missing, None, &cancel)
             .await
             .unwrap(),
         Outcome::Miss
@@ -444,7 +485,7 @@ async fn peer_refusal_keeps_local_admission_and_disconnect_drains_storage() {
     // The unconfirmed job still allows local adoption. This positive
     // control also proves the recorder would see an owner rebuild.
     drop(worker(server, declined, &cancel).await.unwrap());
-    assert!(read_run());
+    assert!(read_run(&owner_reads.take()));
     worker_server.content_retention.shutdown().await.unwrap();
     peer.stop(ShutdownMode::Preserve).await;
     issuer.stop(ShutdownMode::Preserve).await;

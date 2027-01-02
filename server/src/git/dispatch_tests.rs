@@ -94,3 +94,50 @@ async fn connection_refusal_before_a_response_is_transport_loss() {
         .unwrap_err();
     assert!(lost(&error));
 }
+
+#[tokio::test(start_paused = true)]
+async fn waiting_for_a_registration_is_bounded_and_cancellable() {
+    let dispatch = Dispatch::new(2);
+    let binding = Binding {
+        repository: uuid::Uuid::nil(),
+        placement: 1,
+        epoch: 1,
+        capture: [0; 32],
+    };
+    let peer = NodeView {
+        id: "worker".into(),
+        generation: "one".into(),
+        address: "localhost:443".into(),
+        lease_expires_at: 1,
+        lease_current: true,
+        protocol: 1,
+        load: serde_json::Value::Null,
+    };
+    let cancel = CancellationToken::new();
+    let open = async |peer: &NodeView| {
+        let (prior, opening) = dispatch
+            .registration(binding, peer, None, &cancel)
+            .await
+            .unwrap();
+        assert!(prior.is_none());
+        opening
+    };
+    let leader = open(&peer).await.unwrap();
+    let mut replacement = peer.clone();
+    replacement.generation = "two".into();
+    assert!(open(&replacement).await.is_some());
+    let waiting = cancel.child_token();
+    let (result, ()) = tokio::join!(
+        dispatch.registration(binding, &peer, None, &waiting),
+        async {
+            tokio::task::yield_now().await;
+            waiting.cancel();
+        },
+    );
+    assert!(matches!(result, Err(GitError::Cancelled)));
+    let start = Instant::now();
+    assert!(open(&peer).await.is_none());
+    assert_eq!(start.elapsed(), OPEN_WAIT);
+    drop(leader);
+    assert!(open(&peer).await.is_some());
+}

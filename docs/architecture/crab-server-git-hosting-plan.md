@@ -358,9 +358,17 @@ adoptions for eight seconds each. Hits never extend that window. Each
 job pins its own read through cancellation and drain, even if the cache
 entry expires. Shutdown and lease loss invalidate outstanding pins.
 
-After verifying a fresh pack, the owner remembers one claim as a hint
-for four seconds from dispatch. It still checks both GC barriers, the
-current root and settled listing, the Repository Cell and each grant.
+The owner tracks at most 16 registrations keyed by repository, placement,
+Cell epoch, settled capture and Fleet worker identity and generation.
+Concurrent producers for one key wait up to one second for the first
+verified result before issuing independent checkpoints. Cancellation or
+failure releases the slot without a hint. A full table allows independent
+registration. No peer execution slot is held while waiting.
+
+Only exact verification publishes a claim hint, valid for seven seconds
+from dispatch without extension. Producers reuse only the registration.
+Each checks both GC barriers, the current root and settled listing,
+the Repository Cell and its own grant.
 The worker matches the full header including issuer incarnation, placement,
 catalog epoch, revision and inventory, plus a digest of the encoded root
 and heads. A new nonce binds every reuse to a fresh single-use confirmation.
@@ -378,8 +386,10 @@ PUT and HEAD, and a conditional renewal PUT. The existing page covers up
 to 64 runs. Zero runs omit the page. Excludes immutable source and pack
 reads, Cell lookups, pagination, retries and periodic renewals. No idle
 repository polling. Reuse keeps the barrier and freshness reads and skips
-reader-record writes and provider clock probing. A miss can repeat those
-reads once. Compare `frame_bytes` with `bytes` in the
+reader-record writes and provider clock probing. For four simultaneous
+selections of one run, a single registration budgets 6 lifecycle PUTs
+instead of 24. Each waiter still checks both GC domains and the current
+view. A miss can repeat those reads once. Compare `frame_bytes` with `bytes` in the
 `Git retained assembly completed` trace.
 
 **Process qualification.** Use the isolated loopback RustFS Fleet fixture
@@ -560,8 +570,10 @@ alone does not prove cleanup.
 
 #### Profile peer assembly
 
-The [RustFS comparison](../benchmarks/git-assembly-rustfs.md) found faster
-claim reuse and verification. Owner CPU and latency still exceeded the M3
+In the [RustFS comparison](../benchmarks/git-assembly-rustfs.md), 22
+four-client bursts after expiry required 22 checkpoints, down from 88.
+The untraced forwarded completion p95 fell from 867 to 747 ms. Local
+generation took 59 ms. Owner CPU and latency still exceeded the M3
 limits on both routes. Keep peer assembly opt-in.
 
 With `--trace-fetch`, read `assembly_phases` for the count and p50, p95 and
@@ -570,11 +582,13 @@ can change the sample count. Do not sum overlapping intervals.
 
 | Field | What it measures |
 | --- | --- |
+| `registration_wait` | Wait for a matching opener before retention, outside the peer execution permit. |
 | `retention` | Owner snapshot checks and any registration. Fresh registrations also report `barriers`, `freshness` and `checkpoint`. |
 | `placement`, `dispatch` | Peer discovery, then time from offer to response headers. Dispatch includes the worker phases. |
 | `admission`, `confirm` | Worker decode and admission, then the single-use owner callback. |
 | `worker_proof`, `adopt` or `reuse`, `reopen`, `pack`, `worker_recheck` | Authority, retention, pinned source opening, generation and the final worker authority check. |
 | `transfer`, `verify` | Response staging and digest check, then staged file validation through exact ID comparison. |
+| `stage_create`, `stage_write`, `peer_read` | Within transfer, elapsed time creating the private file, writing buffered data and reading response blocks. These include scheduling delays. Writes can complete before device flush. |
 
 #### Prove remote execution
 
