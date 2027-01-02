@@ -3788,6 +3788,7 @@ dependencies = [
  "md-5 0.11.0",
  "metrics",
  "metrics-exporter-prometheus",
+ "object_store 0.12.5",
  "object_store 0.14.2",
  "openidconnect",
  "parquet 59.3.1",
