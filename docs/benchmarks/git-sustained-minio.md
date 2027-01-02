@@ -23,7 +23,10 @@ Authorization expiry still forces a fresh check.
 Three Crab nodes, two Tokio workers each, one private repository and
 sixteen independent branches. The [records](git-sustained-minio.json)
 identify the binaries. The baseline matches the final hashes from the
-burst study. The candidate uses the Rust sources at `b5e4b84aea1`. Both use Bucket durability and loopback HTTPS. Other builds
+burst study. The candidate uses the Rust sources at `4f3e5e369dc`.
+The release build used a source archive without Git metadata, so use
+the binary hashes to identify it. Both builds use Bucket durability
+and loopback HTTPS. Other builds
 shared this Mac and its external SSD. CPU, memory and disk pressure varied
 between runs. These pairs show the observed range and cannot isolate
 the effect of one code change.
