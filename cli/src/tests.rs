@@ -174,6 +174,8 @@ fn root_help_renders_top_level_commands_in_sections() {
     with_cli_command(|command| {
         let help = render_root_help(&command);
 
+        assert!(help.contains("crab auth login"));
+        assert!(help.contains("crab storage status"));
         assert!(help.contains("Get started"));
         assert!(help.contains("Large files and working tree"));
         assert!(help.contains("Workflows, data, and experiments"));
@@ -186,6 +188,11 @@ fn root_help_renders_top_level_commands_in_sections() {
 #[test]
 fn root_help_flags_are_intercepted_without_hiding_command_help() {
     assert!(root_help_requested(&["crab".into(), "--help".into()]));
+    assert!(!root_help_requested(&[
+        "crab".into(),
+        "help".into(),
+        "--log-level".into()
+    ]));
     assert!(root_help_requested(&[
         "crab".into(),
         "--log-level".into(),

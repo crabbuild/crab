@@ -137,8 +137,6 @@ enum Cmd {
     },
     /// Configure large-file tracking for a repository.
     ///
-    /// Configure large-file tracking for a repository.
-    ///
     /// Scans for large files, writes `.gitattributes` patterns, installs
     /// the filter driver, and updates `crab.toml`. Run after `crab init`
     /// to complete repository setup.
@@ -2829,7 +2827,7 @@ fn dirs_env_path() -> Option<std::path::PathBuf> {
 }
 
 fn root_help_requested(args: &[OsString]) -> bool {
-    let mut visible = Vec::new();
+    let mut help = false;
     let mut index = 1;
     while index < args.len() {
         let Some(value) = args[index].to_str() else {
@@ -2843,10 +2841,13 @@ fn root_help_requested(args: &[OsString]) -> bool {
             index += 1;
             continue;
         }
-        visible.push(value);
+        if help || !matches!(value, "-h" | "--help" | "help") {
+            return false;
+        }
+        help = true;
         index += 1;
     }
-    matches!(visible.as_slice(), ["-h" | "--help" | "help"])
+    help && index == args.len()
 }
 
 fn run(
@@ -2863,7 +2864,10 @@ fn run(
         {
             return terminal::run(&args[2..]).map_err(|error| (OutputMode::Text, "agent", error));
         }
-        if root_help_requested(&args) {
+        if args.len() == 1 {
+            crab::core::first_run::maybe_show_welcome(OutputMode::Text);
+        }
+        if args.len() == 1 || root_help_requested(&args) {
             crab::cmd::help::print_root_help(&Cli::command());
             return Ok(ExitCode::SUCCESS);
         }
@@ -2931,7 +2935,12 @@ fn run(
         || pull
             .as_ref()
             .is_some_and(crab::cmd::pull::PullArgs::is_https);
-    if !hosted && !matches!(command, Some(Cmd::SdkContentSource)) {
+    // Build metadata and the SDK handshake are independent of the checkout.
+    let metadata = matches!(
+        command,
+        Some(Cmd::Version { .. } | Cmd::SdkCapabilities { .. })
+    );
+    if !hosted && !metadata && !matches!(command, Some(Cmd::SdkContentSource)) {
         load_env_layered();
     }
     if let Some(Cmd::Coordinator(crab::cmd::coordinator::CoordinatorCmd::Start { foreground })) =
@@ -2941,7 +2950,7 @@ fn run(
         return crab::cmd::coordinator::run_coordinator_start_standalone(*foreground)
             .map_err(|e| (OutputMode::Text, "coordinator", e));
     }
-    let _guard = (!hosted).then(|| {
+    let _guard = (!hosted && !metadata).then(|| {
         crab::core::tracing_init::install_tracing_subscriber(
             cli.as_ref().and_then(|c| c.log_level.as_deref()),
         )
@@ -2950,7 +2959,9 @@ fn run(
 
     let cancel = CancellationToken::new();
 
-    let worker_threads = if matches!(
+    let worker_threads = if metadata {
+        1
+    } else if matches!(
         command,
         Some(Cmd::Hosted(crab::cmd::hosted::Command::Auth {
             action: crab::cmd::hosted::Auth::GitCredential { .. },

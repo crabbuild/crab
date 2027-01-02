@@ -12,16 +12,16 @@ use crate::core::output::OutputMode;
 const MARKER_FILE: &str = ".first-run-seen";
 
 const WELCOME: &str = "\
-  Welcome to Crab — serverless Git for large files.
+  Welcome to Crab
 
-  Get to your first push:
-    1. Create a cloud bucket/container and sign in to its provider
-    2. crab configure <provider://bucket/repository>
-    3. crab ship . -m 'Initial commit'
+  Crab Server       crab auth login
+  Existing project  crab clone <remote>
 
-  Joining an existing repository?  crab clone <remote>
-  Setup not working?              crab doctor
+  To publish directly to a cloud bucket/container, sign in to its provider.
+    crab configure <provider://bucket/repository>
+    crab ship . -m 'Initial commit'
 
+  Check your setup with `crab doctor`.
   Guide: https://crab.build/docs/cli/getting-started/first-repository";
 
 /// Check and display the first-run welcome if needed.
