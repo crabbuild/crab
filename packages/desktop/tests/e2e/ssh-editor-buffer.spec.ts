@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type {} from "../../src/ipc";
-import { packagedExecutable, prepareFixtureSsh } from "./packaged-app";
+import { packagedExecutable, prepareFixtureSsh, replaceEditorText } from "./packaged-app";
 import { sshFixture } from "./ssh-fixture";
 
 test("SSH editor retains failed edits across tabs and writes the latest buffer after reconnect", async () => {
@@ -74,18 +74,16 @@ test("SSH editor retains failed edits across tabs and writes the latest buffer a
     await page.locator('[role="treeitem"][data-item-path="pending.md"]').click();
     const editor = page.locator(".monaco-editor .view-lines");
     await expect(editor).toContainText("ORIGINAL_REMOTE");
-    const replace = async (value: string) => {
-      await editor.click(); await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-      await page.keyboard.insertText(value); await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
-    };
     const acknowledged = "SAVED_🦀_café", pending = "LATEST_UNACKNOWLEDGED_REMOTE_BUFFER";
-    await replace(acknowledged);
+    await editor.click();
+    await replaceEditorText(page, acknowledged);
     await expect.poll(() => readFileSync(path.join(source, "pending.md"), "utf8")).toBe(acknowledged);
     await expect(page.getByLabel("Unsaved changes", { exact: true })).toHaveCount(0);
     expect(statSync(path.join(source, "pending.md")).mode & 0o777).toBe(0o751);
     expect(readFileSync(path.join(source, "pending.crab-tmp"), "utf8")).toBe("UNRELATED_USER_FILE\n");
     chmodSync(source, 0o500);
-    await replace(pending);
+    await editor.click();
+    await replaceEditorText(page, pending);
     await expect(page.getByRole("button", { name: "Retry saving", exact: true })).toBeVisible();
     await page.locator('[role="treeitem"][data-item-path="other.txt"]').click();
     await expect(editor).toContainText("OTHER_REMOTE_FILE");
