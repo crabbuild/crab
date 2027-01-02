@@ -139,6 +139,24 @@ proof. Checkpoint maintenance already retains verified bodies within
 a pass. Recovery must still read from primary storage. Attribute
 repeated reads by operation before changing those checks.
 
+## Stock Git under host contention
+
+One extra pair ran during heavy swapping and compilation. Gitaly
+`4c2f7a651c71` ran first, using local disk, the SmartHTTP adapter
+and fixture authorization. Crab used three nodes and direct MinIO.
+Both used stock Git and the same sixteen-writer minute. Keep these
+figures separate from the paired release comparison.
+
+| Target | Timed pushes | Pushes/s | Client p95 ms |
+| --- | ---: | ---: | ---: |
+| Gitaly | 438 | 7.3 | 2,939 |
+| Crab | 1,435 | 23.9 | 1,803 |
+
+Gitaly's managed mirror verified 486 writer commits and the seed.
+Crab's standalone and restarted mirrors both verified 1,641 writer
+commits and the seed. The server logged 23 expired grants and one
+unknown owner event. No Git request returned a server error.
+
 Repeat with isolated clients, Crab nodes and object storage before
 rollout. Require sustained client p95 below 150 ms, including stock
 Git, and keep the same offline recovery checks.
@@ -168,3 +186,12 @@ python3 -B scripts/e2e/qualify_git_bucket_recovery.py --bin "$bin" \
 
 Repeat the last command with `--gap` to hold one ref PUT during another
 writer's push.
+
+For the extra pair, follow the [Gitaly build instructions](git-publish-rustfs.md#reproduce).
+Run from the repository root.
+
+```sh
+python3 -B scripts/e2e/benchmark_forgemark.py --targets gitaly \
+  --strategy stock-continuous --writers 16 --seconds 60 --warmup 5
+measure_pushes --strategy stock-continuous --writers 16 --seconds 60 --direct-storage
+```
