@@ -108,13 +108,15 @@ mod tests {
         });
 
         let domain = cellule::sdk::ExecutionDomain::new(tokio::runtime::Handle::current());
-        domain.run(bucket.probe_cas()).await.unwrap();
-        assert_eq!(opened.load(Ordering::Relaxed), 4);
-        domain
+        let probe = domain.run(bucket.probe_cas()).await;
+        let probe_clients = opened.load(Ordering::Relaxed);
+        let write = domain
             .run(bucket.put_cas("cells/probe/state", vec![1], None))
-            .await
-            .unwrap();
+            .await;
         domain.shutdown().await;
+        probe.unwrap().unwrap();
+        assert_eq!(probe_clients, 4);
+        assert!(write.unwrap().unwrap().is_some());
         assert_eq!(opened.load(Ordering::Relaxed), 4);
     }
 }
