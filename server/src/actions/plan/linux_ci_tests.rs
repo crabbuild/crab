@@ -407,8 +407,10 @@ fn failed_shard_uploads_its_trace_and_a_selective_rerun_reuses_the_baseline() {
     replay.insert(rust, Change::Skipped);
     assert!(gate(&replay).is_some());
     let replay = plan.reuse_other_jobs(&changes, 1, Some("rust[0]")).unwrap();
-    let seen = Observation::default();
+    let mut seen = Observation::default();
     let steps = instruction(&replay, rust, 0, &seen).count;
+    // The baseline check follows the named worker step in the Rust job.
+    seen.steps.insert("worker".into(), success(BTreeMap::new()));
     let check = instruction(&replay, rust, steps - 2, &seen).step.unwrap();
     assert_eq!(check["env"]["BASELINE_SHA"], base);
 }
