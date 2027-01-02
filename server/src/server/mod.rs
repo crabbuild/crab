@@ -1271,7 +1271,7 @@ async fn run(config: Config, role: Role) -> Result<()> {
     };
     server.node_healthy.store(false, Ordering::Release);
     cancellation.cancel();
-    let deadline = tokio::time::Instant::now() + SHUTDOWN_DEADLINE;
+    let deadline = tokio::time::Instant::now() + shutdown_budget(&primary);
     // Keep the joined node's outcome even if a later peer drain times out.
     let mut cells = Ok(());
     let cleanup = async {
@@ -1367,6 +1367,16 @@ async fn run(config: Config, role: Role) -> Result<()> {
         .await
         .unwrap_or(Err(crate::Error::ShutdownTimeout));
     serving_result(primary, cells, cleaned)
+}
+
+fn shutdown_budget(primary: &Result<()>) -> Duration {
+    // finished() has already joined the fenced node. Leave one liveness
+    // interval for cleanup so a blocked provider cannot hold the old process
+    // through the chart's three failed probes. Handoffs still need a full drain.
+    match primary {
+        Err(crate::Error::CellStopped(NodeOutcome::Fenced { .. })) => Duration::from_secs(15),
+        _ => SHUTDOWN_DEADLINE,
+    }
 }
 
 fn serving_shutdown(outcome: NodeOutcome) -> Result<()> {

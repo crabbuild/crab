@@ -24,7 +24,7 @@ use super::{
     application::{self, Mutation, MutationIdentity, Read},
     catalog::transaction::ReadView,
     loaded::{Publications, Publishing},
-    quorum::Queries,
+    quorum::{Queries, QuorumRead},
     recent::Recent,
     timing::{self, CommandTiming},
 };
@@ -34,9 +34,9 @@ const OWNER_POLL: Duration = Duration::from_secs(1);
 #[derive(Clone)]
 pub(crate) struct CellClient {
     pub(crate) durability: crate::CellDurabilityMode,
-    queries: Option<Arc<Queries>>,
     // Keep the SDK's recursive runtime graph inside this transport boundary;
     // HTTP handlers only need its bounded admission and cancellation contract.
+    queries: Option<Arc<dyn QuorumRead>>,
     ingress: Arc<dyn Ingress>,
     publications: Arc<Publications>,
     owner: Arc<application::LocalOwner>,
@@ -132,7 +132,11 @@ impl CellClient {
         server: &Arc<crate::server::Server>,
     ) -> tokio::sync::broadcast::Receiver<super::agents::Wake> {
         // Cleanup must outlive profile removal and must not keep the server alive.
-        let _ = self.owner.agent_server.set(Arc::downgrade(server));
+        let server = Arc::downgrade(server);
+        let _ = self
+            .owner
+            .agent_server
+            .set(Box::new(move || server.upgrade()));
         self.owner.agent_wakes.subscribe()
     }
 
@@ -141,7 +145,7 @@ impl CellClient {
         owner: Arc<application::LocalOwner>,
         publications: Arc<Publications>,
         durability: crate::CellDurabilityMode,
-        queries: Option<Arc<Queries>>,
+        queries: Option<Arc<dyn QuorumRead>>,
     ) -> Self {
         Self {
             durability,

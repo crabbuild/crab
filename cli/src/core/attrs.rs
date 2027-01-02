@@ -37,11 +37,10 @@ use crate::core::error::Result;
 /// `Outcome` initialized for the `filter` attribute to pull the current
 /// value out of the search tree.
 ///
-/// The `Search` is behind a `Mutex` because matching queries mutate
-/// the `Outcome` buffer and share it with the caller. Contention is
-/// not a concern — crab's classifiers call this one path at a time.
+/// The search is immutable. Each lookup owns its mutable match outcome,
+/// so concurrent readers can share the same parsed rules.
 pub struct AttrsReader {
-    search: Mutex<Search>,
+    search: Search,
     collection: MetadataCollection,
     case: Case,
     repo_root: PathBuf,
@@ -88,7 +87,7 @@ impl AttrsReader {
         );
 
         Ok(Self {
-            search: Mutex::new(search),
+            search,
             collection,
             // Case sensitivity mirrors the policy documented in
             // `worktree_stack_config`: default case-sensitive; callers
@@ -116,19 +115,14 @@ impl AttrsReader {
     /// `rel_path` must be repo-root-relative with `/` separators. The
     /// caller is responsible for stripping leading `./` if any.
     pub fn has_filter(&self, rel_path: &str, filter_name: &str) -> bool {
-        // `pattern_matching_relative_path` takes `&self`, but the Outcome
-        // buffer is our scratch space for this lookup. The Mutex guards
-        // the Search so concurrent callers don't share the same Outcome
-        // state; matching itself is idempotent.
-        let Ok(search) = self.search.lock() else {
-            return false;
-        };
-
         let mut out = Outcome::default();
         out.initialize_with_selection(&self.collection, ["filter"]);
 
         let bytes: &BStr = rel_path.as_bytes().as_bstr();
-        if !search.pattern_matching_relative_path(bytes, self.case, Some(false), &mut out) {
+        if !self
+            .search
+            .pattern_matching_relative_path(bytes, self.case, Some(false), &mut out)
+        {
             return false;
         }
 
@@ -136,17 +130,13 @@ impl AttrsReader {
         // `state.as_bstr()` returns `Some(&BStr)` for `filter=<value>`
         // and `None` for set/unset/unspecified. Byte-compare against
         // the requested filter name.
-        let want = filter_name.as_bytes();
-        for m in out.iter_selected() {
-            if m.assignment.name.as_str() == "filter" {
-                if let Some(v) = m.assignment.state.as_bstr() {
-                    if v.as_bytes() == want {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+        out.iter_selected().any(|m| {
+            m.assignment.name.as_str() == "filter"
+                && m.assignment
+                    .state
+                    .as_bstr()
+                    .is_some_and(|v| v.as_bytes() == filter_name.as_bytes())
+        })
     }
 
     /// The repo root this reader was built against. Handy when a caller

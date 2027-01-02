@@ -1,15 +1,24 @@
 .hero {
-  --wash: #dff5ff;
-  --glow: rgb(54 202 255 / 21%);
-  --glint: rgb(255 255 255 / 65%);
-  --ocean: #0072ce;
-  --crest: #00a8cc;
-  --branch: #ed542a;
-  --main: #12496e;
+  --glow: rgb(57 101 226 / 12%);
+  --glint: rgb(255 255 255 / 70%);
+  --ocean: var(--primary);
+  --crest: #467be7;
+  --branch: #dc5125;
+  --main: var(--primary);
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  background: linear-gradient(160deg, var(--background) 12%, var(--wash) 90%);
+  background: var(--muted);
+}
+
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -3;
+  background: radial-gradient(var(--input) 0.7px, transparent 1px) center / 20px 20px;
+  mask-image: linear-gradient(110deg, transparent 35%, black);
+  opacity: 0.3;
 }
 
 .home {
@@ -17,55 +26,28 @@
 }
 
 :global(.dark) .hero {
-  --wash: #063453;
-  --glow: rgb(30 197 255 / 16%);
-  --glint: rgb(85 217 255 / 20%);
-  --ocean: #39adfa;
-  --crest: #51f3ff;
+  --glow: rgb(110 140 255 / 16%);
+  --glint: rgb(146 182 255 / 20%);
+  --crest: #71b8ff;
   --branch: #ff8658;
-  --main: #b1ddff;
-}
-
-.light,
-.highlight {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
 }
 
 .light {
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
   z-index: -2;
   opacity: 0;
   transition: opacity 240ms ease-out;
-}
-
-.light::before {
-  content: "";
-  position: absolute;
-  inset: 0 auto auto 0;
   width: clamp(20rem, 44vw, 38rem);
   aspect-ratio: 1;
   translate: -50% -50%;
-  transform: translate3d(var(--x), var(--y), 0);
   background: radial-gradient(
     closest-side,
     var(--glint),
     var(--glow) 32%,
     transparent
   );
-}
-
-.highlight {
-  --boost: 1.5px;
-  mask-image: radial-gradient(
-    circle clamp(5rem, 10vw, 7rem) at var(--x) var(--y),
-    black,
-    transparent
-  );
-}
-
-:global(.dark) .highlight .swell {
-  filter: brightness(1.5);
 }
 
 .wave,
@@ -140,38 +122,12 @@
   inset: auto 0 0;
   z-index: -2;
   pointer-events: none;
-  transform-origin: 42% 70%;
-  /* Offset the two motions so the crests keep rolling as each reverses. */
-  animation:
-    swell 8s ease-in-out infinite alternate,
-    drift 8s -4s ease-in-out infinite alternate;
-}
-
-@keyframes swell {
-  from {
-    transform: skewY(1.3deg) scaleY(0.985);
-  }
-  to {
-    transform: skewY(-1.3deg) scaleY(1.015);
-  }
-}
-
-@keyframes drift {
-  from {
-    translate: -1.2% -1.4%;
-  }
-  to {
-    translate: 1.2% 1.4%;
-  }
+  opacity: 0.45;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .light {
     display: none;
-  }
-
-  .swell {
-    animation: none;
   }
 }
 
@@ -179,8 +135,8 @@
   .home {
     display: flex;
     align-items: center;
-    min-height: clamp(29rem, 43vw, 35rem);
-    padding-block: 4rem;
+    min-height: clamp(31rem, 46vw, 38rem);
+    padding-block: 4.5rem;
   }
 
   .wave,
@@ -194,7 +150,7 @@
 
 @media (max-width: 53.999rem) {
   .home {
-    padding-top: 2.5rem;
+    padding-top: 3rem;
     text-align: center;
   }
 }
@@ -204,7 +160,7 @@
 .guide .swell {
   inset: auto 0 -12rem auto;
   width: 26rem;
-  opacity: 0.65;
+  opacity: 0.32;
 }
 
 @media (max-width: 47.999rem) {
@@ -223,7 +179,7 @@
   }
 
   .split .swell {
-    opacity: 0.3;
+    opacity: 0.16;
   }
 
   .guide .swell {

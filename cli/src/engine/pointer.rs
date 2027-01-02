@@ -60,8 +60,11 @@ pub fn is_working_tree_pointer(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn working_tree_pointer(path: &Path) -> Result<Option<Pointer>> {
-    let meta = std::fs::metadata(path)?;
-    if meta.len() > MAX_POINTER_SIZE as u64 {
+    read_if_small(path, path.metadata()?.len())
+}
+
+pub(crate) fn read_if_small(path: &Path, size: u64) -> Result<Option<Pointer>> {
+    if size > MAX_POINTER_SIZE as u64 {
         return Ok(None);
     }
 

@@ -80,7 +80,15 @@ class ResultsEvidenceTests(unittest.TestCase):
                          "--source", "a"*40, "--tree", "b"*64, "--runtime", "c"*64,
                          "--platform", "Darwin-arm64", "--workflow-run", "qualification",
                          "--workflow-attempt", "1", "--desktop", "--http", "--browser"]
-            for name in ("cli", "packaged_cli", "agent", "application"):
+            for file in ("dist/index.html", "dist-services/main.cjs", "dist/chunk.js"):
+                asset = root / "resources" / file
+                asset.parent.mkdir(parents=True, exist_ok=True)
+                asset.write_bytes(file.encode())
+            app = root / "Crab"
+            app.write_bytes(b"shell")
+            arguments.extend(["--application", str(app)])
+            self.proof["binaries"]["application"] = MODULE.application_digest(app)
+            for name in ("cli", "packaged_cli", "agent"):
                 file = root / name
                 file.write_bytes(name.encode())
                 self.proof["binaries"][name] = hashlib.sha256(file.read_bytes()).hexdigest()
@@ -88,9 +96,14 @@ class ResultsEvidenceTests(unittest.TestCase):
             (root / "evidence.json").write_text(json.dumps(self.proof))
             first = subprocess.run(arguments, capture_output=True, text=True)
             self.assertEqual(first.returncode, 0, first.stderr)
-            (root / "packaged_cli").write_bytes(b"replacement")
-            second = subprocess.run(arguments, capture_output=True, text=True)
-            self.assertNotEqual(second.returncode, 0)
+            for file in ("packaged_cli", "Crab", "resources/dist/chunk.js", "resources/dist-services/main.cjs"):
+                with self.subTest(file=file):
+                    target = root / file
+                    original = target.read_bytes()
+                    target.write_bytes(b"replacement")
+                    second = subprocess.run(arguments, capture_output=True, text=True)
+                    self.assertNotEqual(second.returncode, 0)
+                    target.write_bytes(original)
 
     def test_fixture_setup_failure_invalidates_previous_success(self):
         producer_path = SCRIPT.with_name("qualify_results.py")

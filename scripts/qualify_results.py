@@ -25,6 +25,7 @@ def module(name, file):
 
 
 fixture = module("sdk_results_fixture", "qualify_sdk_native_rustfs.py")
+native = module("desktop_qualification", "../packages/desktop/scripts/qualify-v2.py")
 verifier = module("results_evidence", "verify_results_evidence.py")
 
 
@@ -57,6 +58,7 @@ def source_tree():
 
 def run_test(env, output, log_name, arguments, test_name):
     log = output / log_name
+    print(f"Running {test_name} ({log_name})", flush=True)
     with log.open("w") as stream:
         subprocess.run(arguments, cwd=ROOT, env=env, stdout=stream, stderr=stream, check=True)
     if not re.search(r"test " + re.escape(test_name) + r" \.\.\. ok", log.read_text()):
@@ -65,21 +67,15 @@ def run_test(env, output, log_name, arguments, test_name):
 
 def desktop_proof(proof):
     desktop = ROOT / "packages/desktop"
-    release = desktop / "release"
     system = platform.system()
-    native_app = {
-        "Darwin": "mac-arm64/Crab.app/Contents/MacOS/Crab" if platform.machine() == "arm64" else "mac/Crab.app/Contents/MacOS/Crab",
-        "Linux": "linux-unpacked/crab",
-        "Windows": "win-unpacked/Crab.exe",
-    }[system]
-    app = Path(os.environ["CRAB_PACKAGED_APP"]) if os.environ.get("CRAB_PACKAGED_APP") else release / native_app
+    app = native.packaged_executable(desktop, "node")
     if not app.is_file():
         raise RuntimeError("Build the unpacked desktop application before qualification")
     resources = app.parent.parent / "Resources" if system == "Darwin" else app.parent / "resources"
     suffix = ".exe" if system == "Windows" else ""
     proof["binaries"].update(packaged_cli=sha(resources / "agent" / ("crab" + suffix)),
                               agent=sha(resources / "agent" / ("crab-desktop-agent" + suffix)),
-                              application=sha(resources / "app.asar"))
+                              application=verifier.application_digest(app))
 
 
 def specs(suite):
@@ -341,11 +337,12 @@ def main():
                     proof["checks"]["cli_matrix_exports"] = True
 
                     if http:
-                        run_test(env, output, "http.log", ["cargo", "test", "-p", "crab-server", "--locked", "--lib",
+                        # Serialize the large server fixtures without throttling the CLI build.
+                        run_test(env, output, "http.log", ["cargo", "test", "-j", "1", "-p", "crab-server", "--locked", "--lib",
                             "api::results::tests::real_storage_reports_follow_current_http_repository_grants", "--", "--ignored", "--exact"],
                             "api::results::tests::real_storage_reports_follow_current_http_repository_grants")
                         timeout_case = "server::http::tests::read_timeout_recovery_does_not_claim_an_unconfirmed_write"
-                        run_test(env, output, "http-read-timeout.log", ["cargo", "test", "-p", "crab-server", "--locked", "--lib",
+                        run_test(env, output, "http-read-timeout.log", ["cargo", "test", "-j", "1", "-p", "crab-server", "--locked", "--lib",
                             timeout_case, "--", "--exact"], timeout_case)
                         proof["checks"].update(dict.fromkeys(verifier.HTTP, True))
                         proof["tests"]["http"] = 2

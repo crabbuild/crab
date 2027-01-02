@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { call, packagedExecutable } from "./packaged-app";
+import { call, packagedExecutable, editorShortcut, replaceEditorText } from "./packaged-app";
 
 for (const outcome of ["published", "failed"] as const) test(`discard quit drains an admitted local save until ${outcome}`, async () => {
   test.setTimeout(60_000);
@@ -61,13 +61,11 @@ for (const outcome of ["published", "failed"] as const) test(`discard quit drain
       });
     }, { file, audit, outcome });
     await editor.click();
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-    await page.keyboard.insertText(admitted);
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+    await replaceEditorText(page, admitted);
     await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { saveShutdown: { admitted: number } }).saveShutdown.admitted)).toBe(1);
     expect(readdirSync(source).filter(name => name.startsWith(".crab-write-"))).toHaveLength(1);
     expect(readFileSync(file, "utf8")).toBe("ORIGINAL\n");
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+    await editorShortcut(page, "a");
     await page.keyboard.insertText(discarded);
     await expect(editor).toContainText(discarded);
     await page.screenshot({ path: test.info().outputPath("pending-save-before-discard-quit.png") });

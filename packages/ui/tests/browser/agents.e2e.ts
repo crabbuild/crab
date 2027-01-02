@@ -2219,6 +2219,11 @@ test("a phone can jump through a dense review without losing text or sending app
     pane.getByRole("heading", { name: "Draft pull request" }),
   ).toBeFocused();
   await expect(pane.getByLabel(/I reviewed/)).not.toBeChecked();
+  await expect(
+    pane
+      .locator('details:not([open]) [data-command-result] [data-slot="badge"]')
+      .first(),
+  ).toHaveCSS("transition-property", "none");
   await expectNoAccessibilityViolations(page);
   await selectDarkTheme(page);
   await expect(code).toContainText("changed");

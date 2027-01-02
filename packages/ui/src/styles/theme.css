@@ -1,23 +1,22 @@
 /* Shared by the Crab UI and the Keycloak login theme. */
 :root {
   color-scheme: light;
-  /* Geist's sRGB palette, mapped to the component system's semantic roles. */
-  --background: hsl(0 0% 100%);
-  --foreground: hsl(0 0% 9%);
-  --card: var(--background);
+  --background: #ffffff;
+  --foreground: #15243d;
+  --card: #ffffff;
   --card-foreground: var(--foreground);
-  --popover: var(--background);
+  --popover: #ffffff;
   --popover-foreground: var(--foreground);
-  --primary: var(--foreground);
-  --primary-foreground: var(--background);
-  --secondary: hsl(0 0% 95%);
+  --primary: #254fd2;
+  --primary-foreground: #ffffff;
+  --secondary: #eaf0fa;
   --secondary-foreground: var(--foreground);
-  --muted: hsl(0 0% 98%);
-  --muted-foreground: hsl(0 0% 40%);
-  --accent: hsl(0 0% 92%);
+  --muted: #f3f6fc;
+  --muted-foreground: #52627b;
+  --accent: #e2ebff;
   --accent-foreground: var(--foreground);
-  --destructive: hsl(358 66% 48%);
-  --info: hsl(211 100% 42%);
+  --destructive: #b5203b;
+  --info: var(--primary);
   --info-foreground: hsl(211 100% 15%);
   --success-foreground: hsl(128 29% 15%);
   --warning-foreground: hsl(20 79% 17%);
@@ -25,17 +24,17 @@
   --destructive-muted: hsl(0 100% 97%);
   --destructive-muted-foreground: hsl(355 49% 15%);
   --destructive-border: hsl(0 82% 85%);
-  --success: hsl(133 50% 32%);
-  --warning: hsl(30 100% 32%);
+  --success: #17663b;
+  --warning: #884505;
   --done: hsl(274 71% 43%);
-  --shadow-overlay: 0 8px 24px rgb(0 0 0 / 12%), 0 0 0 1px var(--border);
-  --shadow-raised: 0 1px 2px rgb(0 0 0 / 5%);
-  --border: hsl(0 0% 88%);
-  --input: hsl(0 0% 55%);
-  --input-hover: hsl(0 0% 40%);
-  --ring: hsl(0 0% 40%);
-  --radius: 0.5rem;
-  --overlay: rgb(0 0 0 / 20%);
+  --shadow-overlay: 0 12px 36px rgb(21 36 61 / 14%), 0 0 0 1px var(--border);
+  --shadow-raised: 0 2px 5px rgb(21 36 61 / 6%);
+  --border: #d9e1ef;
+  --input: #7c8ca7;
+  --input-hover: var(--primary);
+  --ring: var(--primary);
+  --radius: 0.625rem;
+  --overlay: rgb(16 24 41 / 32%);
   --contrib-0: hsl(210 20% 94%);
   --contrib-1: hsl(136 62% 77%);
   --contrib-2: hsl(137 58% 54%);
@@ -46,18 +45,20 @@
 .dark,
 :root.pf-v5-theme-dark {
   color-scheme: dark;
-  --input: hsl(0 0% 42%);
-  --input-hover: hsl(0 0% 63%);
-  --background: hsl(0 0% 4%);
-  --foreground: hsl(0 0% 93%);
-  --card: hsl(0 0% 6%);
-  --popover: hsl(0 0% 7%);
-  --secondary: hsl(0 0% 10%);
-  --muted: hsl(0 0% 7%);
-  --accent: hsl(0 0% 14%);
-  --muted-foreground: hsl(0 0% 63%);
-  --destructive: hsl(358 100% 69%);
-  --info: hsl(210 100% 66%);
+  --input: #778bad;
+  --input-hover: var(--primary);
+  --background: #101829;
+  --foreground: #edf3ff;
+  --card: #19253b;
+  --popover: #1e2c45;
+  --primary: #a6c1ff;
+  --primary-foreground: #101829;
+  --secondary: #22314c;
+  --muted: #152037;
+  --accent: #293e62;
+  --muted-foreground: #b3c2db;
+  --destructive: #ff9297;
+  --info: var(--primary);
   --info-foreground: hsl(206 100% 96%);
   --success-foreground: hsl(136 73% 94%);
   --warning-foreground: hsl(40 94% 93%);
@@ -68,10 +69,10 @@
   --success: hsl(131 43% 57%);
   --warning: hsl(39 90% 50%);
   --done: hsl(275 80% 71%);
-  --border: hsl(0 0% 20%);
-  --ring: hsl(0 0% 63%);
+  --border: #344662;
+  --ring: var(--primary);
   --shadow-overlay: 0 8px 24px rgb(0 0 0 / 40%), 0 0 0 1px var(--border);
-  --overlay: rgb(0 0 0 / 60%);
+  --overlay: rgb(5 11 25 / 65%);
   --contrib-0: hsl(215 19% 13%);
   --contrib-1: hsl(146 66% 18%);
   --contrib-2: hsl(145 90% 25%);
@@ -89,8 +90,8 @@
   --sign-in-reveal-size: 1.5rem;
   --sign-in-panel-padding: clamp(1.25rem, 3vw, 1.75rem);
   --sign-in-section-gap: 1.25rem;
-  --sign-in-heading: 650 1.75rem/1.2 "Geist Variable", sans-serif;
-  --sign-in-heading-tracking: -0.025em;
+  --sign-in-heading: 640 1.875rem/1.2 "Geist Variable", sans-serif;
+  --sign-in-heading-tracking: -0.04em;
 }
 
 @media (pointer: coarse) {

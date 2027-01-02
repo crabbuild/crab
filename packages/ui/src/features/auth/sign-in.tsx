@@ -21,8 +21,9 @@ export function SignIn({
 
   return (
     <section className="sign-in" aria-labelledby="sign-in-title">
-      <div className="sign-in-logo">
+      <div className="sign-in-logo flex items-center gap-2 font-semibold">
         <img className="brand-mark" src={crabMark} alt="" />
+        Crab Server
       </div>
       <h1 id="sign-in-title">Sign in to Crab</h1>
       {failed && (

@@ -102,7 +102,7 @@ export default function DocsHome() {
                   <br />
                   object storage.
                 </h1>
-                <p className="mt-4 max-w-lg text-lg leading-relaxed text-muted-foreground">
+                <p className="site-intro">
                   Host code, models and datasets for your team. Run a survey
                   locally and merge your first change in Playground.
                 </p>
@@ -134,7 +134,7 @@ export default function DocsHome() {
                   key={href}
                   href={href}
                   prefetch={false}
-                  className="group flex items-center gap-4 border-b py-4 hover:text-primary"
+                  className="group -mx-3 flex items-center gap-4 rounded-lg px-3 py-4 hover:bg-muted hover:text-primary focus-visible:bg-muted"
                 >
                   <Icon className="size-5 shrink-0 text-primary" />
                   <div>
@@ -147,7 +147,7 @@ export default function DocsHome() {
                 </Link>
               ))}
             </section>
-            <section className="text-[.925rem] leading-6">
+            <section className="self-start rounded-card border bg-muted p-6 text-[.925rem] leading-6">
               <h2 className="text-2xl font-bold tracking-tight">
                 Release notes
               </h2>

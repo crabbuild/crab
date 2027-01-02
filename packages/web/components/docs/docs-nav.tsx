@@ -15,7 +15,7 @@ export function DocsNav() {
   return (
     <nav
       aria-label="Products"
-      className="order-last flex h-11 w-full justify-between text-sm font-semibold md:order-none md:h-full md:w-auto md:gap-5 lg:gap-7"
+      className="order-last flex h-11 w-full items-center justify-between text-sm md:order-none md:h-full md:w-auto md:gap-1"
     >
       {products.map(({ label, href, section: product }) => (
         <Link
@@ -23,7 +23,7 @@ export function DocsNav() {
           href={href}
           prefetch={false}
           aria-current={section === product ? "location" : undefined}
-          className="flex items-center border-b-2 border-transparent text-muted-foreground hover:text-foreground aria-[current]:border-primary aria-[current]:text-primary"
+          className="site-nav-link"
         >
           {label}
         </Link>

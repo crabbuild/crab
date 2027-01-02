@@ -9,8 +9,8 @@ const Tabs = TabsPrimitive.Root;
 // Radix owns data-state; document/session tabs own their active flag.
 // Both use the same appearance without changing keyboard or lifecycle owners.
 export const tabVariants = cva(
-  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border-0 px-3 text-xs font-medium shadow-none transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-accent data-[state=active]:text-foreground",
-  { variants: { active: { true: "bg-accent text-foreground", false: "bg-transparent text-muted-foreground" } }, defaultVariants: { active: false } },
+  "inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border-0 px-3 text-xs font-medium shadow-none transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=active]:bg-accent data-[state=active]:text-primary data-[state=active]:font-semibold",
+  { variants: { active: { true: "bg-accent text-primary font-semibold", false: "bg-transparent text-muted-foreground" } }, defaultVariants: { active: false } },
 );
 
 const TabsList = React.forwardRef<

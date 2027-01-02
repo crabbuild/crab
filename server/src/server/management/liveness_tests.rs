@@ -5,6 +5,28 @@ use futures_util::FutureExt;
 use tower::ServiceExt;
 
 #[test]
+fn only_a_confirmed_fence_shortens_the_shutdown_budget() {
+    use crate::server::{SHUTDOWN_DEADLINE, shutdown_budget};
+    use cellule::sdk::{FenceReason, NodeOutcome};
+
+    let fenced = crate::Error::CellStopped(NodeOutcome::Fenced {
+        code: 3,
+        reason: FenceReason::NodeLeaseExpired,
+    });
+    assert_eq!(
+        shutdown_budget(&Err(fenced)),
+        std::time::Duration::from_secs(15)
+    );
+    for primary in [
+        Ok(()),
+        Err(crate::Error::CellStopped(NodeOutcome::Cancelled)),
+        Err(crate::Error::Config("listener failed")),
+    ] {
+        assert_eq!(shutdown_budget(&primary), SHUTDOWN_DEADLINE);
+    }
+}
+
+#[test]
 fn explicit_node_fence_survives_a_racing_failure_and_cleanup_timeout() {
     use crate::server::{serving_result, serving_shutdown};
     use cellule::sdk::{FenceReason, NodeOutcome};

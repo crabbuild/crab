@@ -56,7 +56,7 @@ export function RepositoryWave() {
           <stop offset="1" stopColor="var(--main)" stopOpacity="0" />
         </linearGradient>
       </defs>
-      <g fill="none" strokeWidth="3" stroke="url(#wave-history)">
+      <g fill="none" strokeWidth="4" stroke="url(#wave-history)">
         <path d="M-65 501C-8 457 10 376 26 345S55 282 96 282" />
         <path d={main} />
         <path d={merged} />
@@ -92,11 +92,11 @@ export function RepositoryWave() {
                 className="drop-shadow-sm"
                 width={width}
                 height="40"
-                rx="7"
-                fill="var(--background)"
+                rx="10"
+                fill="var(--card)"
                 stroke="var(--border)"
               />
-              <Icon x="13" y="10" size="19" className="text-primary" />
+              <Icon x="13" y="10" size="19" color={color} />
               <text
                 x="40"
                 y="25"

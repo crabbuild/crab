@@ -51,6 +51,7 @@ export function GuideList({ posts }: { posts: LibraryGuideMeta[] }) {
               {guides.map((post) => (
                 <li key={post.slug}>
                   <Link
+                    prefetch={false}
                     href={"/library/" + post.slug}
                     className="group grid grid-cols-[auto_1fr_auto] items-baseline gap-x-3 py-4 sm:gap-x-5"
                   >

@@ -5,6 +5,7 @@ on:
     branches: [main, crab-v2]
     paths:
       - ".github/workflows/sdk.yml"
+      - "scripts/ci-server-memory.sh"
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
@@ -30,6 +31,7 @@ on:
     branches: [main, crab-v2]
     paths:
       - ".github/workflows/sdk.yml"
+      - "scripts/ci-server-memory.sh"
       - "Cargo.lock"
       - "Cargo.toml"
       - "cli/Cargo.toml"
@@ -190,6 +192,8 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.SDK_MSRV }}
@@ -366,6 +370,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.SDK_MSRV }}

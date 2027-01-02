@@ -5,6 +5,7 @@ on:
     branches: [main, crab-v2]
     paths:
       - ".github/workflows/architecture.yml"
+      - "scripts/ci-server-memory.sh"
       - ".github/workflows/nfs-mount.yml"
       - ".github/workflows/release.yml"
       - "Cargo.lock"
@@ -56,6 +57,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/architecture.yml"
+      - "scripts/ci-server-memory.sh"
       - ".github/workflows/nfs-mount.yml"
       - ".github/workflows/release.yml"
       - "Cargo.lock"
@@ -266,6 +268,8 @@ jobs:
           # Include the PR merge commit's base parent for registry cutovers.
           fetch-depth: 2
 
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -291,10 +295,10 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/crab-v2' }}
 
       - name: Verify server and browser contracts
-        # This builds the full server test binary. Match the main Rust job's
-        # single build slot to limit overlapping compiler and linker work.
+        # Only one server target (--lib). Build its dependencies in parallel
+        # as in the main Rust job, leaving a core free on hosted Linux.
         env:
-          CARGO_BUILD_JOBS: "1"
+          CARGO_BUILD_JOBS: "3"
         run: /usr/bin/time -v npm run contracts:check --prefix packages/ui
 
       - name: Install AWS CLI and TLS proxy
@@ -653,6 +657,8 @@ jobs:
     env: *rustfs-env
     steps:
       - uses: actions/checkout@v4
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
       - uses: dtolnay/rust-toolchain@stable
       - *frontend-toolchain
       - name: Build embedded repository frontend

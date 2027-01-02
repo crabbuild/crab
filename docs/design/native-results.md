@@ -512,6 +512,9 @@ The [qualification runner](../../scripts/qualify_results.py) exercises the
 packaged client against an isolated S3-compatible fixture. The
 [evidence verifier](../../scripts/verify_results_evidence.py) checks the
 recorded results. Record the build, operating system, and provider for each run.
+Pass the native executable to `--application` with its packaged resources in
+place. The application digest covers the shell and all files under `dist` and
+`dist-services`. The verifier checks the bundled CLI and agent separately.
 
 - Compare the [packaged application](../../packages/desktop/tests/e2e/workflow-results.spec.ts)
   with CLI output for the same experiment IDs. Verify file bytes after

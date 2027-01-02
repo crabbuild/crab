@@ -389,8 +389,16 @@ jobs:
           node ../ui/node_modules/@playwright/test/cli.js install chromium
           node ../ui/scripts/build-results-runtime.mjs --check
           npm --prefix ../ui run build
+      - name: Reserve memory for the Results HTTP tests
+        if: runner.os == 'Linux'
+        run: bash ../../scripts/ci-server-memory.sh
       - name: Qualify native Results and immutable offline reports
         if: matrix.target != 'mac-x64'
+        # The HTTP cases compile the same server test binary as SDK recovery.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
+          RUST_MIN_STACK: "8388608"
         run: |
           if [ "$RUNNER_OS" = Windows ]; then
             python ../../scripts/qualify_results.py --desktop

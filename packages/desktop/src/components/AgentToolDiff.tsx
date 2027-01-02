@@ -1,6 +1,6 @@
 import { memo } from "react";
 import type { Diff } from "@agentclientprotocol/sdk";
-import { MultiFileDiff } from "@pierre/diffs/react";
+import { MultiFileDiff } from "./LazyEditors";
 import { useEffectiveTheme } from "@/hooks/useEffectiveTheme";
 import { diffOptions } from "@/lib/diffTheme";
 

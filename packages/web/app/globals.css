@@ -88,61 +88,61 @@
 }
 
 :root {
-    --background: #fff;
-    --foreground: #10263a;
-    --card: #fff;
+    --background: #ffffff;
+    --foreground: #15243d;
+    --card: #ffffff;
     --card-foreground: var(--foreground);
-    --popover: #fff;
+    --popover: #ffffff;
     --popover-foreground: var(--foreground);
 
-    --primary: #00668a;
-    --primary-foreground: var(--background);
-    --primary-hover: #004f6d;
-    --primary-muted: #e3f4fa;
+    --primary: #254fd2;
+    --primary-foreground: #ffffff;
+    --primary-hover: #193aa9;
+    --primary-muted: #e2ebff;
 
-    --secondary: var(--muted);
+    --secondary: #eaf0fa;
     --secondary-foreground: var(--foreground);
-    --muted: #f3f8fa;
-    --muted-foreground: #486174;
+    --muted: #f3f6fc;
+    --muted-foreground: #52627b;
     --accent: var(--primary-muted);
     --accent-foreground: var(--foreground);
     --destructive: oklch(0.577 0.245 27.325);
 
     /* Borders & inputs */
-    --border: #d8e3e9;
-    --input: var(--border);
+    --border: #d9e1ef;
+    --input: #7c8ca7;
     --ring: var(--primary);
 
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
+    --chart-1: #254fd2;
+    --chart-2: #087965;
+    --chart-3: #b84b23;
+    --chart-4: #7545bc;
+    --chart-5: #0e718a;
     --radius: 0.625rem;
-    --sidebar: var(--background);
+    --sidebar: var(--muted);
     --sidebar-foreground: var(--foreground);
     --sidebar-primary: var(--primary);
     --sidebar-primary-foreground: var(--primary-foreground);
-    --sidebar-accent: var(--muted);
+    --sidebar-accent: var(--accent);
     --sidebar-accent-foreground: var(--foreground);
     --sidebar-border: var(--border);
     --sidebar-ring: var(--ring);
 
     /* Spacing tokens */
-    --section-padding: 80px;
+    --section-padding: clamp(4rem, 7vw, 6rem);
     --card-padding: 24px;
-    --card-radius: 12px;
-    --card-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
-    --card-shadow-hover: 0 4px 12px rgba(0, 0, 0, 0.12);
+    --card-radius: 1rem;
+    --card-shadow: 0 2px 5px rgb(21 36 61 / 6%);
+    --card-shadow-hover: 0 10px 30px rgb(21 36 61 / 12%);
 
     /* Animation tokens */
     --duration-fast: 150ms;
-    --duration-normal: 300ms;
+    --duration-normal: 200ms;
     --duration-slow: 500ms;
     --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
 
     /* Typography scale */
-    --heading-hero: clamp(36px, 5vw, 60px);
+    --heading-hero: clamp(2.25rem, 5vw, 4.25rem);
     --heading-2xl: 48px;
     --heading-xl: 36px;
     --heading-lg: 30px;
@@ -161,36 +161,36 @@
 }
 
 .dark {
-    --background: #0c1924;
-    --foreground: #e5f1f8;
-    --card: #112432;
+    --background: #101829;
+    --foreground: #edf3ff;
+    --card: #19253b;
     --card-foreground: var(--foreground);
-    --popover: #112432;
+    --popover: #1e2c45;
     --popover-foreground: var(--foreground);
-    --primary: #76dbff;
-    --primary-foreground: var(--background);
-    --primary-hover: #a6e8ff;
-    --primary-muted: #15374a;
-    --secondary: var(--muted);
+    --primary: #a6c1ff;
+    --primary-foreground: #101829;
+    --primary-hover: #c5d7ff;
+    --primary-muted: #293e62;
+    --secondary: #22314c;
     --secondary-foreground: var(--foreground);
-    --muted: #112432;
-    --muted-foreground: #a5bccc;
+    --muted: #152037;
+    --muted-foreground: #b3c2db;
     --accent: var(--primary-muted);
     --accent-foreground: var(--foreground);
     --destructive: oklch(0.704 0.191 22.216);
-    --border: #2a4354;
-    --input: var(--border);
+    --border: #344662;
+    --input: #778bad;
     --ring: var(--primary);
-    --chart-1: oklch(0.87 0 0);
-    --chart-2: oklch(0.556 0 0);
-    --chart-3: oklch(0.439 0 0);
-    --chart-4: oklch(0.371 0 0);
-    --chart-5: oklch(0.269 0 0);
-    --sidebar: var(--background);
+    --chart-1: #a6c1ff;
+    --chart-2: #66dbc6;
+    --chart-3: #ffab84;
+    --chart-4: #c5acff;
+    --chart-5: #6cdbfc;
+    --sidebar: #131f34;
     --sidebar-foreground: var(--foreground);
     --sidebar-primary: var(--primary);
     --sidebar-primary-foreground: var(--primary-foreground);
-    --sidebar-accent: var(--muted);
+    --sidebar-accent: var(--accent);
     --sidebar-accent-foreground: var(--foreground);
     --sidebar-border: var(--border);
     --sidebar-ring: var(--ring);
@@ -272,30 +272,6 @@ pre, code {
 
 @media (prefers-reduced-motion: reduce) {
   .animate-marquee { animation: none; }
-}
-
-/* ─── Glassmorphism utility ─── */
-.glass {
-  background: color-mix(in oklch, var(--card) 60%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid color-mix(in oklch, var(--border) 50%, transparent);
-}
-
-/* ─── Glow-on-hover for feature cards ─── */
-.glow-on-hover {
-  transition: box-shadow var(--duration-normal) var(--ease-out),
-              transform var(--duration-normal) var(--ease-out);
-}
-
-.glow-on-hover:hover {
-  box-shadow: 0 0 20px color-mix(in oklch, var(--primary) 20%, transparent),
-              0 4px 12px rgba(0, 0, 0, 0.08);
-  transform: translateY(-2px);
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .glow-on-hover:hover { transform: none; }
 }
 
 /* ─── FAQ accordion expand/collapse ─── */
@@ -582,7 +558,7 @@ details.faq-item[open] .faq-chevron {
     @apply font-mono text-xs font-semibold tracking-[.12em] text-primary uppercase;
   }
   .section-heading {
-    @apply mt-3 text-3xl leading-[1.09] font-bold text-balance sm:text-4xl lg:text-[2.65rem];
+    @apply mt-3 text-3xl leading-[1.1] font-semibold tracking-tight text-balance sm:text-4xl lg:text-[2.65rem];
   }
   .schematic {
     --wire: color-mix(in oklch, var(--muted-foreground) 46%, var(--card));
@@ -599,16 +575,20 @@ details.faq-item[open] .faq-chevron {
     @apply mx-auto w-full max-w-7xl px-5 md:px-8 xl:px-13;
   }
 
+  .site-nav-link {
+    @apply inline-flex min-h-9 items-center rounded-md px-2 font-medium hover:bg-muted hover:text-primary aria-[current]:bg-accent aria-[current]:text-primary xl:px-3;
+  }
+
   .site-title {
-    @apply mt-5 text-[clamp(2.15rem,9.8vw,3.75rem)] leading-[1.05] font-bold tracking-[-.055em] lg:text-[clamp(3rem,4.55vw,3.75rem)];
+    @apply mt-5 text-heading-hero leading-[1.04] font-semibold tracking-[-.05em];
   }
 
   .site-intro {
-    @apply mt-5 max-w-lg text-lg leading-relaxed text-muted-foreground;
+    @apply mt-5 max-w-lg text-lg leading-relaxed text-pretty text-muted-foreground;
   }
 
   .release-label {
-    @apply inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary-muted px-3 py-1.5 font-mono text-xs font-medium text-primary;
+    @apply inline-flex items-center gap-2 font-mono text-xs font-semibold tracking-[.06em] text-primary uppercase;
   }
 
   .site-actions {
@@ -620,15 +600,15 @@ details.faq-item[open] .faq-chevron {
   }
 
   .site-actions a:not(.site-action) {
-    @apply py-2 text-primary underline-offset-4 hover:underline;
+    @apply min-h-12 py-2 text-primary underline-offset-4 hover:underline;
   }
 
   .site-action {
-    @apply inline-flex items-center justify-center gap-3 rounded-lg bg-foreground px-4 py-3 text-[.9375rem] font-semibold text-background hover:bg-primary hover:text-primary-foreground;
+    @apply inline-flex min-h-12 items-center justify-center gap-2 rounded-lg bg-primary px-5 py-3 text-[.9375rem] font-semibold text-primary-foreground shadow-card hover:bg-primary-hover motion-safe:transition-colors;
   }
 
   .site-page :is(h2, h3) {
-    letter-spacing: -0.025em;
+    letter-spacing: -0.035em;
   }
 }
 
@@ -669,20 +649,20 @@ details.faq-item[open] .faq-chevron {
 
 @layer components {
   .night-panel, .site-hero .schematic {
-    --card: #0b223d;
-    --background: #0b223d;
+    --card: #15243d;
+    --background: #15243d;
     --foreground: #f2f8ff;
-    --primary: #76e5f8;
-    --primary-muted: #144561;
-    --primary-foreground: #0b223d;
-    --muted: #244463;
-    --muted-foreground: #b8d1e8;
-    --border: #34516c;
+    --primary: #a6c1ff;
+    --primary-muted: #293e62;
+    --primary-foreground: #15243d;
+    --muted: #22314c;
+    --muted-foreground: #c5d7ff;
+    --border: #40567b;
     --signal: #ffb27c;
     --wire: #587998;
   }
   .site-hero .schematic {
-    box-shadow: 0 15px 32px -16px rgb(9 47 84 / 38%);
+    box-shadow: var(--card-shadow-hover);
   }
 }
 

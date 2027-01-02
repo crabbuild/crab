@@ -82,6 +82,49 @@ fn refused() -> IngressResponse {
     reply(StatusCode::SERVICE_UNAVAILABLE, Some("cell"))
 }
 
+#[tokio::test]
+async fn agent_alarm_can_reach_the_live_server_without_keeping_it_alive() {
+    let (client, _) = fixture(vec![]);
+    let server = crate::tests::server::fixture_without_cells().await;
+    let _wakes = client.agent_wakes(&server);
+    let upgrade = client.owner.agent_server.get().unwrap();
+    assert!(Arc::ptr_eq(&server, &upgrade().unwrap()));
+    drop(server);
+    assert!(upgrade().is_none());
+}
+
+#[tokio::test]
+async fn failed_quorum_read_does_not_fall_through_to_ingress() {
+    struct Failed;
+
+    #[async_trait::async_trait]
+    impl QuorumRead for Failed {
+        async fn read(
+            &self,
+            _: Address,
+            _: &[u8],
+            _: Duration,
+        ) -> Result<Option<application::Reply>> {
+            Err(Error::Unavailable)
+        }
+    }
+
+    let (mut client, _) = fixture(vec![]);
+    client.durability = crate::CellDurabilityMode::Quorum;
+    client.queries = Some(Arc::new(Failed));
+    let result = client
+        .call(
+            Address::Organization(Uuid::now_v7()),
+            GetBinding::ID,
+            Delivery::Once,
+            (),
+            None,
+            REQUEST_BUDGET,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Unavailable)));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn catalog_readers_share_only_the_next_undispatched_view() {
     use crate::cells::catalog::Partition;

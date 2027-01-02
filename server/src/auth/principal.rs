@@ -25,7 +25,9 @@ enum Credential {
     Git(Arc<GitToken>),
     Automation(Arc<super::automation::Credential>),
     Deploy(Arc<super::deploy_tokens::Credential>),
-    Import(Arc<crate::git_import::ReceiveGrant>),
+    // A receive grant owns a repository whose push queue holds principals.
+    // Check Send + Sync at construction to break that cycle for every handler.
+    Import(Arc<dyn std::borrow::Borrow<crate::git_import::ReceiveGrant> + Send + Sync>),
     AutoMerge(Identity),
     TableMaintenance(Identity),
     TableQuery(Identity),
@@ -234,7 +236,7 @@ impl Principal {
 
     pub(crate) fn import_grant(&self) -> Option<&crate::git_import::ReceiveGrant> {
         match &self.credential {
-            Credential::Import(grant) => Some(grant),
+            Credential::Import(grant) => Some(grant.as_ref().borrow()),
             _ => None,
         }
     }

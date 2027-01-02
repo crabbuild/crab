@@ -186,12 +186,16 @@ pub(crate) struct OwnerProof {
 /// to learn its owner, which reveals none of them. A Cell in the process that
 /// asks hands its proof over here instead.
 pub(crate) struct LocalOwner {
-    pub(super) agent_server: std::sync::OnceLock<std::sync::Weak<crate::server::Server>>,
+    pub(super) agent_server: OnceLock<AgentServer>,
     pub(super) agent_wakes: tokio::sync::broadcast::Sender<agents::Wake>,
     node: OwnerNode,
     lookups: Mutex<HashMap<Uuid, oneshot::Sender<OwnerProof>>>,
     pub(super) loaded: Arc<super::loaded::LoadedCells>,
 }
+
+// Erase the weak back edge so checking CellClient for Send + Sync does not
+// recursively visit every server field through the alarm handler.
+type AgentServer = Box<dyn Fn() -> Option<Arc<crate::server::Server>> + Send + Sync>;
 
 impl LocalOwner {
     pub(crate) fn new(node: OwnerNode) -> Arc<Self> {
@@ -302,7 +306,7 @@ impl Cell for ApplicationCell {
                         .owner
                         .as_ref()
                         .and_then(|h| h.local.agent_server.get())
-                        .and_then(std::sync::Weak::upgrade);
+                        .and_then(|upgrade| upgrade());
                     let cleanup = server.as_ref().map(|server| server.cleanup_repositories());
                     if agents::collect(&context, cleanup).await? {
                         return Ok(Output::Done);
@@ -459,7 +463,10 @@ impl Cell for ApplicationCell {
                         request.mutation.is_some(),
                     )?,
                     Address::XetIndex(partition) => {
-                        xet_index::initialize(&transaction, partition, create)?
+                        // The SDK boxes errors. Preserve the Cell error so a first write
+                        // gets 428 and can initialize the partition instead of failing with 503.
+                        xet_index::initialize(&transaction, partition, create)
+                            .map_err(Error::from)?
                     }
                     Address::PackageRegistryCatalog => {
                         package_registry_catalog::initialize(&transaction, create)?

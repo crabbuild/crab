@@ -224,17 +224,20 @@ test("home dashboard renders GitHub-style layout, filters, feed, drawer, and com
     exact: true,
   });
   await expect(searchButton).toBeVisible();
-  expect(
-    await searchButton.evaluate((el) => ({
-      justifyContent: getComputedStyle(el).justifyContent,
-      textAlign: getComputedStyle(el).textAlign,
-      width: el.getBoundingClientRect().width,
-    })),
-  ).toMatchObject({
-    justifyContent: "flex-start",
-    textAlign: "left",
+  // Browsers serialize flex alignment differently. Check the rendered leading edge.
+  const searchLayout = await searchButton.evaluate((el) => {
+    const style = getComputedStyle(el);
+    const { left, width } = el.getBoundingClientRect();
+    return {
+      contentLeft: left + el.clientLeft + parseFloat(style.paddingLeft),
+      iconLeft: el.querySelector("svg")?.getBoundingClientRect().left,
+      textAlign: style.textAlign,
+      width,
+    };
   });
-  expect((await searchButton.boundingBox())!.width).toBeLessThanOrEqual(220);
+  expect(searchLayout.iconLeft).toBeCloseTo(searchLayout.contentLeft, 1);
+  expect(searchLayout.textAlign).toBe("left");
+  expect(searchLayout.width).toBeLessThanOrEqual(220);
 
   // User profile button renders a full-bleed large SVG avatar and neutral dropdown links
   const userMenuButton = header.getByRole("button", {

@@ -72,9 +72,28 @@ pub fn committed_pointers_for_paths(
         .peeled()
         .map_err(|error| CrabError::Internal(format!("failed to peel Git references: {error}")))?;
     for reference in references {
-        let reference = reference.map_err(|error| {
-            CrabError::Internal(format!("failed to read Git reference: {error}"))
-        })?;
+        let reference = match reference {
+            Ok(reference) => reference,
+            // Removing a remote can leave HEAD pointing at a deleted tracking
+            // branch. It contributes no tip. Missing objects and cycles still fail.
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<gix_ref::peel::to_id::Error>(),
+                    Some(gix_ref::peel::to_id::Error::FollowToObject(
+                        gix_ref::peel::to_object::Error::Follow(
+                            gix_ref::file::find::existing::Error::NotFound {name}
+                        )
+                    )) if name.starts_with("refs/remotes")
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(CrabError::Internal(format!(
+                    "failed to read Git reference: {error}"
+                )));
+            }
+        };
         let object = reference.id().object().map_err(|error| {
             CrabError::Internal(format!(
                 "failed to read Git reference {}: {error}",
@@ -349,6 +368,58 @@ impl From<crab_git::worktree::WorktreeContext> for WorktreeContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dangling_remote_head_does_not_hide_committed_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let path = PathBuf::from("model.bin");
+        let pointer = Pointer {
+            file_hash: [17; 32],
+            size: 42,
+            shard_hint: None,
+        };
+        std::fs::write(root.join(&path), pointer.serialize()).unwrap();
+        git(&["add", "model.bin"]);
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qm",
+            "pointer",
+        ]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/old/HEAD",
+            "refs/remotes/old/master",
+        ]);
+        let entries = committed_pointers_for_paths(root, std::slice::from_ref(&path)).unwrap();
+        assert_eq!(entries[&path][0].pointer.file_hash, pointer.file_hash);
+    }
+
+    #[test]
+    fn missing_remote_commit_still_blocks_recipe_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        gix::init(root).unwrap();
+        let refs = root.join(".git/refs/remotes/old");
+        std::fs::create_dir_all(&refs).unwrap();
+        std::fs::write(refs.join("main"), "1".repeat(40)).unwrap();
+        assert!(committed_pointers_for_paths(root, &[PathBuf::from("model.bin")]).is_err());
+    }
 
     #[test]
     fn git_context_maps_to_shared_and_per_worktree_crab_paths() {

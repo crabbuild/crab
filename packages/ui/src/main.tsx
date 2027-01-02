@@ -1,9 +1,8 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { DeviceLogin } from "@/app/device-login";
-import { App } from "@/app";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AppErrorBoundary } from "@/app/error-boundary";
+import { AppErrorBoundary, AppLoadError } from "@/app/error-boundary";
 import "./styles/globals.css";
 
 const root = document.getElementById("root");
@@ -24,13 +23,25 @@ if (
     root.textContent =
       "Return to the Crab Integrations tab to finish GitHub setup.";
   window.close();
-} else if (root)
-  createRoot(root).render(
-    <StrictMode>
-      <AppErrorBoundary>
-        <TooltipProvider>
-          {location.pathname === "/-/login/device" ? <DeviceLogin /> : <App />}
-        </TooltipProvider>
-      </AppErrorBoundary>
-    </StrictMode>,
-  );
+} else if (root) {
+  const app = createRoot(root);
+  function mount(Page: typeof DeviceLogin) {
+    app.render(
+      <StrictMode>
+        <AppErrorBoundary>
+          <TooltipProvider>
+            <Page />
+          </TooltipProvider>
+        </AppErrorBoundary>
+      </StrictMode>,
+    );
+  }
+  // Mount directly when the chunk arrives. A Suspense fallback delays the
+  // session check even when the browser already has the shell cached.
+  if (location.pathname === "/-/login/device") mount(DeviceLogin);
+  else
+    void import("@/app").then(
+      ({ App }) => mount(App),
+      () => mount(AppLoadError),
+    );
+}

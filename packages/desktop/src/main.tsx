@@ -2,7 +2,6 @@ import { Button } from "@/components/ui/button";
 import React, { Component, type ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import "./index.css";
-import { preloadDiffThemes } from "./lib/diffTheme";
 
 const App = React.lazy(() => import("./App"));
 const DetachedPane = React.lazy(async () => {
@@ -10,10 +9,6 @@ const DetachedPane = React.lazy(async () => {
   if (window.crabPane?.kind === "terminal") await (await import("@aurigax-ai/ghostty-web")).init();
   return { default: pane.DetachedPane };
 });
-
-// Kick off theme preload so the first diff render gets its CSS
-// from the cache instead of racing a fetch.
-if (!window.crabPane || ["diff", "worktree"].includes(window.crabPane.kind)) preloadDiffThemes();
 
 // Detect the Vite "stale chunk" error: a renderer launched against an
 // older bundle tries to dynamically import a chunk whose filename hash

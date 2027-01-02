@@ -43,6 +43,7 @@ fn matches_pattern_dir_prefix() {
     assert!(matches_pattern("models/**", "models/weights.bin"));
     assert!(matches_pattern("models/**", "models/sub/weights.bin"));
     assert!(!matches_pattern("models/**", "other/weights.bin"));
+    assert!(!matches_pattern("models/**", "models-old/weights.bin"));
 }
 
 #[test]
@@ -107,7 +108,7 @@ fn analyze_pointer_file() {
     let path = dir.path().join("model.bin");
     std::fs::write(&path, ptr.serialize()).unwrap();
 
-    let analysis = analyze_file(&path, dir.path(), Path::new("model.bin")).unwrap();
+    let analysis = analyze_file(dir.path(), Path::new("model.bin")).unwrap();
 
     assert_eq!(analysis.hydration_state, Some("pointer"));
     assert!(analysis.pointer_metadata.is_some());
@@ -123,7 +124,7 @@ fn analyze_hydrated_file() {
     let path = dir.path().join("data.bin");
     std::fs::write(&path, vec![0xAB; 8192]).unwrap();
 
-    let analysis = analyze_file(&path, dir.path(), Path::new("data.bin")).unwrap();
+    let analysis = analyze_file(dir.path(), Path::new("data.bin")).unwrap();
 
     assert_eq!(analysis.hydration_state, Some("hydrated"));
     assert!(analysis.pointer_metadata.is_none());

@@ -170,7 +170,6 @@ async fn qualify_synthetic_develop_in_chromium() {
         .unwrap();
     assert!(fixture.status.success());
     let mut fixture = serde_json::from_slice::<Value>(&fixture.stdout).unwrap();
-    fixture["paths"] = json!(["validation.rs", "form.jsx"]);
     fixture["exercise_recovery"] = json!(true);
     fixture["body"] = json!("Show the name error.");
     let checkout = tempfile::tempdir().unwrap();

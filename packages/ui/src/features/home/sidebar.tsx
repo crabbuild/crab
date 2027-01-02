@@ -520,10 +520,10 @@ export function HomeSidebar({
                   "group relative flex items-center rounded-md transition-colors",
                   compact
                     ? active
-                      ? "bg-background font-medium text-foreground shadow-xs"
+                      ? "bg-card font-semibold text-primary shadow-xs"
                       : "text-muted-foreground hover:text-foreground"
                     : active
-                      ? "bg-accent/80 font-medium text-foreground"
+                      ? "bg-accent font-semibold text-primary"
                       : "text-muted-foreground hover:bg-accent/40 hover:text-foreground",
                 )}
               >
@@ -575,7 +575,7 @@ export function HomeSidebar({
         {showPinTip && !tipDismissed && (
           <div
             className={cn(
-              "rounded-lg border border-border bg-background/80 p-3 text-xs shadow-xs",
+              "rounded-lg bg-muted p-3 text-xs",
               compact ? "mt-2.5" : "mt-3",
             )}
           >

@@ -2,7 +2,7 @@
 
 use crab_xet::shard::FileDataSequenceEntry;
 
-use crate::ordered_match::greedy_ordered_matches;
+use crate::ordered_match::{LCS_SEGMENT_CEILING, TieBreak, exact_matches, greedy_ordered_matches};
 use crate::types::{ChunkDiffReport, FileStatus, SegmentDiff, SegmentStatus};
 
 /// Key used for segment equality: `(xorb_hash, chunk_index_start, chunk_index_end)`.
@@ -15,59 +15,6 @@ fn segment_key(entry: &FileDataSequenceEntry) -> SegmentKey {
         entry.chunk_index_start,
         entry.chunk_index_end,
     )
-}
-
-/// Compute the LCS length table for two segment lists.
-/// `dp[i][j]` = length of LCS of `old[..i]` and `new[..j]`.
-fn lcs_table(old: &[FileDataSequenceEntry], new: &[FileDataSequenceEntry]) -> Vec<Vec<u32>> {
-    let m = old.len();
-    let n = new.len();
-    let mut dp = vec![vec![0u32; n + 1]; m + 1];
-    for i in 1..=m {
-        for j in 1..=n {
-            dp[i][j] = if segment_key(&old[i - 1]) == segment_key(&new[j - 1]) {
-                dp[i - 1][j - 1] + 1
-            } else {
-                dp[i - 1][j].max(dp[i][j - 1])
-            };
-        }
-    }
-    dp
-}
-
-// The exact table peaks near 64 MiB when both lists have 4,096 entries.
-// Larger inputs use ordered greedy matching to keep memory linear.
-const LCS_SEGMENT_CEILING: usize = 8_192;
-
-/// Backtrace the LCS table to classify each segment.
-/// Returns `(old_status, new_status)` where each element is either
-/// `Unchanged` or `Removed`/`Added` respectively.
-fn classify_segments(
-    old: &[FileDataSequenceEntry],
-    new: &[FileDataSequenceEntry],
-    dp: &[Vec<u32>],
-) -> (Vec<SegmentStatus>, Vec<SegmentStatus>) {
-    let m = old.len();
-    let n = new.len();
-    let mut old_status = vec![SegmentStatus::Removed; m];
-    let mut new_status = vec![SegmentStatus::Added; n];
-
-    let mut i = m;
-    let mut j = n;
-    while i > 0 && j > 0 {
-        if segment_key(&old[i - 1]) == segment_key(&new[j - 1]) {
-            old_status[i - 1] = SegmentStatus::Unchanged;
-            new_status[j - 1] = SegmentStatus::Unchanged;
-            i -= 1;
-            j -= 1;
-        } else if dp[i - 1][j] >= dp[i][j - 1] {
-            i -= 1;
-        } else {
-            j -= 1;
-        }
-    }
-
-    (old_status, new_status)
 }
 
 /// Compare two reconstruction term lists and produce a diff report.
@@ -88,12 +35,17 @@ pub fn compare_terms(
         _ => (FileStatus::Modified, old_size, new_size),
     };
 
-    let (old_status, new_status) = if old_terms.is_empty() || new_terms.is_empty() {
-        (
-            vec![SegmentStatus::Removed; old_terms.len()],
-            vec![SegmentStatus::Added; new_terms.len()],
-        )
-    } else if old_terms.len() + new_terms.len() > LCS_SEGMENT_CEILING {
+    let mut old_status = vec![SegmentStatus::Removed; old_terms.len()];
+    let mut new_status = vec![SegmentStatus::Added; new_terms.len()];
+    if old_terms.len() + new_terms.len() <= LCS_SEGMENT_CEILING {
+        // Old terms are columns so a tie skips the old occurrence first.
+        for (new_idx, old_idx) in
+            exact_matches(new_terms, old_terms, segment_key, TieBreak::Diagonal)
+        {
+            old_status[old_idx] = SegmentStatus::Unchanged;
+            new_status[new_idx] = SegmentStatus::Unchanged;
+        }
+    } else if !old_terms.is_empty() && !new_terms.is_empty() {
         tracing::debug!(
             path,
             old = old_terms.len(),
@@ -101,17 +53,11 @@ pub fn compare_terms(
             threshold = LCS_SEGMENT_CEILING,
             "using ordered greedy segment classification for large file"
         );
-        let mut old_status = vec![SegmentStatus::Removed; old_terms.len()];
-        let mut new_status = vec![SegmentStatus::Added; new_terms.len()];
         for (old_idx, new_idx) in greedy_ordered_matches(old_terms, new_terms, segment_key) {
             old_status[old_idx] = SegmentStatus::Unchanged;
             new_status[new_idx] = SegmentStatus::Unchanged;
         }
-        (old_status, new_status)
-    } else {
-        let dp = lcs_table(old_terms, new_terms);
-        classify_segments(old_terms, new_terms, &dp)
-    };
+    }
 
     let mut unchanged_bytes: u64 = 0;
     let mut removed_bytes: u64 = 0;
@@ -160,7 +106,13 @@ pub fn compare_terms(
         Vec::new()
     };
 
-    let segment_details = build_segment_details(old_terms, &old_status, new_terms, &new_status);
+    let segment_details = build_segment_details(
+        old_terms,
+        &old_status,
+        new_terms,
+        &new_status,
+        added_segments,
+    );
 
     ChunkDiffReport {
         path: path.to_owned(),
@@ -237,8 +189,9 @@ fn build_segment_details(
     old_status: &[SegmentStatus],
     new_terms: &[FileDataSequenceEntry],
     new_status: &[SegmentStatus],
+    added_segments: u32,
 ) -> Vec<SegmentDiff> {
-    let mut details = Vec::new();
+    let mut details = Vec::with_capacity(old_terms.len() + added_segments as usize);
     let mut old_idx = 0;
     let mut new_idx = 0;
 
@@ -280,11 +233,13 @@ fn build_segment_details(
         if old_idx < old_terms.len() && new_idx < new_terms.len() {
             let old_e = &old_terms[old_idx];
             let new_e = &new_terms[new_idx];
+            // Matched terms have equal hashes even when their byte counts differ.
+            let hash = old_e.xorb_hash.to_string();
             details.push(SegmentDiff {
                 index: new_idx as u32,
                 status: SegmentStatus::Unchanged,
-                old_xorb_hash: Some(old_e.xorb_hash.to_string()),
-                new_xorb_hash: Some(new_e.xorb_hash.to_string()),
+                old_xorb_hash: Some(hash.clone()),
+                new_xorb_hash: Some(hash),
                 old_chunk_range: Some((old_e.chunk_index_start, old_e.chunk_index_end)),
                 new_chunk_range: Some((new_e.chunk_index_start, new_e.chunk_index_end)),
                 bytes: u64::from(new_e.unpacked_segment_bytes),

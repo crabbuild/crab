@@ -6,7 +6,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { PatchDiff } from "@pierre/diffs/react";
+import { PatchDiff } from "./LazyEditors";
 import { Trash2 } from "lucide-react";
 import { Fragment, useMemo } from "react";
 import { useEffectiveTheme } from "../hooks/useEffectiveTheme";

@@ -41,6 +41,10 @@ describe.each(Object.entries(palettes))("%s palette", (_mode, palette) => {
       ).toBeGreaterThanOrEqual(4.5);
     for (const surface of ["background", "card", "muted", "accent"]) {
       expect(
+        contrast(colors.primary, colors[surface]),
+        `active labels on ${surface}`,
+      ).toBeGreaterThanOrEqual(4.5);
+      expect(
         contrast(colors.foreground, colors[surface]),
         `body on ${surface}`,
       ).toBeGreaterThanOrEqual(7);

@@ -4368,6 +4368,11 @@ not establish exact-candidate held-work, partition/fencing, or a 120-second reco
 Cellar driver cleanup before domain closure and process runtime drop with entered
 blocking work remain outside that domain-only observation.
 
+When Cellar reports a fence after joining the node, Crab Server allows 15 seconds
+for remaining cleanup. A stalled provider can otherwise keep the process alive
+until Kubernetes initiates a restart. This budget starts after the join and does
+not bound total recovery time. Graceful shutdown and handoff retain 110 seconds.
+
 ### Stop: Preserve or Handoff
 
 | Mode | Trigger | Effect |

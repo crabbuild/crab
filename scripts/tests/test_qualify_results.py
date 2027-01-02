@@ -54,44 +54,54 @@ class SourceBindingTests(unittest.TestCase):
 
 class PackageBindingTests(unittest.TestCase):
     def test_native_package_binding_uses_the_current_platform_and_architecture(self):
+        return_platform = {"Darwin": "darwin", "Linux": "linux", "Windows": "win32"}
         layouts = [
             ("Darwin", "arm64", "mac-arm64/Crab.app/Contents/MacOS/Crab", ""),
-            ("Darwin", "x86_64", "mac/Crab.app/Contents/MacOS/Crab", ""),
-            ("Linux", "x86_64", "linux-unpacked/crab", ""),
-            ("Windows", "AMD64", "win-unpacked/Crab.exe", ".exe"),
+            ("Darwin", "x64", "mac-x64/Crab.app/Contents/MacOS/Crab", ""),
+            ("Linux", "x64", "linux-x64/Crab", ""),
+            ("Windows", "x64", "win-x64/Crab.exe", ".exe"),
         ]
         with tempfile.TemporaryDirectory(dir=os.environ["CARGO_TARGET_DIR"]) as directory:
             root = Path(directory)
             for system, machine, relative, suffix in layouts:
-                app = root / "packages/desktop/release" / relative
+                app = root / "packages/desktop/release/native-shell" / relative
                 app.parent.mkdir(parents=True)
-                app.touch()
+                app.write_bytes(f"{machine}-{system}-application".encode())
                 resources = app.parent.parent / "Resources" if system == "Darwin" else app.parent / "resources"
                 (resources / "agent").mkdir(parents=True)
                 for name in ("crab", "crab-desktop-agent"):
                     (resources / "agent" / (name + suffix)).write_bytes(f"{machine}-{system}-{name}".encode())
-                (resources / "app.asar").write_bytes(f"{machine}-{system}-application".encode())
+                for file in ("dist/index.html", "dist-services/main.cjs"):
+                    (resources / file).parent.mkdir()
+                    (resources / file).write_bytes(file.encode())
             for system, machine, _, _ in layouts:
                 with self.subTest(system=system, machine=machine), \
                      patch.object(qualification, "ROOT", root), \
                      patch.object(qualification.platform, "system", return_value=system), \
-                     patch.object(qualification.platform, "machine", return_value=machine), \
+                     patch.object(qualification.native.sys, "platform", return_platform[system]), \
+                     patch.object(qualification.native.subprocess, "check_output", return_value=machine), \
                      patch.dict("os.environ", {"CRAB_PACKAGED_APP": ""}):
                     proof = {"binaries": {}}
                     qualification.desktop_proof(proof)
                     expected = {key: hashlib.sha256(f"{machine}-{system}-{name}".encode()).hexdigest()
-                                for key, name in [("packaged_cli", "crab"), ("agent", "crab-desktop-agent"),
-                                                  ("application", "application")]}
+                                for key, name in [("packaged_cli", "crab"), ("agent", "crab-desktop-agent")]}
+                    shell = hashlib.sha256(f"{machine}-{system}-application".encode())
+                    digest = hashlib.sha256(shell.digest())
+                    for file in (b"dist/index.html", b"dist-services/main.cjs"):
+                        digest.update(file + b"\0" + hashlib.sha256(file).digest())
+                    expected["application"] = digest.hexdigest()
                     self.assertEqual(proof["binaries"], expected)
 
     def test_a_foreign_package_cannot_replace_a_missing_native_package(self):
         with tempfile.TemporaryDirectory(dir=os.environ["CARGO_TARGET_DIR"]) as directory:
             root = Path(directory)
-            app = root / "packages/desktop/release/mac-arm64/Crab.app/Contents/MacOS/Crab"
+            app = root / "packages/desktop/release/native-shell/mac-arm64/Crab.app/Contents/MacOS/Crab"
             app.parent.mkdir(parents=True)
             app.touch()
             with patch.object(qualification, "ROOT", root), \
                  patch.object(qualification.platform, "system", return_value="Windows"), \
+                 patch.object(qualification.native.sys, "platform", "win32"), \
+                 patch.object(qualification.native.subprocess, "check_output", return_value="x64"), \
                  patch.dict("os.environ", {"CRAB_PACKAGED_APP": ""}):
                 with self.assertRaisesRegex(RuntimeError, "Build the unpacked desktop"):
                     qualification.desktop_proof({"binaries": {}})

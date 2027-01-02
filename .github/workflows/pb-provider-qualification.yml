@@ -8,6 +8,7 @@ on:
       - ".github/workflows/provider-cdn-qualification.yml"
       - "cli/tests/provider_qualification.rs"
       - "cli/Cargo.toml"
+      - "scripts/ci-server-memory.sh"
       - "scripts/verify-provider-qualification-report.py"
       - "scripts/cdn_qualification.py"
       - "scripts/release_cli_features.py"
@@ -118,6 +119,7 @@ on:
       - ".github/workflows/provider-cdn-qualification.yml"
       - "cli/tests/provider_qualification.rs"
       - "cli/Cargo.toml"
+      - "scripts/ci-server-memory.sh"
       - "scripts/verify-provider-qualification-report.py"
       - "scripts/cdn_qualification.py"
       - "scripts/release_cli_features.py"
@@ -264,6 +266,11 @@ jobs:
     runs-on: ubuntu-latest
     # Cold debug builds of both CDN services can take 35 minutes on a slow runner.
     timeout-minutes: 60
+    # Reuse dependencies across the feature tests and service smoke builds.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - name: Validate CDN dispatch options
         if: github.event_name == 'workflow_dispatch' && inputs.cdn_cache_reuse && !inputs.cdn_transport
@@ -335,6 +342,9 @@ jobs:
             python3 -B "$fixture/tests/check_fixture.py" "$tools/fixture.json"
           done
 
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
+
       - name: Check default and qualification CDN builds
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/provider-cdn-features
@@ -385,9 +395,6 @@ jobs:
       - name: Exercise CDN delivery through both service interfaces
         env:
           # The cold server test build must fit alongside the gateway artifacts.
-          CARGO_PROFILE_DEV_DEBUG: 0
-          CARGO_PROFILE_TEST_DEBUG: 0
-          CARGO_INCREMENTAL: 0
           CARGO_BUILD_JOBS: "2"
           CARGO_TARGET_DIR: ${{ runner.temp }}/provider-cdn-features
           GIT_SHA: ${{ github.sha }}

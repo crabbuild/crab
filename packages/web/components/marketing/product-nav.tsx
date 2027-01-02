@@ -17,19 +17,19 @@ export function ProductNav({
 
   return (
     <nav
-      className="product-nav z-20 border-y bg-background lg:sticky lg:top-[4.4375rem]"
+      className="product-nav z-20 border-y bg-card lg:sticky lg:top-[4.4375rem]"
       aria-label="On this page"
     >
-      <div className="site-width flex flex-wrap items-center gap-x-5 py-2 text-sm font-semibold text-muted-foreground sm:gap-x-8">
+      <div className="site-width flex flex-wrap items-center gap-x-2 py-1.5 text-sm font-medium text-muted-foreground">
         <span className="mr-auto hidden font-mono text-xs tracking-widest uppercase lg:block">
           On this page
         </span>
         {links.map(([id, label]) => (
-          <a key={id} href={"#" + id} className="py-2 hover:text-primary">
+          <a key={id} href={"#" + id} className="site-nav-link">
             {label}
           </a>
         ))}
-        <a className="py-2 hover:text-primary" href="#questions">
+        <a className="site-nav-link" href="#questions">
           Questions
         </a>
       </div>

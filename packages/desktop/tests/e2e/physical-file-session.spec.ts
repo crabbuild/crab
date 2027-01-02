@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type {} from "../../src/ipc";
-import { packagedExecutable, prepareFixtureSsh } from "./packaged-app";
+import { packagedExecutable, prepareFixtureSsh, replaceEditorText } from "./packaged-app";
 import { sshFixture } from "./ssh-fixture";
 
 test("physical documents and editor saves cannot cross an unobserved SSH repository replacement", async () => {
@@ -94,8 +94,8 @@ test("physical documents and editor saves cannot cross an unobserved SSH reposit
     await page.screenshot({ path: test.info().outputPath("stale-document-blocked.png") });
     await tasks.getByRole("button", { name: "Close task list", exact: true }).click();
     const pending = "RETAIN_PENDING_EDITOR_🦀_café";
-    await editor.click(); await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-    await page.keyboard.insertText(pending); await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+    await editor.click();
+    await replaceEditorText(page, pending);
     await expect(page.getByRole("button", { name: "Retry saving", exact: true })).toBeVisible();
     expect(readFileSync(file, "utf8")).toBe("ORIGINAL_REMOTE\n");
     expect(fixture.requests.filter(request => request.method === "write_text").length).toBe(beforeWrite);

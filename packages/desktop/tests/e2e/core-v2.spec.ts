@@ -481,6 +481,8 @@ test("packaged desktop opens and reads a real repository through its v2 agent", 
       await page.keyboard.type("crab agent show " + view);
       await page.keyboard.press("Enter");
       await expect(page.getByRole("button", { name: label, exact: true })).toHaveAttribute("aria-pressed", "true");
+      // RepoDetail selects the view before the app shell hides the terminal.
+      await expect(terminalPage).toBeHidden();
       await page.keyboard.press("Control+Backquote");
       await expect(terminalPage).toBeVisible();
     }

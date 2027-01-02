@@ -20,6 +20,29 @@ fn detects_root_filter_crab() {
 }
 
 #[test]
+fn shared_reader_keeps_concurrent_filter_matches_independent() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_file(
+        &tmp.path().join(".gitattributes"),
+        "*.bin filter=crab\n*.mp4 filter=lfs\n",
+    );
+    let reader = &AttrsReader::open(tmp.path()).unwrap();
+    std::thread::scope(|scope| {
+        for (path, expected) in [
+            ("data.bin", true),
+            ("clip.mp4", false),
+            ("missing.txt", false),
+        ] {
+            scope.spawn(move || {
+                for _ in 0..256 {
+                    assert_eq!(reader.has_filter(path, "crab"), expected);
+                }
+            });
+        }
+    });
+}
+
+#[test]
 fn filter_lfs_is_distinct_from_filter_crab() {
     let tmp = tempfile::tempdir().unwrap();
     write_file(

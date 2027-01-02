@@ -11,16 +11,18 @@ export class AppErrorBoundary extends Component<
     return { failed: true };
   }
   render() {
-    if (this.state.failed)
-      return (
-        <main className="notice" role="alert">
-          <h1>The repository viewer could not load</h1>
-          <p>Reload to fetch the current application and try again.</p>
-          <Button onClick={() => window.location.reload()}>
-            Reload application
-          </Button>
-        </main>
-      );
-    return this.props.children;
+    return this.state.failed ? <AppLoadError /> : this.props.children;
   }
+}
+
+export function AppLoadError() {
+  return (
+    <main className="notice" role="alert">
+      <h1>The repository viewer could not load</h1>
+      <p>Reload to fetch the current application and try again.</p>
+      <Button onClick={() => window.location.reload()}>
+        Reload application
+      </Button>
+    </main>
+  );
 }

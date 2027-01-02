@@ -1,5 +1,7 @@
 //! Task-oriented root help for the Crab CLI.
 
+use std::fmt::Write;
+
 use clap::Command;
 
 use crate::core::output::OutputMode;
@@ -110,17 +112,33 @@ pub fn print_root_help(command: &Command) {
 /// Render the task-oriented root help.
 #[must_use]
 pub fn render_root_help(command: &Command) -> String {
+    let columns = console::Term::stdout()
+        .size_checked()
+        .map_or(80, |(_, cols)| usize::from(cols));
+    render_at_width(command, columns)
+}
+
+fn render_at_width(command: &Command, columns: usize) -> String {
     let style = CliStyle::resolve(OutputMode::Text);
     let width = COMMAND_SECTIONS
         .iter()
-        .flat_map(|(_, commands)| commands.iter())
+        .flat_map(|(_, commands)| *commands)
         .map(|command| command.len())
         .max()
-        .unwrap_or(0);
+        .unwrap_or_default();
     let mut output = format!(
-        "{}\n\nUsage: crab [OPTIONS] [COMMAND]\n",
-        style.bold("Crab — hosted repositories and serverless Git for large files and workflows")
+        "{}   Git for code, models and data\n\nUsage: crab [OPTIONS] [COMMAND]\n\n{}\n",
+        style.bold("Crab"),
+        style.bold("Start here")
     );
+    for (example, purpose) in [
+        ("crab auth login", "Sign in to Crab Server"),
+        ("crab clone <remote>", "Open a repository locally"),
+        ("crab storage status", "Check local file hydration"),
+        ("crab configure", "Set up a storage remote"),
+    ] {
+        let _ = writeln!(output, "  {example:<21} {purpose}");
+    }
 
     for (heading, names) in COMMAND_SECTIONS {
         output.push('\n');
@@ -128,22 +146,36 @@ pub fn render_root_help(command: &Command) -> String {
         output.push('\n');
         for name in *names {
             let description = command
-                .get_subcommands()
-                .find(|subcommand| subcommand.get_name() == *name)
+                .find_subcommand(name)
                 .and_then(Command::get_about)
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            output.push_str(&format!("  {name:width$}  {description}\n"));
+                .map_or_else(String::new, ToString::to_string);
+            let _ = write!(output, "  {name:width$} ");
+            let mut used = width + 3;
+            for word in description.split_whitespace() {
+                let len = if word.is_ascii() {
+                    word.len()
+                } else {
+                    console::measure_text_width(word)
+                };
+                if used + 1 + len > columns {
+                    output.push_str("\n    ");
+                    used = 4;
+                } else {
+                    output.push(' ');
+                    used += 1;
+                }
+                output.push_str(word);
+                used += len;
+            }
+            output.push('\n');
         }
     }
-
-    output.push_str("\nOptions:\n");
-    output.push_str("      --log-level <LOG_LEVEL>  Set the log verbosity level\n");
+    output.push('\n');
+    output.push_str(&style.bold("Options"));
+    output.push_str("\n      --log-level <LOG_LEVEL>  Set the log verbosity level\n");
     output.push_str("  -h, --help                   Print help\n");
-    output.push_str("  -V, --version                Print version\n");
-    output.push('\n');
+    output.push_str("  -V, --version                Print version\n\n");
     output.push_str(&style.dim("Run `crab <command> --help` for command options."));
-    output.push('\n');
-    output.push_str("Docs: https://crab.build/docs/cli\n");
+    output.push_str("\nDocs: https://crab.build/docs/cli\n");
     output
 }

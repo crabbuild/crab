@@ -1,5 +1,4 @@
 import type { FileDiffOptions } from "@pierre/diffs";
-import { preloadHighlighter } from "@pierre/diffs";
 
 /**
  * Shared theme options for `<PatchDiff />` / `<FileDiff />`.
@@ -21,23 +20,6 @@ export function diffOptions(effective: "dark" | "light"): FileDiffOptions<unknow
     themeType: effective,
     unsafeCSS: UNSAFE_CSS,
   };
-}
-
-/**
- * Trigger theme loading up front so the first `<PatchDiff/>` render
- * has both `pierre-dark` and `pierre-light` ready. Without this the
- * first diff briefly paints with an unstyled (near-white) background
- * while Shiki fetches the theme grammar, which reads as "the theme
- * is broken" in dark mode.
- *
- * Call once at app bootstrap. `preloadHighlighter` dedupes internally
- * so extra calls are cheap.
- */
-export function preloadDiffThemes(): void {
-  void preloadHighlighter({
-    themes: ["pierre-dark", "pierre-light"],
-    langs: [],
-  });
 }
 
 // Custom CSS layered on top of the bundled theme.

@@ -310,3 +310,46 @@ test("view toolbars keep usable targets, keyboard actions and toggle states in n
   }
   expect(await toolbar.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
+
+test("keyboard users can jump to a tour topic and continue from it", async ({ page }) => {
+  await page.goto("/tests/fixtures/shadcn-controls.html?welcome");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Next" })).toBeFocused();
+  const topic = dialog.getByRole("button", { name: "Commit and push" });
+  await topic.press("Enter");
+  await expect(topic).toHaveAttribute("aria-current", "step");
+  await expect(dialog.getByRole("heading", { name: "Commit and push" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  await expect(dialog.getByRole("button", { name: "Get Started" })).toBeVisible();
+});
+
+test("reopening the tour starts at the first step and keeps telemetry separate", async ({ page }) => {
+  await page.goto("/tests/fixtures/shadcn-controls.html?welcome");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toHaveAccessibleName("Welcome to Crab");
+  await dialog.getByRole("button", { name: "Next" }).press("Enter");
+  await expect(dialog).toContainText("2 of 4");
+  await dialog.getByRole("button", { name: "Back" }).click();
+  await expect(dialog).toContainText("1 of 4");
+  for (let step = 1; step <= 3; step++) await dialog.getByRole("button", { name: "Next" }).click();
+  await dialog.getByRole("button", { name: "Get Started" }).click();
+  await expect(dialog).toHaveAccessibleName("Help improve Crab Desktop");
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Show welcome tour" }).click();
+  await expect(dialog).toContainText("1 of 4");
+  await dialog.getByRole("button", { name: "Skip" }).click();
+  await page.reload();
+  await expect(page.getByRole("button", { name: "Show welcome tour" })).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+});
+
+test("first-use patch and agent diffs both render with the workspace theme", async ({ page }) => {
+  await page.goto("/tests/fixtures/shadcn-controls.html?diff");
+  const diffs = page.locator("diffs-container");
+  await expect(diffs).toHaveCount(2);
+  for (const [index, text] of ["updated", "after"].entries()) {
+    const diff = diffs.nth(index);
+    await expect(diff.getByText(text, { exact: true }).first()).toBeVisible();
+    await expect(diff).toHaveCSS("color-scheme", "dark");
+  }
+});

@@ -276,7 +276,7 @@ export function GlobalHeader({
               aria-label="Open navigation menu"
               aria-expanded={drawerOpen}
               onClick={() => setDrawerOpen(true)}
-              className="shrink-0 bg-background/60 text-muted-foreground hover:text-foreground"
+              className="shrink-0 text-muted-foreground hover:text-foreground"
             >
               <MenuIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -374,7 +374,7 @@ export function GlobalHeader({
               type="button"
               onClick={() => setSearchOpen(true)}
               aria-label="Search Crab"
-              className="hidden h-8 w-44 items-center justify-start gap-2 rounded-md border border-border bg-background/80 px-2.5 text-left text-xs text-muted-foreground transition-colors hover:border-input-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:inline-flex lg:w-52"
+              className="hidden h-8 w-44 items-center justify-start gap-2 rounded-md border border-border bg-muted px-2.5 text-left text-xs text-muted-foreground transition-colors hover:border-input-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none md:inline-flex lg:w-52"
             >
               <SearchIcon size={14} className="shrink-0" aria-hidden="true" />
               <span className="truncate">
@@ -491,9 +491,9 @@ export function GlobalHeader({
                 <TooltipTrigger asChild>
                   <Button
                     asChild
-                    variant="outline"
-                    size="icon-sm"
-                    className="bg-background/60 text-muted-foreground hover:text-foreground"
+                    variant="ghost"
+                    size="icon"
+                    className="text-muted-foreground aria-[current]:bg-accent aria-[current]:text-primary"
                   >
                     <Link
                       href="/-/work?kind=issue"
@@ -516,9 +516,9 @@ export function GlobalHeader({
                 <TooltipTrigger asChild>
                   <Button
                     asChild
-                    variant="outline"
-                    size="icon-sm"
-                    className="bg-background/60 text-muted-foreground hover:text-foreground"
+                    variant="ghost"
+                    size="icon"
+                    className="text-muted-foreground aria-[current]:bg-accent aria-[current]:text-primary"
                   >
                     <Link
                       href="/-/work?kind=pull"
@@ -541,9 +541,9 @@ export function GlobalHeader({
                 <TooltipTrigger asChild>
                   <Button
                     asChild
-                    variant="outline"
-                    size="icon-sm"
-                    className="bg-background/60 text-muted-foreground hover:text-foreground"
+                    variant="ghost"
+                    size="icon"
+                    className="text-muted-foreground aria-[current]:bg-accent aria-[current]:text-primary"
                   >
                     <Link
                       href="/-/repositories"
@@ -744,21 +744,21 @@ export function GlobalHeader({
                 >
                   <DropdownMenuRadioItem
                     value="auto"
-                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-background data-[state=checked]:text-foreground data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
+                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-card data-[state=checked]:text-primary data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
                   >
                     <MonitorIcon className="size-3.5" aria-hidden="true" />
                     System
                   </DropdownMenuRadioItem>
                   <DropdownMenuRadioItem
                     value="light"
-                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-background data-[state=checked]:text-foreground data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
+                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-card data-[state=checked]:text-primary data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
                   >
                     <SunIcon className="size-3.5" aria-hidden="true" />
                     Light
                   </DropdownMenuRadioItem>
                   <DropdownMenuRadioItem
                     value="dark"
-                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-background data-[state=checked]:text-foreground data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
+                    className="h-7.5 justify-center gap-1 rounded-md px-1.5 py-0 text-xs font-medium text-muted-foreground data-[state=checked]:bg-card data-[state=checked]:text-primary data-[state=checked]:shadow-xs [&_[data-slot=dropdown-menu-radio-item-indicator]]:hidden"
                   >
                     <MoonIcon className="size-3.5" aria-hidden="true" />
                     Dark
@@ -795,7 +795,7 @@ export function GlobalHeader({
           aria-label="Global navigation"
         >
           <div
-            className="fixed inset-0 bg-overlay backdrop-blur-xs"
+            className="fixed inset-0 bg-overlay"
             onClick={() => setDrawerOpen(false)}
           />
           <nav className="relative z-10 flex h-full w-80 max-w-[85vw] flex-col overflow-y-auto border-r border-border bg-popover p-4 text-popover-foreground shadow-xl">
@@ -829,7 +829,7 @@ export function GlobalHeader({
                     className={cn(
                       "flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm hover:bg-accent/70 hover:no-underline",
                       active
-                        ? "bg-accent font-medium text-foreground"
+                        ? "bg-accent font-semibold text-primary"
                         : "text-foreground/90",
                     )}
                   >

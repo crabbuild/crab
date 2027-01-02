@@ -55,7 +55,7 @@ const config: Config = {
       addBase({
         ":root": {
           ...variables(palettes.dark),
-          "--radius": "0.5rem",
+          "--radius": "0.625rem",
           colorScheme: "dark",
         },
         "html.theme-dark": { ...variables(palettes.dark), colorScheme: "dark" },

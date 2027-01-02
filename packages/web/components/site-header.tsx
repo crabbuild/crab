@@ -49,19 +49,19 @@ export async function SiteHeader({ docs = false }: { docs?: boolean }) {
   return (
     <header
       className={cn(
-        "site-header sticky top-0 z-40 border-b bg-background",
+        "site-header sticky top-0 z-40 border-b bg-card",
         docs ? "h-(--fd-banner-height)" : "h-[4.4375rem]"
       )}
     >
       <div className="site-width flex h-full flex-wrap items-center gap-x-2 md:flex-nowrap">
-        <div className="flex items-center gap-2 text-lg font-bold tracking-tight md:mr-5 lg:mr-8 lg:text-xl">
+        <div className="flex items-center gap-2 text-lg font-bold tracking-[-.04em] md:mr-5 lg:mr-8 lg:text-xl">
           <Link
             href={docs ? SITE_URL : "/"}
             aria-label="Crab home"
             prefetch={false}
             className="flex items-center gap-2"
           >
-            <CrabLogo size={34} /> Crab
+            <CrabLogo size={34} className="text-primary" /> Crab
           </Link>
           {docs && (
             <>
@@ -81,11 +81,11 @@ export async function SiteHeader({ docs = false }: { docs?: boolean }) {
         <div className="ml-auto flex h-13 items-center">
           <FullSearchTrigger
             className={cn(
-              "mr-4 hidden h-10 bg-muted px-3 md:inline-flex",
+              "mr-3 hidden h-9 rounded-lg border-border bg-muted px-3 hover:bg-accent md:inline-flex",
               docs ? "w-48 lg:mr-6 lg:w-68" : "w-48 xl:w-60"
             )}
           />
-          <SearchTrigger className="size-9 md:hidden" />
+          <SearchTrigger className="size-11 md:hidden" />
           <ThemeToggle />
           <GitHubLink stars={stars} />
           {!docs && <MobileNav />}

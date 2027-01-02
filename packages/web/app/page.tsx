@@ -87,39 +87,40 @@ export default function HomePage() {
         <div className="site-width">
           <Link
             href="/changelog"
-            className="inline-flex items-center gap-2 rounded-full border border-current/15 bg-white/35 px-3 py-1.5 text-[.8125rem] font-semibold hover:bg-white/60 dark:bg-white/10 dark:hover:bg-white/20"
+            prefetch={false}
+            className="release-label hover:underline hover:underline-offset-4"
           >
             <span className="size-2 rounded-full bg-[#f04b23]" /> Crab Server v2
             alpha <ArrowRight size={14} />
           </Link>
-          <h1 className="mt-5 text-[clamp(2rem,10vw,4.5rem)] leading-[1.02] font-bold tracking-[-.06em] min-[54rem]:text-[clamp(3rem,5.5vw,4.8rem)]">
-            Git for large files <br />
-            at any scale.
+          <h1 className="mt-6 text-[clamp(1.8rem,9.8vw,4.5rem)] leading-[1.05] font-semibold tracking-[-.055em] min-[54rem]:text-[clamp(2.6rem,5.15vw,4.7rem)]">
+            Git for code, <br />
+            <span className="text-primary">models and data.</span>
           </h1>
           <p className="mx-auto mt-5 max-w-[31rem] text-[1.0625rem] leading-relaxed text-pretty text-muted-foreground min-[54rem]:mx-0 min-[54rem]:max-w-[min(44vw,31rem)] lg:text-lg xl:text-xl">
-            Review code, model weights and datasets in one pull request. Crab
-            Server keeps the files on object storage you control.
+            Review a training script, its dataset and model weights in one pull
+            request. Crab Server keeps them in your object storage.
           </p>
-          <div className="mt-7 flex flex-wrap items-center justify-center gap-3 text-sm font-semibold sm:text-base min-[54rem]:justify-start min-[54rem]:max-lg:text-sm max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_svg]:hidden">
-            <Link
+          <div className="mt-8 flex flex-wrap items-center justify-center gap-3 font-semibold min-[54rem]:justify-start max-[26rem]:[&_a]:px-2.5 max-[26rem]:[&_a]:text-sm max-[26rem]:[&_svg]:hidden">
+            <a
               href="#playground"
-              className="inline-flex items-center gap-2 rounded-lg bg-[#0b223d] px-4 py-3 text-white hover:bg-[#155280] dark:bg-white dark:text-[#0b223d] dark:hover:bg-sky-100"
+              className="site-action"
             >
               Try Playground <ArrowRight size={17} />
-            </Link>
-            <Link
+            </a>
+            <a
               href="#review"
-              className="inline-flex items-center gap-2 rounded-lg border border-current/20 bg-background/70 px-4 py-3 hover:border-primary hover:bg-background"
+              className="inline-flex min-h-12 items-center gap-2 rounded-lg border bg-card px-4 py-3 text-[.9375rem] hover:border-primary hover:text-primary"
             >
               <GitPullRequest size={17} /> See a data review
-            </Link>
+            </a>
           </div>
         </div>
         <RepositoryWave />
       </HeroSurface>
 
       <nav className="border-b" aria-label="Supported tools and formats">
-        <div className="site-width grid grid-cols-2 items-center gap-x-3 gap-y-4 py-6 sm:grid-cols-3 sm:py-7 lg:flex lg:justify-between">
+        <div className="site-width grid grid-cols-2 items-center gap-x-3 gap-y-4 py-6 sm:grid-cols-3 sm:py-8 lg:flex lg:justify-between">
           <span className="section-kicker col-span-full w-full text-center text-muted-foreground lg:w-auto">
             Works with
           </span>
@@ -155,12 +156,12 @@ export default function HomePage() {
             Restore the missing row to try again.
           </p>
           <div className="mt-6 flex flex-wrap gap-x-6 gap-y-3 text-sm font-semibold">
-            <Link
+            <a
               href="#benchmarks"
               className="inline-flex items-center gap-2 text-primary hover:underline"
             >
               See the scale tests <ArrowRight size={16} />
-            </Link>
+            </a>
             <a
               className="inline-flex items-center gap-2 hover:text-primary"
               href="https://github.com/crabbuild/crab/blob/main/server/docs/checks.md#evaluate-required-checks"
@@ -299,7 +300,7 @@ export default function HomePage() {
         <CrabServerDiagram />
       </section>
       <section className="site-width grid gap-10 border-t py-12 md:grid-cols-2 lg:gap-24 lg:py-16">
-        <Link href="/cli" className="group">
+        <Link prefetch={false} href="/cli" className="group">
           <h2 className="flex items-center gap-3 text-2xl font-semibold group-hover:text-primary">
             <Terminal />
             Serverless Git with Crab CLI <ArrowUpRight size={19} />
@@ -358,6 +359,7 @@ export default function HomePage() {
           <h2 className="text-3xl font-bold">From the blog</h2>
           <Link
             href="/blog"
+            prefetch={false}
             className="flex items-center gap-2 text-sm font-semibold text-primary hover:underline"
           >
             All posts <ArrowRight size={16} />
@@ -383,6 +385,7 @@ export default function HomePage() {
             </p>
             <Link
               href="/changelog"
+              prefetch={false}
               className="mt-5 inline-flex items-center gap-2 font-semibold text-primary hover:underline"
             >
               See the changelog <ArrowRight size={16} />
@@ -433,6 +436,7 @@ export default function HomePage() {
           <div>
             <Link
               href="/server"
+              prefetch={false}
               className="inline-flex items-center gap-2 font-semibold text-primary hover:underline"
             >
               Crab Server <ArrowRight size={16} />

@@ -2,13 +2,6 @@ use super::*;
 
 use crab_types::pointer::Pointer;
 
-/// Test helper — build a TrackedClassifier from an in-memory
-/// pattern list so existing walk_tree / matches-calling tests keep
-/// their shape.
-fn classifier_for(patterns: Vec<String>) -> TrackedClassifier {
-    TrackedClassifier::from_patterns_for_test(patterns)
-}
-
 fn sample_hash() -> [u8; 32] {
     let mut h = [0u8; 32];
     for (i, byte) in h.iter_mut().enumerate() {
@@ -47,7 +40,7 @@ fn setup_tracked_dir() -> tempfile::TempDir {
 #[cfg(not(feature = "gix-pathmatch"))]
 fn parse_gitattributes_extracts_crab_patterns() {
     let dir = setup_tracked_dir();
-    let globs = parse_gitattributes_globs_legacy(dir.path()).unwrap();
+    let globs = tracked::parse_crab_patterns(dir.path()).unwrap();
     assert_eq!(globs, vec!["*.bin"]);
 }
 
@@ -61,7 +54,7 @@ fn parse_gitattributes_ignores_non_crab_lines() {
     )
     .unwrap();
 
-    let globs = parse_gitattributes_globs_legacy(dir.path()).unwrap();
+    let globs = tracked::parse_crab_patterns(dir.path()).unwrap();
     assert_eq!(globs, vec!["*.bin"]);
 }
 
@@ -69,31 +62,46 @@ fn parse_gitattributes_ignores_non_crab_lines() {
 #[cfg(not(feature = "gix-pathmatch"))]
 fn parse_gitattributes_returns_empty_when_missing() {
     let dir = tempfile::tempdir().unwrap();
-    let globs = parse_gitattributes_globs_legacy(dir.path()).unwrap();
+    let globs = tracked::parse_crab_patterns(dir.path()).unwrap();
     assert!(globs.is_empty());
 }
 
 #[test]
 #[cfg(not(feature = "gix-pathmatch"))]
 fn matches_star_ext_pattern() {
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    assert!(classifier.is_tracked(Path::new("data.bin")));
-    assert!(classifier.is_tracked(Path::new("sub/data.bin")));
-    assert!(!classifier.is_tracked(Path::new("data.txt")));
+    let patterns = ["*.bin".to_string()];
+    assert!(tracked::matches_any_pattern(
+        Path::new("data.bin"),
+        &patterns
+    ));
+    assert!(tracked::matches_any_pattern(
+        Path::new("sub/data.bin"),
+        &patterns
+    ));
+    assert!(!tracked::matches_any_pattern(
+        Path::new("data.txt"),
+        &patterns
+    ));
 }
 
 #[test]
 #[cfg(not(feature = "gix-pathmatch"))]
 fn matches_wildcard_all() {
-    let classifier = classifier_for(vec!["*".to_string()]);
-    assert!(classifier.is_tracked(Path::new("anything.txt")));
+    let patterns = ["*".to_string()];
+    assert!(tracked::matches_any_pattern(
+        Path::new("anything.txt"),
+        &patterns
+    ));
 }
 
 #[test]
 #[cfg(not(feature = "gix-pathmatch"))]
 fn matches_double_star() {
-    let classifier = classifier_for(vec!["**".to_string()]);
-    assert!(classifier.is_tracked(Path::new("deep/nested/file.rs")));
+    let patterns = ["**".to_string()];
+    assert!(tracked::matches_any_pattern(
+        Path::new("deep/nested/file.rs"),
+        &patterns
+    ));
 }
 
 #[test]
@@ -114,18 +122,7 @@ fn status_counts_pointer_files() {
     let ptr = sample_pointer(4096);
     std::fs::write(dir.path().join("model.bin"), ptr.serialize()).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 1);
     assert_eq!(stats.pointer_count, 1);
@@ -140,18 +137,7 @@ fn status_counts_hydrated_files() {
     // Write a hydrated (non-pointer) file.
     std::fs::write(dir.path().join("data.bin"), vec![0xAB; 8192]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 1);
     assert_eq!(stats.pointer_count, 0);
@@ -167,18 +153,7 @@ fn status_mixed_pointer_and_hydrated() {
     std::fs::write(dir.path().join("lazy.bin"), ptr.serialize()).unwrap();
     std::fs::write(dir.path().join("eager.bin"), vec![0xFF; 5000]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 2);
     assert_eq!(stats.pointer_count, 1);
@@ -199,18 +174,7 @@ fn status_skips_hidden_directories() {
     // Create a visible .bin file.
     std::fs::write(dir.path().join("visible.bin"), vec![0u8; 200]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 1, "hidden dir files should be skipped");
 }
@@ -222,18 +186,7 @@ fn status_ignores_non_matching_files() {
     std::fs::write(dir.path().join("readme.txt"), b"hello").unwrap();
     std::fs::write(dir.path().join("data.bin"), vec![0u8; 100]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 1, "only .bin files should be counted");
 }
@@ -246,18 +199,7 @@ fn status_walks_subdirectories() {
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("weights.bin"), vec![0u8; 300]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        false,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
+    let stats = scan_status(dir.path(), |_, _, _| {}).unwrap();
 
     assert_eq!(stats.total_tracked, 1);
     assert_eq!(stats.hydrated_count, 1);
@@ -278,131 +220,52 @@ fn run_status_in_empty_tracked_dir() {
     run_status_in(dir.path(), false, OutputMode::Text).unwrap();
 }
 
-// --- porcelain output tests ---
-
-#[test]
-fn porcelain_pointer_file_reports_p() {
-    let dir = setup_tracked_dir();
-    let ptr = sample_pointer(4096);
-    std::fs::write(dir.path().join("model.bin"), ptr.serialize()).unwrap();
-
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        true,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(stats.pointer_count, 1);
-    assert_eq!(stats.hydrated_count, 0);
-}
-
-#[test]
-fn porcelain_hydrated_file_reports_h_without_git() {
-    // Without a git repo, non-pointer files fall back to H.
-    let dir = setup_tracked_dir();
-    std::fs::write(dir.path().join("data.bin"), vec![0xAB; 8192]).unwrap();
-
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        true,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(stats.hydrated_count, 1);
-    assert_eq!(stats.pointer_count, 0);
-}
-
-#[test]
-fn porcelain_mixed_files() {
-    let dir = setup_tracked_dir();
-    let ptr = sample_pointer(2048);
-    std::fs::write(dir.path().join("lazy.bin"), ptr.serialize()).unwrap();
-    std::fs::write(dir.path().join("eager.bin"), vec![0xFF; 5000]).unwrap();
-
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        dir.path(),
-        dir.path(),
-        &classifier,
-        &mut stats,
-        true,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(stats.total_tracked, 2);
-    assert_eq!(stats.pointer_count, 1);
-    assert_eq!(stats.hydrated_count, 1);
-}
-
 #[test]
 fn read_committed_pointer_returns_none_without_git() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("data.bin"), b"hello").unwrap();
 
-    let result = read_committed_pointer(dir.path(), Path::new("data.bin"));
+    let result = tracked::inspect_file(dir.path(), Path::new("data.bin"))
+        .unwrap()
+        .committed_size;
     assert!(result.is_none());
 }
 
 #[test]
-fn read_committed_pointer_returns_pointer_from_git() {
+fn inspect_reads_head_only_after_hydration() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-
-    // Initialize a git repo.
-    let ok = std::process::Command::new("git")
-        .args(["init", "--initial-branch=main"])
-        .current_dir(root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    if ok.is_err() || !ok.unwrap().success() {
-        // git not available in this environment — skip.
-        return;
-    }
-
-    let _ = std::process::Command::new("git")
-        .args(["config", "user.email", "test@test.com"])
-        .current_dir(root)
-        .status();
-    let _ = std::process::Command::new("git")
-        .args(["config", "user.name", "Test"])
-        .current_dir(root)
-        .status();
-
-    // Commit a pointer file.
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q", "--initial-branch=main"]);
+    let name = Path::new("data.bin");
     let ptr = sample_pointer(4096);
-    std::fs::write(root.join("data.bin"), ptr.serialize()).unwrap();
-    let _ = std::process::Command::new("git")
-        .args(["add", "data.bin"])
-        .current_dir(root)
-        .status();
-    let _ = std::process::Command::new("git")
-        .args(["commit", "-m", "add pointer"])
-        .current_dir(root)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    std::fs::write(root.join(name), ptr.serialize()).unwrap();
+    git(&["add", "data.bin"]);
+    git(&[
+        "-c",
+        "user.email=test@example.test",
+        "-c",
+        "user.name=Test",
+        "commit",
+        "-qm",
+        "add pointer",
+    ]);
 
-    let committed = read_committed_pointer(root, Path::new("data.bin"));
-    assert!(committed.is_some());
-    assert_eq!(committed.unwrap().size, 4096);
+    let lazy = tracked::inspect_file(root, name).unwrap();
+    assert_eq!(lazy.pointer.unwrap().file_hash, ptr.file_hash);
+    assert_eq!(lazy.committed_size, None);
+    std::fs::write(root.join(name), vec![1; 4096]).unwrap();
+    let resident = tracked::inspect_file(root, name).unwrap();
+    assert_eq!(resident.committed_size, Some(ptr.size));
 }
 
 #[test]
@@ -456,24 +319,8 @@ fn porcelain_detects_modified_file_via_git() {
     // be detected as Modified.
     std::fs::write(root.join("data.bin"), vec![0xAB; 9999]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        root,
-        root,
-        &classifier,
-        &mut stats,
-        true,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    // The file is hydrated (non-pointer on disk).
-    assert_eq!(stats.hydrated_count, 1);
-    // The committed pointer has size 4096, but the file is 9999 bytes,
-    // so porcelain should output "M data.bin". We verify the stats
-    // path was taken; the actual "M" vs "H" tag is printed to stdout.
+    let entries = collect_crab_entries(root).unwrap();
+    assert_eq!(entries[0].1, CrabState::Modified);
 }
 
 #[test]
@@ -525,21 +372,8 @@ fn porcelain_hydrated_matches_committed_pointer_size() {
     // size field. This should be detected as Hydrated (H), not Modified.
     std::fs::write(root.join("data.bin"), vec![0xAB; 8192]).unwrap();
 
-    let mut stats = StatusStats::default();
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    walk_tree(
-        root,
-        root,
-        &classifier,
-        &mut stats,
-        true,
-        false,
-        &mut Vec::new(),
-    )
-    .unwrap();
-
-    assert_eq!(stats.hydrated_count, 1);
-    // Size matches committed pointer → porcelain outputs "H data.bin".
+    let entries = collect_crab_entries(root).unwrap();
+    assert_eq!(entries[0].1, CrabState::Hydrated);
 }
 
 #[test]
@@ -625,8 +459,7 @@ fn linked_worktree_status_reports_current_hydration_states() {
     std::fs::write(linked.join("hydrated.bin"), &hydrated_content).unwrap();
     std::fs::write(linked.join("modified.bin"), vec![0xCD; 9999]).unwrap();
 
-    let classifier = TrackedClassifier::open(&linked).unwrap();
-    let entries = collect_crab_entries(&linked, &classifier).unwrap();
+    let entries = collect_crab_entries(&linked).unwrap();
 
     let state_for = |path: &str| {
         entries
@@ -700,7 +533,7 @@ fn linked_worktree_status_uses_shared_staging_for_mirror_pending_count() {
 
 #[test]
 fn parse_git_porcelain_v2_untracked() {
-    let output = "? new_file.txt\n? another.bin\n";
+    let output = "? new_file.txt\0? another.bin\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].path, "new_file.txt");
@@ -712,7 +545,7 @@ fn parse_git_porcelain_v2_untracked() {
 #[test]
 fn parse_git_porcelain_v2_staged() {
     // Type 1 entry: staged modification (M in index, . in worktree)
-    let output = "1 M. N... 100644 100644 100644 abc123 def456 src/main.rs\n";
+    let output = "1 M. N... 100644 100644 100644 abc123 def456 src/main.rs\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "src/main.rs");
@@ -722,7 +555,7 @@ fn parse_git_porcelain_v2_staged() {
 #[test]
 fn parse_git_porcelain_v2_unstaged() {
     // Type 1 entry: unstaged modification (. in index, M in worktree)
-    let output = "1 .M N... 100644 100644 100644 abc123 def456 lib/utils.rs\n";
+    let output = "1 .M N... 100644 100644 100644 abc123 def456 lib/utils.rs\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "lib/utils.rs");
@@ -732,7 +565,7 @@ fn parse_git_porcelain_v2_unstaged() {
 #[test]
 fn parse_git_porcelain_v2_both_staged_and_unstaged() {
     // Type 1 entry: both staged and unstaged (MM)
-    let output = "1 MM N... 100644 100644 100644 abc123 def456 dual.rs\n";
+    let output = "1 MM N... 100644 100644 100644 abc123 def456 dual.rs\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 2);
     assert!(
@@ -750,7 +583,7 @@ fn parse_git_porcelain_v2_both_staged_and_unstaged() {
 #[test]
 fn parse_git_porcelain_v2_renamed() {
     // Type 2 entry: renamed file
-    let output = "2 R. N... 100644 100644 100644 abc123 def456 R100 new_name.rs\told_name.rs\n";
+    let output = "2 R. N... 100644 100644 100644 abc123 def456 R100 new_name.rs\0? old_name.rs\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "new_name.rs");
@@ -759,7 +592,7 @@ fn parse_git_porcelain_v2_renamed() {
 
 #[test]
 fn parse_git_porcelain_v2_ignores_headers() {
-    let output = "# branch.oid abc123\n# branch.head main\n? untracked.txt\n";
+    let output = "# branch.oid abc123\0# branch.head main\0? untracked.txt\0";
     let entries = parse_git_porcelain_v2(output);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path, "untracked.txt");
@@ -769,6 +602,36 @@ fn parse_git_porcelain_v2_ignores_headers() {
 fn parse_git_porcelain_v2_empty() {
     let entries = parse_git_porcelain_v2("");
     assert!(entries.is_empty());
+}
+
+#[test]
+fn unmerged_path_excludes_all_three_stage_hashes() {
+    let entries =
+        parse_git_porcelain_v2("u UU N... 100644 100644 100644 100644 abc def 123 model v1.bin\0");
+    assert_eq!(
+        entries.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(),
+        ["model v1.bin"; 2]
+    );
+}
+
+#[test]
+fn git_and_worktree_use_the_same_unicode_path() {
+    let dir = setup_tracked_dir();
+    let root = dir.path();
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let name = "模型 v2.bin";
+    std::fs::write(root.join(name), sample_pointer(123).serialize()).unwrap();
+    let git = run_git_status_porcelain_v2(root).unwrap();
+    let (merged, _) = merge_status(git, &[(name.into(), CrabState::Pointer, 123)]);
+    let entry = merged.iter().find(|e| e.path == name).unwrap();
+    assert_eq!(entry.git_state, Some(GitState::Untracked));
 }
 
 #[test]
@@ -940,8 +803,7 @@ fn collect_crab_entries_finds_tracked_files() {
     // Write a hydrated file.
     std::fs::write(dir.path().join("data.bin"), vec![0xAB; 8192]).unwrap();
 
-    let classifier = classifier_for(vec!["*.bin".to_string()]);
-    let entries = collect_crab_entries(dir.path(), &classifier).unwrap();
+    let entries = collect_crab_entries(dir.path()).unwrap();
 
     assert_eq!(entries.len(), 2);
     assert!(

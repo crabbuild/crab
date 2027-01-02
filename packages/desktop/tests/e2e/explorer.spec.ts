@@ -36,9 +36,7 @@ test("Explorer keeps the selected revision and file filters when the controls ar
 
     // Hold the first real reply so explicit refreshes and watcher events
     // cannot hide a duplicate listing behind a fast local checkout.
-    await app.evaluate(host => {
-      type Handler = (...args: unknown[]) => unknown;
-      const { registrations } = host as typeof host & { registrations: Map<string, Handler> };
+    await app.evaluate(({ registrations }) => {
       const rpc = registrations.get("crab:rpc");
       if (!rpc) throw new Error("Missing RPC registration");
       const probe = globalThis as ListingProbe;

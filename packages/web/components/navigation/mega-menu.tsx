@@ -13,11 +13,11 @@ import { MegaMenuProducts, siteLinks } from "./mega-menu-products"
 export function MegaMenu() {
   const path = usePathname()
   return (
-    <div className="hidden items-center gap-4 lg:flex xl:gap-6">
+    <div className="hidden items-center gap-2 lg:flex xl:gap-3">
       <NavigationMenu closeDelay={150} aria-label="Products">
         <NavigationMenuList>
           <NavigationMenuItem value="products">
-            <NavigationMenuTrigger className="px-0 font-semibold text-muted-foreground hover:bg-transparent hover:text-foreground">
+            <NavigationMenuTrigger className="px-2 font-medium text-foreground hover:bg-muted hover:text-primary">
               Products
             </NavigationMenuTrigger>
             <MegaMenuProducts />
@@ -26,7 +26,7 @@ export function MegaMenu() {
       </NavigationMenu>
       <nav
         aria-label="Main"
-        className="flex h-17.5 items-stretch gap-4 xl:gap-6"
+        className="flex items-center gap-0.5 xl:gap-1"
       >
         {siteLinks.map(({ href, name }) => (
           <Link
@@ -38,7 +38,7 @@ export function MegaMenu() {
                 ? "location"
                 : undefined
             }
-            className="flex items-center border-b-2 border-transparent text-sm font-semibold text-muted-foreground hover:text-foreground aria-[current]:border-primary aria-[current]:text-primary"
+            className="site-nav-link text-sm"
           >
             {name}
           </Link>
