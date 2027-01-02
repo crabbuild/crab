@@ -8,7 +8,7 @@
 @layer base {
   * { @apply border-border; }
   input[type="checkbox"], input[type="radio"], input[type="range"] { accent-color: rgb(var(--primary)); }
-  ::selection { background: rgb(var(--foreground) / 0.16); }
+  ::selection { background: rgb(var(--primary)); color: rgb(var(--primary-foreground)); }
 
   /* Global focus-visible ring — ensures every interactive element has a
      visible keyboard-focus indicator meeting WCAG AA contrast. */
@@ -26,9 +26,11 @@
     @apply font-sans;
     font-size: 13px;
     font-feature-settings: "ss01", "cv11";
+    -webkit-font-smoothing: antialiased;
     background: rgb(var(--background));
     color: rgb(var(--foreground));
   }
+  h1, h2, h3 { letter-spacing: -0.025em; }
   /* Scrollbar styling — thin, overlay-style scrollbar consistent
      across the entire app. Uses the active theme tokens. */
   ::-webkit-scrollbar {
@@ -144,7 +146,9 @@
   stroke-linecap: round;
 }
 
-@layer components {
+@media (prefers-reduced-motion: reduce) {
+  .terminal-drop-active { animation: none; }
+  :is(button, input, textarea, [role="tab"]) { transition: none; }
 }
 
 /* ── Pull request markdown prose styling ─────────────────────────────────── */
@@ -165,7 +169,7 @@
 .prose-review h1, .prose-review h2, .prose-review h3, .prose-review h4 {
   font-weight: 600;
   margin: 0.8em 0 0.3em;
-  color: var(--foreground);
+  color: rgb(var(--foreground));
 }
 .prose-review h1 { font-size: 1.1em; }
 .prose-review h2 { font-size: 1.05em; }

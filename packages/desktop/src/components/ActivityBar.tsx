@@ -34,10 +34,10 @@ export function ActivityBar({
   badges = {},
 }: Props) {
   const buttonClass =
-    "relative mb-1 flex h-10 w-10 items-center justify-center rounded text-muted-foreground hover:text-foreground hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary";
+    "relative mb-1 flex h-10 w-10 items-center justify-center rounded-md text-muted-foreground hover:text-foreground hover:bg-accent focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary";
   return (
     <nav
-      className="flex h-full w-[var(--activity-bar-width)] shrink-0 flex-col items-center border-r border-border bg-card py-2"
+      className="flex h-full w-[var(--activity-bar-width)] shrink-0 flex-col items-center border-r border-sidebar-border bg-sidebar py-2"
       aria-label="Primary"
     >
       {PRIMARY.filter((item) => !hiddenViews.includes(item.id)).map((item) => {
@@ -62,7 +62,7 @@ export function ActivityBar({
           >
             <item.icon size={20} />
             {selected && (
-              <span className="absolute left-0 top-1 h-8 w-px bg-primary" />
+              <span className="absolute left-0 top-2 h-6 w-0.5 rounded-full bg-primary" />
             )}
             {count > 0 && (
               <span className="absolute right-0 top-0 rounded-full bg-destructive px-1 text-[9px] text-destructive-foreground">

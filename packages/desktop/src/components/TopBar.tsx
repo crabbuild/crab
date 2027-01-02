@@ -172,7 +172,7 @@ export function TopBar({
               open={wsDropdownOpen}
               onOpenChange={setWsDropdownOpen}
             >
-              <div className="flex max-w-full items-center rounded-md border border-border/60 bg-background text-xs">
+              <div className="flex max-w-full items-center rounded-md border border-border bg-muted text-xs">
                 <Button
                   variant="ghost"
                   size="compact"
@@ -267,7 +267,7 @@ export function TopBar({
           <Button
             variant="ghost"
             size="compact"
-            className="flex min-w-0 max-w-full items-center gap-2 rounded-md border border-border/60 bg-background px-3 py-1 text-[12px]"
+            className="flex min-w-0 max-w-full items-center gap-2 rounded-md border border-border bg-muted px-3 py-1 text-xs"
             title={`${activeRepo.label}\n${activeRepo.url}`}
             type="button"
             aria-label="Repository overview"
@@ -283,7 +283,7 @@ export function TopBar({
             {isWorktree && worktreeName ? (
               <>
                 {parentName && <>
-                  <span className="max-w-[40%] truncate text-[11px] text-muted-foreground">{parentName}</span>
+                  <span className="max-w-[40%] truncate text-xs text-muted-foreground">{parentName}</span>
                   <ChevronRight size={10} className="shrink-0 text-muted-foreground/60" />
                 </>}
                 <span className="min-w-0 truncate font-medium text-primary">
@@ -298,7 +298,7 @@ export function TopBar({
           </Button>
         ) : (
           <div
-            className="truncate text-[11px] text-muted-foreground"
+            className="truncate text-xs text-muted-foreground"
           >
             No repository open
           </div>

@@ -311,6 +311,18 @@ test("view toolbars keep usable targets, keyboard actions and toggle states in n
   expect(await toolbar.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
 });
 
+test("keyboard users can jump to a tour topic and continue from it", async ({ page }) => {
+  await page.goto("/tests/fixtures/shadcn-controls.html?welcome");
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Next" })).toBeFocused();
+  const topic = dialog.getByRole("button", { name: "Commit and push" });
+  await topic.press("Enter");
+  await expect(topic).toHaveAttribute("aria-current", "step");
+  await expect(dialog.getByRole("heading", { name: "Commit and push" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Next" }).click();
+  await expect(dialog.getByRole("button", { name: "Get Started" })).toBeVisible();
+});
+
 test("reopening the tour starts at the first step and keeps telemetry separate", async ({ page }) => {
   await page.goto("/tests/fixtures/shadcn-controls.html?welcome");
   const dialog = page.getByRole("dialog");

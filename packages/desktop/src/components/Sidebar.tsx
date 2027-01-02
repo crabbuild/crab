@@ -353,7 +353,7 @@ export function Sidebar({ onCollapse, onOpenSettings }: Props) {
 
   return (
     <aside
-      className="relative flex shrink-0 flex-col border-r border-border bg-card"
+      className="relative flex shrink-0 flex-col border-r border-sidebar-border bg-sidebar text-sidebar-foreground"
       style={{ width }}
     >
       <div className="flex items-center gap-1.5 p-3">
@@ -479,7 +479,7 @@ export function Sidebar({ onCollapse, onOpenSettings }: Props) {
               variant="ghost"
               size="compact"
               type="button"
-              className="flex w-full items-center gap-1 px-3 pt-2 pb-1 text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground transition"
+              className="flex w-full items-center gap-1 px-3 pt-2 pb-1 text-xxs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground transition"
               onClick={() => setWorkspacesSectionCollapsed((v) => !v)}
               aria-expanded={!workspacesSectionCollapsed || Boolean(query.trim())}
               aria-label="Toggle Workspaces section"
@@ -529,7 +529,7 @@ export function Sidebar({ onCollapse, onOpenSettings }: Props) {
                 variant="ghost"
                 size="compact"
                 type="button"
-                className="flex w-full items-center gap-1 px-3 pt-2 pb-1 text-[11px] uppercase tracking-wider text-muted-foreground hover:text-foreground transition"
+                className="flex w-full items-center gap-1 px-3 pt-2 pb-1 text-xxs font-semibold uppercase tracking-wider text-muted-foreground hover:text-foreground transition"
                 onClick={() => setReposSectionCollapsed((v) => !v)}
                 aria-expanded={!reposSectionCollapsed || Boolean(query.trim())}
                 aria-label="Toggle Repositories section"
@@ -975,7 +975,7 @@ function RepoSidebarEntry({
           onClick={onSelect}
           className={clsx(
             "flex min-w-0 flex-1 items-center gap-1.5 rounded px-1.5 py-1.5 text-left transition",
-            isAnyWorktreeActive ? "bg-primary/15 text-foreground" : "text-muted-foreground hover:bg-accent",
+            isAnyWorktreeActive ? "bg-sidebar-accent text-sidebar-accent-foreground" : "text-muted-foreground hover:bg-accent",
           )}
         >
           {isPinned && <Pin size={10} className="shrink-0 text-primary" />}
@@ -1107,7 +1107,7 @@ function RepoSidebarEntry({
                 className={clsx(
                   "group/wt rounded px-1.5 py-1.5 cursor-pointer transition mb-0.5",
                   isActive
-                    ? "bg-primary/12 ring-1 ring-primary/40"
+                    ? "bg-sidebar-accent ring-1 ring-sidebar-primary/40"
                     : "hover:bg-accent",
                 )}
                 onClick={() => handleSelectWorktree(wt)}
@@ -1198,7 +1198,7 @@ function RepoSidebarEntry({
                   </div>
 
                   {/* Path — folder picker button */}
-                  <div className="mt-0.5 pl-[18px] truncate font-mono text-[9px] text-muted-foreground/50" title={wt.path}>
+                  <div className="mt-0.5 pl-[18px] truncate font-mono text-xxs text-muted-foreground" title={wt.path}>
                     {wt.path}
                   </div>
                 </div>
