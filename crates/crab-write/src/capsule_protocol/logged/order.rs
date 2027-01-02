@@ -35,13 +35,25 @@ impl<'a> Entry<'a> {
     pub(super) async fn read(entries: &[LogEntry<'a>]) -> Result<Vec<Self>> {
         let leaves = entries.iter().map(|entry| entry.leaf.cloned());
         let leaves = leaves.collect::<Vec<_>>();
-        let leaves = tokio::task::spawn_blocking(move || {
-            let suppliers = suppliers(&leaves)?;
-            Ok::<_, WriteError>(leaves.into_iter().zip(suppliers))
-        });
+        // Live installs have one entry. Keep the evidence checks, but do not
+        // queue a blocking task for each small push in a burst.
+        let small = match leaves.as_slice() {
+            [Some(run)] => run.bytes().len() < super::INLINE_BYTES as usize,
+            [None] => true,
+            _ => false,
+        };
+        let find = move || {
+            let sources = suppliers(&leaves)?;
+            Ok::<_, WriteError>(leaves.into_iter().zip(sources))
+        };
+        let ordered = if small {
+            find()?
+        } else {
+            tokio::task::spawn_blocking(find).await??
+        };
         let mut moved = BTreeSet::new();
         let mut read = Vec::with_capacity(entries.len());
-        for (entry, (leaf, suppliers)) in entries.iter().zip(leaves.await??) {
+        for (entry, (leaf, suppliers)) in entries.iter().zip(ordered) {
             let accepted = entry.accepted;
             if leaf
                 .as_ref()
@@ -140,6 +152,11 @@ fn suppliers(leaves: &[Option<CapsuleRun>]) -> Result<Vec<BTreeSet<usize>>> {
             needed.extend(&unlisted);
         }
         suppliers.push(needed);
+        // Only later publications consult this index. A single push never
+        // needs a map of the objects it packed.
+        if index + 1 == leaves.len() {
+            break;
+        }
         match packed {
             Some(packed) => {
                 for (oid, _) in packed.entries() {
@@ -161,6 +178,9 @@ fn object_id(hex: &str) -> Result<[u8; 20]> {
 
 /// Separate entries that have no order between them, directly or through others.
 pub(super) fn parts(entries: Vec<Entry<'_>>) -> Vec<Vec<Entry<'_>>> {
+    if entries.len() == 1 {
+        return vec![entries];
+    }
     fn first(links: &mut [usize], mut entry: usize) -> usize {
         while links[entry] != entry {
             links[entry] = links[links[entry]];

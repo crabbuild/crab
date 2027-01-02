@@ -7,13 +7,11 @@ commands and a Git pack. Crab Server validates the update and prepares the
 capsule. The Repository Cell then decides the exact update under the owner
 epoch. An uploaded pack alone cannot advance a branch.
 
-An ordinary branch or tag push commits in the Cell, with its objects. By
-default Cellule writes this transaction to the bucket before the server
-answers Git. The server then publishes the refs and capsules for direct
-`crab://` readers. Every other publication
-uploads its objects and shows the refs in object storage before it reports
-success. [The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) lists
-which pushes take which path. [Publication and recovery](cellar-architecture.md#end-to-end-read-and-write-path)
+For an ordinary branch or tag push, the Repository Cell first commits the
+decision. The owner waits until the worker installs that exact push in the
+bucket before reporting success. An interrupted push may still publish.
+Check the refs before retrying. [The push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell)
+covers logged and direct publication. [Recovery](cellar-architecture.md#end-to-end-read-and-write-path)
 describes how an owner resolves an interrupted decision.
 
 The direct `crab://` helper reads the same capsule-v2 repository from its
@@ -291,7 +289,7 @@ Push has its own slots, so clones cannot use up the capacity for pushes.
 | A place among those in progress, eight per slot | 30 seconds | It ends |
 | A second place if its pack is above 1 MiB or of unknown size, two per slot | The same 30 seconds | It ends |
 | Disk space for its pack | 30 seconds each time that the pack outgrows it | It ends |
-| A slot, once the pack has arrived | As long as the whole push may take | It waits for its commit in the [push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) |
+| A slot, once the pack has arrived | As long as the whole push may take | It waits for the [push log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell) |
 
 A fetch waits up to 30 seconds for its slot. A request that waited too long fails with
 HTTP 429. Git reports that and does not try again.
@@ -750,10 +748,10 @@ The current symbolic HEAD cannot be deleted. Git reports `deletion is prohibited
 
 A disconnect or deadline signals cancellation. Owned workers count as pushes in progress and keep their GC protection until cleanup finishes. Cancellation before the commit leaves refs unchanged.
 
-Most pushes commit in the Repository Cell and reach object storage shortly
-after the reply. See [which pushes use the log](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
-Later requests see the push at once. The rest of this section describes
-publications that write object storage directly.
+For [logged pushes](../DESIGN.md#log-branch-and-tag-pushes-in-the-cell),
+a disconnect after the Cell decision can leave installation to recovery.
+A success status confirms that the bucket already has the Git update.
+Direct publications use the following marker and receipt rules.
 
 After a marker attempt, the transaction can be committed even when the client loses the response.
 The server binds the exact receive wire body, repository, and authenticated subject to a deterministic publication plan.

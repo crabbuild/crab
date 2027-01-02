@@ -388,15 +388,12 @@ impl Store {
         })
     }
 
-    /// Keep a copy of an immutable body that the origin has just acknowledged at `path`.
-    pub async fn retain_local_blocks(&self, path: &Path, bytes: &Bytes) {
-        let Some((blocks, _, object)) = self.local_copy(path) else {
-            return;
-        };
+    fn uploaded(&self, path: &Path, bytes: &Bytes) -> Option<(&Arc<Blocks>, Loaded)> {
+        let (blocks, _, object) = self.local_copy(path)?;
         let rejections = {
             let slots = lock(&blocks.slots);
             if !slots.has_place_for(bytes.len() as u64 / BLOCK_BYTES) {
-                return;
+                return None;
             }
             slots.rejections
         };
@@ -405,8 +402,31 @@ impl Store {
             bytes: bytes.clone(),
             rejections,
         };
-        // Without the copy, the first reader asks the origin.
-        let _ = blocks.keep(loaded, ()).await;
+        Some((blocks, loaded))
+    }
+
+    /// Keep a copy of an immutable body that the origin has just acknowledged at `path`.
+    pub async fn retain_local_blocks(&self, path: &Path, bytes: &Bytes) {
+        if let Some((blocks, loaded)) = self.uploaded(path, bytes) {
+            let _ = blocks.keep(loaded, ()).await;
+        }
+    }
+
+    pub(super) async fn cache_capsule_blocks(&self, path: &Path, bytes: &Bytes) {
+        // A verified small upload can publish its refs without waiting for
+        // the disk. Keep large copies under their caller's memory budget.
+        if bytes.len() > BLOCK_BYTES as usize {
+            return self.retain_local_blocks(path, bytes).await;
+        }
+        let Some((blocks, mut loaded)) = self.uploaded(path, bytes) else {
+            return;
+        };
+        // Share the read-ahead budget. A slice must not pin a larger allocation
+        // after the uploader returns. A missed fill costs a read at most.
+        if let Ok(room) = Arc::clone(&blocks.loading_ahead).try_acquire_owned() {
+            loaded.bytes = Bytes::copy_from_slice(bytes);
+            drop(blocks.keep(loaded, room));
+        }
     }
 
     /// Bring ranges of immutable objects here, before someone reads them in small pieces.

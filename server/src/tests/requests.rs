@@ -28,7 +28,7 @@ pub(crate) struct Requests {
 }
 
 /// Part of the keys whose requests wait.
-type Held = watch::Sender<Option<&'static str>>;
+type Held = watch::Sender<Option<String>>;
 
 impl Requests {
     /// Another client of the same bucket, with its own record and holds.
@@ -66,8 +66,8 @@ impl Requests {
     }
 
     /// Stop writes to keys that contain `key` before they reach the bucket.
-    pub(crate) fn hold(&self, key: &'static str) {
-        self.writes.send_replace(Some(key));
+    pub(crate) fn hold(&self, key: &str) {
+        self.writes.send_replace(Some(key.to_owned()));
     }
 
     /// Fail writes to keys that contain `key`.
@@ -76,19 +76,21 @@ impl Requests {
     }
 
     /// Stop reads of keys that contain `key` before they reach the bucket.
-    pub(crate) fn hold_reads(&self, key: &'static str) {
-        self.reads.send_replace(Some(key));
+    pub(crate) fn hold_reads(&self, key: &str) {
+        self.reads.send_replace(Some(key.to_owned()));
     }
 
     /// Wait for a request of this kind whose key contains `key`, and return that key.
     /// Its hold stops it afterwards.
     pub(crate) async fn arrival(&self, verb: &str, key: &str) -> String {
         loop {
-            let mut arrived = self.take().into_iter();
-            if let Some((_, path)) =
-                arrived.find(|(kind, path)| *kind == verb && path.contains(key))
             {
-                return path;
+                let mut paths = self.paths.lock().unwrap();
+                let matches = |(kind, path): &(&str, String)| *kind == verb && path.contains(key);
+                if let Some(index) = paths.iter().position(matches) {
+                    // Other requests still count towards the caller's I/O budget.
+                    return paths.remove(index).1;
+                }
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -113,8 +115,11 @@ impl Requests {
     }
 }
 
-async fn wait(mut held: watch::Receiver<Option<&'static str>>, location: &Path) {
-    let free = |held: &Option<&str>| held.is_none_or(|key| !location.as_ref().contains(key));
+async fn wait(mut held: watch::Receiver<Option<String>>, location: &Path) {
+    let free = |held: &Option<String>| {
+        held.as_deref()
+            .is_none_or(|key| !location.as_ref().contains(key))
+    };
     held.wait_for(free).await.unwrap();
 }
 
