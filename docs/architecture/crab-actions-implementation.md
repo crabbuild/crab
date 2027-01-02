@@ -121,7 +121,7 @@ passed 19 tests. Missing logs and failed jobs leave the complete workspace
 inventory and paired cold and warm build timings open.
 
 **Refresh only from a trusted checkout.** The [capture script](../../server/tests/actions/capture_linux_ci.py)
-runs the local classifier in Bash with filenames from GitHub. It requires
+runs the local classifier in Bash. It requires
 Python 3.11+, PyYAML and authenticated `gh` read access. Review its JSON
 output separately. Keep the original fixture when changing the workflow.
 
@@ -133,8 +133,10 @@ Replay requires the original Git blob in the local object database and
 an unchanged classifier. To capture new runs of the current file, replace
 `--replay` with their numeric run IDs. Each must match the current blob.
 The script checks the workflow blob, classifier log SHAs, PR parents and
-comparison base. It refuses missing evidence and lists of 300 or more
-paths that might be truncated. `replayed_filter` contains locally derived
+comparison base. When GitHub returns 300 paths, the list may be truncated.
+The script then uses the full local Git diff between the two logged commits.
+If either is missing, fetch the exact commits and repeat the capture.
+Never substitute current branch tips. `replayed_filter` contains locally derived
 outputs. Elapsed seconds include queue time. Job seconds exclude time
 waiting to start. Never infer cache state from duration alone.
 
@@ -400,6 +402,93 @@ requirement covers the current head and candidate. Restore the previous
 versioned rules with concurrency checks, verify a fresh blocking and
 passing result, then withdraw the affected approval and reconcile pending
 jobs. Keep merges blocked if the external check cannot be verified.
+
+### Collect live attempts and recovery evidence
+
+Run the [collector](../../server/tests/actions/collect_linux_ci.py)
+from the repository root with Python 3.11+, authenticated `gh` and curl.
+It reads the GitHub and Crab APIs without dispatching or retrying work.
+Keep each snapshot private and give each observation a new filename.
+
+1. Record the eligible GitHub CI run IDs for `crabbuild/crab` independently
+   of Crab. Include cancelled, pending and failed runs. Set `GITHUB_RUN` to
+   one numeric ID and repeat `--github-run` for the others.
+2. Set `CRAB_ACTIONS` to the HTTPS repository endpoint ending in
+   `/api/repos/{owner}/{name}/actions`. Use `--cookies "$COOKIE_JAR"`
+   only when the Crab repository needs authentication. A local trial can
+   use HTTP on `127.0.0.1`.
+
+   ```sh
+   python3 -B server/tests/actions/collect_linux_ci.py \
+     --github-run "$GITHUB_RUN" --crab-url "$CRAB_ACTIONS" --output live.json
+   ```
+
+3. Inspect `attempts`, `metrics` and Crab's `skipped` entries. Keep recovery
+   drills in a separate snapshot. To collect from isolated networks, run
+   once per provider and supply both snapshots below.
+
+| Observation | Interpretation |
+| --- | --- |
+| First start | Delay from queue entry to the first executor claim or assigned GitHub runner. A queued job timestamp alone does not count |
+| Terminal duration | First attempts from queue entry to finish, including cancellations. Check the sample counts with each p95 |
+| Recovery | Milliseconds from the first failed or timed-out attempt’s finish to the first successful retry on that run. Check `reused` and the original failure separately |
+| Trace loss | A failed browser shard has no verifiable archive. A job can fail before Chromium starts. Only trace digests enter the snapshot |
+| Residual allocation | A finished Crab attempt still reports a claim or reservation. Check Docker separately for leaked resources |
+
+A snapshot cannot distinguish every infrastructure fault from a test
+failure. Confirm lease loss against server logs and inspect timeouts,
+supersession and skips before computing the 99% reliability target.
+[Skipped events](../../server/docs/checks.md#find-out-why-no-run-started)
+have bounded retention. Do not infer a complete event history from the API.
+
+**Request budget.** One observation reads two GitHub endpoints per
+attempt. Crab reads at most ten index pages, one skip list and one detail
+per attempt. It follows empty filtered pages and rejects truncated history.
+Each run is limited to 20 attempts. Successful jobs download no artifacts.
+Each failed browser shard adds at most one archive read, capped at 16 MiB
+plus 128 KiB ZIP overhead. Four failed shards cost up to 64.5 MiB per
+attempt. Repeated snapshots repeat these reads. There is no idle polling.
+
+### Compare shadow traffic before a canary
+
+The [shadow comparison](../../server/tests/actions/shadow_linux_ci.py)
+reads local JSON only. It measures first attempts for pushes and pull
+requests. It has no credentials or branch policy controls.
+
+1. From a trusted checkout, record eligible GitHub run IDs independently
+   of Crab. Use the [capture procedure](#1a-replay-the-linux-ci-baseline)
+   without `--replay` for a single reviewed workflow version. Save its JSON
+   as `github.json`. Track events without a completed GitHub reference
+   separately. Capture cannot infer missing GitHub events.
+2. Verify each corresponding [Crab attempt](#1e-prove-inputs-and-results)
+   into its own private directory. Include failed first attempts. Leave
+   missing, cancelled or incomplete evidence out of the report list so
+   the corresponding GitHub event counts as missing. Keep retries separate.
+3. From the repository root, pass the capture and each first-attempt
+   `report.json` to the comparison. Replace the example report paths.
+
+   ```sh
+   python3 -B server/tests/actions/shadow_linux_ci.py github.json \
+     evidence-a/report.json evidence-b/report.json --inventory live.json > shadow.json
+   ```
+
+4. Check `inventory_gaps` for push and PR attempts absent from either the
+   observed inventory or verified evidence. Include only one snapshot per
+   provider, repeating `--inventory` for separate files. Omitting the option
+   performs an offline comparison without checking inventory coverage.
+   Check `missing`, `duplicates`, `unmatched`, `false_greens` and the
+   per-pair job and classifier differences. Pushes match by tested commit,
+   diff base and tree. PRs match by ordered parents and merged tree.
+   Both tested commits remain visible. GitHub can skip the matrix before
+   expansion, which counts as four skips only when Rust was unselected.
+
+Exit 2 means invalid input. Exit 1 lists blockers for coverage, outcome,
+sample size, observation span or latency. Exit 0 covers only those checks.
+Nearest-rank p95 uses queue-to-first-start and total elapsed time. Full
+comparisons run all jobs with the complete web suite. Report filtered
+comparisons separately. Review infrastructure failures, the original event
+inventory, test counts, live capacity, cleanup and rollback evidence before
+any policy change. Keep GitHub authoritative until all gates pass.
 
 ## 3. Scale across teams
 
