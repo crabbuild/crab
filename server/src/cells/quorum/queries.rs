@@ -93,8 +93,17 @@ impl Queries {
         let reply = application::read_image(storage, request)?;
         Ok(serde_json::to_vec(&reply)?)
     }
+}
 
-    pub(in crate::cells) async fn read(
+#[async_trait::async_trait]
+pub(in crate::cells) trait QuorumRead: Send + Sync {
+    async fn read(&self, target: Address, input: &[u8], timeout: Duration)
+    -> Result<Option<Reply>>;
+}
+
+#[async_trait::async_trait]
+impl QuorumRead for Queries {
+    async fn read(
         &self,
         target: Address,
         input: &[u8],

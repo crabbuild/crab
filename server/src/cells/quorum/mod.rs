@@ -17,7 +17,7 @@ mod authority;
 mod limits;
 mod queries;
 pub(super) use authority::check_ordinary;
-pub(super) use queries::Queries;
+pub(super) use queries::{Queries, QuorumRead};
 
 // Maximum encoded command result accepted by Cellule 0.5.
 pub(super) const RESULT_BYTES: usize = 1024 * 1024;
@@ -294,7 +294,7 @@ pub(super) async fn start(
     node: &Node,
     application: Arc<dyn Application>,
     bucket: cellule::bucket::Bucket,
-) -> Result<Arc<Queries>> {
+) -> Result<Arc<dyn QuorumRead>> {
     let peers = manifest.peers()?;
     let local = peers
         .iter()
