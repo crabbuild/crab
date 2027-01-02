@@ -33,13 +33,26 @@ class PushCostsTest(unittest.TestCase):
 
     def test_bucket_durability_reaches_a_three_node_fixture(self):
         args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
-                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None)
+                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None,
+                               direct_storage=False)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip") as run,
         ):
             hosted(None, {}, None, scenario=None, run_client=None, args=args)
         self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
+    def test_direct_storage_skips_only_the_storage_proxy(self):
+        args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
+                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket",
+                               storage_delay_ms=None, direct_storage=True)
+        with (
+            patch("benchmark_forgemark.counted_storage") as storage,
+            patch("benchmark_forgemark.hosted_round_trip") as run,
+        ):
+            hosted(None, {}, None, scenario=None, run_client=None, args=args)
+        storage.assert_not_called()
+        self.assertTrue(callable(run.call_args.kwargs["observe"]))
 
     def test_push_intervals_keep_idle_time_and_exclude_warmup_and_partial_windows(self):
         requests = [("git-receive-pack", 3, end, 200) for end in (4.99, 5, 14.99, 25, 35)]
@@ -85,6 +98,16 @@ class PushCostsTest(unittest.TestCase):
                           "cell_overload_refused": 1})
         self.assertEqual(server_events(lines)["cell_saturation_events"], 1)
 
+    def test_failed_startup_distinguishes_transport_and_storage_contract_errors(self):
+        lines = [b"the conditional-write probe could not update its object in private",
+                 b"private connection closed before message completed",
+                 b"fleet storage contract is violated: private"]
+        self.assertEqual(failure_counts(lines), {
+            "the conditional-write probe could not": 1,
+            "connection closed before message completed": 1,
+            "fleet storage contract is violated": 1,
+        })
+
     def test_self_fences_preserve_the_lease_cause_without_node_details(self):
         for cause in ("node_lease_watchdog_fence", "node_lease_record_missing_fence",
                       "node_lease_record_mismatch_fence"):
@@ -108,7 +131,8 @@ class PushCostsTest(unittest.TestCase):
             server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
 
         args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False,
-                               nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None)
+                               nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None,
+                               direct_storage=False)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip", round_trip),

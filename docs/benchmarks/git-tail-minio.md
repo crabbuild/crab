@@ -6,6 +6,9 @@ missed it. The worst reached 1,935 ms. A three-node restart also failed
 after the offline mirror passed. The [records](git-tail-minio.json) include
 both failures and the discarded experiments.
 
+See the [restart and burst follow-up](git-burst-minio.md) for the direct
+MinIO comparison and the remaining rollout blockers.
+
 ## Client results
 
 The baseline is the independent scheduler from the

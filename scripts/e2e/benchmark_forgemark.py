@@ -6,7 +6,7 @@ import argparse
 from bisect import bisect_right
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -195,7 +195,8 @@ def failure_counts(lines):
               b"Git push outcome is unknown", b"Git push authority expired", b"SELF-FENCE",
               b"accepted Git pushes wait for the origin",
               b"node_lease_watchdog_fence", b"node_lease_record_missing_fence",
-              b"node_lease_record_mismatch_fence")
+              b"node_lease_record_mismatch_fence", b"the conditional-write probe could not",
+              b"fleet storage contract is violated", b"connection closed before message completed")
     return Counter(event.decode() for line in lines for event in events if event in line)
 
 
@@ -586,23 +587,25 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             # file offset. Never emit raw log lines or repository identities.
             length = os.fstat(log.fileno()).st_size - start
             lines = os.pread(log.fileno(), length, start).splitlines()
-            groups = accepted_groups(lines)
-            counts = dict(end - before)
-            counts.update(server_events(lines))
-            durations = traffic.storage_ms[storage_start:]
-            counts["storage_ms"] = percentiles(durations) if durations else []
-            puts = {kind: samples for kind, times in traffic.put_ms.items()
-                    if (samples := times[put_start[kind]:])}
-            counts["put_ms"] = {k: percentiles(v) for k, v in puts.items()}
-            counts["put_max_ms"] = {k: round(max(v), 3) for k, v in puts.items()}
-            # Even an idle node renews its lease, so a long gap is a stall.
-            times = sorted([*window, *(t for t in traffic.storage_at if window[0] < t < window[1])])
-            counts["longest_storage_gap_s"] = round(max(b - a for a, b in zip(times, times[1:])), 3)
-            if args.settle_seconds:
-                # Keep delayed maintenance visible without changing the active sample.
+            counts = server_events(lines)
+            if not args.direct_storage:
+                counts.update(end - before)
+                durations = traffic.storage_ms[storage_start:]
+                counts["storage_ms"] = percentiles(durations) if durations else []
+                puts = {kind: samples for kind, times in traffic.put_ms.items()
+                        if (samples := times[put_start[kind]:])}
+                counts["put_ms"] = {k: percentiles(v) for k, v in puts.items()}
+                counts["put_max_ms"] = {k: round(max(v), 3) for k, v in puts.items()}
+                # Even an idle node renews its lease, so a long gap is a stall.
+                times = sorted([*window, *(t for t in traffic.storage_at if window[0] < t < window[1])])
+                counts["longest_storage_gap_s"] = round(max(b - a for a, b in zip(times, times[1:])), 3)
+                if args.settle_seconds:
+                    # Keep delayed maintenance visible without changing the active sample.
+                    time.sleep(args.settle_seconds)
+                    counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
+                counts.update(push_costs(counts, accepted_groups(lines)))
+            elif args.settle_seconds:
                 time.sleep(args.settle_seconds)
-                counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
-            counts.update(push_costs(counts, groups))
         metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         if args.strategy == "session":
             metrics["clones_per_sec"] = result.get("clone_ok", 0) / result["window_sec"]
@@ -829,7 +832,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         config = tomllib.loads((root / "server.toml").read_text())
         print(json.dumps(dict(target="crab", runtime=status["runtime"], version=status["version"],
                               durability=config["cells"]["durability"], object_store=args.object_store,
-                              storage_delay_ms=args.storage_delay_ms)), flush=True)
+                              storage_delay_ms=args.storage_delay_ms, storage_proxy=not args.direct_storage)), flush=True)
 
     if args.node_workers is not None:
         env["TOKIO_WORKER_THREADS"] = str(args.node_workers)
@@ -843,7 +846,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
         env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
     with (
         storage_delay(env, args.storage_delay_ms),
-        counted_storage(root, env) as traffic,
+        (nullcontext(Traffic()) if args.direct_storage else counted_storage(root, env)) as traffic,
         tempfile.TemporaryFile() as log,
     ):
         try:
@@ -910,6 +913,8 @@ if __name__ == "__main__":
                         help="Crab only. Defaults to bucket at every node count")
     parser.add_argument("--object-store", choices=("rustfs", "minio"), default="rustfs",
                         help="Local S3 server for the Crab target")
+    parser.add_argument("--direct-storage", action="store_true",
+                        help="Run Crab branch pushes without the S3 counting proxy. Keep HTTP and server timings.")
     parser.add_argument("--storage-delay-ms", type=int,
                         help="Crab only. Delay S3 responses locally. Use 0 to measure the extra proxy alone")
     node_options(parser)
@@ -925,6 +930,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.verify_offline and ("crab" not in args.targets or args.strategy == "stock-clone"):
         parser.error("--verify-offline requires a Crab target and a strategy with final mirror verification")
+    if args.direct_storage and ("crab" not in args.targets or args.strategy != "branch"
+                                or args.storage_delay_ms is not None):
+        parser.error("--direct-storage requires a Crab branch run without --storage-delay-ms")
     if args.storage_delay_ms is not None and args.storage_delay_ms < 0:
         parser.error("--storage-delay-ms cannot be negative")
     if args.public_reads and args.strategy not in ("fetch", "pull", "stock-clone"):

@@ -429,16 +429,20 @@ state_key_file = "{root}/state"
 
         def ready(peer, api):
             deadline = time.monotonic() + 60
+            status = None
             while peer.poll() is None and time.monotonic() < deadline:
                 try:
                     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api, timeout=5)) as c:
                         c.request("GET", "/api/session", headers={"Host": host})
-                        if c.getresponse().status == 200:
+                        status = c.getresponse().status
+                        if status == 200:
                             return peer
                 except OSError:
                     pass
                 time.sleep(0.3)
-            raise RuntimeError("Crab Server did not become ready")
+            if peer.poll() is not None:
+                raise RuntimeError(f"Crab Server exited before readiness (exit {peer.returncode})")
+            raise RuntimeError(f"Crab Server readiness timed out after 60s (last HTTP status {status})")
 
         def join(config, api, executable=binary):
             """Add a distinct Cellar node with the same public URL and isolated bucket."""
