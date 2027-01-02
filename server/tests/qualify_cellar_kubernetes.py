@@ -20,6 +20,7 @@ import uuid
 
 
 import large_files
+from cellar_runtime import verify_cellar_runtime
 from project_root_backup import copy_root
 
 
@@ -311,7 +312,7 @@ peer_ca = "/run/secrets/crab/peer/ca.crt"
             current = deploy()
             pod = current[0]["metadata"]["name"]
             runtime = json.loads(output(server(pod, "cells", "runtime")))
-            assert runtime["version"] == "0.5.0+f104f9385"
+            verify_cellar_runtime(runtime)
             assert runtime["build"]["source_revision"] == args.source_revision
             assert len(runtime["build"]["ui_manifest_sha256"]) == 64
             cmd(server(pod, "cells", "initialize-directory"))
