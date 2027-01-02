@@ -6,7 +6,7 @@ import {
   TableIcon,
   TagIcon,
 } from "@primer/octicons-react";
-import { useId, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Editor } from "@/components/discussion/editor";
 import {
   DiscussionCodeTheme,
@@ -92,6 +92,12 @@ export function CreateIssueModal({
     href: string;
   }>();
 
+  // Focus when the reset enables the title. A later frame can steal
+  // keystrokes from the description of the new draft.
+  useLayoutEffect(() => {
+    if (lastCreated) titleRef.current?.focus();
+  }, [lastCreated]);
+
   const permissions = useRequest<{ can_manage: boolean }>(
     endpoint(repo, "assignees"),
   );
@@ -140,7 +146,6 @@ export function CreateIssueModal({
         title: issue.title ?? title.trim(),
         href,
       });
-      requestAnimationFrame(() => titleRef.current?.focus());
     } else {
       creation.clear();
       onClose();

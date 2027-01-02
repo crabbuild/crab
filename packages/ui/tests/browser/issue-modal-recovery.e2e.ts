@@ -317,3 +317,33 @@ test("confirmed Create more cannot erase a concurrently replaced recovery record
   expect(state.effects()).toBe(1);
   expect(state.writes).toHaveLength(1);
 });
+
+test("Create more preserves focus chosen as soon as the next draft appears", async ({
+  page,
+}) => {
+  await mockDiscussionCreation(page, "issues", "none");
+  const modal = await start(page);
+  await modal.getByRole("textbox", { name: /Add a title/ }).fill("First issue");
+  await modal.getByLabel("Create more", { exact: true }).check();
+  const editor = modal.getByRole("textbox", {
+    name: "Add a description",
+    exact: true,
+  });
+
+  // Move focus after the reset commits, before the next animation frame.
+  await editor.evaluate((field) => {
+    const form = field.closest("form")!;
+    const observer = new MutationObserver(() => {
+      if (!form.textContent?.includes("Created #2: First issue")) return;
+      observer.disconnect();
+      field.focus();
+    });
+    observer.observe(form, { childList: true, subtree: true });
+  });
+  await modal.getByRole("button", { name: /^Create/ }).click();
+  await expect(modal.getByText("Created #2: First issue")).toBeVisible();
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(resolve)),
+  );
+  await expect(editor).toBeFocused();
+});
