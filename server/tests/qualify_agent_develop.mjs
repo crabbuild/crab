@@ -167,10 +167,13 @@ try {
       decisions.reduce((sum, event) => sum + event.usage[field], 0),
     );
   }
+  // The provider follows the requested read order. JSON object keys can be
+  // sorted during serialization, independently of that sequence.
+  expect([...fixture.paths].sort()).toEqual(Object.keys(fixture.before).sort());
   expect([...reads.values()]).toMatchObject(
-    Object.entries(fixture.before).map(([path, text]) => ({
+    fixture.paths.map((path) => ({
       path,
-      text,
+      text: fixture.before[path],
       revision: 0,
     })),
   );

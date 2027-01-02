@@ -149,7 +149,7 @@ def qualification():
               f"and commit message '{TITLE}' and body 'Show the name error.'. Finish with a short "
               f"summary. Do not run tests. Test text between delimiters:\n---\n{TEST}---")
     return dict(prompt=prompt, issue=ISSUE, before=BEFORE, after=AFTER, replacements=REPLACEMENTS,
-                title=TITLE)
+                title=TITLE, paths=list(BEFORE))
 
 
 if __name__ == "__main__":
