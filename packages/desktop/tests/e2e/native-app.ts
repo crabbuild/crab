@@ -9,9 +9,12 @@ const desktop = path.resolve(__dirname, "../..");
 const fixture = path.join(desktop, "tests/fixtures/terminal-recovery");
 
 export function nativeExecutable() {
-  const platform = { darwin: "mac", linux: "linux", win32: "win" }[process.platform];
+  if (process.env.CRAB_PACKAGED_APP !== undefined) return process.env.CRAB_PACKAGED_APP;
+  const os = process.platform;
+  if (os !== "darwin" && os !== "linux" && os !== "win32") throw new Error(`Unsupported desktop platform: ${os}`);
+  const platform = { darwin: "mac", linux: "linux", win32: "win" }[os];
   const file = platform === "mac" ? "Crab.app/Contents/MacOS/Crab" : platform === "win" ? "Crab.exe" : "Crab";
-  return process.env.CRAB_PACKAGED_APP ?? path.join(desktop, "release/native-shell", platform + "-" + process.arch, file);
+  return path.join(desktop, "release/native-shell", platform + "-" + process.arch, file);
 }
 
 export async function buildTerminalFixture(root: string) {
