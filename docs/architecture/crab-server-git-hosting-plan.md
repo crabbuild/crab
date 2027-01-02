@@ -511,17 +511,27 @@ Measure peer traffic and owner CPU including the cost of verification.
 
 #### Opt-in implementation
 
-The [owner verifier](../../crates/crab-remote-git/src/pack.rs) charges the
-response file until the last reader drops it. The local staging ledger also
-admits quarantine scratch. The [Git decoder](../../crates/crab-git/src/incoming_pack/mod.rs)
-reads the staged file directly. It checks the trailer, entry boundaries
-and delta graph without fetching bases, copying the pack or preparing a
-second artifact. Two transient spools keep up to 16 MiB each in memory
-and spill larger inputs to the staging volume. Scratch admission charges
-buffered bytes too.
-Both the entry count and distinct reconstructed IDs must match the owner's
-frame. The original verified file goes to the shared pack and sideband paths.
-The owner does no second generation on success.
+The [owner verifier](../../crates/crab-remote-git/src/pack.rs) reserves
+the declared response size and holds that charge until the last reader
+drops the file. It groups short peer reads into blocks of at most 256 KiB,
+requires EOF at the declared boundary and checks the complete BLAKE3 digest.
+
+The [Git decoder](../../crates/crab-git/src/incoming_pack/mod.rs) hashes
+the staged file while parsing it once. Its bounded reader excludes the
+20-byte trailer. The owner compares that trailer with the computed Git
+checksum before comparing object IDs. A push still checks its checksum
+before inflation.
+
+For a pack of whole objects that fits in the inflated memory buffer, the
+owner hashes the decoded slices directly with their Git type and size.
+Any delta or spill uses the full resolver, including forward references,
+without external bases. Both paths require the exact raw count and consume
+each selected ID once. No pack bytes reach a waiter before verification.
+The shared delivery path reads the verified file without rebuilding it.
+
+The staging ledger charges buffered bytes too. The inflated spool and,
+when needed, the resolver's decoded spool each hold up to 16 MiB in memory
+and spill larger inputs to the staging volume.
 
 | Qualification bound | Limit |
 | --- | --- |
