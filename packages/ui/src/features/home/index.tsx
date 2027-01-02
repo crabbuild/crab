@@ -35,7 +35,6 @@ import { useMediaQuery } from "@/lib/media-query";
 import type { AvatarConfig, OwnProfile, Session } from "@/lib/contracts";
 import { repoHref } from "@/lib/repository-route";
 import { cn } from "@/lib/utils";
-import crabMark from "../../../../web/crab.optimized.svg";
 import { Playground, type PlaygroundInfo } from "./playground";
 import { useGuideVisibility } from "./playground-progress";
 import { HomeRail } from "./rail";
@@ -425,33 +424,29 @@ function HomeCommandHero({
       : "All repositories";
 
   return (
-    <section aria-labelledby="home-greeting-heading" className="grid gap-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex min-w-0 flex-1 items-center gap-2.5">
-          <img
-            src={crabMark}
-            alt=""
-            className="size-6 shrink-0 object-contain"
-          />
-          <h1
-            id="home-greeting-heading"
-            className="m-0 truncate text-lg font-semibold tracking-tight text-foreground sm:text-2xl"
-          >
-            {greetingForNow()}, {greetingName}!
-          </h1>
-        </div>
-        <span className="inline-flex shrink-0 items-center rounded-full border border-(--success)/40 bg-(--success)/10 px-2.5 py-0.5 text-xs font-medium text-(--success)">
-          Dashboard
-        </span>
-      </div>
+    <section
+      aria-labelledby="home-greeting-heading"
+      className="grid min-w-0 gap-4"
+    >
+      <h1
+        id="home-greeting-heading"
+        className="m-0 text-xl font-semibold tracking-tight wrap-anywhere sm:text-3xl"
+      >
+        {greetingForNow()},{" "}
+        <span className="text-primary">{greetingName}!</span>
+      </h1>
 
       <form
         role="search"
         aria-label="Workspace quick search"
         onSubmit={submit}
-        className="home-composer overflow-hidden rounded-xl border border-border bg-card shadow-xs transition-colors"
+        className="home-composer overflow-hidden rounded-xl border border-border bg-card transition-colors"
       >
-        <div className="px-4 pt-3.5 pb-1.5">
+        <div className="flex gap-3 px-4 pt-4 pb-2">
+          <SearchIcon
+            className="mt-1 shrink-0 text-primary"
+            aria-hidden="true"
+          />
           <textarea
             data-slot="home-composer-input"
             rows={2}
@@ -471,10 +466,10 @@ function HomeCommandHero({
                   : "Find repositories by name, topic, or description"
             }
             aria-label="Workspace search query"
-            className="block w-full resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted-foreground"
+            className="block min-w-0 flex-1 resize-none border-0 bg-transparent p-0 text-sm leading-relaxed text-foreground shadow-none outline-none placeholder:text-muted-foreground"
           />
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-1.5 pb-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/50 px-3 py-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <DropdownMenu modal={false}>
               <DropdownMenuTrigger asChild>
@@ -589,14 +584,10 @@ function HomeCommandHero({
 
             <Button
               type="submit"
-              variant="ghost"
-              size="icon-xs"
+              size="icon"
               aria-label="Run workspace search"
               title="Run search"
-              className={cn(
-                "size-7 shrink-0 bg-muted/70 text-foreground hover:bg-accent",
-                mode !== "code" && "ml-auto",
-              )}
+              className={cn(mode !== "code" && "ml-auto")}
             >
               <SendHorizontalIcon className="size-4" aria-hidden="true" />
             </Button>
@@ -605,59 +596,33 @@ function HomeCommandHero({
       </form>
 
       <div
-        className="flex min-w-0 max-w-full flex-nowrap items-center gap-2 overflow-x-auto pb-0.5 sm:flex-wrap sm:justify-center sm:overflow-visible sm:pb-0"
+        className="flex min-w-0 flex-wrap items-center gap-2 [&>*]:min-h-8 pointer-coarse:[&>*]:min-h-11"
         role="group"
         aria-label="Quick actions"
       >
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
-        >
+        <Button asChild variant="outline" size="sm">
           <Link href="/-/code-search">
             <CodeIcon size={14} aria-hidden="true" />
             Search code
           </Link>
         </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={onNewRepository}
-          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
-        >
+        <Button type="button" size="sm" onClick={onNewRepository}>
           <RepoIcon size={14} aria-hidden="true" />
           New repository
         </Button>
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
-        >
+        <Button asChild variant="outline" size="sm">
           <Link href={importHref}>
             <RepoCloneIcon size={14} aria-hidden="true" />
             Import repository
           </Link>
         </Button>
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
-        >
+        <Button asChild variant="outline" size="sm">
           <Link href="/-/work">
             <ListTodoIcon className="size-3.5" aria-hidden="true" />
             My work
           </Link>
         </Button>
-        <Button
-          asChild
-          variant="outline"
-          size="sm"
-          className="h-8 shrink-0 rounded-lg bg-card px-3 text-xs font-medium"
-        >
+        <Button asChild variant="outline" size="sm">
           <Link href="/-/organizations">
             <OrganizationIcon size={14} aria-hidden="true" />
             Organizations

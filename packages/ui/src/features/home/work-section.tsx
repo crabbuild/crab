@@ -195,7 +195,10 @@ export function HomeWorkSection({
     <section aria-labelledby={headingId} className="grid gap-2.5">
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <h2 id={headingId} className="m-0 text-sm font-semibold">
+          <h2
+            id={headingId}
+            className="m-0 text-base font-semibold tracking-tight"
+          >
             {title}
           </h2>
           {filter !== "all_open" && (
@@ -280,7 +283,7 @@ export function HomeWorkSection({
               return (
                 <li
                   key={`${repository.id}:${item.kind}:${item.number}`}
-                  className="flex items-start gap-3 px-4 py-3 transition-colors hover:bg-muted/50"
+                  className="flex items-start gap-3 px-4 py-4 transition-colors focus-within:bg-muted hover:bg-muted"
                 >
                   <StatusIcon item={item} />
                   <div className="min-w-0 flex-1">

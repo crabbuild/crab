@@ -22,7 +22,7 @@ export function DeviceLogin() {
     <main className="sign-in-page">
       <title>Connect your terminal · Crab</title>
       <div className="sign-in-main flex min-w-0 flex-col gap-5 p-6 sm:p-8 [&_button]:min-h-11">
-        <header className="flex flex-col items-center gap-2 text-center">
+        <header className="flex flex-col items-start gap-4">
           <img
             className="brand-mark"
             src={crabMark}
@@ -30,7 +30,7 @@ export function DeviceLogin() {
             height={56}
             alt="Crab"
           />
-          <h1 className="text-2xl font-semibold tracking-tight">
+          <h1 className="text-[1.75rem] leading-tight font-semibold tracking-tight">
             Connect your terminal
           </h1>
         </header>
@@ -133,7 +133,7 @@ function Consent({ csrf }: { csrf: string }) {
 
   return (
     <>
-      <p className="text-center text-sm leading-relaxed text-pretty text-muted-foreground">
+      <p className="text-sm leading-relaxed text-pretty text-muted-foreground">
         Only enter a code from a terminal you control. Never use a code someone
         sent you.
       </p>
@@ -184,7 +184,7 @@ function Consent({ csrf }: { csrf: string }) {
             spellCheck={false}
             required
             maxLength={11}
-            className="h-12 text-center font-mono text-xl tracking-widest md:text-xl"
+            className="h-14 bg-muted text-center font-mono text-xl tracking-widest md:text-xl"
             aria-invalid={!!error}
             aria-describedby={error ? "device-error" : undefined}
             placeholder="XXXXX-XXXXX"

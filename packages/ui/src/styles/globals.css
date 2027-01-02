@@ -54,7 +54,7 @@ button {
   }
   h1 {
     font-size: var(--text-2xl);
-    font-weight: 600;
+    font-weight: 640;
     line-height: 1.3;
     letter-spacing: -0.025em;
   }
@@ -153,7 +153,7 @@ main {
   gap: --spacing(3);
   min-height: 48px;
   padding: --spacing(1) --spacing(4);
-  background: var(--muted);
+  background: var(--card);
   color: var(--foreground);
   border-bottom: 1px solid var(--border);
 }
@@ -192,7 +192,7 @@ main {
   flex-shrink: 0;
 }
 .repo-header {
-  background: var(--muted);
+  background: var(--card);
   padding: 0 var(--page-gutter);
   border-bottom: 1px solid var(--border);
 }
@@ -247,10 +247,10 @@ main {
   color: var(--foreground);
 }
 .repo-header .repository-tabs a[aria-current] {
-  background: var(--background);
-  color: var(--foreground);
+  background: var(--muted);
+  color: var(--primary);
   font-weight: 600;
-  box-shadow: inset 0 -2px var(--foreground);
+  box-shadow: inset 0 -3px var(--primary);
 }
 @media (max-width: 900px) {
   .repo-header .repository-tabs {
@@ -482,8 +482,8 @@ main {
   --trees-fg-muted-override: var(--muted-foreground);
   --trees-font-family-override: var(--font-sans);
   --trees-font-size-override: var(--text-sm);
-  --trees-selected-bg-override: var(--list-hover);
-  --trees-selected-fg-override: var(--foreground);
+  --trees-selected-bg-override: var(--accent);
+  --trees-selected-fg-override: var(--primary);
   --trees-search-bg-override: var(--background);
   --trees-focus-ring-color-override: var(--ring);
   --trees-border-radius-override: var(--radius-md);
@@ -613,7 +613,7 @@ main {
 .file-table tr:last-child td {
   border-bottom: 0;
 }
-.file-table tr:hover {
+.file-table tbody tr:is(:hover, :focus-within) {
   background: var(--muted);
 }
 .file-table td:first-child {
@@ -1328,7 +1328,7 @@ p.notice.error {
   --trees-bg-override: var(--background);
   --trees-bg-muted-override: var(--secondary);
   --trees-selected-bg-override: var(--secondary);
-  --trees-selected-fg-override: var(--foreground);
+  --trees-selected-fg-override: var(--primary);
   --trees-border-color-override: var(--border);
   --trees-border-radius-override: var(--radius-md);
   --trees-fg-override: var(--foreground);
@@ -4213,7 +4213,9 @@ html:has(.change-workspace-full) {
     grid-row: auto;
   }
   @media (max-width: 370px) {
+    /* The full-width action row would cover review controls after a jump. */
     .pull-context-bar {
+      position: static;
       grid-template-columns: minmax(0, 1fr);
     }
     .pull-context-actions {
@@ -7874,12 +7876,13 @@ fieldset.issue-form-field > .issue-form-label {
   height: auto;
 }
 .file-table thead {
+  background: var(--muted);
   color: var(--muted-foreground);
   font-size: var(--text-xs);
 }
 .file-table th {
   text-align: left;
-  font-weight: 400;
+  font-weight: 600;
   padding: --spacing(2) --spacing(4);
   border-bottom: 1px solid var(--border);
 }
@@ -8142,64 +8145,15 @@ html:has(.mobile-file-tree[data-state="open"]) {
 .repo-file-workspace,
 .revision-picker-panel,
 .repository-file-menu {
-  --background: #fff;
-  --foreground: #1f2328;
-  --border: #d1d9e0;
-  --muted: #f6f8fa;
-  --muted-foreground: #59636e;
-  --secondary: #f6f8fa;
-  --secondary-foreground: var(--foreground);
-  --accent: #eff2f5;
-  --accent-foreground: var(--foreground);
-  --primary: var(--foreground);
-  --primary-foreground: var(--background);
-  --popover: var(--background);
-  --popover-foreground: var(--foreground);
-  --input: var(--border);
-  --input-hover: var(--border);
-  --ring: #0969da;
-  --info: #0969da;
-  --radius: 0.375rem;
-  --radius-md: var(--radius);
-  --radius-sm: 0.1875rem;
-  --list-hover: #818b981f;
-  --segmented-track: #e6eaef;
-  --segmented-selected: #fff;
-  --shadow-overlay: 0 8px 24px rgb(140 149 159 / 20%);
-}
-.dark .repo-file-workspace,
-.dark .revision-picker-panel,
-.dark .repository-file-menu {
-  --background: #0d1117;
-  --foreground: #f0f6fc;
-  --border: #3d444d;
-  --muted: #151b23;
-  --muted-foreground: #9198a1;
-  --secondary: #212830;
-  --accent: #262c36;
-  --ring: #1f6feb;
-  --info: #4493f8;
-  --list-hover: #656c7633;
-  --segmented-track: #010409;
-  --segmented-selected: #212830;
-  --shadow-overlay: 0 8px 24px rgb(1 4 9 / 40%);
+  --list-hover: var(--accent);
+  --segmented-track: var(--secondary);
+  --segmented-selected: var(--card);
 }
 .revision-picker-panel,
 .repository-file-menu {
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-overlay);
-}
-/* Keep pane controls on Primer's radius rather than the app's compact scale. */
-:is(.repo-file-workspace, .revision-picker-panel, .repository-file-menu)
-  :is(
-    [data-slot="button"],
-    [data-slot="input"],
-    [data-slot="textarea"],
-    [data-slot="input-group"],
-    [data-slot="toggle-group"]
-  ) {
-  border-radius: var(--radius-md);
 }
 :is(.repo-file-workspace, .revision-picker-panel, .repository-file-menu)
   [data-slot="button"] {
@@ -12152,17 +12106,15 @@ html:has(.mobile-file-tree[data-state="open"]) {
 
 .home-shell {
   display: grid;
+  background: var(--muted);
   grid-template-columns: 280px minmax(0, 1fr);
   min-height: calc(100dvh - 56px - 56px);
   width: 100%;
 }
 .home-sidebar {
   border-right: 1px solid var(--border);
-  background: color-mix(in srgb, var(--muted) 65%, var(--background));
-  min-width: 0;
-}
-.dark .home-sidebar {
   background: var(--card);
+  min-width: 0;
 }
 .home-content {
   display: grid;
@@ -12175,10 +12127,13 @@ html:has(.mobile-file-tree[data-state="open"]) {
 }
 .home-main {
   display: grid;
-  gap: --spacing(6);
+  gap: --spacing(8);
   min-width: 0;
 }
 /* Outer composer owns focus so the borderless textarea never draws a nested box. */
+.home-composer {
+  box-shadow: var(--shadow-raised);
+}
 .home-composer:focus-within {
   @apply border-ring ring-2 ring-ring/20;
 }

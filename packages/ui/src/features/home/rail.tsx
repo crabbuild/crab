@@ -39,11 +39,11 @@ export function HomeRail({
     <aside className="home-rail" aria-label="Latest updates and organizations">
       <section
         aria-labelledby="home-updates-heading"
-        className="rounded-lg border border-border bg-card p-4"
+        className="border-b border-border pb-5"
       >
         <h2
           id="home-updates-heading"
-          className="m-0 text-sm font-semibold text-foreground"
+          className="m-0 text-sm font-semibold tracking-tight text-foreground"
         >
           Latest updates
         </h2>
@@ -110,11 +110,11 @@ export function HomeRail({
 
       <section
         aria-labelledby="home-explore-heading"
-        className="rounded-lg border border-border bg-card p-4"
+        className="border-b border-border pb-5"
       >
         <h2
           id="home-explore-heading"
-          className="m-0 text-sm font-semibold text-foreground"
+          className="m-0 text-sm font-semibold tracking-tight text-foreground"
         >
           {organizations.length > 0 ? "Your organizations" : "Explore Crab"}
         </h2>
