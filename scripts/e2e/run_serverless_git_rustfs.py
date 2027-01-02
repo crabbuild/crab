@@ -99,6 +99,10 @@ def round_trip(root, env):
     run("crab", "hydrate", "model.bin", cwd=reader)
     assert model.read_bytes() == first
     assert status()["hydrated"] == 1
+    listing = run("crab", "ls-files", cwd=reader).decode().splitlines()
+    assert any("hydrated" in row and row.endswith("model.bin") for row in listing)
+    files = json.loads(run("crab", "ls-files", "--json", cwd=reader))["data"]["files"]
+    assert [item["name"] for item in files if item["hydrated"]] == ["model.bin"]
     run("crab", "dehydrate", "model.bin", cwd=reader)
     assert model.read_bytes() == pointer
     run("crab", "hydrate", "model.bin", cwd=reader)
@@ -197,9 +201,18 @@ def round_trip(root, env):
     run("git", "add", "note", cwd=writer)
     run("git", "commit", "-m", "Add note", cwd=writer)
     run("crab", "push", "origin", "main", cwd=writer)
-    assert any((writer / ".git").glob("crab-push-leaf-*"))
     tip = run("git", "rev-parse", "HEAD", cwd=writer).strip()
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
+
+    # Linked publication keeps no per-worktree leaf cache. A separate home
+    # must be able to reconstruct the successor from storage alone.
+    home("successor-home")
+    run("crab", "clone", "--lazy", "--branch", "main", remote, "successor")
+    successor = root / "successor"
+    assert run("git", "rev-parse", "HEAD", cwd=successor).strip() == tip
+    assert (successor / "note").read_bytes() == b"ordinary push"
+    run("git", "fsck", "--full", cwd=successor)
+    env["HOME"] = str(root / "writer-home")
 
     # Meter the complete process, including any retries and release. Keep the
     # endpoint stable across enrollment and the independently launched writer.
