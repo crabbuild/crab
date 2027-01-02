@@ -463,7 +463,10 @@ impl Cell for ApplicationCell {
                         request.mutation.is_some(),
                     )?,
                     Address::XetIndex(partition) => {
-                        xet_index::initialize(&transaction, partition, create)?
+                        // The SDK boxes errors. Preserve the Cell error so a first write
+                        // gets 428 and can initialize the partition instead of failing with 503.
+                        xet_index::initialize(&transaction, partition, create)
+                            .map_err(Error::from)?
                     }
                     Address::PackageRegistryCatalog => {
                         package_registry_catalog::initialize(&transaction, create)?
