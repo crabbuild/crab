@@ -62,7 +62,28 @@ These commands exercise different test sets. For a direct comparison, use
 | `MAX_ORDER` | `huggingface/viewer/filter.rs` | `dataset-filter/src/parse.rs` |
 | `MAX_LEVELS` | `actions/plan/source.rs` | `actions-plan/src/source.rs` |
 
+## Follow-up Cargo measurements
+
+At `1c89788d087` on the Phase 3 branch, the Cargo queue cleared. The
+[runner](rust-workspace-migration.md#repeat-a-warm-edit-on-the-current-workspace)
+used the edits above with `test -p PACKAGE --lib -j1`, default features,
+rustc 1.100.1 and the huacnlee Cargo 1.102.0 fork on Apple silicon.
+
+| Package | Median | Range |
+| --- | ---: | ---: |
+| `crab-server-discussion-search` | 0.383 s | 0.373–0.395 s |
+| `crab-server-dataset-conversion` | 0.548 s | 0.539–0.559 s |
+| `crab-server-dataset-filter` | 0.477 s | 0.463–0.659 s |
+| `crab-server-actions-plan` | 0.527 s | 0.513–0.576 s |
+
+All five timed edits per package rebuilt only its library test target.
+Cargo reported no blocking in the 20 timed samples. These numbers include
+Cargo and test execution. A matched application comparison remains open.
+
 ## Phase 4 priorities
+
+The [server roadmap](server-modularization.md#phase-4) turns these
+priorities into separate PRs and review checkpoints.
 
 1. Capture paired server checks, library test compilation and binary links
    with Cargo timings on an idle host. Check the rebuilt targets. Compare
