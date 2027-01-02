@@ -443,6 +443,108 @@ impl std::fmt::Debug for GeneratedPack {
 }
 
 impl GeneratedPack {
+    /// Stage a self-contained response and check every reconstructed object against the selection.
+    ///
+    /// Run on a blocking worker with a cancellable reader. The caller bounds the
+    /// declared size and supplies disk admission for both the result and quarantine.
+    pub fn verify_response(
+        mut reader: impl Read,
+        size: u64,
+        content_hash: [u8; 32],
+        selected: &[ObjectId],
+        disk: Arc<dyn crate::PackSpace>,
+        scratch: &crab_git::incoming_pack::ScratchSpace,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        use crab_git::incoming_pack::{ReceiveLimits, verify_staged};
+
+        let invalid = || Error::Corrupt {
+            stage: crate::CorruptionStage::PackEntry,
+        };
+        let started = Instant::now();
+        let object_count = u32::try_from(selected.len()).map_err(|_| invalid())?;
+        if size < PACK_FRAME_BYTES || selected.is_empty() {
+            return Err(invalid());
+        }
+        let space = ResponseSpace::new(Some(disk));
+        if !space.try_grow_to(size)? {
+            return Err(Error::ResponseSpaceBusy);
+        }
+        let create = Instant::now();
+        let mut file = space.file().map_err(io_error)?;
+        let create = create.elapsed();
+        let mut reads = Duration::ZERO;
+        let mut writes = Duration::ZERO;
+        let mut hash = blake3::Hasher::new();
+        let mut remaining = size;
+        // SyncIoBridge drives all short TLS reads for a block in one
+        // runtime entry. Bound every write by the charged Content-Length.
+        let mut buffer = vec![0; size.min(256 << 10) as usize];
+        while remaining != 0 {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let n = remaining.min(buffer.len() as u64) as usize;
+            let chunk = &mut buffer[..n];
+            let reading = Instant::now();
+            let read = reader.read_exact(chunk);
+            reads += reading.elapsed();
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            read.map_err(io_error)?;
+            let writing = Instant::now();
+            file.write_all(chunk).map_err(io_error)?;
+            writes += writing.elapsed();
+            hash.update(chunk);
+            remaining -= n as u64;
+        }
+        // A matching prefix never proves that the peer sent exactly one pack.
+        if reader.read(&mut [0]).map_err(io_error)? != 0
+            || hash.finalize().as_bytes() != &content_hash
+        {
+            return Err(invalid());
+        }
+        let staged = Instant::now();
+        // A correct digest can still describe extra objects. Resolve even
+        // forward deltas from this file alone, with no repository lookups.
+        let limits = ReceiveLimits {
+            max_pack_bytes: size,
+            max_objects: object_count,
+            max_object_bytes: 32 << 20,
+            max_inflated_bytes: 1 << 30,
+            max_delta_depth: 50,
+        };
+        let verified = verify_staged(&mut file, scratch, limits, selected, || {
+            cancel.is_cancelled()
+        });
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let verified = verified
+            .map_err(|error| io_error(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let checksum = verified.as_bytes().try_into().map_err(|_| invalid())?;
+        let verified_at = Instant::now();
+        // These are nested in transfer. Buffered writes measure caller stall,
+        // not eventual device flush or the worker's own staging time.
+        tracing::debug!(target: "crab_remote_git::pack",
+            stage_create_us = create.as_micros() as u64,
+            peer_read_us = reads.as_micros() as u64,
+            stage_write_us = writes.as_micros() as u64, "Git response staging");
+        tracing::debug!(target: "crab_remote_git::pack",
+            transfer_us = (staged - started).as_micros() as u64,
+            verify_us = (verified_at - staged).as_micros() as u64, "Git response verified");
+        Ok(Self {
+            file: Arc::new(file),
+            space,
+            size,
+            checksum,
+            content_hash,
+            object_count,
+            shallow_boundary: Arc::from([]),
+        })
+    }
+
     /// Attach the shallow boundary that a depth clone's response declares.
     ///
     /// The request cache publishes the boundary with the pack, so every caller

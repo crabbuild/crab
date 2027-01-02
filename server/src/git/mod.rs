@@ -1,7 +1,14 @@
+mod assembly;
 pub(crate) mod clones;
+#[cfg(feature = "git-assembly-qualification")]
+pub(crate) mod dispatch;
 mod keepalive;
 pub(crate) mod objects;
 pub(crate) mod replies;
+#[cfg(feature = "git-assembly-qualification")]
+mod retention;
+#[cfg(feature = "git-assembly-qualification")]
+mod snapshot;
 mod stall_limit;
 pub(crate) mod templates;
 
@@ -39,6 +46,7 @@ use tokio_util::{
 use crate::{
     auth::Principal,
     local_disk::LocalStaging,
+    metrics::{FetchMetrics, FetchPhase},
     server::{
         Server,
         http::owner::{self, Admission},
@@ -63,6 +71,9 @@ pub(crate) enum GitError {
     Request(&'static str),
     #[error("repository not found")]
     NotFound,
+    #[cfg(feature = "git-assembly-qualification")]
+    #[error("Git delivery authorization failed")]
+    Delivery(#[source] Box<crate::app::Error>),
     #[error("Git transport is busy")]
     Busy,
     #[error("Git transport was cancelled")]
@@ -375,13 +386,16 @@ pub(crate) async fn upload_pack_read(
     }
     let cancel = server.cancellation.child_token();
     let guard = cancel.clone().drop_guard();
+    #[cfg(feature = "git-assembly-qualification")]
+    let principal = request.extensions().get::<Principal>().cloned();
     let epoch = request
         .extensions()
         .get::<Arc<Admission>>()
         .and_then(|owner| owner.epoch_for(entry.id));
     // Names the reply that a peer already has for its client.
     let known = headers.get(replies::TAG).cloned();
-    let known = known.filter(|_| owner::is_forwarded(&request));
+    let forwarded = owner::is_forwarded(&request);
+    let known = known.filter(|_| forwarded);
     let pinned_import = server
         .git_import
         .as_ref()
@@ -462,7 +476,34 @@ pub(crate) async fn upload_pack_read(
             let request = wire::parse_fetch(&request.args)?;
             drop(discovery);
             let headers = pack_headers(&server, scope.is_some());
-            let work = fetch(server, entry, request, band, pinned_import, scope, guard);
+            let access = if pinned_import.is_some() {
+                assembly::Access::Import
+            } else if scope.is_some() {
+                assembly::Access::Scoped
+            } else if let Some(epoch) = epoch {
+                assembly::Access::Owner {
+                    repository: entry.id,
+                    epoch,
+                }
+            } else {
+                assembly::Access::NoOwner
+            };
+            let route = FetchRoute {
+                access,
+                forwarded,
+                #[cfg(feature = "git-assembly-qualification")]
+                principal,
+            };
+            let work = fetch(
+                server,
+                entry,
+                request,
+                band,
+                pinned_import,
+                scope,
+                guard,
+                route,
+            );
             let work = async { work.await.unwrap_or_else(IntoResponse::into_response) };
             let waiting = std::future::ready(band.is_some());
             let reply = keepalive::reply(work, waiting, keepalive::PROGRESS, headers).await;
@@ -470,6 +511,13 @@ pub(crate) async fn upload_pack_read(
         }
         _ => Err(GitError::Request("Unsupported Git protocol-v2 command")),
     }
+}
+
+struct FetchRoute {
+    #[cfg(feature = "git-assembly-qualification")]
+    principal: Option<Principal>,
+    access: assembly::Access,
+    forwarded: bool,
 }
 
 /// Plan one fetch and send its pack. A `band` multiplexes the whole reply.
@@ -481,11 +529,20 @@ async fn fetch(
     pinned_import: Option<(Arc<CapsuleRepositoryView>, RemoteGitRepository)>,
     scope: Option<(String, gix_hash::ObjectId)>,
     guard: DropGuard,
+    route: FetchRoute,
 ) -> Result<Response, GitError> {
+    let FetchRoute {
+        access,
+        forwarded,
+        #[cfg(feature = "git-assembly-qualification")]
+        principal,
+    } = route;
     let cancel = guard.disarm();
     let guard = cancel.clone().drop_guard();
     let mut response = Vec::new();
     let mut permit = Some(server.acquire_git_transfer(&cancel).await?);
+    let metrics = server.metrics.fetch(forwarded);
+    let opening = metrics.start(FetchPhase::Open);
     let (view, repository) = match pinned_import {
         Some(capture) => capture,
         None => {
@@ -513,7 +570,52 @@ async fn fetch(
     {
         return Err(crab_read::ReadError::UnauthorizedObject.into());
     }
-    let mut clone = join_clones(&server, &view, &repository, advertised, &request, &cancel).await?;
+    // A scoped grant or pinned import cannot borrow another client's plan.
+    // Its owner still performs the same negotiation and streams its own pack.
+    let sharing = match access {
+        assembly::Access::Scoped | assembly::Access::Import => None,
+        assembly::Access::Owner { .. } | assembly::Access::NoOwner => Some(server.as_ref()),
+    };
+    #[cfg(feature = "git-assembly-qualification")]
+    let binding = match access {
+        assembly::Access::Owner {
+            repository: id,
+            epoch,
+        } if request.haves.is_empty()
+            && principal.is_some()
+            && repository.identity().placement() == entry.identity
+            && repository.matches_store_layout(&entry.layout) =>
+        {
+            view.git_capture_digest().map(|capture| assembly::Binding {
+                repository: id,
+                epoch,
+                capture,
+                placement: entry.identity.placement_generation(),
+            })
+        }
+        _ => None,
+    };
+    #[cfg(feature = "git-assembly-qualification")]
+    let qualify = binding.is_some();
+    #[cfg(not(feature = "git-assembly-qualification"))]
+    let qualify = false;
+    let mut clone = match sharing {
+        Some(server) => {
+            join_clones(
+                server,
+                &view,
+                &repository,
+                advertised,
+                &request,
+                &cancel,
+                #[cfg(feature = "git-assembly-qualification")]
+                binding,
+            )
+            .await?
+        }
+        None => None,
+    };
+    drop(opening);
     let is_follower = clone.as_ref().is_some_and(|clone| !clone.is_first);
     if is_follower {
         // Waiting for another client's pack uses nothing up.
@@ -524,14 +626,24 @@ async fn fetch(
         // This reply is multiplexed throughout, so it can carry empty packets while its
         // client waits for others.
         Some(_) if band.is_some() => None,
-        Some(clone) if clone.is_built_within(SILENCE).await => None,
+        Some(clone) if clone.is_built_within(SILENCE, metrics).await => None,
         // Any other reply can carry them once it names the boundary of its pack.
         _ => {
             let _slot = match &permit {
                 Some(_) => None,
                 None => Some(server.acquire_git_transfer(&cancel).await?),
             };
-            match select(&server, &view, &repository, advertised, &request, &cancel).await? {
+            match select(
+                sharing,
+                &view,
+                &repository,
+                advertised,
+                &request,
+                &cancel,
+                metrics,
+            )
+            .await?
+            {
                 Reply::Pack {
                     haves,
                     joined,
@@ -601,7 +713,10 @@ async fn fetch(
     let (started, growing) = oneshot::channel();
     let build = {
         let (server, cancel) = (Arc::clone(&server), cancel.clone());
+        #[cfg(feature = "git-assembly-qualification")]
+        let entry = Arc::clone(&entry);
         async move {
+            let metrics = server.metrics.fetch(forwarded);
             let build = async {
                 // A finished pack uses only disk, which it holds itself. The next
                 // transfer can start while a slow client downloads this one.
@@ -613,13 +728,45 @@ async fn fetch(
                     Some(selection) => selection,
                     None => {
                         let refs = scoped_refs.as_ref().unwrap_or_else(|| repository.refs());
-                        plan(&view, &repository, refs, &request, &cancel).await?
+                        plan(&view, &repository, refs, &request, &cancel, metrics).await?
                     }
                 };
-                generate(&repository, &selection, &request, started, &cancel).await
+                // Only the future elected by the shared pack builds. A waiter can
+                // take over after cancellation, even if it joined second.
+                let class = access.classify(&request, &selection, view.has_pending_overlay());
+                metrics.producer(class);
+                let prepared = if class == crate::metrics::PackClass::Candidate
+                    && (qualify
+                        || tracing::enabled!(target: "crab_server::git::assembly", tracing::Level::DEBUG))
+                {
+                    let placement = repository.identity().placement_generation();
+                    access
+                        .preflight(&selection, placement, view.git_capture_digest(), forwarded)
+                        .await
+                } else {
+                    None
+                };
+                let selection_bytes = prepared.as_ref().map(|plan| plan.bytes);
+                let _generating = metrics.start(FetchPhase::Generate);
+                #[cfg(feature = "git-assembly-qualification")]
+                let retained = match prepared {
+                    Some(job) if qualify => {
+                        retention::execute(&server, &entry, access, &view, job, &cancel).await?
+                    }
+                    _ => None,
+                };
+                #[cfg(not(feature = "git-assembly-qualification"))]
+                let retained = None;
+                let pack = match retained {
+                    Some(pack) => pack,
+                    None => generate(&repository, &selection, &request, started, &cancel).await?,
+                };
+                tracing::debug!(target: "crab_server::git::assembly",
+                    forwarded, objects = pack.object_count(), bytes = pack.size(), selection_bytes, "Git pack generated");
+                Ok(pack)
             };
             match &shared {
-                Some(shared) => shared.pack(&cancel, build).await,
+                Some(shared) => shared.pack(&cancel, build, metrics).await,
                 None => build.await,
             }
         }
@@ -659,6 +806,7 @@ async fn fetch(
                     }
                 }
             };
+            let _writing = server.metrics.fetch(forwarded).start(FetchPhase::Write);
             if !packfile_started {
                 let boundary = match &ready {
                     Ready::Finished(pack) => pack.shallow_boundary(),
@@ -675,11 +823,29 @@ async fn fetch(
                 wire::write_packet(&mut response, b"packfile\n", band, &cancel).await?;
                 packfile_started = true;
             }
-            if let Some(whole) = whole.take()
-                && let Ready::Finished(pack) = &ready
-                && let Some(reply) = server.replies.whole(pack, &response, is_shared).await?
-            {
-                // It fails only if the client is gone.
+            let reply = match (&whole, &ready) {
+                (Some(_), Ready::Finished(pack)) => {
+                    server.replies.whole(pack, &response, is_shared).await?
+                }
+                _ => None,
+            };
+            // Each waiter rechecks its own credential and repository grant,
+            // including a cache hit, after the last potentially slow disk read.
+            #[cfg(feature = "git-assembly-qualification")]
+            if qualify && matches!(ready, Ready::Finished(_)) {
+                let principal = principal.as_ref().ok_or(GitError::NotFound)?;
+                let grant = crate::app::membership(&server, principal, &entry)
+                    .await
+                    .map_err(|error| match error {
+                        crate::app::Error::NotFound => GitError::NotFound,
+                        error => GitError::Delivery(Box::new(error)),
+                    })?;
+                if !grant.principal.can_read(entry.id) || !principal.is_admitted(&server).await {
+                    return Err(GitError::NotFound);
+                }
+                retention::verify_owner(&server, &entry, access).await?;
+            }
+            if let (Some(whole), Some(reply)) = (whole.take(), reply) {
                 let _ = whole.send(reply);
                 return Ok(());
             }
@@ -727,7 +893,7 @@ async fn fetch(
         }
     });
     if let Ok(reply) = small.await {
-        if let Some(tag) = reply.tag {
+        if forwarded && let Some(tag) = reply.tag().await.map_err(GitError::Body)? {
             headers.insert(replies::TAG, tag);
         }
         return Ok((headers, Body::from(reply.body)).into_response());
@@ -848,6 +1014,7 @@ async fn join_clones(
     refs: &RepositoryRefs,
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
+    #[cfg(feature = "git-assembly-qualification")] binding: Option<assembly::Binding>,
 ) -> Result<Option<clones::Joined>, GitError> {
     let Some(key) = clones::Key::clone_of(repository, refs, request) else {
         return Ok(None);
@@ -857,6 +1024,10 @@ async fn join_clones(
     };
     // The pack may exist already. This client must see its wants all the same.
     FetchNegotiation::open(&closures, refs, &request.wants, &[], cancel).await?;
+    // A waiter without this same capture and epoch must not bypass the
+    // delivery checks by joining a qualified producer.
+    #[cfg(feature = "git-assembly-qualification")]
+    let key = key.bind(binding);
     Ok(Some(server.clones.join(key, &server.metrics)))
 }
 
@@ -876,23 +1047,28 @@ enum Reply {
 
 /// Negotiate one fetch, and select its pack once the client named enough history.
 async fn select(
-    server: &Server,
+    sharing: Option<&Server>,
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
+    metrics: &FetchMetrics,
 ) -> Result<Reply, GitError> {
+    let negotiating = metrics.start(FetchPhase::Negotiate);
     let is_pending = request.wants.is_empty() || (request.wait_for_done && !request.done);
     let semantic = UploadPackRequest::from(request);
-    let (mut joined, mut selection) = (None, None);
-    if let Some(mut negotiation) = negotiate(view, refs, &semantic, cancel).await? {
+    let mut joined = None;
+    let mut negotiation = negotiate(view, refs, &semantic, cancel).await?;
+    if let Some(negotiation) = &mut negotiation {
         if is_pending || (!request.done && !negotiation.is_ready().await?) {
             let common = negotiation.common_haves().await?;
             return Ok(Reply::Acknowledgments(common));
         }
         let haves = negotiation.known_haves();
-        if !haves.is_empty() {
+        if !haves.is_empty()
+            && let Some(server) = sharing
+        {
             let key = clones::Key::update(repository, refs, request);
             let update = server.clones.join(key, &server.metrics);
             if !update.is_first {
@@ -904,17 +1080,23 @@ async fn select(
             }
             joined = Some(update);
         }
-        selection = negotiation.plan(repository, &semantic).await?;
     }
     if request.wants.is_empty() {
         let visibility = view.git_visibility_index().await?;
         let common = request.visible_haves(&visibility, &names(refs));
         return Ok(Reply::Acknowledgments(common));
     }
-    let selection = match selection {
-        Some(selection) => selection,
-        None => plan_completely(view, repository, refs, &semantic, cancel).await?,
-    };
+    drop(negotiating);
+    let selection = finish_plan(
+        view,
+        repository,
+        refs,
+        &semantic,
+        cancel,
+        negotiation,
+        metrics,
+    )
+    .await?;
     let haves = selection.common_haves().to_vec();
     if is_pending || (!request.done && haves.is_empty()) {
         return Ok(Reply::Acknowledgments(haves));
@@ -960,25 +1142,40 @@ async fn plan(
     refs: &RepositoryRefs,
     request: &wire::FetchRequest,
     cancel: &CancellationToken,
+    metrics: &FetchMetrics,
 ) -> Result<FetchSelection, GitError> {
+    let negotiating = metrics.start(FetchPhase::Negotiate);
     let request = UploadPackRequest::from(request);
-    if let Some(negotiation) = negotiate(view, refs, &request, cancel).await? {
-        let selection = negotiation.plan(repository, &request).await?;
-        if let Some(selection) = selection {
-            return Ok(selection);
-        }
-    }
-    plan_completely(view, repository, refs, &request, cancel).await
+    let negotiation = negotiate(view, refs, &request, cancel).await?;
+    drop(negotiating);
+    finish_plan(
+        view,
+        repository,
+        refs,
+        &request,
+        cancel,
+        negotiation,
+        metrics,
+    )
+    .await
 }
 
-/// Select a pack from the complete closures of the visible refs.
-async fn plan_completely(
+/// Prefer a paged selection, falling back to the complete visible closures.
+async fn finish_plan(
     view: &CapsuleRepositoryView,
     repository: &RemoteGitRepository,
     refs: &RepositoryRefs,
     request: &UploadPackRequest,
     cancel: &CancellationToken,
+    negotiation: Option<FetchNegotiation<'_>>,
+    metrics: &FetchMetrics,
 ) -> Result<FetchSelection, GitError> {
+    let _selecting = metrics.start(FetchPhase::Select);
+    if let Some(negotiation) = negotiation
+        && let Some(selection) = negotiation.plan(repository, request).await?
+    {
+        return Ok(selection);
+    }
     let visibility = view.git_visibility_index().await?;
     let names = names(refs);
     let native = native_fetch(repository, &visibility, &names, request, cancel).await?;

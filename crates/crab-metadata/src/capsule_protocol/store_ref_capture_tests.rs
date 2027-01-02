@@ -633,6 +633,31 @@ async fn put_empty_head(
 }
 
 #[tokio::test]
+async fn bounded_listings_never_confirm_partial_ref_sets() {
+    let (layout, root, store) = fixture(Identity::ETag, false, false).await;
+    store.replacements.lock().unwrap().clear();
+    let capture = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+    assert!(
+        RefHeadListing::read_bounded(&layout, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let complete = RefHeadListing::read_bounded(&layout, 2)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(capture.is_current(&complete));
+    put_empty_head(&layout, &root, "refs/heads/third").await;
+    assert!(
+        RefHeadListing::read_bounded(&layout, 2)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn a_capture_is_current_until_a_head_changes() {
     let (layout, root, store) = fixture(Identity::ETag, false, false).await;
     store.replacements.lock().unwrap().clear();
@@ -650,6 +675,10 @@ async fn a_capture_is_current_until_a_head_changes() {
         }
         let listing = RefHeadListing::read(&layout).await.unwrap();
         assert_eq!(capture.is_current(&listing), change == "none", "{change}");
+        let current = capture_ref_head_snapshot(&layout, &root).await.unwrap();
+        let before = capture.settled_listing_digest().unwrap();
+        let after = current.settled_listing_digest().unwrap();
+        assert_eq!(before == after, change == "none", "{change}");
     }
 }
 
@@ -669,6 +698,7 @@ async fn only_strong_identities_prove_a_capture_current() {
         let listing = RefHeadListing::read(&layout).await.unwrap();
         let is_strong = matches!(identity, Identity::ETag | Identity::Version);
         assert_eq!(capture.is_current(&listing), is_strong, "{identity:?}");
+        assert_eq!(capture.settled_listing_digest().is_some(), is_strong);
     }
 }
 
@@ -687,8 +717,10 @@ async fn a_capture_with_an_open_decision_is_never_current() {
         .unwrap();
     let listing = RefHeadListing::read(&layout).await.unwrap();
     assert!(!open.is_current(&listing));
+    assert!(open.settled_listing_digest().is_none());
     let decided = capture_ref_head_snapshot(&layout, &root).await.unwrap();
     assert!(decided.is_current(&listing));
+    assert!(decided.settled_listing_digest().is_some());
 }
 
 #[tokio::test]
@@ -699,6 +731,7 @@ async fn no_listing_proves_a_capture_with_accepted_pushes_current() {
     let shown = capture.with_accepted(&root, std::iter::empty()).unwrap();
     let listing = RefHeadListing::read(&layout).await.unwrap();
     assert!(!shown.is_current(&listing));
+    assert!(shown.settled_listing_digest().is_none());
 }
 
 #[tokio::test]

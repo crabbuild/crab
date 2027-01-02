@@ -374,10 +374,7 @@ impl CapsuleRepositoryCapture {
         &self,
     ) -> impl ExactSizeIterator<Item = Result<crab_metadata::capsule_protocol::CapsuleRefHead>> + '_
     {
-        self.heads.heads().iter().map(|head| {
-            head.commit(head.visible(self.heads.active()).clone())
-                .map_err(metadata_control_error)
-        })
+        committed_heads(&self.heads)
     }
 
     /// Inspect the captured root and visible refs without loading immutable bodies.
@@ -1079,7 +1076,75 @@ impl CapsuleRepositoryActivity {
     }
 }
 
+fn committed_heads(
+    heads: &RefHeadSnapshot,
+) -> impl ExactSizeIterator<Item = Result<crab_metadata::capsule_protocol::CapsuleRefHead>> + '_ {
+    heads.heads().iter().map(|head| {
+        head.commit(head.visible(heads.active()).clone())
+            .map_err(metadata_control_error)
+    })
+}
+
 impl CapsuleRepositoryView {
+    /// Whether this capture can read owner-local leaves, even after their refs are installed.
+    ///
+    /// A published run can contain multiple leaves without publishing each leaf at
+    /// its original path. A peer cannot assume it can reopen this view by root.
+    #[must_use]
+    pub fn has_pending_overlay(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Identify the same settled Git capture within a repository placement.
+    /// Equality does not authorize a fetch or protect its sources against GC.
+    #[must_use]
+    pub fn git_capture_digest(&self) -> Option<[u8; 32]> {
+        if self.has_pending_overlay() || self.root().root().gc_fence().is_some() {
+            return None;
+        }
+        // A prepared head can become visible without changing its body. Only
+        // settled listings bind every activation as well as the physical heads.
+        let listing = self.git_heads.as_ref()?.settled_listing_digest()?;
+        let mut hash = blake3::Hasher::new_derive_key("crab settled git capture v1");
+        hash.update(self.root().digest().as_bytes());
+        hash.update(&listing);
+        Some(*hash.finalize().as_bytes())
+    }
+
+    /// Export only the visible states of a settled Git capture, without direct grants.
+    /// The caller must retain the immutable sources before dispatching these heads.
+    pub fn git_committed_heads(
+        &self,
+    ) -> Option<
+        impl ExactSizeIterator<Item = Result<crab_metadata::capsule_protocol::CapsuleRefHead>> + '_,
+    > {
+        self.git_capture_digest()?;
+        Some(committed_heads(self.git_heads.as_ref()?))
+    }
+
+    /// Revalidate a selected Git view against its own origin without opening newer refs.
+    /// Observe both GC domains before this check and validate them after registering
+    /// the exact view. A previous sweep may have retired an older listed tip.
+    pub async fn git_capture_is_current(
+        &self,
+        origin: &StoreLayout<Store>,
+        max_heads: usize,
+    ) -> Result<bool> {
+        let Some(heads) = &self.git_heads else {
+            return Ok(false);
+        };
+        if self.git_capture_digest().is_none() || heads.heads().len() > max_heads {
+            return Ok(false);
+        }
+        let (root, listed) = tokio::try_join!(
+            load_root(origin),
+            RefHeadListing::read_bounded(origin, max_heads),
+        )
+        .map_err(metadata_control_error)?;
+        Ok(root.record().digest() == self.root().digest()
+            && listed.is_some_and(|listing| heads.is_current(&listing)))
+    }
+
     /// Return bounded provider receipts captured with this complete metadata view.
     #[must_use]
     pub fn ref_head_cache(&self) -> Option<&RefHeadCache> {
@@ -4973,6 +5038,27 @@ pub async fn open_view_from_committed_frontier(
     heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
     limits: CapsuleReadLimits,
 ) -> Result<CapsuleRepositoryView> {
+    committed_frontier_view(router, snapshot, heads, limits, ControlRead::Complete).await
+}
+
+/// Open Git controls from an authenticated, retained root and its committed heads.
+/// The caller must hold the retention pin through all reads, including linked history.
+pub async fn open_git_view_from_committed_frontier(
+    router: &StoreLayout<Store>,
+    snapshot: RootSnapshot,
+    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
+    limits: CapsuleReadLimits,
+) -> Result<CapsuleRepositoryView> {
+    committed_frontier_view(router, snapshot, heads, limits, ControlRead::Git).await
+}
+
+async fn committed_frontier_view(
+    router: &StoreLayout<Store>,
+    snapshot: RootSnapshot,
+    heads: &[crab_metadata::capsule_protocol::CapsuleRefHead],
+    limits: CapsuleReadLimits,
+    read: ControlRead,
+) -> Result<CapsuleRepositoryView> {
     if heads.len() > crab_metadata::capsule_protocol::MAX_CAPSULE_REF_HEADS
         || heads
             .windows(2)
@@ -4994,15 +5080,7 @@ pub async fn open_view_from_committed_frontier(
     }
     let visible = materialize_visible_ref_heads(snapshot.record().root(), &heads, &active)
         .map_err(metadata_control_error)?;
-    assemble_layered_control_view(
-        router,
-        snapshot,
-        limits,
-        visible,
-        ControlRead::Complete,
-        None,
-    )
-    .await
+    assemble_layered_control_view(router, snapshot, limits, visible, read, None).await
 }
 
 /// Open pinned repack controls without fetch-transition copies.

@@ -91,6 +91,14 @@ impl ScratchSpace {
             .file(Storage::File { file, path: None }))
     }
 
+    // Verification holds only two transient spools under a transfer permit.
+    // Charge even buffered bytes, and spill larger inputs to the same volume.
+    pub(super) fn verification_directory(&self) -> ScratchDirectory {
+        let mut scratch = self.clone();
+        scratch.buffered = 16 << 20;
+        scratch.directory(self.path(), "crab-verify-")
+    }
+
     pub(super) fn directory(&self, parent: &Path, prefix: &'static str) -> ScratchDirectory {
         ScratchDirectory(Arc::new(Workspace {
             directory: OnceLock::new(),
@@ -250,7 +258,14 @@ impl ScratchFile {
 
     /// Whether no byte was ever written to a disk.
     pub(super) fn is_in_memory(&self) -> bool {
-        matches!(self.storage, Storage::Memory { .. })
+        self.buffered_bytes().is_some()
+    }
+
+    pub(super) fn buffered_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            Storage::Memory { bytes, .. } => Some(bytes.get_ref()),
+            Storage::File { .. } => None,
+        }
     }
 
     /// Returns the number of bytes written, which can be less than reserved.

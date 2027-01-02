@@ -1310,6 +1310,175 @@ fn buffered_pack_slices_share_one_response_limit() {
     ));
 }
 
+// Build even invalid responses independently of the production writer.
+fn response_fixture(entries: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut bytes = b"PACK".to_vec();
+    bytes.extend(2u32.to_be_bytes());
+    bytes.extend((entries.len() as u32).to_be_bytes());
+    for &(kind, data) in entries {
+        assert!(data.len() < 16);
+        bytes.push(kind << 4 | data.len() as u8);
+        if kind == 7 {
+            bytes.extend(blob_oid(b"hello").as_bytes());
+        }
+        let mut stream = ZlibEncoder::new(&mut bytes, Compression::fast());
+        stream.write_all(data).unwrap();
+        stream.finish().unwrap();
+    }
+    bytes.extend(Sha1::digest(&bytes));
+    bytes
+}
+
+#[test]
+fn verified_response_keeps_the_original_delta_pack_charged_until_last_drop() {
+    let delta = [5, 6, 0x90, 5, 1, b'!'];
+    let bytes = response_fixture(&[(7, &delta), (3, b"hello")]);
+    let ids = [blob_oid(b"hello"), blob_oid(b"hello!")];
+    let size = bytes.len() as u64;
+    let disk = Disk::new(size);
+    let scratch = crab_git::incoming_pack::ScratchSpace::new(disk.directory(), 1 << 20);
+    let pack = GeneratedPack::verify_response(
+        bytes.as_slice(),
+        size,
+        *blake3::hash(&bytes).as_bytes(),
+        &ids,
+        disk.clone(),
+        &scratch,
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_strict_pack(&pack);
+    let waiting = pack.clone();
+    drop(pack);
+    assert_eq!(disk.used(), size);
+    assert_eq!(std::fs::read(waiting.path()).unwrap(), bytes);
+    assert_eq!(waiting.checksum().as_slice(), &bytes[bytes.len() - 20..]);
+    drop(waiting);
+    assert_eq!(disk.used(), 0);
+    assert_eq!(std::fs::read_dir(disk.directory()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_matching_peer_digest_cannot_authorize_other_objects_or_invalid_packs() {
+    let delta = [5, 6, 0x90, 5, 1, b'!'];
+    let ids = [blob_oid(b"hello"), blob_oid(b"hello!")];
+    let good = response_fixture(&[(3, b"hello"), (3, b"hello!")]);
+    let mut corrupt = good.clone();
+    corrupt[12] ^= 1;
+    let mut trailing = good[..good.len() - 20].to_vec();
+    trailing.push(0);
+    trailing.extend(Sha1::digest(&trailing));
+    let disk = Disk::new(4096);
+    let scratch = crab_git::incoming_pack::ScratchSpace::new(disk.directory(), 1 << 20);
+    for (name, bytes, expected) in [
+        (
+            "substitution",
+            response_fixture(&[(3, b"hello"), (3, b"hidden")]),
+            &ids[..],
+        ),
+        (
+            "extra",
+            response_fixture(&[(3, b"hello"), (3, b"hello!"), (3, b"hidden")]),
+            &ids,
+        ),
+        ("missing", response_fixture(&[(3, b"hello")]), &ids),
+        (
+            "duplicate",
+            response_fixture(&[(3, b"hello"), (3, b"hello")]),
+            &ids,
+        ),
+        ("thin", response_fixture(&[(7, &delta)]), &ids[1..]),
+        ("truncated", good[..good.len() - 1].to_vec(), &ids),
+        ("checksum", corrupt, &ids),
+        ("trailing", trailing, &ids),
+    ] {
+        let result = GeneratedPack::verify_response(
+            bytes.as_slice(),
+            bytes.len() as u64,
+            *blake3::hash(&bytes).as_bytes(),
+            expected,
+            disk.clone(),
+            &scratch,
+            &CancellationToken::new(),
+        );
+        assert!(result.is_err(), "{name}");
+        assert_eq!(disk.used(), 0, "{name}");
+        assert_eq!(
+            std::fs::read_dir(disk.directory()).unwrap().count(),
+            0,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn response_staging_batches_fragmented_reads_and_rejects_a_valid_prefix() {
+    struct Fragments<'a>(&'a [u8]);
+    impl Read for Fragments<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = buf.len().min(4093);
+            self.0.read(&mut buf[..len])
+        }
+    }
+    let mut data = vec![0; 512 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut data);
+    let oid = blob_oid(&data);
+    let entry = valid_packed_entry(oid, Header::Blob, &data, None);
+    let mut bytes = b"PACK\0\0\0\x02\0\0\0\x01".to_vec();
+    bytes.extend_from_slice(&entry.bytes);
+    bytes.extend(Sha1::digest(&bytes));
+    let size = bytes.len() as u64;
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let disk = Disk::new(size);
+    let scratch = crab_git::incoming_pack::ScratchSpace::new(disk.directory(), data.len() as u64);
+    let verify = |body: &[u8]| {
+        GeneratedPack::verify_response(
+            Fragments(body),
+            size,
+            hash,
+            &[oid],
+            disk.clone(),
+            &scratch,
+            &CancellationToken::new(),
+        )
+    };
+    let pack = verify(&bytes).unwrap();
+    assert_strict_pack(&pack);
+    drop(pack);
+    bytes.push(0);
+    assert!(verify(&bytes).is_err());
+    assert_eq!(disk.used(), 0);
+}
+
+#[test]
+fn response_staging_rejects_length_digest_budget_and_cancellation_failures() {
+    let bytes = response_fixture(&[(3, b"hello")]);
+    let size = bytes.len() as u64;
+    let hash = *blake3::hash(&bytes).as_bytes();
+    let cancel = CancellationToken::new();
+    let verify = |capacity, declared, digest| {
+        let disk = Disk::new(capacity);
+        let scratch = crab_git::incoming_pack::ScratchSpace::new(disk.directory(), 1 << 20);
+        let result = GeneratedPack::verify_response(
+            bytes.as_slice(),
+            declared,
+            digest,
+            &[blob_oid(b"hello")],
+            disk.clone(),
+            &scratch,
+            &cancel,
+        );
+        assert!(result.is_err());
+        assert_eq!(disk.used(), 0);
+    };
+    verify(size - 1, size, hash);
+    verify(size, size - 1, hash);
+    verify(size + 1, size + 1, hash);
+    verify(size, size, [0; 32]);
+    cancel.cancel();
+    verify(size, size, hash);
+}
+
 #[test]
 fn pack_writer_accepts_a_ref_delta_before_its_base() {
     let base_data = b"hello world";

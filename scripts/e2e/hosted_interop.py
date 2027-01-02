@@ -181,7 +181,16 @@ def exercise_interop(home, run, cli, browser, restore, prepared, migrate):
     run("git", "push", "origin", "HEAD:refs/heads/retired", cwd=writer, fail=True)
     assert not git("ls-remote", "origin", "refs/heads/retired")
     assert migrate("resume", prepared["generation"])["active_root"] == "repositories/.crab"
-    restore(tips)
+    # Keep the witness off main so recovery must also find the new branch and tag.
+    git("switch", "-c", "witness")
+    (writer / "witness").write_bytes(b"last acknowledged push\n")
+    git("add", "witness")
+    git("commit", "-m", "Before crash")
+    git("tag", "-a", "before-crash", "-m", "Recovery witness")
+    witness = git("rev-parse", "HEAD")
+    tag = git("rev-parse", "before-crash")
+    git("push", "--atomic", "origin", "witness", "refs/tags/before-crash", ":refs/heads/standalone")
+    restore(tips, witness, tag)
     for repo in (REPO, REBUILT):
         name = repo.split("/")[1]
         cli("repo", "clone", repo, name)
@@ -199,7 +208,7 @@ def exercise_interop(home, run, cli, browser, restore, prepared, migrate):
         assert not run(*read, "weights.xet", "--ref", "main", "--content", "xet", fail=True)
 
 
-def offline(root, run, tips, endpoint, recovered_endpoint):
+def offline(root, run, tips, witness, tag, endpoint, recovered_endpoint):
     # Use only the managed backup for this independent, unscoped restoration.
     bucket = RECOVERED_BUCKET
     run("aws", "--endpoint-url", endpoint, "s3api", "create-bucket", "--bucket", bucket)
@@ -224,6 +233,16 @@ def offline(root, run, tips, endpoint, recovered_endpoint):
               f"AWS_ENDPOINT_URL_S3={recovered_endpoint}", "crab")
     fresh = root / "fresh"
     run(*direct, "clone", "--no-lazy", f"crab://{bucket}/{REPO}", "fresh")
+    refs = run(*direct[:-1], "git", "ls-remote", "--refs", "origin", cwd=fresh)
+    refs = {name: oid for oid, name in (line.split() for line in refs.splitlines())}
+    assert run("git", "symbolic-ref", "HEAD", cwd=fresh).strip() == b"refs/heads/main"
+    assert refs[b"refs/heads/main"] == tips[-1]
+    assert refs[b"refs/heads/witness"] == witness
+    assert refs[b"refs/tags/before-crash"] == tag
+    for missing in (b"standalone", b"early", b"retired", b"rejected"):
+        assert b"refs/heads/" + missing not in refs
+    assert run("git", "rev-parse", "before-crash^{commit}", cwd=fresh).strip() == witness
+    assert run("git", "show", "origin/witness:witness", cwd=fresh) == b"last acknowledged push\n"
     assert (fresh / "weights.xet").read_bytes() == payload("native")
     verify_checkout(run, fresh, tips)
     run(*direct, "lfs", "fetch", "--all", cwd=fresh)

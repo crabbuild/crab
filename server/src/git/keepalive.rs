@@ -110,7 +110,7 @@ pub(super) async fn during<T>(
     let work = async {
         let result = work.await;
         done.cancel();
-        Ok(result)
+        result
     };
     let packets = async {
         wire::write_all_cancellable(writer, opening, cancel).await?;
@@ -125,7 +125,17 @@ pub(super) async fn during<T>(
             wire::write_all_cancellable(writer, packet, cancel).await?;
         }
     };
-    tokio::try_join!(work, packets).map(|(result, ())| result)
+    // A broken reply requests cancellation. Dropping the elected build here
+    // would release its transfer slot and source pin before storage drains.
+    let sending = async {
+        let result = packets.await;
+        if result.is_err() {
+            cancel.cancel();
+        }
+        result
+    };
+    let (result, sent) = tokio::join!(work, sending);
+    sent.map(|()| result)
 }
 
 #[cfg(test)]

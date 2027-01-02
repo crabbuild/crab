@@ -778,6 +778,17 @@ impl RefHeadListing {
     pub async fn read(router: &StoreLayout<Store>) -> Result<Self> {
         list_ref_head_objects(router).await.map(Self)
     }
+
+    /// Return a complete listing or decline once the caller's head budget is exceeded.
+    pub async fn read_bounded(router: &StoreLayout<Store>, limit: usize) -> Result<Option<Self>> {
+        let prefix = router.capsule_ref_heads_prefix();
+        let limit = limit.min(MAX_CAPSULE_REF_HEADS);
+        let Some(mut objects) = router.store().list_prefix_bounded(&prefix, limit).await? else {
+            return Ok(None);
+        };
+        objects.sort_unstable_by(|left, right| left.location.cmp(&right.location));
+        Ok(Some(Self(objects)))
+    }
 }
 
 impl RefHeadSnapshot {
@@ -803,6 +814,14 @@ impl RefHeadSnapshot {
     #[must_use]
     pub fn is_current(&self, listing: &RefHeadListing) -> bool {
         self.listed.is_some() && self.listed == listing_digest(&listing.0)
+    }
+
+    /// Identify the captured heads only when every body has a strong identity
+    /// and every referenced activation has committed. Compare within one
+    /// placement and root. This does not establish freshness or retain sources.
+    #[must_use]
+    pub fn settled_listing_digest(&self) -> Option<[u8; 32]> {
+        self.listed
     }
 
     /// Capture physical heads and activation outcomes for tip advertisement only.
@@ -1352,18 +1371,11 @@ async fn list_ref_head_objects_bounded(
     router: &StoreLayout<Store>,
     budget: Option<&RefCaptureBudget>,
 ) -> Result<Vec<ObjectMeta>> {
-    let mut objects = router
-        .store()
-        .list_prefix_bounded(
-            &router.capsule_ref_heads_prefix(),
-            budget.map_or(MAX_CAPSULE_REF_HEADS, |budget| {
-                budget.max_heads.min(MAX_CAPSULE_REF_HEADS)
-            }),
-        )
+    let limit = budget.map_or(MAX_CAPSULE_REF_HEADS, |budget| budget.max_heads);
+    RefHeadListing::read_bounded(router, limit)
         .await?
-        .ok_or_else(|| contract_error("capsule ref-head limit exceeded"))?;
-    objects.sort_unstable_by(|left, right| left.location.cmp(&right.location));
-    Ok(objects)
+        .map(|listing| listing.0)
+        .ok_or_else(|| contract_error("capsule ref-head limit exceeded"))
 }
 
 /// Identify a listing whose objects all name their bodies.

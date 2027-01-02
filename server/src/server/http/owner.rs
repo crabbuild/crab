@@ -373,7 +373,11 @@ impl Routing {
         };
         let copy = || Request::from_parts(parts.clone(), Body::from(body.clone()));
         let repository = binding.repository;
-        let relay = is_fetch.then(|| replies.relay(repository, &parts, &body));
+        let relay = if is_fetch {
+            Some(replies.relay(repository, &parts, &body).await)
+        } else {
+            None
+        };
         // Only a read can go to a node that may have stopped long ago. Its client should
         // not wait for a whole lease then.
         let may_have_stopped = is_read && self.recent(repository).is_none();

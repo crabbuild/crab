@@ -177,13 +177,25 @@ def server_events(lines):
         return float(re.search(name + rb"=([\d.eE+-]+)", line)[1])
 
     phases, appends, installs, leases, renewals = {}, Counter(), Counter(), Counter(), []
+    group_sizes, direct = Counter(), Counter()
     fenced = expired = saturated = queue_expirations = skipped_pushes = 0
     for line in lines:
         if b"Git receive phase completed" in line:
             phase = re.search(rb'phase="(\w+)"', line)[1].decode()
+            if phase == "durability_wait" and b"confirmed=false" in line:
+                phase = "durability_unconfirmed"
             phases.setdefault(phase, []).append(number(rb"elapsed_ms", line))
         elif b"Git push log append committed" in line:
-            appends[int(number(rb"count", line))] += 1
+            accepted = int(number(rb"count", line))
+            appends[accepted] += 1
+            if b"submitted=" in line:
+                submitted = int(number(rb"submitted", line))
+                if submitted < accepted:
+                    raise ValueError("Append accepted more pushes than submitted")
+                group_sizes[submitted] += 1
+            if b"queue_ms=" in line and b"command_ms=" in line:
+                phases.setdefault("append_sender_queue", []).append(number(rb"queue_ms", line))
+                phases.setdefault("append_command", []).append(number(rb"command_ms", line))
         elif b'event="log_ship_round"' in line:
             # These samples describe replication rounds. One round can cover
             # several pushes and a peer can report a later, redundant ack.
@@ -202,6 +214,11 @@ def server_events(lines):
             # A replica that forwards a request and the owner that serves it
             # each confirm the owner once.
             phases.setdefault("owner", []).append(number(rb"elapsed_ms", line))
+        elif b"Git log requires direct publication" in line:
+            reason = re.search(rb'reason="(large_leaf_limit|leaf_memory|entry_size|session|busy|attempt_limit)"', line)
+            if not reason:
+                raise ValueError("Unknown Git log fallback reason")
+            direct[reason[1].decode()] += 1
         elif b"Git push authority expired" in line:
             expired += 1
         elif b"Git push grants expired in queue" in line:
@@ -216,6 +233,7 @@ def server_events(lines):
         elif b"SELF-FENCE" in line:
             fenced += 1
     return dict(phase_ms={k: percentiles(v) for k, v in phases.items()}, log_appends=appends, origin_batches=installs,
+                committed_group_sizes=group_sizes, log_fallbacks=direct,
                 lease_attempts=leases, slowest_lease_ms=max(renewals, default=None),
                 fenced=fenced, expired_authority=expired, cell_saturation_events=saturated,
                 queue_expirations=queue_expirations, skipped_append_pushes=skipped_pushes)
@@ -327,7 +345,139 @@ def stock_sessions(git, home, url, writers):
         raise AssertionError("Session cleanup left unexpected branches")
 
 
-def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anonymous=False):
+def fetch_trace(lines):
+    """Report only fixed labels. A shared response may have no producer in this window."""
+    classes = {"native", "scoped", "import", "no_owner", "overlay", "negotiating",
+               "shallow", "filtered", "external_bases", "empty", "oversized", "candidate"}
+    phases = {"open", "negotiate", "select", "shared_wait", "generate", "write"}
+    producers, samples, generated, relay = {}, {}, {}, Counter()
+    preflight, paired = {}, {}
+    for line in lines:
+        if b"Git pack producer" in line:
+            match = re.search(rb'route="(local|forwarded)" pack_class="(\w+)"', line)
+            if not match or match[2].decode() not in classes:
+                raise ValueError("Unknown Git pack producer event")
+            producers.setdefault(match[1].decode(), Counter())[match[2].decode()] += 1
+        elif b"Git selection preflight" in line:
+            match = re.search(rb'forwarded=(true|false) outcome="(encoded|capture|selection|mismatch|task)" elapsed_us=(\d+)', line)
+            if not match:
+                raise ValueError("Unknown Git selection preflight event")
+            route = "forwarded" if match[1] == b"true" else "local"
+            preflight.setdefault(route, Counter())[match[2].decode()] += 1
+            samples.setdefault(route, {}).setdefault("preflight", []).append(int(match[3]) / 1000)
+        elif b"Git pack generated" in line:
+            match = re.search(rb'forwarded=(true|false) objects=(\d+) bytes=(\d+)', line)
+            if not match:
+                raise ValueError("Unknown Git pack generation event")
+            route = "forwarded" if match[1] == b"true" else "local"
+            generated.setdefault(route, Counter()).update(
+                packs=1, objects=int(match[2]), pack_bytes=int(match[3]))
+            if b"selection_bytes=" in line:
+                size = re.search(rb'\bselection_bytes=(\d+)\b', line)
+                if not size or not 0 < int(size[1]) <= 512 * 1024:
+                    raise ValueError("Invalid Git selection size")
+                # A producer may fail after preflight. Pair only completed
+                # builds and take both byte counts from the very same event.
+                paired.setdefault(route, Counter()).update(
+                    packs=1, selection_bytes=int(size[1]), pack_bytes=int(match[3]))
+        elif b"Git relay wait" in line:
+            match = re.search(rb'outcome="(found|miss|timeout)" elapsed_us=(\d+)', line)
+            if not match:
+                raise ValueError("Unknown Git relay wait event")
+            relay["wait_" + match[1].decode()] += 1
+            samples.setdefault("forwarded", {}).setdefault("relay_wait", []).append(int(match[2]) / 1000)
+        elif b"Git relay reply" in line:
+            match = re.search(rb'reused=(true|false) bytes=(\d+)', line)
+            if not match:
+                raise ValueError("Unknown Git relay event")
+            kind = "reused" if match[1] == b"true" else "staged"
+            relay[kind + "_bytes"] += int(match[2])
+            relay[kind + "_replies"] += 1
+        elif b"Git fetch phase completed" in line:
+            match = re.search(rb'route="(local|forwarded)" phase="(\w+)" elapsed_us=(\d+)', line)
+            if not match or match[2].decode() not in phases:
+                raise ValueError("Unknown Git fetch phase event")
+            route, phase = match[1].decode(), match[2].decode()
+            samples.setdefault(route, {}).setdefault(phase, []).append(int(match[3]) / 1000)
+    if not any(phases.intersection(timing) for timing in samples.values()):
+        raise RuntimeError("No fetch phase samples. Check the server binary and tracing settings")
+    result = {}
+    routes = samples.keys() | producers.keys() | generated.keys()
+    if relay:
+        routes.add("forwarded")
+    for route in sorted(routes):
+        counts = producers.get(route, Counter())
+        total = sum(counts.values())
+        timings = {phase: dict(count=len(values), ms=percentiles(values))
+                   for phase, values in samples.get(route, {}).items()}
+        result[route] = dict(producers=total, classes=counts, phases=timings,
+                             candidate_fraction=counts["candidate"] / total if total else None)
+        if route in generated:
+            result[route]["generated"] = generated[route]
+        if route in preflight:
+            result[route]["preflight"] = preflight[route]
+        if route in paired:
+            result[route]["selection_cost"] = paired[route]
+        if route == "forwarded" and relay:
+            result[route]["small_replies"] = relay
+    return result
+
+
+def assembly_phases(lines):
+    """Aggregate stage timings across both nodes. Dispatch includes worker time."""
+    phases = {
+        b"Git registration wait": ("registration_wait",),
+        b"Git response staging": ("stage_create", "peer_read", "stage_write"),
+        b"Git snapshot retained": ("owner_proof", "encode", "retention"),
+        b"Git snapshot checkpoint": ("barriers", "freshness", "checkpoint"),
+        b"Git peer discovery finished": ("placement",),
+        b"Git peer returned headers": ("dispatch",),
+        b"Git worker admitted offer": ("admission", "confirm"),
+        b"Git worker adopted claim": ("worker_proof", "adopt"),
+        b"Git worker generated pack": ("reopen", "pack"),
+        b"Git worker checked owner": ("worker_recheck",),
+        b"Git response verified": ("transfer", "verify"),
+    }
+    samples = {}
+    for line in lines:
+        for label, fields in phases.items():
+            if label not in line:
+                continue
+            for field in fields:
+                value = re.search(rb"\b" + field.encode() + rb"_us=(\d+)\b", line)
+                if not value:
+                    raise ValueError(f"Missing assembly timing for {field}")
+                name = "reuse" if field == "adopt" and b"reused=true" in line else field
+                samples.setdefault(name, []).append(int(value[1]) / 1000)
+            break
+    return {name: dict(count=len(values), ms=percentiles(values)) for name, values in samples.items()}
+
+
+def assembly_trace(lines, routes, *, required):
+    """Count owner and worker events in the same window as the producers, without job or repository IDs."""
+    events = Counter()
+    for line in lines:
+        if b"Git assembly event" not in line:
+            continue
+        outcome = re.search(rb'\boutcome="(offered|accepted|completed_remote|refused|rebuilt_local|worker_cancelled)"', line)
+        if not outcome:
+            raise ValueError("Unknown Git assembly event")
+        events[outcome[1].decode()] += 1
+    if required:
+        # A warm cache hit has no producer. Require a cold generation and
+        # account for every producer, including a failed or local attempt.
+        total = sum(route["producers"] for route in routes.values())
+        expected = Counter(offered=total, accepted=total, completed_remote=total)
+        if (not total or events != expected
+                or any(route["producers"] != route["classes"].get("candidate", 0)
+                       or route["producers"] != route.get("generated", {}).get("packs", 0)
+                       or route["producers"] != route.get("preflight", {}).get("encoded", 0)
+                       for route in routes.values())):
+            raise RuntimeError(f"Expected every pack producer to complete remotely, producers={total}, events={dict(events)}")
+    return events
+
+
+def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anonymous=False, trace=None):
     """One new commit per burst. Exclude setup, publication and verification from client timings."""
     clients = [f"reader-{readers}-{i}" for i in range(readers)]
     # Suppress the configured helper only for readers. A private repository
@@ -355,6 +505,9 @@ def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anony
             git("-C", "seed", "commit", "-m", f"change {i}")
             expected = git("-C", "seed", "rev-parse", "HEAD")
             git("-C", "seed", "push", url, "main")
+            if i == 1 and trace is not None:
+                # Exclude initial clones and the first warmup burst.
+                start_offset = os.fstat(trace.fileno()).st_size
             entered = time.time()
             spans = list(pool.map(read, clients))
             if i:
@@ -381,6 +534,11 @@ def read_level(git, home, url, strategy, readers, rounds, traffic=None, *, anony
         if len(uploads) < len(durations):
             raise RuntimeError("Missing upload-pack responses in the proxy log")
         metrics.update(upload_pack_http_200=len(uploads), upload_pack_ms=percentiles(uploads))
+    if trace is not None:
+        length = os.fstat(trace.fileno()).st_size - start_offset
+        lines = os.pread(trace.fileno(), length, start_offset).splitlines()
+        metrics["fetch_trace"] = fetch_trace(lines)
+        metrics["assembly_phases"] = assembly_phases(lines)
     return metrics
 
 
@@ -431,7 +589,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
     for writers in args.writers:
         if args.strategy in ("fetch", "pull"):
             metrics = read_level(git, home, url, args.strategy, writers, args.read_rounds, traffic,
-                                 anonymous=args.public_reads)
+                                 anonymous=args.public_reads, trace=log if args.trace_fetch else None)
             print(json.dumps(dict(target=name, strategy=args.strategy, **metrics)), flush=True)
             continue
         output = home / f"result-{writers}.json"
@@ -460,6 +618,7 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         if args.strategy == "branch":
             # Proxy completions approximate the timed window.
             http["receive_slices"] = receive_slices(git_requests, window[0] + args.warmup, args.seconds)
+        metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         counts = None
         if log is not None:
             end = traffic.counts.copy()
@@ -470,6 +629,11 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
             groups = accepted_groups(lines)
             counts = dict(end - before)
             counts.update(server_events(lines))
+            if args.trace_fetch:
+                metrics["fetch_trace"] = fetch_trace(lines)
+                metrics["assembly_phases"] = assembly_phases(lines)
+                metrics["assembly_events"] = assembly_trace(
+                    lines, metrics["fetch_trace"], required=args.require_remote_assembly)
             durations = traffic.storage_ms[storage_start:]
             counts["storage_ms"] = percentiles(durations) if durations else []
             # Even an idle node renews its lease, so a long gap is a stall.
@@ -480,7 +644,6 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
                 time.sleep(args.settle_seconds)
                 counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
             counts.update(push_costs(counts, groups))
-        metrics = {k: v for k, v in result.items() if isinstance(v, (int, float))}
         if args.strategy == "session":
             metrics["clones_per_sec"] = result.get("clone_ok", 0) / result["window_sec"]
         metrics["nodes"] = args.nodes if name in ("crab", "enroute-fleet") else 1
@@ -669,6 +832,8 @@ def hosted(root, env, binary, *, scenario, run_client, args):
                                       "crab_server::server::http::owner=debug,cellule::actor=info")
     if args.append_requests is not None:
         env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
+    if args.trace_fetch:
+        env["RUST_LOG"] += ",crab_server::git::assembly=debug,crab_remote_git::pack=debug"
     if args.trace_replication or args.append_requests is not None:
         env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
     with (
@@ -740,6 +905,10 @@ if __name__ == "__main__":
     parser.add_argument("--storage-delay-ms", type=int,
                         help="Crab only. Delay S3 responses locally. Use 0 to measure the extra proxy alone")
     node_options(parser)
+    parser.add_argument("--trace-fetch", action="store_true",
+                        help="Trace Crab pack producers and owner phases in a separate diagnostic run")
+    parser.add_argument("--require-remote-assembly", action="store_true",
+                        help="Trace one cold Crab clone level and reject missing or local pack generation")
     parser.add_argument("--trace-replication", action="store_true",
                         help="Record Cellule replication timings on a separate diagnostic run")
     parser.add_argument("--append-requests", type=int, choices=(1, 2, 4, 8), help=argparse.SUPPRESS)
@@ -749,6 +918,16 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.storage_delay_ms is not None and args.storage_delay_ms < 0:
         parser.error("--storage-delay-ms cannot be negative")
+    if args.require_remote_assembly:
+        if (args.targets != ["crab"] or args.nodes < 2 or args.strategy != "clone"
+                or args.clone_depth != 0 or args.warmup or len(args.writers) != 1):
+            parser.error("--require-remote-assembly requires only crab, at least two nodes, one writer level, "
+                         "--strategy clone --clone-depth 0 --warmup 0")
+        args.trace_fetch = True
+    if args.trace_fetch and ("crab" not in args.targets or args.strategy not in ("fetch", "pull", "clone", "session")):
+        parser.error("--trace-fetch requires a Crab fetch, pull, clone or session workload")
+    if args.trace_fetch and args.strategy in ("clone", "session") and args.warmup:
+        parser.error("Use --warmup 0 to keep ForgeMark warmup requests out of --trace-fetch")
     if args.public_reads and args.strategy not in ("fetch", "pull"):
         parser.error("--public-reads requires fetch or pull")
     if not __debug__ or min(args.writers) < 1 or args.seconds < 1 or args.nodes < 1 or args.read_rounds < 1 or min(

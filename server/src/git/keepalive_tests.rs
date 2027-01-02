@@ -65,6 +65,21 @@ async fn empty_packets_precede_a_slow_pack() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_broken_reply_cancels_and_drains_the_build() {
+    let (mut writer, reader) = tokio::io::duplex(1);
+    drop(reader);
+    let cancel = CancellationToken::new();
+    let drained = std::cell::Cell::new(false);
+    let work = async {
+        cancel.cancelled().await;
+        tokio::task::yield_now().await;
+        drained.set(true);
+    };
+    let result = during(&mut writer, b"head", Some(DATA), &cancel, work).await;
+    assert!(result.is_err() && drained.get());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_client_that_does_not_read_holds_up_no_work() {
     let (mut writer, _reader) = tokio::io::duplex(1);
     let built = std::cell::Cell::new(false);

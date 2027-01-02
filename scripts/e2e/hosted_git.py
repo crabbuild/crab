@@ -212,7 +212,7 @@ def destination_proxy(recovered_endpoint, endpoint, bucket):
 
 def hosted_round_trip(root, env, binary, *, scenario=None, run_client=subprocess.run,
                       benchmark=None, observe=None, server_stderr=subprocess.DEVNULL, nodes=1,
-                      disk_gib=32, durability=None):
+                      disk_gib=32, durability=None, recovery=None):
     durability_setting = f'durability = "{durability}"' if durability else ""
     with contextlib.ExitStack() as stack:
         def run(*args, cwd=root, data=None):
@@ -573,22 +573,26 @@ state_key_file = "{root}/state"
             benchmark(root, env, browser, credential, restart)
             return
         credential = browser.sign_in(issuer, origin)
+        if recovery:
+            if nodes != 1:
+                raise ValueError("Cold recovery requires a single Bucket owner")
+            return recovery(root, env, browser, credential, app)
         if scenario == "interop":
             def migrate(phase, generation=None):
                 return hosted_interop.migrate(root, run, phase, generation)
 
-            def restore(tips):
+            def restore(tips, witness, tag):
+                # No graceful drain or Cell replay can complete the acknowledged push.
+                app.kill()
+                assert app.wait(timeout=120) < 0
                 assert tips[0] == initial
-                app.terminate()
-                assert app.wait(timeout=120) == 0
-                # SIGTERM preserves ownership. Allow SERVING_LEASE in
-                # cells/runtime.rs to expire before starting an offline writer.
+                # Allow the dead owner's serving lease to expire before adoption.
                 expires = time.monotonic() + 10
-                hosted_interop.offline(root, run, tips, env["AWS_ENDPOINT_URL"], recovered_endpoint)
+                hosted_interop.offline(root, run, tips, witness, tag, env["AWS_ENDPOINT_URL"], recovered_endpoint)
                 time.sleep(max(0, expires - time.monotonic()))
-                hosted_interop.rebuild(run, server, env["AWS_ENDPOINT_URL"], original)
                 # Restore the catalog and Cells from the same object root on an empty disk.
                 configure(primary, public, private, root / "replacement")
+                hosted_interop.rebuild(run, server, env["AWS_ENDPOINT_URL"], original)
                 serve()
 
             return exercise(root, env, browser, credential, scenario=scenario,

@@ -26,6 +26,7 @@ to see what stays fixed during a read. Then compare
 | Document | Scope |
 |----------|-------|
 | [Crab Server](../../server/docs/architecture.md) | Managed repositories, client access, authorization, and publication |
+| [Git hosting implementation plan](crab-server-git-hosting-plan.md) | Standalone recovery after push, hot repository scaling and Gitaly performance gates |
 | [Rust workspace migration plan](rust-workspace-migration.md) | Product directories, shared tooling, crate extraction and build measurements |
 | [Organizations and teams](../../server/docs/organizations.md) | Team grants, automation credentials, and organization audit history |
 | [Client compatibility](../../server/docs/github-api.md) | Supported GitHub CLI commands and GitHub API boundaries |

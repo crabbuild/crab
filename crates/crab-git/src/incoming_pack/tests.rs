@@ -365,6 +365,105 @@ fn generated_corruption_fails_full_and_delta_preparation_without_retaining_outpu
 }
 
 #[test]
+fn staged_verification_needs_no_second_pack_and_releases_scratch() {
+    let temp = tempfile::tempdir().unwrap();
+    let body = b"hello";
+    let mut file = Cursor::new(pack(&[(Header::Blob, body.to_vec())]));
+    let expected = object_id(Kind::Blob, body);
+    // Two five-byte spools fit, but another copy of the wire pack cannot.
+    let space = ScratchSpace::new(temp.path(), 10);
+    for _ in 0..2 {
+        let hash = verify_staged(&mut file, &space, limits(), &[expected], || false).unwrap();
+        assert_eq!(
+            hash.as_bytes(),
+            &file.get_ref()[file.get_ref().len() - 20..]
+        );
+    }
+    let denied = ScratchSpace::new(temp.path(), 4);
+    assert!(verify_staged(&mut file, &denied, limits(), &[expected], || false).is_err());
+    assert_eq!(entries(temp.path()), 0);
+}
+
+#[test]
+fn staged_verification_hashes_the_exact_body_once_even_on_short_reads() {
+    struct Short {
+        file: Cursor<Vec<u8>>,
+        read: usize,
+    }
+    impl Seek for Short {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.file.seek(pos)
+        }
+    }
+    impl Read for Short {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let len = out.len().min(7);
+            let n = self.file.read(&mut out[..len])?;
+            self.read += n;
+            Ok(n)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = vec![7; 128 * 1024];
+    let ids = [object_id(Kind::Blob, &data), object_id(Kind::Tree, &[])];
+    // Exactly one inflated spool fits. Reversing the selection is legal.
+    let space = ScratchSpace::new(temp.path(), data.len() as u64);
+    let bytes = pack(&[(Header::Tree, vec![]), (Header::Blob, data)]);
+    let mut input = Short {
+        file: Cursor::new(bytes),
+        read: 0,
+    };
+    verify_staged(&mut input, &space, limits(), &ids, || false).unwrap();
+    assert_eq!(input.read, input.file.get_ref().len());
+    assert!(verify_staged(&mut input, &space, limits(), &[ids[0]; 2], || false).is_err());
+    *input.file.get_mut().last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        verify_staged(&mut input, &space, limits(), &ids, || false),
+        Err(IncomingPackError::Invalid("pack checksum mismatch"))
+    ));
+}
+
+#[test]
+fn staged_spill_keeps_exact_ids_and_releases_scratch_after_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let space = ScratchSpace::new(temp.path(), 40 << 20);
+    let mut budget = limits();
+    budget.max_inflated_bytes = 17 << 20;
+    let blobs: Vec<_> = (0..17).map(|i| (Header::Blob, vec![i; 1 << 20])).collect();
+    let mut ids: Vec<_> = blobs
+        .iter()
+        .map(|(_, data)| object_id(Kind::Blob, data))
+        .collect();
+    let mut file = Cursor::new(pack(&blobs));
+    verify_staged(&mut file, &space, budget, &ids, || false).unwrap();
+    ids[16] = object_id(Kind::Blob, b"other");
+    assert!(verify_staged(&mut file, &space, budget, &ids, || false).is_err());
+    assert_eq!(entries(temp.path()), 0);
+}
+
+#[test]
+fn staged_verification_requires_exact_unique_ids_and_charges_delta_results() {
+    let temp = tempfile::tempdir().unwrap();
+    let base = object_id(Kind::Blob, b"a");
+    let tip = object_id(Kind::Blob, b"ab");
+    let delta = append(b"a", b'b');
+    let mut budget = limits();
+    budget.max_inflated_bytes = delta.len() as u64 + 3;
+    let mut file = Cursor::new(pack(&[
+        (Header::RefDelta { base_id: base }, delta),
+        (Header::Blob, b"a".to_vec()),
+    ]));
+    let space = ScratchSpace::new(temp.path(), limits());
+    verify_staged(&mut file, &space, budget, &[base, tip], || false).unwrap();
+    assert!(verify_staged(&mut file, &space, budget, &[base, base], || false).is_err());
+    budget.max_inflated_bytes -= 1;
+    assert!(matches!(
+        verify_staged(&mut file, &space, budget, &[base, tip], || false),
+        Err(IncomingPackError::Limit("total inflated bytes"))
+    ));
+}
+
+#[test]
 fn resolves_forward_ref_deltas_and_cleans_private_spools() {
     let temp = tempfile::tempdir().unwrap();
     let ref_delta = |base: &[u8], byte| {

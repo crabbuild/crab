@@ -503,14 +503,34 @@ The owner uploads most checkpoints and packs itself and keeps a copy at once. Th
 [browse indexes](docs/browse-projection.md#what-does-a-server-keep-of-the-index) and the
 versions of a file that somebody blames are in the same file.
 
-[Identical fetches](src/git/clones.rs) of one process share a pack. Its key names
-the wants, depth and filter, not the refs, so a push to another branch doesn't
-end the sharing.
+[Identical fetches](src/git/clones.rs) on one process can share a pack.
+Every client still proves it can see its wants. Scoped requests and pinned
+imports build their own packs.
+Disconnected waiters leave independently. A waiter that becomes the
+producer drains its storage work before giving up the build.
 
-- For a client with complete history, the key also names every commit that the
-  client says it has. Each request still negotiates on its own.
-- Clients with shallow or partial history, or that name refs to leave out,
-  always get a pack of their own.
+- A clone key names the placement, wants, depth, filter and relevant tags.
+  An unrelated branch update can leave that key unchanged.
+- An incremental fetch also binds the captured repository identity, haves
+  and thin-pack mode. Each client negotiates its own acknowledgments.
+- Clients with shallow history or named exclusions get their own packs.
+
+When [tracing fetches](../docs/architecture/crab-server-git-hosting-plan.md#measure-local-pack-generation),
+the owner checks which explicit selections can travel to a worker.
+It binds the object list to the admitted epoch, placement, repository and
+settled capture. Version hints can refer only to objects in that list.
+This check runs locally. The opt-in
+[retention qualification build](../docs/architecture/crab-server-git-hosting-plan.md#qualify-retained-assembly-locally)
+uses a bounded snapshot containing the root, committed heads and selection.
+After both GC barriers validate, the worker takes over a private reader
+claim by conditional renewal. It reopens immutable sources under its own
+pin, even across repacking. A changed Cell owner invalidates the result.
+With an [eligible peer](../docs/architecture/crab-server-git-hosting-plan.md#qualify-authenticated-dispatch),
+the worker confirms a one-use job with the current Cell owner over mutual
+TLS and streams the pack to private staging. The owner verifies every
+reconstructed ID against its selection before sharing those bytes. Each
+waiter rechecks repository access and Cell authority before delivery.
+Default builds omit these management routes and create no new claims.
 
 A client whose own request builds a pack of more than 8 MiB gets it
 [while the rest is written](../crates/crab-remote-git/REFERENCE.md#send-a-large-pack-while-it-is-written).
@@ -528,11 +548,24 @@ A finished pack stays for five minutes. It gives way at once to a push or a
 fetch that needs its disk space. At most 64 packs stay, and those of updates
 leave first.
 
-A node also keeps the small shared replies that it relays. It names the tag
-of its copy when it relays the same request again. The owner still checks each
-request and selects its pack. It answers with the tag alone if its own reply has
-the same one, and the node sends its copy. The tag is a digest of the whole
-reply, so a copy never outlives a change of what the client may get.
+A node can [retain small shared replies](src/git/replies.rs) for five
+minutes. The reply cache checks age on lookup, holds at most 256 entries
+and charges memory until the last reader releases the bytes. An impossible
+reservation leaves existing replies intact.
+
+Each relayed fetch still goes to the owner for authorization and selection.
+When a peer asks, the owner computes a BLAKE3 digest over the entire framed
+reply, including the final flush. Ingress verifies the announced length and
+digest before retaining a new copy. A matching tag on a successful empty
+response lets ingress deliver a copy it already verified. The tag grants
+no access on its own. Replies without a verifiable tag, length or available
+memory pass through without being cached.
+
+Concurrent requests can wait once for ingress to verify a matching reply
+and once for the owner to frame the same shared pack and response prefix.
+Each wait has a 10 ms budget. A process tracks up to 256 pending keys.
+On a miss or timeout the request proceeds independently. Releasing the
+producer wakes its waiters even when the producer disconnects.
 
 Native dataset projections share eight slots across the deployment, through
 leases beneath `.crab/http-server/v1/admission`. Each process limits its share
@@ -1082,7 +1115,7 @@ Managed branch moves leave optional run folding to background checkpoints.
 still enforces the 64-segment limit and uploads each recovery leaf.
 
 The object store remains authoritative for committed Git refs, Xet and LFS.
-Logged pushes reach it shortly after their reply.
+Git success waits for publication there, including for logged pushes.
 Retain the full storage root including shared Xet objects. Pending decisions
 and collaboration still require durable Cellar data. A copy of the Git prefix
 alone cannot restore a managed service.
@@ -1098,24 +1131,27 @@ in place of a ref name. Mixed peers reject mismatched command inputs.
 ### Log branch and tag pushes in the Cell
 
 [The push log](src/git/receive/push_log/mod.rs) commits a push in the
-Repository Cell before publishing its Git refs and capsules. By default,
-Cellule stores the transaction in the bucket before Git gets its answer.
+Repository Cell before publishing its Git refs and capsules. Cellule owns the
+decision. The installer proves that a direct reader can see the result.
 
 ```text
 git push
   → validate, then prepare one leaf and note the refs it moves
   → append both to the Repository Cell with the push's side effects
   → show the push in the owner's live view
-  → reply to Git
-       ⋮  up to a second later, for all pushes accepted by then
   → worker stores successive pushes of a branch as one run,
     then moves each ref head once
+  → confirm installation through the accepted sequence
+  → reply to Git
 ```
 
-An open log makes no storage request for refs, leases, GC checks or policy
-before the reply. Only Cellar's own durability remains.
+The push releases its ref locks and preparation slot before waiting. It
+watches the same session's installed prefix. A later independent write can
+finish first. A gap, closed session or disconnect cannot prove installation.
+If the reply is lost, the decision still stands. A retry that finds a logged
+receipt settles the log before returning success.
 
-| `cells.durability` | What proves the push before the reply |
+| `cells.durability` | What commits the Cell decision before Git publication |
 | --- | --- |
 | `bucket` (default), or a node without followers | One Cellule group commit in object storage, shared by concurrent pushes |
 | `fleet` with followers | The required follower flushes or bucket publication |
@@ -1233,8 +1269,13 @@ behind it. They are then checked again, but the append keeps what it filed.
 
 #### Share storage writes
 
-The worker collects pushes for up to a second. It starts sooner once 256 pushes
-or 8 MiB wait, or when a direct publication or maintenance needs them.
+An accepted push wakes the worker for its sequence. The worker installs
+ready entries together. Pushes arriving during a write share the next batch.
+
+Before returning any result, the sender checks that the Cell returned one
+outcome per push. Each accepted sequence must be unique within the group
+and newer than that push's observed position. A malformed reply leaves
+the commit uncertain, so each caller resolves its transaction by identity.
 
 | Waiting pushes | Writes to object storage |
 | --- | --- |
@@ -1392,7 +1433,7 @@ rules and the auto-merge setting, and the append compares both.
 | --- | --- |
 | The Cell refuses an append | Nothing committed. The push is checked again and retried, or published directly |
 | An append gets no answer | The session ends. Its worker installs what committed, and the receipt answers the push |
-| Object storage fails after replies | Pushes keep committing until 4,096 of them, or 32 MiB of their leaves, wait for the worker besides those that it is writing. Later pushes then wait up to 30 seconds for room |
+| Object storage fails after a Cell decision | Success waits for installation. The worker retries. A disconnected client can have an uncertain outcome |
 | The owner stops or crashes | The next owner reads the whole log from the Cell, finds which of its heads the origin shows, and installs the rest |
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 

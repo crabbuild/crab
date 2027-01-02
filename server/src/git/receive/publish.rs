@@ -661,6 +661,8 @@ async fn run_request(
     }
     let (access, _) = writer(server, principal, &entry).await?;
     if request.updates.is_empty() && !request.absent.is_empty() {
+        // The live view can already hide a deletion that the origin still lacks.
+        let _direct = fence::hold_refs(server, &entry).await?;
         let refs = entry.ref_oids(&request.absent).await?;
         if let Err(error) = confirm_absent(&refs, &request.absent) {
             return report_rejection(server, principal, &request, error).await;
@@ -1196,6 +1198,7 @@ fn sends_publication_webhook(
 struct RefMutation<'a> {
     fence: Option<Fence>,
     log: Option<Turn>,
+    installation: &'a mut Option<push_log::Installation>,
     writers: &'a GcWriters,
     updates: &'a [crab_git::receive_plan::RefUpdate],
     previous: &'a crab_read::capsule_protocol::CapsuleRepositoryView,
@@ -1472,6 +1475,13 @@ async fn publish_attempt(
         && may_have_committed(&view, &request.updates).await?
         && committed_request(server, entry, &request.updates, plan).await?
     {
+        // FindRequest includes uninstalled entries. A repeated wire request
+        // has no original wait handle, so settle before reporting its receipt.
+        if let Some(turn) = attempt.log.take() {
+            let epoch = turn.epoch();
+            drop(turn);
+            entry.push_log.settle(server, entry, epoch).await?;
+        }
         let trigger = maintenance_after(entry, &request.updates, logged);
         return report_committed(server, entry, request, Some(trigger), logged).await;
     }
@@ -1663,7 +1673,9 @@ async fn publish_attempt(
     let closing_ref = tracks_issue_closures(server, principal, &request.updates)
         .then(|| updated_default(&request.updates, view.head()))
         .flatten();
+    let mut installation = None;
     let mut mutation = RefMutation {
+        installation: &mut installation,
         fence: attempt.fence,
         log: attempt.log,
         writers,
@@ -2061,6 +2073,11 @@ async fn publish_attempt(
         Some(maintenance_after(entry, &request.updates, logged))
     };
     let bytes = report_committed(server, entry, request, trigger, logged).await?;
+    // The Cell decision can wake readers and maintenance immediately. Hold
+    // the wire reply until a standalone CLI can recover the push as well.
+    if let Some(installation) = installation {
+        installation.confirm(cancel).await?;
+    }
     // Imports, cross-repository copies and initial HEAD retargets can
     // involve writes outside this capsule's visibility proof. Pushes in the
     // log share a pin that outlives them.
@@ -2118,7 +2135,8 @@ async fn report_committed(
     maintenance: Option<MaintenanceTrigger<'_>>,
     logged: bool,
 ) -> Result<Vec<u8>> {
-    // Every caller has durable visibility proof. Invalidate before replying.
+    // The decision is final. Logged callers still have to confirm installation
+    // before sending these bytes to Git.
     // Fresh Git reads verify their own snapshot and the maintenance worker
     // opens its own view, so reopening here only prolongs the writer leases.
     entry.invalidate().await;
@@ -2811,7 +2829,7 @@ async fn commit_authorized(
                 let commit = turn
                     .append(server, entry, push, cancel, authorization, granted)
                     .await;
-                let accepted = matches!(commit, Ok(Commit::Accepted));
+                let accepted = matches!(commit, Ok(Commit::Accepted(_) | Commit::Recovered));
                 *slot = Some(commit);
                 if accepted {
                     Ok(())
@@ -2825,7 +2843,8 @@ async fn commit_authorized(
             Some(Ok(Commit::Direct)) => return Err(ReceiveError::Direct),
             Some(Ok(Commit::Moved(hold))) => return Err(ReceiveError::Moved(hold)),
             Some(Err(error)) => return Err(error),
-            Some(Ok(Commit::Accepted)) | None => {}
+            Some(Ok(Commit::Accepted(proof))) => *mutation.installation = Some(proof),
+            Some(Ok(Commit::Recovered)) | None => {}
         }
         outcome
     } else if let Some(fence) = &mutation.fence

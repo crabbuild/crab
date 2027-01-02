@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, KeptRun, PushLog, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, PushLog, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -28,15 +28,6 @@ use crate::{
     repository::views::{LastViews, Opened},
 };
 
-/// Collects pushes, so that several share a run and a conditional head write.
-///
-/// Until then only the nodes of the log hold them. That is the case anyway until the
-/// Cell flushes to object storage, which takes longer.
-const LINGER: Duration = Duration::from_secs(1);
-/// Enough pushes to install without waiting for more. The rest of the room takes those
-/// that arrive meanwhile.
-const BATCH: usize = 256;
-const BATCH_BYTES: usize = ROOM_BYTES / 4;
 /// Time without a push after which the log ends, and without a Git read after which
 /// reads no longer keep the session open.
 pub(super) const IDLE: Duration = Duration::from_secs(10);
@@ -312,10 +303,9 @@ impl Worker {
     async fn serve(&mut self) -> Result<()> {
         while let Some(step) = self.next().await {
             match step {
-                Step::Install => {
-                    self.linger().await;
-                    self.install_accepted().await?;
-                }
+                // Each accepted entry already has a pusher waiting for installation.
+                // Drain the ready batch now. New arrivals share the following write.
+                Step::Install => self.install_accepted().await?,
                 Step::Rebase(root) => {
                     if let Err(error) = self.rebase(VIEW_BYTES).await {
                         // The current view stays valid. It only counts more leaves.
@@ -476,18 +466,6 @@ impl Worker {
             tracing::warn!(%error, "Git push log could not read its GC gates");
             false
         })
-    }
-
-    async fn linger(&self) {
-        let mut changes = self.session.progress.subscribe();
-        let enough = changes.wait_for(|progress| {
-            progress.closing
-                || progress.wanted > progress.applied
-                || progress.rebased < progress.roots
-                || progress.entries.len() >= BATCH
-                || progress.bytes >= BATCH_BYTES
-        });
-        let _ = tokio::time::timeout(LINGER, enough).await;
     }
 
     /// Install the entries accepted so far. Only this worker removes them.
