@@ -15,7 +15,7 @@ import qualify_forgemark
 from benchmark_forgemark import (
     accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
     offline_branch_history, receive_slices, server_events, stock_sessions, storage_delay, successful_level,
-    verify_branch_progress,
+    continuous_pushes, verify_branch_progress, verify_commits,
 )
 from benchmark_hosted_git import Traffic
 from hosted_git import port
@@ -76,8 +76,22 @@ class PushCostsTest(unittest.TestCase):
                 self.assertEqual(args[2], "ls-remote")
                 return b"\n".join(oid + b"\t" + ref for ref, oid in heads.items())
 
-        verified = push_stock_branches(git, "test", [2, 2], refs_per_push=257)
+        verified = push_stock_branches(git, "test", [2, 2], set(), refs_per_push=257)
         self.assertEqual(len(set(verified)), 1 + 4 * 257)
+
+    def test_failed_burst_retains_each_successful_push_for_offline_recovery(self):
+        def git(*args):
+            if args[2] == "rev-parse":
+                return b"seed"
+            if args[2] == "commit-tree":
+                return args[-1].split("/")[-1].encode()
+            if args[2] == "push" and args[-1].startswith("topic-1-0:"):
+                raise RuntimeError("rejected")
+
+        commits = set()
+        with self.assertRaisesRegex(RuntimeError, "1/2 concurrent pushes failed"):
+            push_stock_branches(git, "test", [2], commits)
+        self.assertEqual(commits, {b"seed", b"topic-1-1"})
 
     def test_git_failures_distinguish_advertisement_and_receive_without_logging_paths(self):
         traffic = Traffic()
@@ -125,6 +139,13 @@ class PushCostsTest(unittest.TestCase):
             "capture": [5] * 3, "capture_fsync": [1.2] * 3, "capture_write": [2.7] * 3, "ship": [9] * 3,
             "follower_fsync": [3.75] * 3, "follower_rtt": [7] * 3,
         })
+
+    def test_checkpoint_capture_is_separate_from_cell_capture_and_rebase(self):
+        events = server_events([
+            b'Git checkpoint phase completed phase="capture" elapsed_ms=190',
+            b"Git push log moved to the origin's current runs kept_bytes=120 elapsed_ms=300",
+        ])
+        self.assertEqual(events["phase_max_ms"], {"checkpoint_capture": 190, "rebase": 300})
 
     def test_a_successful_mirror_does_not_hide_a_fenced_replica(self):
         def round_trip(*args, server_stderr, **kwargs):
@@ -202,6 +223,42 @@ class PushCostsTest(unittest.TestCase):
         self.assertEqual(push_costs({}, groups),
                          dict(active_requests=0, total_requests=0, total_puts=0,
                               grouped_receives=7, group_commits=3))
+
+
+class ContinuousPushTest(unittest.TestCase):
+    def test_a_failed_writer_keeps_prior_acknowledgments_for_recovery(self):
+        def git(*cmd):
+            return b"seed"
+
+        class Client:
+            def push(self, parent):
+                if parent == b"seed":
+                    return b"first", time.monotonic()
+                raise RuntimeError("second push failed")
+
+            def close(self):
+                pass
+
+        tips, commits, metrics, error = continuous_pushes(git, "unused", 1, 0, 10, stream=lambda ref: Client())
+        self.assertRegex(str(error), "second push failed")
+        self.assertIn(b"first\trefs/heads/writer-0", tips)
+        self.assertEqual(commits, {b"seed", b"first"})
+        self.assertEqual(metrics["acknowledged"], 1)
+
+    def test_a_matching_tip_cannot_hide_a_missing_intermediate_commit(self):
+        with self.assertRaisesRegex(AssertionError, "lost 1"):
+            verify_commits(lambda *cmd: b"seed\ntip\n", {b"seed", b"middle", b"tip"})
+
+    def test_a_rejected_push_is_not_an_acknowledgment_even_with_http_200(self):
+        from git_push_stream import PushStream
+
+        with patch("git_push_stream.HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [b"report-status", b"000eunpack ok\n0018ng refs/heads/a bad\n0000"]
+            client = PushStream("https://localhost/repo", b"fixture", None, "refs/heads/a")
+            with self.assertRaisesRegex(RuntimeError, "successful report"):
+                client.push(b"0" * 40)
 
 
 class BranchProgressTest(unittest.TestCase):

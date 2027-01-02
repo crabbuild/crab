@@ -5,7 +5,7 @@ The default strategy pushes branches. Clone and session read a seeded base branc
 import argparse
 from bisect import bisect_right
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +17,7 @@ import re
 import secrets
 import shutil
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -26,7 +27,9 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 
+from benchmark_git_origin import Origin
 from benchmark_hosted_git import Traffic, counted_storage, percentiles
+from git_push_stream import PushStream
 from hosted_git import certificates, hosted_round_trip, isolated_client, port
 from run_serverless_git_rustfs import main
 
@@ -235,6 +238,11 @@ def server_events(lines):
         elif b"accepted Git pushes reached the origin" in line:
             installs[int(number(rb"entries", line))] += 1
             phases.setdefault("origin", []).append(number(rb"elapsed_ms", line))
+        elif b"Git push log moved to the origin's current runs" in line:
+            phases.setdefault("rebase", []).append(number(rb"elapsed_ms", line))
+        elif b"Git checkpoint phase completed" in line:
+            phase = re.search(rb'phase="(\w+)"', line)[1].decode()
+            phases.setdefault(f"checkpoint_{phase}", []).append(number(rb"elapsed_ms", line))
         elif b"Repository owner confirmed" in line:
             # A replica that forwards a request and the owner that serves it
             # each confirm the owner once.
@@ -327,17 +335,19 @@ def offline_branch_history(git, expected):
     return dict(offline_writer_commits=retained, superseded_writer_commits=superseded)
 
 
-def push_stock_branches(git, url, writers, refs_per_push=1):
+def push_stock_branches(git, url, writers, commits, refs_per_push=1):
     """Check the actual client OIDs after each burst, including Git process startup in timings."""
     tree = git("-C", "seed", "rev-parse", "HEAD^{tree}").strip()
-    expected = [git("-C", "seed", "rev-parse", "HEAD").strip() + b"\trefs/heads/main"]
+    seed = git("-C", "seed", "rev-parse", "HEAD").strip()
+    commits.add(seed)
+    expected = [seed + b"\trefs/heads/main"]
     for burst, count in enumerate(writers, 1):
         updates = []
         for agent in range(count):
             ref = f"refs/heads/load{count}/topic-{burst}-{agent}"
             oid = git("-C", "seed", "commit-tree", tree, "-p", "HEAD", "-m", ref).strip()
             refs = [ref] + [f"{ref}-{i}" for i in range(1, refs_per_push)]
-            updates.append([f"{oid.decode()}:{name}" for name in refs])
+            updates.append((oid, [f"{oid.decode()}:{name}" for name in refs]))
             expected.extend(oid + b"\t" + name.encode() for name in refs)
         barrier = threading.Barrier(count, timeout=60)
 
@@ -348,7 +358,8 @@ def push_stock_branches(git, url, writers, refs_per_push=1):
             return round(1000 * (time.monotonic() - started), 3)
 
         with ThreadPoolExecutor(max_workers=count) as pool:
-            attempts = [pool.submit(push, update) for update in updates]
+            attempts = {pool.submit(push, update): oid for oid, update in updates}
+        commits.update(oid for task, oid in attempts.items() if task.exception() is None)
         errors = Counter(str(f.exception()) for f in attempts if f.exception() is not None)
         if errors:
             raise RuntimeError(f"Burst {burst}: {sum(errors.values())}/{count} concurrent pushes failed: {dict(errors)}")
@@ -357,6 +368,75 @@ def push_stock_branches(git, url, writers, refs_per_push=1):
         print(json.dumps(dict(burst=burst, writers=count, verified_push_ms=[f.result() for f in attempts])),
               flush=True)
     return sorted(expected)
+
+
+def continuous_pushes(git, url, writers, warmup, seconds, *, stream=None):
+    """Push uninterrupted fast-forward chains. Keep each client OID even if another writer fails."""
+    tree = git("-C", "seed", "rev-parse", "HEAD^{tree}").strip()
+    seed = git("-C", "seed", "rev-parse", "HEAD").strip()
+    histories = {f"refs/heads/writer-{i}": [] for i in range(writers)}
+    start = None
+
+    def begin():
+        nonlocal start
+        start = time.monotonic() + warmup
+
+    barrier = threading.Barrier(writers, action=begin, timeout=60)
+    stop = threading.Event()
+
+    def write(ref, history):
+        parent = seed
+        client = stream(ref) if stream else None
+        try:
+            barrier.wait()
+            while not stop.is_set() and time.monotonic() < start + seconds:
+                if client:
+                    oid, sent = client.push(parent)
+                else:
+                    oid = git("-C", "seed", "commit-tree", tree, "-p", parent, "-m", ref).strip()
+                    sent = time.monotonic()
+                    if sent >= start + seconds:
+                        break
+                    git("-C", "seed", "push", url, f"{oid.decode()}:{ref}")
+                history.append((oid, sent - start, (time.monotonic() - sent) * 1000))
+                parent = oid
+        finally:
+            if client:
+                client.close()
+
+    with ThreadPoolExecutor(max_workers=writers) as pool:
+        tasks = [pool.submit(write, ref, history) for ref, history in histories.items()]
+        for task in as_completed(tasks):
+            if task.exception():
+                stop.set()
+    failure = next((t.exception() for t in tasks if t.exception()), None)
+    expected = [seed + b"\trefs/heads/main"]
+    commits = {seed}
+    timed = []
+    total = 0
+    for ref, history in histories.items():
+        total += len(history)
+        if history:
+            expected.append(history[-1][0] + b"\t" + ref.encode())
+        commits.update(oid for oid, _, _ in history)
+        measured = [(offset, ms) for _, offset, ms in history if 0 <= offset < seconds]
+        if not measured and failure is None:
+            failure = RuntimeError("A writer completed no timed pushes")
+        timed.extend(measured)
+    slices = []
+    for lower in range(0, seconds, 10):
+        samples = [ms for offset, ms in timed if lower <= offset < lower + 10]
+        slices.append([lower, len(samples), *(percentiles(samples) if samples else [])])
+    metrics = dict(acknowledged=total, timed=len(timed), seconds=seconds, warmup=warmup,
+                   push_ms=percentiles([ms for _, ms in timed]) if timed else [], slices=slices)
+    return sorted(expected), commits, metrics, failure
+
+
+def verify_commits(git, commits):
+    recovered = set(git("-C", "verify", "rev-list", "--all").splitlines())
+    if missing := commits - recovered:
+        raise AssertionError(f"Mirror lost {len(missing)} acknowledged commits")
+    return len(commits)
 
 
 def stock_sessions(git, home, url, writers):
@@ -522,25 +602,66 @@ def benchmark(args, name, home, env, url, secret=b"unused", traffic=None, restar
         verify_mirror(git, url, restart, [seed + b"\trefs/heads/main"])
         print(json.dumps(dict(target=name, verified_branches=1)), flush=True)
         return
-    if args.strategy == "stock":
+    if args.strategy in ("stock", "stock-continuous", "continuous"):
         counts = None
+        metrics = {}
+        failure = None
         if log is not None:
             time.sleep(args.settle_seconds)
+            git_start = len(traffic.git_ms)
+            put_start = {k: len(v) for k, v in traffic.put_ms.items()}
             before = traffic.counts.copy()
+            if traffic.trace:
+                offset = len(traffic.trace.spans)
+                initial = traffic.trace.counts.copy()
             start = os.fstat(log.fileno()).st_size
-        expected = push_stock_branches(git, url, args.writers, args.refs_per_push)
+        if args.strategy != "stock":
+            stream = None
+            if args.strategy == "continuous":
+                context = ssl.create_default_context(cafile=env["GIT_SSL_CAINFO"])
+                stream = partial(PushStream, url, secret, context)
+            expected, commits, metrics, failure = continuous_pushes(
+                git, url, args.writers[0], args.warmup, args.seconds, stream=stream)
+        else:
+            commits = set()
+            try:
+                expected = push_stock_branches(git, url, args.writers, commits, args.refs_per_push)
+            except Exception:
+                if restart and commits:
+                    restart(None, commits=commits)
+                raise
+            metrics["acknowledged"] = sum(args.writers)
         if log is not None:
             end = traffic.counts.copy()
+            puts = {k: samples[put_start.get(k, 0):] for k, samples in traffic.put_ms.items()}
             time.sleep(args.settle_seconds)
-            counts = dict(end - before)
-            counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
             length = os.fstat(log.fileno()).st_size - start
-            counts.update(server_events(os.pread(log.fileno(), length, start).splitlines()))
-        verify_mirror(git, url, restart, expected)
-        print(json.dumps(dict(target=name, strategy="stock", writers=args.writers,
-                              refs_per_push=args.refs_per_push, storage=counts,
-                              verified_branches=len(expected))), flush=True)
-        return
+            counts = server_events(os.pread(log.fileno(), length, start).splitlines())
+            if not args.direct_storage:
+                counts.update(end - before)
+                counts["put_ms"] = {k: percentiles(v) for k, v in puts.items() if v}
+                counts.update({f"tail_{k}": v for k, v in (traffic.counts - end).items()})
+                if traffic.trace:
+                    counts.update(traffic.trace.counts - initial)
+                    counts["repeated_capsule_bytes"] = traffic.trace.repeated_bytes(offset)
+            metrics["http"] = git_http_metrics(traffic.git_ms[git_start:], {})
+        report = dict(target=name, strategy=args.strategy, writers=args.writers,
+                      refs_per_push=args.refs_per_push, storage=counts, **metrics)
+        if args.strategy != "stock":
+            print(json.dumps(report), flush=True)
+        # A failed push may have landed. Recover all known successes before
+        # reporting that error, even if the server cannot advertise its refs.
+        if restart:
+            restart(None if failure else expected, commits=commits)
+        if failure:
+            raise failure
+        check_mirror(git, url, expected)
+        verify_commits(git, commits)
+        if len(commits) != metrics["acknowledged"] + 1:
+            raise AssertionError("Duplicate client commit IDs")
+        verified = report if args.strategy == "stock" else dict(target=name)
+        print(json.dumps(dict(verified, verified_branches=len(expected))), flush=True)
+        return len(commits)
     uri = urlsplit(url)
     failed = False
     levels = []
@@ -776,7 +897,10 @@ def storage_delay(env, milliseconds):
 
 
 def hosted(root, env, binary, *, scenario, run_client, args):
+    expected_receives = None
+
     def exercise(root, env, browser, credential, restart):
+        nonlocal expected_receives
         home, client = isolated_client(root, env)
         token = credential["token"].encode()
 
@@ -796,7 +920,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
             browser.allow_rewrites(f"{owner}/perf", [f"load{n}/**" for n in dict.fromkeys(args.writers)])
         identity = browser.repository_id(f"{owner}/perf") if args.verify_offline else None
 
-        def recover(expected, *, levels=None, seed=None):
+        def recover(expected, *, levels=None, seed=None, commits=None):
             if identity is None:
                 return restart(binary)
 
@@ -811,11 +935,13 @@ def hosted(root, env, binary, *, scenario, run_client, args):
 
                 remote = f"crab://crab-test/repositories/browser-repositories/{identity}"
                 tips = check_mirror(git, remote, expected)
-                if expected is None:
+                if levels is not None:
                     if seed + b"\trefs/heads/main" not in tips:
                         raise AssertionError("Unexpected standalone seed after losing the owner")
                     verify_writer_tips(git, tips, levels)
                 history = offline_branch_history(git, tips) if args.strategy == "branch" else {}
+                if commits is not None:
+                    history["offline_client_commits"] = verify_commits(git, commits)
                 print(json.dumps(dict(target="crab", offline_heads=len(tips), offline_fsck=True,
                                       compared_advertisement=expected is not None, **history)), flush=True)
                 if history.get("superseded_writer_commits"):
@@ -824,7 +950,7 @@ def hosted(root, env, binary, *, scenario, run_client, args):
 
             return restart(binary, after_crash=offline, keep_disks=args.durability != "bucket")
 
-        benchmark(args, "crab", home, client, url, token, traffic, recover, log)
+        expected_receives = benchmark(args, "crab", home, client, url, token, traffic, recover, log)
         # Identify the runtime serving the recovered repository. The checkout's
         # lockfile can differ from the release binary supplied with --bin.
         command = [binary, "--config", root / "server.toml", "cells", "status", "--owner", owner, "--name", "perf"]
@@ -843,10 +969,11 @@ def hosted(root, env, binary, *, scenario, run_client, args):
     if args.append_requests is not None:
         env["CRAB_EXP_REQUESTS"] = str(args.append_requests)
     if args.trace_replication or args.append_requests is not None:
-        env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info"
+        env["RUST_LOG"] += ",cellule::node_log=info,cellule::ltx_repl=info,crab_remote::checkpoint=info"
+    trace = Origin() if args.trace_replication else None
     with (
         storage_delay(env, args.storage_delay_ms),
-        (nullcontext(Traffic()) if args.direct_storage else counted_storage(root, env)) as traffic,
+        (nullcontext(Traffic()) if args.direct_storage else counted_storage(root, env, trace)) as traffic,
         tempfile.TemporaryFile() as log,
     ):
         try:
@@ -869,8 +996,11 @@ def hosted(root, env, binary, *, scenario, run_client, args):
             raise RuntimeError("Cellar node self-fenced during the run")
         if traffic.git_server_errors:
             raise RuntimeError("Git HTTP failures during verification")
-        per_client = SESSION_CHANGES + 1 if args.strategy == "stock-session" else 1
-        if args.strategy in ("stock", "stock-session") and traffic.receives < 1 + per_client * sum(args.writers):
+        # The seed can enter the access log after timing begins. Compare
+        # the complete log against the client ledger, including that seed.
+        if expected_receives is not None and traffic.receives != expected_receives:
+            raise AssertionError("Receive count differs from acknowledged pushes")
+        if args.strategy == "stock-session" and traffic.receives < 1 + (SESSION_CHANGES + 1) * sum(args.writers):
             raise RuntimeError("Missing receive-pack responses in the proxy log")
 
 
@@ -896,8 +1026,9 @@ if __name__ == "__main__":
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--settle-seconds", type=int, default=0, help="Sample idle storage traffic after each Crab level")
     parser.add_argument("--strategy", default="branch",
-                        choices=["branch", "clone", "session", "stock-clone", "stock", "stock-session", "fetch", "pull"],
-                        help="stock times individual Git pushes and checks exact tips")
+                        choices=["branch", "clone", "session", "stock-clone", "stock", "stock-continuous", "continuous", "stock-session", "fetch", "pull"],
+                        help="stock times Git bursts. stock-continuous uses Git processes and continuous "
+                             "uses persistent HTTPS to push fast-forward histories for --seconds")
     parser.add_argument("--clone-depth", type=int, default=1, help="Clone and session only. 0 clones the full history")
     parser.add_argument("--refs-per-push", type=int, default=1,
                         help="Stock Git only. Compare 256 refs with 257 to exercise direct publication")
@@ -914,7 +1045,7 @@ if __name__ == "__main__":
     parser.add_argument("--object-store", choices=("rustfs", "minio"), default="rustfs",
                         help="Local S3 server for the Crab target")
     parser.add_argument("--direct-storage", action="store_true",
-                        help="Run Crab branch pushes without the S3 counting proxy. Keep HTTP and server timings.")
+                        help="Run Crab branch or stock pushes without the S3 counting proxy. Keep HTTP and server timings.")
     parser.add_argument("--storage-delay-ms", type=int,
                         help="Crab only. Delay S3 responses locally. Use 0 to measure the extra proxy alone")
     node_options(parser)
@@ -922,7 +1053,7 @@ if __name__ == "__main__":
                         help="Kill Crab nodes and verify a fresh standalone mirror before server recovery. "
                              "Branch workloads require all writer commits, including warmup.")
     parser.add_argument("--trace-replication", action="store_true",
-                        help="Record Cellule replication timings on a separate diagnostic run")
+                        help="Record Cellule replication and Git checkpoint timings on a separate diagnostic run")
     parser.add_argument("--append-requests", type=int, choices=(1, 2, 4, 8), help=argparse.SUPPRESS)
     parser.add_argument("--organization", action="store_true",
                         help="Crab only. An organization's repository checks membership and policy as well")
@@ -930,9 +1061,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.verify_offline and ("crab" not in args.targets or args.strategy == "stock-clone"):
         parser.error("--verify-offline requires a Crab target and a strategy with final mirror verification")
-    if args.direct_storage and ("crab" not in args.targets or args.strategy != "branch"
+    if args.strategy == "continuous" and args.targets != ["crab"]:
+        parser.error("continuous requires the Crab HTTPS fixture")
+    if args.strategy in ("stock-continuous", "continuous") and len(args.writers) != 1:
+        parser.error("Continuous pushes require one writer level")
+    if args.direct_storage and ("crab" not in args.targets
+                                or args.strategy not in ("branch", "stock", "stock-continuous", "continuous")
                                 or args.storage_delay_ms is not None):
-        parser.error("--direct-storage requires a Crab branch run without --storage-delay-ms")
+        parser.error("--direct-storage requires a Crab branch or stock run without --storage-delay-ms")
     if args.storage_delay_ms is not None and args.storage_delay_ms < 0:
         parser.error("--storage-delay-ms cannot be negative")
     if args.public_reads and args.strategy not in ("fetch", "pull", "stock-clone"):
