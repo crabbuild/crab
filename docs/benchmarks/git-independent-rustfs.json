@@ -1,0 +1,4710 @@
+{
+  "head": "851d099a4ae5",
+  "sha256": {
+    "before": {
+      "crab": "312982f185c1799aa646b877cc8976fc3025305fe0da75bbaa7ab42d37870af1",
+      "crab-server": "325448f044f2ae369d5b75df39f7852b9c3476e7d6249d925e65e8028e3aacd2"
+    },
+    "after": {
+      "crab": "65f0f39993a294310708b2dde85c8a6209e479ba52f357ad7f6c95bc6f67c19c",
+      "crab-server": "ebf161b5b0d6579247c15ced3bd7be22a59387eee47faf9281c7c82c21eeadd9"
+    }
+  },
+  "minio_4_16": {
+    "before": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 269,
+          "pushes": 269,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 269,
+          "p50_ms": 9.795,
+          "p95_ms": 60.708,
+          "p99_ms": 91.519,
+          "receives": 269,
+          "storage": {
+            "GET": 243,
+            "HEAD": 1,
+            "LIST": 6,
+            "PUT": 762,
+            "DELETE": 5,
+            "in_bytes": 7091623,
+            "out_bytes": 43263,
+            "puts_refs": 269,
+            "puts_cellar": 224,
+            "v2_PUT": 538,
+            "v2_GET": 4,
+            "tail_GET": 2,
+            "tail_LIST": 1,
+            "tail_PUT": 1,
+            "tail_DELETE": 1,
+            "tail_in_bytes": 72,
+            "tail_out_bytes": 506,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 267,
+              "2": 1
+            },
+            "origin_batches": {
+              "1": 168,
+              "2": 46,
+              "3": 3
+            },
+            "storage_ms": [
+              1.103,
+              1.884,
+              22.23
+            ],
+            "publication_waits": {
+              "confirmed": 269
+            },
+            "total_requests": 1022,
+            "total_puts": 763
+          },
+          "phases_ms": {
+            "append": [
+              3.468,
+              11.237,
+              71.696
+            ],
+            "origin": [
+              3.015,
+              8.957,
+              44.54
+            ],
+            "durability_wait": [
+              4.355,
+              20.157,
+              65.026
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 551,
+          "pushes": 551,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 551,
+          "p50_ms": 22.972,
+          "p95_ms": 92.442,
+          "p99_ms": 117.029,
+          "receives": 551,
+          "storage": {
+            "GET": 177,
+            "LIST": 4,
+            "PUT": 1244,
+            "in_bytes": 12520637,
+            "out_bytes": 302879,
+            "puts_refs": 551,
+            "puts_cellar": 142,
+            "v2_PUT": 1102,
+            "v2_GET": 16,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 214,
+              "12": 9,
+              "8": 3,
+              "3": 6,
+              "10": 7,
+              "2": 6,
+              "11": 5,
+              "7": 2,
+              "9": 3,
+              "4": 1,
+              "5": 1
+            },
+            "origin_batches": {
+              "1": 59,
+              "14": 5,
+              "3": 20,
+              "12": 12,
+              "2": 22,
+              "9": 3,
+              "6": 1,
+              "10": 2,
+              "8": 2,
+              "7": 2,
+              "13": 4,
+              "4": 6,
+              "15": 1
+            },
+            "storage_ms": [
+              1.934,
+              4.364,
+              45.622
+            ],
+            "publication_waits": {
+              "confirmed": 551
+            },
+            "total_requests": 1426,
+            "total_puts": 1245
+          },
+          "phases_ms": {
+            "append": [
+              7.753,
+              13.524,
+              49.039
+            ],
+            "origin": [
+              4.024,
+              9.277,
+              54.555
+            ],
+            "durability_wait": [
+              9.489,
+              56.66,
+              102.606
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 291,
+          "pushes": 291,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 291,
+          "p50_ms": 9.613,
+          "p95_ms": 18.702,
+          "p99_ms": 90.517,
+          "receives": 291,
+          "storage": {
+            "GET": 253,
+            "LIST": 4,
+            "PUT": 820,
+            "in_bytes": 8705282,
+            "out_bytes": 596580,
+            "puts_refs": 291,
+            "puts_cellar": 238,
+            "v2_PUT": 582,
+            "v2_GET": 4,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_out_bytes": 8030,
+            "log_appends": {
+              "1": 291
+            },
+            "origin_batches": {
+              "1": 193,
+              "2": 46,
+              "3": 2
+            },
+            "storage_ms": [
+              1.084,
+              1.707,
+              6.217
+            ],
+            "publication_waits": {
+              "confirmed": 291
+            },
+            "total_requests": 1094,
+            "total_puts": 820
+          },
+          "phases_ms": {
+            "append": [
+              3.501,
+              7.595,
+              72.522
+            ],
+            "origin": [
+              2.938,
+              3.951,
+              14.727
+            ],
+            "durability_wait": [
+              4.19,
+              7.674,
+              50.824
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 503,
+          "pushes": 503,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 503,
+          "p50_ms": 23.105,
+          "p95_ms": 71.64,
+          "p99_ms": 82.827,
+          "receives": 503,
+          "storage": {
+            "GET": 174,
+            "LIST": 1,
+            "PUT": 1139,
+            "in_bytes": 11267669,
+            "out_bytes": 35488,
+            "puts_refs": 503,
+            "puts_cellar": 132,
+            "v2_PUT": 1007,
+            "v2_GET": 19,
+            "tail_GET": 3,
+            "tail_HEAD": 1,
+            "tail_out_bytes": 851,
+            "log_appends": {
+              "1": 207,
+              "12": 3,
+              "9": 4,
+              "3": 3,
+              "7": 6,
+              "4": 4,
+              "10": 4,
+              "5": 5,
+              "2": 6,
+              "8": 1,
+              "11": 6,
+              "6": 1
+            },
+            "origin_batches": {
+              "1": 54,
+              "3": 16,
+              "12": 6,
+              "11": 4,
+              "2": 22,
+              "13": 5,
+              "4": 4,
+              "10": 2,
+              "5": 2,
+              "9": 3,
+              "7": 4,
+              "14": 3,
+              "6": 3,
+              "15": 1
+            },
+            "storage_ms": [
+              1.973,
+              4.799,
+              25.444
+            ],
+            "publication_waits": {
+              "confirmed": 503
+            },
+            "total_requests": 1318,
+            "total_puts": 1139
+          },
+          "phases_ms": {
+            "append": [
+              8.223,
+              35.644,
+              51.7
+            ],
+            "origin": [
+              4.548,
+              23.101,
+              52.772
+            ],
+            "durability_wait": [
+              9.754,
+              55.47,
+              63.104
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 337,
+          "pushes": 337,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 337,
+          "p50_ms": 9.691,
+          "p95_ms": 18.178,
+          "p99_ms": 54.928,
+          "receives": 337,
+          "storage": {
+            "GET": 295,
+            "LIST": 7,
+            "PUT": 947,
+            "in_bytes": 10636174,
+            "out_bytes": 766505,
+            "puts_refs": 337,
+            "puts_cellar": 273,
+            "v2_PUT": 674,
+            "v2_GET": 4,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 337
+            },
+            "origin_batches": {
+              "1": 229,
+              "2": 48,
+              "3": 4
+            },
+            "storage_ms": [
+              1.097,
+              1.586,
+              2.932
+            ],
+            "publication_waits": {
+              "confirmed": 337
+            },
+            "total_requests": 1250,
+            "total_puts": 948
+          },
+          "phases_ms": {
+            "append": [
+              3.426,
+              7.531,
+              25.21
+            ],
+            "origin": [
+              2.892,
+              3.923,
+              8.928
+            ],
+            "durability_wait": [
+              4.123,
+              6.392,
+              48.206
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 555,
+          "pushes": 555,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 555,
+          "p50_ms": 23.761,
+          "p95_ms": 71.269,
+          "p99_ms": 79.646,
+          "receives": 555,
+          "storage": {
+            "GET": 186,
+            "LIST": 2,
+            "PUT": 1262,
+            "in_bytes": 12621013,
+            "out_bytes": 37439,
+            "puts_refs": 555,
+            "puts_cellar": 152,
+            "v2_PUT": 1110,
+            "v2_GET": 17,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_out_bytes": 8030,
+            "log_appends": {
+              "1": 216,
+              "12": 7,
+              "3": 11,
+              "8": 3,
+              "11": 3,
+              "2": 12,
+              "4": 7,
+              "5": 5,
+              "10": 3,
+              "9": 2,
+              "7": 4,
+              "6": 2
+            },
+            "origin_batches": {
+              "1": 44,
+              "2": 20,
+              "13": 4,
+              "3": 24,
+              "14": 3,
+              "8": 3,
+              "5": 7,
+              "4": 8,
+              "9": 4,
+              "7": 7,
+              "6": 5,
+              "11": 3,
+              "10": 3,
+              "12": 3
+            },
+            "storage_ms": [
+              1.948,
+              4.216,
+              10.254
+            ],
+            "publication_waits": {
+              "confirmed": 555
+            },
+            "total_requests": 1467,
+            "total_puts": 1262
+          },
+          "phases_ms": {
+            "append": [
+              8.119,
+              30.276,
+              49.163
+            ],
+            "origin": [
+              4.846,
+              11.861,
+              30.221
+            ],
+            "durability_wait": [
+              9.672,
+              42.554,
+              55.94
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 2506,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {},
+      "all_http_errors_including_auth_and_restart": {
+        "502": 2,
+        "401": 3
+      }
+    },
+    "after": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 313,
+          "pushes": 313,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 313,
+          "p50_ms": 10.309,
+          "p95_ms": 30.14,
+          "p99_ms": 74.703,
+          "receives": 313,
+          "storage": {
+            "GET": 270,
+            "HEAD": 3,
+            "LIST": 13,
+            "PUT": 867,
+            "DELETE": 3,
+            "in_bytes": 8067664,
+            "out_bytes": 55778,
+            "puts_refs": 313,
+            "puts_cellar": 239,
+            "v2_PUT": 626,
+            "v2_GET": 4,
+            "tail_GET": 8,
+            "tail_LIST": 1,
+            "tail_PUT": 4,
+            "tail_DELETE": 4,
+            "tail_in_bytes": 288,
+            "tail_out_bytes": 1648,
+            "tail_puts_cellar": 4,
+            "log_appends": {
+              "1": 313
+            },
+            "origin_batches": {
+              "1": 313
+            },
+            "storage_ms": [
+              1.191,
+              2.324,
+              13.663
+            ],
+            "publication_waits": {
+              "confirmed": 313
+            },
+            "total_requests": 1173,
+            "total_puts": 871
+          },
+          "phases_ms": {
+            "append": [
+              4.846,
+              8.894,
+              58.154
+            ],
+            "origin": [
+              3.357,
+              8.148,
+              37.85
+            ],
+            "durability_wait": [
+              3.386,
+              8.171,
+              37.893
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 632,
+          "pushes": 632,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 632,
+          "p50_ms": 21.519,
+          "p95_ms": 47.421,
+          "p99_ms": 63.602,
+          "receives": 632,
+          "storage": {
+            "GET": 197,
+            "HEAD": 1,
+            "LIST": 9,
+            "PUT": 1418,
+            "in_bytes": 14285181,
+            "out_bytes": 235829,
+            "puts_refs": 632,
+            "puts_cellar": 154,
+            "v2_PUT": 1264,
+            "v2_GET": 16,
+            "tail_GET": 1,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 860,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 217,
+              "12": 2,
+              "11": 3,
+              "9": 4,
+              "3": 20,
+              "2": 16,
+              "4": 11,
+              "5": 7,
+              "6": 8,
+              "7": 3,
+              "8": 9,
+              "10": 1
+            },
+            "origin_batches": {
+              "1": 632
+            },
+            "storage_ms": [
+              2.088,
+              6.8,
+              20.063
+            ],
+            "publication_waits": {
+              "confirmed": 632
+            },
+            "total_requests": 1627,
+            "total_puts": 1419
+          },
+          "phases_ms": {
+            "append": [
+              9.524,
+              30.372,
+              49.434
+            ],
+            "origin": [
+              6.858,
+              21.576,
+              29.492
+            ],
+            "durability_wait": [
+              7.096,
+              21.702,
+              29.62
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 320,
+          "pushes": 320,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 320,
+          "p50_ms": 9.76,
+          "p95_ms": 30.638,
+          "p99_ms": 69.443,
+          "receives": 320,
+          "storage": {
+            "GET": 260,
+            "LIST": 4,
+            "PUT": 881,
+            "in_bytes": 9360046,
+            "out_bytes": 715431,
+            "puts_refs": 320,
+            "puts_cellar": 241,
+            "v2_PUT": 640,
+            "v2_GET": 4,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 8023,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 320
+            },
+            "origin_batches": {
+              "1": 320
+            },
+            "storage_ms": [
+              1.133,
+              1.969,
+              11.747
+            ],
+            "publication_waits": {
+              "confirmed": 320
+            },
+            "total_requests": 1163,
+            "total_puts": 882
+          },
+          "phases_ms": {
+            "append": [
+              4.687,
+              7.953,
+              50.209
+            ],
+            "origin": [
+              3.101,
+              6.675,
+              30.25
+            ],
+            "durability_wait": [
+              3.129,
+              6.697,
+              30.269
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 2555.654,
+          "p95_ms": 2555.856,
+          "p99_ms": 2555.856,
+          "receives": 16,
+          "storage": {
+            "GET": 32,
+            "HEAD": 1,
+            "LIST": 2,
+            "PUT": 38,
+            "in_bytes": 283695,
+            "out_bytes": 18015,
+            "puts_refs": 16,
+            "puts_cellar": 5,
+            "v2_PUT": 33,
+            "v2_GET": 19,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 4,
+              "12": 1
+            },
+            "origin_batches": {
+              "1": 16
+            },
+            "storage_ms": [
+              3.14,
+              22.56,
+              116.845
+            ],
+            "publication_waits": {
+              "confirmed": 16
+            },
+            "total_requests": 74,
+            "total_puts": 39
+          },
+          "phases_ms": {
+            "append": [
+              26.471,
+              28.159,
+              28.159
+            ],
+            "origin": [
+              2516.925,
+              2527.344,
+              2527.344
+            ],
+            "durability_wait": [
+              2517.105,
+              2527.462,
+              2527.462
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 152,
+          "pushes": 152,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 152,
+          "p50_ms": 11.925,
+          "p95_ms": 93.454,
+          "p99_ms": 226.725,
+          "receives": 152,
+          "storage": {
+            "GET": 128,
+            "LIST": 4,
+            "PUT": 421,
+            "in_bytes": 4567444,
+            "out_bytes": 276731,
+            "puts_refs": 152,
+            "puts_cellar": 117,
+            "v2_PUT": 304,
+            "v2_GET": 4,
+            "tail_GET": 2,
+            "tail_LIST": 1,
+            "tail_out_bytes": 1508,
+            "tail_v2_GET": 1,
+            "log_appends": {
+              "1": 152
+            },
+            "origin_batches": {
+              "1": 152
+            },
+            "storage_ms": [
+              1.285,
+              15.096,
+              86.456
+            ],
+            "publication_waits": {
+              "confirmed": 152
+            },
+            "total_requests": 556,
+            "total_puts": 421
+          },
+          "phases_ms": {
+            "append": [
+              5.677,
+              22.127,
+              86.651
+            ],
+            "origin": [
+              3.851,
+              35.585,
+              157.493
+            ],
+            "durability_wait": [
+              3.897,
+              35.604,
+              157.59
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 165,
+          "pushes": 165,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 165,
+          "p50_ms": 70.613,
+          "p95_ms": 221.543,
+          "p99_ms": 288.125,
+          "receives": 165,
+          "storage": {
+            "GET": 75,
+            "HEAD": 1,
+            "LIST": 6,
+            "PUT": 371,
+            "in_bytes": 3633106,
+            "out_bytes": 26644,
+            "puts_refs": 165,
+            "puts_cellar": 41,
+            "v2_PUT": 330,
+            "v2_GET": 16,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 55,
+              "12": 2,
+              "2": 6,
+              "7": 1,
+              "3": 7,
+              "6": 1,
+              "4": 4,
+              "8": 3
+            },
+            "origin_batches": {
+              "1": 165
+            },
+            "storage_ms": [
+              6.359,
+              44.185,
+              179.56
+            ],
+            "publication_waits": {
+              "confirmed": 165
+            },
+            "total_requests": 454,
+            "total_puts": 372
+          },
+          "phases_ms": {
+            "append": [
+              29.602,
+              73.167,
+              169.022
+            ],
+            "origin": [
+              29.63,
+              207.97,
+              217.913
+            ],
+            "durability_wait": [
+              30.446,
+              208.038,
+              218.063
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 1598,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {},
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "gitaly": {
+      "target": "gitaly",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 12,
+          "pushes": 12,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 12,
+          "p50_ms": 273.074,
+          "p95_ms": 326.185,
+          "p99_ms": 326.185,
+          "receives": 12
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 794.551,
+          "p95_ms": 876.001,
+          "p99_ms": 876.001,
+          "receives": 16
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 4,
+          "pushes": 4,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 4,
+          "p50_ms": 573.408,
+          "p95_ms": 837.464,
+          "p99_ms": 837.464,
+          "receives": 4
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 791.608,
+          "p95_ms": 870.522,
+          "p99_ms": 870.522,
+          "receives": 16
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 10,
+          "pushes": 10,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 10,
+          "p50_ms": 307.157,
+          "p95_ms": 392.241,
+          "p99_ms": 392.241,
+          "receives": 10
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 876.157,
+          "p95_ms": 949.977,
+          "p99_ms": 949.977,
+          "receives": 16
+        }
+      ]
+    },
+    "after_three_nodes": {
+      "target": "crab",
+      "nodes": 3,
+      "levels": [
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 325,
+          "pushes": 325,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 325,
+          "p50_ms": 10.562,
+          "p95_ms": 23.802,
+          "p99_ms": 42.425,
+          "receives": 325,
+          "storage": {
+            "GET": 288,
+            "HEAD": 3,
+            "LIST": 20,
+            "PUT": 901,
+            "DELETE": 4,
+            "in_bytes": 8425269,
+            "out_bytes": 63996,
+            "puts_refs": 325,
+            "puts_cellar": 251,
+            "v2_PUT": 650,
+            "v2_GET": 4,
+            "tail_GET": 15,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 5,
+            "tail_DELETE": 4,
+            "tail_in_bytes": 1102,
+            "tail_out_bytes": 6848,
+            "tail_puts_cellar": 5,
+            "log_appends": {
+              "1": 325
+            },
+            "origin_batches": {
+              "1": 325
+            },
+            "storage_ms": [
+              1.196,
+              3.157,
+              13.007
+            ],
+            "publication_waits": {
+              "confirmed": 325
+            },
+            "total_requests": 1247,
+            "total_puts": 906
+          },
+          "phases_ms": {
+            "append": [
+              5.218,
+              11.729,
+              19.817
+            ],
+            "origin": [
+              3.435,
+              12.548,
+              19.819
+            ],
+            "durability_wait": [
+              3.454,
+              12.574,
+              19.848
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 190,
+          "pushes": 190,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 190,
+          "p50_ms": 23.52,
+          "p95_ms": 705.833,
+          "p99_ms": 712.3,
+          "receives": 190,
+          "storage": {
+            "GET": 110,
+            "HEAD": 1,
+            "LIST": 10,
+            "PUT": 437,
+            "in_bytes": 4491890,
+            "out_bytes": 247186,
+            "puts_refs": 190,
+            "puts_cellar": 57,
+            "v2_PUT": 380,
+            "v2_GET": 18,
+            "tail_GET": 1,
+            "tail_LIST": 1,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1620,
+            "tail_out_bytes": 2776,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 67,
+              "6": 2,
+              "5": 6,
+              "4": 6,
+              "2": 5,
+              "3": 4,
+              "7": 2,
+              "12": 1,
+              "9": 1
+            },
+            "origin_batches": {
+              "1": 190
+            },
+            "storage_ms": [
+              1.786,
+              4.87,
+              7.834
+            ],
+            "publication_waits": {
+              "confirmed": 190
+            },
+            "total_requests": 562,
+            "total_puts": 439
+          },
+          "phases_ms": {
+            "append": [
+              10.567,
+              692.725,
+              697.087
+            ],
+            "origin": [
+              6.643,
+              12.525,
+              15.195
+            ],
+            "durability_wait": [
+              6.859,
+              13.79,
+              15.253
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 279,
+          "pushes": 279,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 279,
+          "p50_ms": 10.649,
+          "p95_ms": 21.896,
+          "p99_ms": 111.094,
+          "receives": 279,
+          "storage": {
+            "GET": 244,
+            "HEAD": 1,
+            "LIST": 11,
+            "PUT": 774,
+            "in_bytes": 8062329,
+            "out_bytes": 296152,
+            "puts_refs": 279,
+            "puts_cellar": 216,
+            "v2_PUT": 558,
+            "v2_GET": 4,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1620,
+            "tail_out_bytes": 8002,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 279
+            },
+            "origin_batches": {
+              "1": 279
+            },
+            "storage_ms": [
+              1.182,
+              3.094,
+              12.905
+            ],
+            "publication_waits": {
+              "confirmed": 279
+            },
+            "total_requests": 1049,
+            "total_puts": 776
+          },
+          "phases_ms": {
+            "append": [
+              4.991,
+              10.621,
+              20.179
+            ],
+            "origin": [
+              3.325,
+              9.602,
+              79.078
+            ],
+            "durability_wait": [
+              3.347,
+              9.736,
+              79.106
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 582,
+          "pushes": 582,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 582,
+          "p50_ms": 22.472,
+          "p95_ms": 48.792,
+          "p99_ms": 80.335,
+          "receives": 582,
+          "storage": {
+            "GET": 274,
+            "RANGE": 1561,
+            "HEAD": 1,
+            "LIST": 9,
+            "PUT": 1315,
+            "in_bytes": 12922912,
+            "out_bytes": 16769434,
+            "puts_refs": 582,
+            "puts_cellar": 150,
+            "v2_PUT": 1165,
+            "v2_GET": 106,
+            "tail_GET": 5,
+            "tail_RANGE": 1193,
+            "tail_HEAD": 2,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1624,
+            "tail_out_bytes": 12346050,
+            "tail_puts_cellar": 2,
+            "tail_v2_GET": 1,
+            "log_appends": {
+              "1": 196,
+              "12": 2,
+              "9": 2,
+              "2": 21,
+              "3": 16,
+              "8": 2,
+              "6": 8,
+              "4": 15,
+              "5": 6,
+              "10": 3,
+              "7": 10
+            },
+            "origin_batches": {
+              "1": 582
+            },
+            "storage_ms": [
+              1.083,
+              5.388,
+              16.019
+            ],
+            "publication_waits": {
+              "confirmed": 582
+            },
+            "total_requests": 4362,
+            "total_puts": 1317
+          },
+          "phases_ms": {
+            "append": [
+              9.925,
+              30.788,
+              65.793
+            ],
+            "origin": [
+              6.845,
+              19.227,
+              25.491
+            ],
+            "durability_wait": [
+              7.062,
+              19.32,
+              25.705
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 330,
+          "pushes": 330,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 330,
+          "p50_ms": 10.114,
+          "p95_ms": 21.33,
+          "p99_ms": 50.773,
+          "receives": 330,
+          "storage": {
+            "GET": 272,
+            "LIST": 4,
+            "PUT": 916,
+            "in_bytes": 9797643,
+            "out_bytes": 818710,
+            "puts_refs": 330,
+            "puts_cellar": 256,
+            "v2_PUT": 660,
+            "v2_GET": 4,
+            "tail_GET": 1,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1624,
+            "tail_out_bytes": 2486,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 330
+            },
+            "origin_batches": {
+              "1": 330
+            },
+            "storage_ms": [
+              1.124,
+              1.883,
+              4.748
+            ],
+            "publication_waits": {
+              "confirmed": 330
+            },
+            "total_requests": 1195,
+            "total_puts": 918
+          },
+          "phases_ms": {
+            "append": [
+              4.616,
+              9.727,
+              44.538
+            ],
+            "origin": [
+              3.133,
+              5.265,
+              18.857
+            ],
+            "durability_wait": [
+              3.163,
+              5.277,
+              18.871
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 549,
+          "pushes": 549,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 549,
+          "p50_ms": 25.014,
+          "p95_ms": 53.478,
+          "p99_ms": 81.141,
+          "receives": 549,
+          "storage": {
+            "GET": 256,
+            "RANGE": 1653,
+            "HEAD": 1,
+            "LIST": 17,
+            "PUT": 1233,
+            "in_bytes": 12892849,
+            "out_bytes": 17843268,
+            "puts_refs": 549,
+            "puts_cellar": 135,
+            "v2_PUT": 1098,
+            "v2_GET": 87,
+            "tail_LIST": 1,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1624,
+            "tail_out_bytes": 290,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 184,
+              "12": 5,
+              "2": 19,
+              "10": 2,
+              "11": 2,
+              "9": 1,
+              "3": 17,
+              "6": 8,
+              "5": 8,
+              "7": 3,
+              "8": 3,
+              "4": 8
+            },
+            "origin_batches": {
+              "1": 549
+            },
+            "storage_ms": [
+              1.178,
+              4.686,
+              15.338
+            ],
+            "publication_waits": {
+              "confirmed": 549
+            },
+            "total_requests": 3163,
+            "total_puts": 1235
+          },
+          "phases_ms": {
+            "append": [
+              10.257,
+              28.502,
+              62.769
+            ],
+            "origin": [
+              7.874,
+              22.523,
+              26.656
+            ],
+            "durability_wait": [
+              8.174,
+              22.631,
+              26.677
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 2255,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {
+        "Git push authority expired": 3
+      },
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3
+      }
+    }
+  },
+  "minio_16_4": {
+    "before": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 584,
+          "pushes": 584,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 584,
+          "p50_ms": 22.269,
+          "p95_ms": 70.744,
+          "p99_ms": 80.654,
+          "receives": 584,
+          "storage": {
+            "GET": 207,
+            "HEAD": 3,
+            "LIST": 13,
+            "PUT": 1330,
+            "DELETE": 4,
+            "in_bytes": 12551461,
+            "out_bytes": 54099,
+            "puts_refs": 584,
+            "puts_cellar": 160,
+            "v2_PUT": 1168,
+            "v2_GET": 16,
+            "tail_GET": 8,
+            "tail_LIST": 1,
+            "tail_PUT": 4,
+            "tail_DELETE": 4,
+            "tail_in_bytes": 288,
+            "tail_out_bytes": 1154,
+            "tail_puts_cellar": 4,
+            "log_appends": {
+              "1": 218,
+              "12": 13,
+              "10": 3,
+              "9": 4,
+              "2": 8,
+              "7": 5,
+              "3": 9,
+              "4": 1,
+              "8": 3,
+              "6": 1,
+              "5": 2,
+              "11": 2
+            },
+            "origin_batches": {
+              "1": 55,
+              "15": 1,
+              "3": 15,
+              "12": 5,
+              "4": 9,
+              "2": 23,
+              "11": 3,
+              "10": 6,
+              "8": 3,
+              "7": 2,
+              "9": 3,
+              "5": 5,
+              "6": 1,
+              "14": 8,
+              "13": 2
+            },
+            "storage_ms": [
+              2.021,
+              4.842,
+              16.036
+            ],
+            "publication_waits": {
+              "confirmed": 584
+            },
+            "total_requests": 1574,
+            "total_puts": 1334
+          },
+          "phases_ms": {
+            "append": [
+              7.947,
+              19.94,
+              28.632
+            ],
+            "origin": [
+              4.639,
+              10.678,
+              44.708
+            ],
+            "durability_wait": [
+              9.651,
+              44.405,
+              52.797
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 287,
+          "pushes": 287,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 287,
+          "p50_ms": 9.682,
+          "p95_ms": 34.24,
+          "p99_ms": 80.438,
+          "receives": 287,
+          "storage": {
+            "GET": 253,
+            "HEAD": 1,
+            "LIST": 9,
+            "PUT": 800,
+            "in_bytes": 8488432,
+            "out_bytes": 613663,
+            "puts_refs": 287,
+            "puts_cellar": 226,
+            "v2_PUT": 574,
+            "v2_GET": 4,
+            "tail_GET": 1,
+            "tail_out_bytes": 860,
+            "log_appends": {
+              "1": 287
+            },
+            "origin_batches": {
+              "1": 182,
+              "2": 48,
+              "3": 3
+            },
+            "storage_ms": [
+              1.11,
+              1.729,
+              11.782
+            ],
+            "publication_waits": {
+              "confirmed": 287
+            },
+            "total_requests": 1064,
+            "total_puts": 800
+          },
+          "phases_ms": {
+            "append": [
+              3.518,
+              12.809,
+              72.656
+            ],
+            "origin": [
+              2.976,
+              5.31,
+              20.746
+            ],
+            "durability_wait": [
+              4.299,
+              17.208,
+              26.0
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 620,
+          "pushes": 620,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 620,
+          "p50_ms": 22.467,
+          "p95_ms": 79.489,
+          "p99_ms": 151.717,
+          "receives": 620,
+          "storage": {
+            "GET": 212,
+            "LIST": 4,
+            "PUT": 1409,
+            "in_bytes": 14448549,
+            "out_bytes": 514719,
+            "puts_refs": 620,
+            "puts_cellar": 169,
+            "v2_PUT": 1240,
+            "v2_GET": 16,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 8032,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 253,
+              "12": 3,
+              "9": 6,
+              "2": 13,
+              "11": 3,
+              "3": 11,
+              "8": 7,
+              "7": 6,
+              "6": 2,
+              "5": 3,
+              "4": 10,
+              "10": 2
+            },
+            "origin_batches": {
+              "1": 46,
+              "3": 22,
+              "12": 6,
+              "2": 21,
+              "13": 2,
+              "11": 6,
+              "4": 17,
+              "14": 1,
+              "9": 5,
+              "7": 4,
+              "6": 5,
+              "8": 9,
+              "5": 3,
+              "10": 3
+            },
+            "storage_ms": [
+              2.017,
+              3.959,
+              9.388
+            ],
+            "publication_waits": {
+              "confirmed": 620
+            },
+            "total_requests": 1643,
+            "total_puts": 1410
+          },
+          "phases_ms": {
+            "append": [
+              7.918,
+              13.963,
+              40.13
+            ],
+            "origin": [
+              4.798,
+              9.79,
+              65.334
+            ],
+            "durability_wait": [
+              9.279,
+              67.226,
+              136.375
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 297,
+          "pushes": 297,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 297,
+          "p50_ms": 9.623,
+          "p95_ms": 37.965,
+          "p99_ms": 72.833,
+          "receives": 297,
+          "storage": {
+            "GET": 253,
+            "LIST": 5,
+            "PUT": 833,
+            "in_bytes": 8888356,
+            "out_bytes": 390797,
+            "puts_refs": 297,
+            "puts_cellar": 238,
+            "v2_PUT": 595,
+            "v2_GET": 7,
+            "tail_GET": 3,
+            "tail_HEAD": 1,
+            "tail_out_bytes": 851,
+            "log_appends": {
+              "1": 297
+            },
+            "origin_batches": {
+              "1": 193,
+              "2": 49,
+              "3": 2
+            },
+            "storage_ms": [
+              1.14,
+              1.676,
+              14.117
+            ],
+            "publication_waits": {
+              "confirmed": 297
+            },
+            "total_requests": 1095,
+            "total_puts": 833
+          },
+          "phases_ms": {
+            "append": [
+              3.673,
+              14.914,
+              47.472
+            ],
+            "origin": [
+              2.958,
+              4.341,
+              23.888
+            ],
+            "durability_wait": [
+              4.08,
+              8.381,
+              41.293
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 584,
+          "pushes": 584,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 584,
+          "p50_ms": 20.936,
+          "p95_ms": 93.825,
+          "p99_ms": 125.962,
+          "receives": 584,
+          "storage": {
+            "GET": 190,
+            "LIST": 1,
+            "PUT": 1327,
+            "in_bytes": 13257845,
+            "out_bytes": 35816,
+            "puts_refs": 584,
+            "puts_cellar": 159,
+            "v2_PUT": 1168,
+            "v2_GET": 16,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 215,
+              "12": 3,
+              "11": 2,
+              "8": 6,
+              "4": 18,
+              "5": 11,
+              "2": 13,
+              "3": 12,
+              "9": 2,
+              "6": 3,
+              "10": 1,
+              "7": 4
+            },
+            "origin_batches": {
+              "1": 42,
+              "15": 1,
+              "14": 2,
+              "2": 9,
+              "3": 15,
+              "12": 2,
+              "8": 9,
+              "4": 20,
+              "6": 10,
+              "9": 4,
+              "5": 11,
+              "10": 5,
+              "7": 5,
+              "11": 1,
+              "13": 1
+            },
+            "storage_ms": [
+              1.878,
+              4.611,
+              19.555
+            ],
+            "publication_waits": {
+              "confirmed": 584
+            },
+            "total_requests": 1519,
+            "total_puts": 1328
+          },
+          "phases_ms": {
+            "append": [
+              7.919,
+              24.215,
+              78.126
+            ],
+            "origin": [
+              5.241,
+              12.215,
+              57.645
+            ],
+            "durability_wait": [
+              8.766,
+              39.152,
+              105.888
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 98,
+          "pushes": 98,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 98,
+          "p50_ms": 30.464,
+          "p95_ms": 107.299,
+          "p99_ms": 117.473,
+          "receives": 98,
+          "storage": {
+            "GET": 100,
+            "LIST": 4,
+            "PUT": 277,
+            "in_bytes": 3472558,
+            "out_bytes": 595776,
+            "puts_refs": 98,
+            "puts_cellar": 81,
+            "v2_PUT": 196,
+            "v2_GET": 5,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 8032,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 96,
+              "2": 1
+            },
+            "origin_batches": {
+              "1": 52,
+              "2": 17,
+              "3": 4
+            },
+            "storage_ms": [
+              1.337,
+              14.236,
+              28.011
+            ],
+            "publication_waits": {
+              "confirmed": 98
+            },
+            "total_requests": 399,
+            "total_puts": 278
+          },
+          "phases_ms": {
+            "append": [
+              7.933,
+              38.959,
+              64.331
+            ],
+            "origin": [
+              7.593,
+              40.622,
+              57.221
+            ],
+            "durability_wait": [
+              17.799,
+              67.804,
+              90.851
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 2470,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {},
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "after": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 183,
+          "pushes": 183,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 183,
+          "p50_ms": 23.948,
+          "p95_ms": 1046.52,
+          "p99_ms": 1091.679,
+          "receives": 183,
+          "storage": {
+            "GET": 100,
+            "HEAD": 3,
+            "LIST": 12,
+            "PUT": 426,
+            "DELETE": 4,
+            "in_bytes": 3828363,
+            "out_bytes": 39372,
+            "puts_refs": 183,
+            "puts_cellar": 58,
+            "v2_PUT": 366,
+            "v2_GET": 16,
+            "tail_GET": 8,
+            "tail_LIST": 1,
+            "tail_PUT": 5,
+            "tail_DELETE": 4,
+            "tail_in_bytes": 1102,
+            "tail_out_bytes": 1154,
+            "tail_puts_cellar": 5,
+            "log_appends": {
+              "1": 63,
+              "12": 1,
+              "2": 10,
+              "7": 5,
+              "4": 3,
+              "11": 1,
+              "6": 1,
+              "5": 1,
+              "3": 1,
+              "8": 2
+            },
+            "origin_batches": {
+              "1": 183
+            },
+            "storage_ms": [
+              2.289,
+              61.656,
+              877.209
+            ],
+            "publication_waits": {
+              "confirmed": 183
+            },
+            "total_requests": 563,
+            "total_puts": 431
+          },
+          "phases_ms": {
+            "append": [
+              10.455,
+              48.419,
+              972.788
+            ],
+            "origin": [
+              8.327,
+              120.365,
+              971.972
+            ],
+            "durability_wait": [
+              8.721,
+              120.407,
+              972.063
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 42,
+          "pushes": 42,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 42,
+          "p50_ms": 46.654,
+          "p95_ms": 305.304,
+          "p99_ms": 335.664,
+          "receives": 42,
+          "storage": {
+            "GET": 49,
+            "HEAD": 1,
+            "LIST": 6,
+            "PUT": 115,
+            "in_bytes": 1109112,
+            "out_bytes": 17504,
+            "puts_refs": 42,
+            "puts_cellar": 31,
+            "v2_PUT": 84,
+            "v2_GET": 4,
+            "log_appends": {
+              "1": 42
+            },
+            "origin_batches": {
+              "1": 42
+            },
+            "storage_ms": [
+              2.303,
+              45.83,
+              100.86
+            ],
+            "publication_waits": {
+              "confirmed": 42
+            },
+            "total_requests": 171,
+            "total_puts": 115
+          },
+          "phases_ms": {
+            "append": [
+              19.295,
+              254.179,
+              264.762
+            ],
+            "origin": [
+              18.705,
+              92.583,
+              139.267
+            ],
+            "durability_wait": [
+              18.822,
+              92.726,
+              157.217
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 157,
+          "pushes": 157,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 157,
+          "p50_ms": 60.431,
+          "p95_ms": 984.193,
+          "p99_ms": 988.279,
+          "receives": 157,
+          "storage": {
+            "GET": 74,
+            "HEAD": 1,
+            "LIST": 7,
+            "PUT": 355,
+            "in_bytes": 3425834,
+            "out_bytes": 26812,
+            "puts_refs": 157,
+            "puts_cellar": 41,
+            "v2_PUT": 314,
+            "v2_GET": 16,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 56,
+              "12": 1,
+              "11": 2,
+              "2": 5,
+              "4": 4,
+              "3": 1,
+              "9": 2,
+              "10": 2
+            },
+            "origin_batches": {
+              "1": 157
+            },
+            "storage_ms": [
+              5.894,
+              172.989,
+              560.448
+            ],
+            "publication_waits": {
+              "confirmed": 157
+            },
+            "total_requests": 438,
+            "total_puts": 356
+          },
+          "phases_ms": {
+            "append": [
+              30.28,
+              148.628,
+              639.531
+            ],
+            "origin": [
+              24.773,
+              818.982,
+              832.656
+            ],
+            "durability_wait": [
+              25.201,
+              819.043,
+              833.048
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 313,
+          "pushes": 313,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 313,
+          "p50_ms": 10.413,
+          "p95_ms": 28.879,
+          "p99_ms": 42.504,
+          "receives": 313,
+          "storage": {
+            "GET": 250,
+            "HEAD": 1,
+            "LIST": 4,
+            "PUT": 854,
+            "in_bytes": 8893342,
+            "out_bytes": 522129,
+            "puts_refs": 313,
+            "puts_cellar": 228,
+            "v2_PUT": 626,
+            "v2_GET": 4,
+            "log_appends": {
+              "1": 313
+            },
+            "origin_batches": {
+              "1": 313
+            },
+            "storage_ms": [
+              1.159,
+              3.189,
+              11.851
+            ],
+            "publication_waits": {
+              "confirmed": 313
+            },
+            "total_requests": 1109,
+            "total_puts": 854
+          },
+          "phases_ms": {
+            "append": [
+              4.968,
+              14.373,
+              28.752
+            ],
+            "origin": [
+              3.265,
+              11.536,
+              19.129
+            ],
+            "durability_wait": [
+              3.301,
+              11.555,
+              19.151
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 657,
+          "pushes": 657,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 657,
+          "p50_ms": 20.926,
+          "p95_ms": 39.711,
+          "p99_ms": 76.098,
+          "receives": 657,
+          "storage": {
+            "GET": 196,
+            "LIST": 3,
+            "PUT": 1473,
+            "in_bytes": 15265009,
+            "out_bytes": 608819,
+            "puts_refs": 657,
+            "puts_cellar": 159,
+            "v2_PUT": 1314,
+            "v2_GET": 16,
+            "tail_GET": 2,
+            "tail_LIST": 1,
+            "tail_out_bytes": 1508,
+            "tail_v2_GET": 1,
+            "log_appends": {
+              "1": 215,
+              "12": 4,
+              "9": 5,
+              "3": 25,
+              "7": 5,
+              "5": 11,
+              "4": 17,
+              "2": 19,
+              "6": 7,
+              "8": 2,
+              "10": 2
+            },
+            "origin_batches": {
+              "1": 657
+            },
+            "storage_ms": [
+              2.109,
+              5.481,
+              15.564
+            ],
+            "publication_waits": {
+              "confirmed": 657
+            },
+            "total_requests": 1675,
+            "total_puts": 1473
+          },
+          "phases_ms": {
+            "append": [
+              9.296,
+              23.539,
+              43.701
+            ],
+            "origin": [
+              6.793,
+              18.392,
+              29.312
+            ],
+            "durability_wait": [
+              6.99,
+              18.584,
+              29.535
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 361,
+          "pushes": 361,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 361,
+          "p50_ms": 9.897,
+          "p95_ms": 19.952,
+          "p99_ms": 39.68,
+          "receives": 361,
+          "storage": {
+            "GET": 287,
+            "HEAD": 1,
+            "LIST": 9,
+            "PUT": 981,
+            "in_bytes": 10377218,
+            "out_bytes": 405574,
+            "puts_refs": 361,
+            "puts_cellar": 259,
+            "v2_PUT": 722,
+            "v2_GET": 4,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 361
+            },
+            "origin_batches": {
+              "1": 361
+            },
+            "storage_ms": [
+              1.111,
+              1.937,
+              9.188
+            ],
+            "publication_waits": {
+              "confirmed": 361
+            },
+            "total_requests": 1279,
+            "total_puts": 982
+          },
+          "phases_ms": {
+            "append": [
+              4.708,
+              10.625,
+              34.97
+            ],
+            "origin": [
+              3.071,
+              5.196,
+              18.125
+            ],
+            "durability_wait": [
+              3.095,
+              5.217,
+              18.138
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 1713,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {
+        "Git push authority expired": 2
+      },
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "gitaly": {
+      "target": "gitaly",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 1453.786,
+          "p95_ms": 1573.662,
+          "p99_ms": 1573.662,
+          "receives": 16
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 10,
+          "pushes": 10,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 10,
+          "p50_ms": 339.583,
+          "p95_ms": 379.252,
+          "p99_ms": 379.252,
+          "receives": 10
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 808.69,
+          "p95_ms": 920.386,
+          "p99_ms": 920.386,
+          "receives": 16
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 8,
+          "pushes": 8,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 8,
+          "p50_ms": 362.315,
+          "p95_ms": 631.043,
+          "p99_ms": 631.043,
+          "receives": 8
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 926.738,
+          "p95_ms": 984.503,
+          "p99_ms": 984.503,
+          "receives": 16
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 9,
+          "pushes": 9,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 9,
+          "p50_ms": 311.521,
+          "p95_ms": 380.005,
+          "p99_ms": 380.005,
+          "receives": 9
+        }
+      ]
+    },
+    "after_three_nodes": {
+      "target": "crab",
+      "nodes": 3,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 436,
+          "pushes": 436,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 436,
+          "p50_ms": 23.421,
+          "p95_ms": 73.368,
+          "p99_ms": 866.309,
+          "receives": 436,
+          "storage": {
+            "GET": 180,
+            "HEAD": 3,
+            "LIST": 21,
+            "PUT": 992,
+            "DELETE": 8,
+            "in_bytes": 9248979,
+            "out_bytes": 56702,
+            "puts_refs": 436,
+            "puts_cellar": 119,
+            "v2_PUT": 872,
+            "v2_GET": 16,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 8,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1624,
+            "tail_out_bytes": 8590,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 152,
+              "12": 5,
+              "5": 10,
+              "3": 5,
+              "11": 1,
+              "7": 7,
+              "4": 7,
+              "9": 1,
+              "6": 4,
+              "8": 3,
+              "2": 2,
+              "10": 1
+            },
+            "origin_batches": {
+              "1": 436
+            },
+            "storage_ms": [
+              2.218,
+              17.316,
+              60.682
+            ],
+            "publication_waits": {
+              "confirmed": 436
+            },
+            "total_requests": 1225,
+            "total_puts": 994
+          },
+          "phases_ms": {
+            "append": [
+              9.066,
+              33.427,
+              841.854
+            ],
+            "origin": [
+              7.7,
+              34.578,
+              131.413
+            ],
+            "durability_wait": [
+              8.058,
+              34.946,
+              131.644
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 128,
+          "pushes": 128,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 128,
+          "p50_ms": 12.246,
+          "p95_ms": 198.377,
+          "p99_ms": 269.207,
+          "receives": 128,
+          "storage": {
+            "GET": 135,
+            "HEAD": 1,
+            "LIST": 7,
+            "PUT": 355,
+            "in_bytes": 3488124,
+            "out_bytes": 38266,
+            "puts_refs": 128,
+            "puts_cellar": 99,
+            "v2_PUT": 256,
+            "v2_GET": 6,
+            "tail_LIST": 1,
+            "tail_PUT": 1,
+            "tail_in_bytes": 810,
+            "tail_out_bytes": 290,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 128
+            },
+            "origin_batches": {
+              "1": 128
+            },
+            "storage_ms": [
+              1.296,
+              10.345,
+              41.749
+            ],
+            "publication_waits": {
+              "confirmed": 128
+            },
+            "total_requests": 500,
+            "total_puts": 356
+          },
+          "phases_ms": {
+            "append": [
+              5.794,
+              57.08,
+              154.711
+            ],
+            "origin": [
+              4.242,
+              57.178,
+              238.673
+            ],
+            "durability_wait": [
+              4.262,
+              57.207,
+              238.701
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 67,
+          "pushes": 67,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 67,
+          "p50_ms": 223.589,
+          "p95_ms": 352.546,
+          "p99_ms": 410.149,
+          "receives": 67,
+          "storage": {
+            "GET": 53,
+            "HEAD": 1,
+            "LIST": 8,
+            "PUT": 153,
+            "in_bytes": 1424010,
+            "out_bytes": 25629,
+            "puts_refs": 67,
+            "puts_cellar": 19,
+            "v2_PUT": 134,
+            "v2_GET": 16,
+            "tail_GET": 14,
+            "tail_HEAD": 1,
+            "tail_LIST": 7,
+            "tail_PUT": 2,
+            "tail_in_bytes": 875,
+            "tail_out_bytes": 12329,
+            "tail_puts_cellar": 1,
+            "tail_v2_PUT": 1,
+            "tail_v2_GET": 3,
+            "log_appends": {
+              "1": 25,
+              "12": 1,
+              "10": 1,
+              "4": 2,
+              "3": 1,
+              "2": 1,
+              "7": 1
+            },
+            "origin_batches": {
+              "1": 67
+            },
+            "storage_ms": [
+              8.137,
+              117.38,
+              135.644
+            ],
+            "publication_waits": {
+              "confirmed": 67
+            },
+            "total_requests": 239,
+            "total_puts": 155
+          },
+          "phases_ms": {
+            "append": [
+              57.513,
+              218.02,
+              332.906
+            ],
+            "origin": [
+              60.973,
+              182.636,
+              188.825
+            ],
+            "durability_wait": [
+              61.726,
+              182.806,
+              188.873
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 42,
+          "pushes": 42,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 42,
+          "p50_ms": 24.536,
+          "p95_ms": 793.616,
+          "p99_ms": 927.659,
+          "receives": 42,
+          "storage": {
+            "GET": 142,
+            "RANGE": 1815,
+            "HEAD": 3,
+            "LIST": 11,
+            "PUT": 119,
+            "in_bytes": 1677866,
+            "out_bytes": 14815575,
+            "puts_refs": 42,
+            "puts_cellar": 35,
+            "v2_PUT": 84,
+            "v2_GET": 92,
+            "tail_PUT": 1,
+            "tail_in_bytes": 812,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 42
+            },
+            "origin_batches": {
+              "1": 42
+            },
+            "storage_ms": [
+              0.819,
+              2.523,
+              54.053
+            ],
+            "publication_waits": {
+              "confirmed": 42
+            },
+            "total_requests": 2091,
+            "total_puts": 120
+          },
+          "phases_ms": {
+            "append": [
+              10.938,
+              319.138,
+              698.327
+            ],
+            "origin": [
+              9.663,
+              212.428,
+              707.594
+            ],
+            "durability_wait": [
+              9.685,
+              224.054,
+              707.717
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 16,
+          "pushes": 16,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 16,
+          "p50_ms": 923.829,
+          "p95_ms": 944.652,
+          "p99_ms": 944.652,
+          "receives": 16,
+          "storage": {
+            "GET": 27,
+            "LIST": 2,
+            "PUT": 38,
+            "in_bytes": 334443,
+            "out_bytes": 16663,
+            "puts_refs": 16,
+            "puts_cellar": 6,
+            "v2_PUT": 32,
+            "v2_GET": 17,
+            "tail_GET": 33,
+            "tail_RANGE": 25,
+            "tail_HEAD": 1,
+            "tail_LIST": 8,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1626,
+            "tail_out_bytes": 322647,
+            "tail_puts_cellar": 2,
+            "tail_v2_GET": 22,
+            "log_appends": {
+              "1": 5,
+              "11": 1
+            },
+            "origin_batches": {
+              "1": 16
+            },
+            "storage_ms": [
+              4.492,
+              72.386,
+              762.115
+            ],
+            "publication_waits": {
+              "confirmed": 16
+            },
+            "total_requests": 136,
+            "total_puts": 40
+          },
+          "phases_ms": {
+            "append": [
+              165.163,
+              546.561,
+              546.561
+            ],
+            "origin": [
+              79.061,
+              107.613,
+              107.613
+            ],
+            "durability_wait": [
+              79.144,
+              107.645,
+              107.645
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 1,
+          "ok": 96,
+          "pushes": 96,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 96,
+          "p50_ms": 13.169,
+          "p95_ms": 172.031,
+          "p99_ms": 303.993,
+          "receives": 96,
+          "storage": {
+            "GET": 108,
+            "HEAD": 2,
+            "LIST": 13,
+            "PUT": 271,
+            "in_bytes": 2664022,
+            "out_bytes": 33056,
+            "puts_refs": 96,
+            "puts_cellar": 79,
+            "v2_PUT": 192,
+            "v2_GET": 4,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1626,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 96
+            },
+            "origin_batches": {
+              "1": 96
+            },
+            "storage_ms": [
+              1.353,
+              33.963,
+              61.588
+            ],
+            "publication_waits": {
+              "confirmed": 96
+            },
+            "total_requests": 396,
+            "total_puts": 273
+          },
+          "phases_ms": {
+            "append": [
+              6.185,
+              105.753,
+              182.833
+            ],
+            "origin": [
+              4.575,
+              70.569,
+              133.489
+            ],
+            "durability_wait": [
+              4.595,
+              70.648,
+              133.521
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 61,
+        "offline_fsck": true,
+        "offline_writer_commits": 785,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {
+        "Git push authority expired": 12
+      },
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3
+      }
+    }
+  },
+  "rustfs_1_4": {
+    "before": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 1,
+          "window_sec": 5,
+          "ok": 39,
+          "pushes": 39,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 7.8,
+          "p50_ms": 100.165,
+          "p95_ms": 205.491,
+          "p99_ms": 233.936,
+          "receives": 42,
+          "storage": {
+            "GET": 104,
+            "HEAD": 5,
+            "LIST": 20,
+            "PUT": 149,
+            "DELETE": 2,
+            "in_bytes": 1078556,
+            "out_bytes": 97738,
+            "puts_refs": 42,
+            "puts_cellar": 52,
+            "v2_PUT": 87,
+            "v2_GET": 25,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1628,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 42
+            },
+            "origin_batches": {
+              "1": 42
+            },
+            "storage_ms": [
+              24.178,
+              107.509,
+              172.722
+            ],
+            "publication_waits": {
+              "confirmed": 42
+            },
+            "total_requests": 282,
+            "total_puts": 151
+          },
+          "phases_ms": {
+            "append": [
+              30.129,
+              137.624,
+              164.606
+            ],
+            "origin": [
+              67.04,
+              174.823,
+              264.559
+            ],
+            "durability_wait": [
+              67.097,
+              174.875,
+              264.621
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 5,
+          "ok": 32,
+          "pushes": 32,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 6.4,
+          "p50_ms": 547.766,
+          "p95_ms": 920.176,
+          "p99_ms": 920.244,
+          "receives": 42,
+          "storage": {
+            "GET": 64,
+            "HEAD": 1,
+            "LIST": 10,
+            "PUT": 123,
+            "in_bytes": 1083989,
+            "out_bytes": 21401,
+            "puts_refs": 42,
+            "puts_cellar": 39,
+            "v2_PUT": 84,
+            "v2_GET": 6,
+            "tail_GET": 1,
+            "tail_HEAD": 1,
+            "tail_PUT": 2,
+            "tail_in_bytes": 1628,
+            "tail_out_bytes": 236,
+            "tail_puts_cellar": 2,
+            "log_appends": {
+              "1": 42
+            },
+            "origin_batches": {
+              "1": 16,
+              "3": 6,
+              "2": 4
+            },
+            "storage_ms": [
+              77.526,
+              195.322,
+              306.214
+            ],
+            "publication_waits": {
+              "confirmed": 42
+            },
+            "total_requests": 202,
+            "total_puts": 125
+          },
+          "phases_ms": {
+            "append": [
+              179.908,
+              401.902,
+              470.979
+            ],
+            "origin": [
+              195.87,
+              420.078,
+              433.043
+            ],
+            "durability_wait": [
+              301.572,
+              488.661,
+              615.563
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 6,
+        "offline_fsck": true,
+        "offline_writer_commits": 84,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {},
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "after": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 1,
+          "window_sec": 5,
+          "ok": 31,
+          "pushes": 31,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 6.2,
+          "p50_ms": 100.877,
+          "p95_ms": 652.372,
+          "p99_ms": 968.277,
+          "receives": 34,
+          "storage": {
+            "GET": 104,
+            "HEAD": 7,
+            "LIST": 23,
+            "PUT": 127,
+            "DELETE": 4,
+            "in_bytes": 857609,
+            "out_bytes": 96817,
+            "puts_refs": 34,
+            "puts_cellar": 44,
+            "v2_PUT": 71,
+            "v2_GET": 21,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 34
+            },
+            "origin_batches": {
+              "1": 34
+            },
+            "storage_ms": [
+              1.298,
+              191.649,
+              387.631
+            ],
+            "publication_waits": {
+              "confirmed": 34
+            },
+            "total_requests": 266,
+            "total_puts": 128
+          },
+          "phases_ms": {
+            "append": [
+              30.824,
+              254.806,
+              777.587
+            ],
+            "origin": [
+              66.019,
+              382.227,
+              429.311
+            ],
+            "durability_wait": [
+              66.082,
+              382.279,
+              429.364
+            ]
+          }
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 5,
+          "ok": 33,
+          "pushes": 33,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 6.6,
+          "p50_ms": 469.603,
+          "p95_ms": 899.442,
+          "p99_ms": 911.212,
+          "receives": 43,
+          "storage": {
+            "GET": 62,
+            "HEAD": 1,
+            "LIST": 9,
+            "PUT": 122,
+            "in_bytes": 1085953,
+            "out_bytes": 21193,
+            "puts_refs": 43,
+            "puts_cellar": 36,
+            "v2_PUT": 86,
+            "v2_GET": 5,
+            "tail_GET": 2,
+            "tail_HEAD": 1,
+            "tail_LIST": 1,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 1071,
+            "tail_puts_cellar": 1,
+            "tail_v2_GET": 1,
+            "log_appends": {
+              "1": 43
+            },
+            "origin_batches": {
+              "1": 43
+            },
+            "storage_ms": [
+              76.77,
+              207.617,
+              653.489
+            ],
+            "publication_waits": {
+              "confirmed": 43
+            },
+            "total_requests": 199,
+            "total_puts": 123
+          },
+          "phases_ms": {
+            "append": [
+              200.075,
+              357.191,
+              686.786
+            ],
+            "origin": [
+              228.874,
+              482.441,
+              753.436
+            ],
+            "durability_wait": [
+              241.441,
+              482.479,
+              753.484
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 6,
+        "offline_fsck": true,
+        "offline_writer_commits": 77,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {},
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "gitaly": {
+      "target": "gitaly",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 1,
+          "window_sec": 5,
+          "ok": 24,
+          "pushes": 24,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 4.8,
+          "p50_ms": 188.288,
+          "p95_ms": 224.853,
+          "p99_ms": 233.505,
+          "receives": 30
+        },
+        {
+          "concurrency": 4,
+          "window_sec": 5,
+          "ok": 44,
+          "pushes": 44,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 8.8,
+          "p50_ms": 359.226,
+          "p95_ms": 1107.172,
+          "p99_ms": 1163.339,
+          "receives": 60
+        }
+      ]
+    }
+  },
+  "minio_warm_16": {
+    "before": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 28,
+          "pushes": 28,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 28,
+          "p50_ms": 453.946,
+          "p95_ms": 648.878,
+          "p99_ms": 655.198,
+          "receives": 301,
+          "storage": {
+            "GET": 142,
+            "HEAD": 3,
+            "LIST": 14,
+            "PUT": 698,
+            "DELETE": 8,
+            "in_bytes": 6413207,
+            "out_bytes": 46827,
+            "puts_refs": 301,
+            "puts_cellar": 94,
+            "v2_PUT": 602,
+            "v2_GET": 16,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 112,
+              "12": 5,
+              "9": 4,
+              "3": 4,
+              "5": 2,
+              "6": 3,
+              "11": 3,
+              "2": 6,
+              "8": 1
+            },
+            "origin_batches": {
+              "1": 23,
+              "2": 8,
+              "13": 2,
+              "3": 10,
+              "4": 2,
+              "9": 2,
+              "7": 1,
+              "15": 3,
+              "14": 2,
+              "12": 4,
+              "11": 1,
+              "10": 3,
+              "6": 1,
+              "5": 1
+            },
+            "storage_ms": [
+              2.877,
+              35.395,
+              303.889
+            ],
+            "publication_waits": {
+              "confirmed": 301
+            },
+            "total_requests": 866,
+            "total_puts": 699
+          },
+          "phases_ms": {
+            "append": [
+              16.265,
+              86.505,
+              525.889
+            ],
+            "origin": [
+              12.873,
+              75.919,
+              440.283
+            ],
+            "durability_wait": [
+              24.143,
+              108.743,
+              444.717
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 302,
+          "pushes": 302,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 302,
+          "p50_ms": 27.602,
+          "p95_ms": 233.859,
+          "p99_ms": 295.655,
+          "receives": 438,
+          "storage": {
+            "GET": 146,
+            "PUT": 990,
+            "in_bytes": 9659233,
+            "out_bytes": 30280,
+            "puts_refs": 438,
+            "puts_cellar": 114,
+            "v2_PUT": 876,
+            "v2_GET": 16,
+            "tail_LIST": 1,
+            "tail_out_bytes": 290,
+            "log_appends": {
+              "1": 173,
+              "12": 8,
+              "4": 5,
+              "8": 1,
+              "7": 2,
+              "2": 6,
+              "3": 4,
+              "9": 5,
+              "10": 3,
+              "11": 2,
+              "6": 1
+            },
+            "origin_batches": {
+              "1": 43,
+              "3": 12,
+              "12": 7,
+              "4": 7,
+              "11": 4,
+              "7": 2,
+              "9": 3,
+              "5": 1,
+              "2": 14,
+              "14": 6,
+              "15": 1,
+              "10": 1,
+              "6": 2,
+              "8": 1
+            },
+            "storage_ms": [
+              2.55,
+              47.82,
+              112.917
+            ],
+            "publication_waits": {
+              "confirmed": 438
+            },
+            "total_requests": 1137,
+            "total_puts": 990
+          },
+          "phases_ms": {
+            "append": [
+              9.059,
+              139.329,
+              230.8
+            ],
+            "origin": [
+              5.65,
+              89.624,
+              174.318
+            ],
+            "durability_wait": [
+              12.833,
+              173.938,
+              313.591
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 5,
+          "pushes": 5,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 5,
+          "p50_ms": 295.547,
+          "p95_ms": 295.723,
+          "p99_ms": 295.723,
+          "receives": 397,
+          "storage": {
+            "GET": 160,
+            "HEAD": 1,
+            "LIST": 11,
+            "PUT": 905,
+            "in_bytes": 9547569,
+            "out_bytes": 870680,
+            "puts_refs": 397,
+            "puts_cellar": 110,
+            "v2_PUT": 795,
+            "v2_GET": 19,
+            "tail_GET": 3,
+            "tail_HEAD": 1,
+            "tail_out_bytes": 851,
+            "log_appends": {
+              "1": 167,
+              "12": 4,
+              "10": 3,
+              "11": 2,
+              "8": 4,
+              "4": 4,
+              "6": 2,
+              "9": 4,
+              "2": 3,
+              "5": 1,
+              "3": 3,
+              "7": 2
+            },
+            "origin_batches": {
+              "1": 32,
+              "3": 15,
+              "11": 7,
+              "4": 8,
+              "2": 14,
+              "12": 3,
+              "10": 3,
+              "5": 4,
+              "15": 2,
+              "14": 2,
+              "9": 2,
+              "13": 1,
+              "8": 1
+            },
+            "storage_ms": [
+              2.278,
+              15.822,
+              46.216
+            ],
+            "publication_waits": {
+              "confirmed": 397
+            },
+            "total_requests": 1081,
+            "total_puts": 905
+          },
+          "phases_ms": {
+            "append": [
+              9.963,
+              166.026,
+              385.028
+            ],
+            "origin": [
+              5.791,
+              46.923,
+              421.825
+            ],
+            "durability_wait": [
+              11.951,
+              99.799,
+              454.911
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 49,
+        "offline_fsck": true,
+        "offline_writer_commits": 1136,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {
+        "Git push authority expired": 6
+      },
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    },
+    "after": {
+      "target": "crab",
+      "nodes": 1,
+      "levels": [
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 13,
+          "pushes": 13,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 13,
+          "p50_ms": 1140.6,
+          "p95_ms": 1183.847,
+          "p99_ms": 1183.847,
+          "receives": 153,
+          "storage": {
+            "GET": 89,
+            "HEAD": 1,
+            "LIST": 7,
+            "PUT": 361,
+            "DELETE": 7,
+            "in_bytes": 3212792,
+            "out_bytes": 30418,
+            "puts_refs": 153,
+            "puts_cellar": 55,
+            "v2_PUT": 306,
+            "v2_GET": 16,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 8021,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 61,
+              "12": 1,
+              "11": 1,
+              "8": 3,
+              "2": 3,
+              "3": 3,
+              "5": 2,
+              "6": 2,
+              "4": 2
+            },
+            "origin_batches": {
+              "1": 153
+            },
+            "storage_ms": [
+              10.146,
+              164.033,
+              298.454
+            ],
+            "publication_waits": {
+              "confirmed": 153
+            },
+            "total_requests": 483,
+            "total_puts": 362
+          },
+          "phases_ms": {
+            "append": [
+              41.14,
+              469.309,
+              826.625
+            ],
+            "origin": [
+              26.502,
+              196.144,
+              493.446
+            ],
+            "durability_wait": [
+              26.591,
+              196.191,
+              493.51
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 15,
+          "pushes": 15,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 15,
+          "p50_ms": 533.129,
+          "p95_ms": 585.877,
+          "p99_ms": 585.877,
+          "receives": 153,
+          "storage": {
+            "GET": 60,
+            "LIST": 1,
+            "PUT": 345,
+            "in_bytes": 3307864,
+            "out_bytes": 18234,
+            "puts_refs": 153,
+            "puts_cellar": 39,
+            "v2_PUT": 306,
+            "v2_GET": 16,
+            "tail_GET": 10,
+            "tail_HEAD": 1,
+            "tail_LIST": 6,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_out_bytes": 8021,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 59,
+              "12": 2,
+              "5": 6,
+              "7": 1,
+              "6": 4,
+              "3": 1,
+              "2": 3
+            },
+            "origin_batches": {
+              "1": 153
+            },
+            "storage_ms": [
+              12.986,
+              104.05,
+              161.151
+            ],
+            "publication_waits": {
+              "confirmed": 153
+            },
+            "total_requests": 424,
+            "total_puts": 346
+          },
+          "phases_ms": {
+            "append": [
+              55.391,
+              309.144,
+              362.815
+            ],
+            "origin": [
+              41.231,
+              215.653,
+              375.789
+            ],
+            "durability_wait": [
+              41.645,
+              215.708,
+              377.109
+            ]
+          }
+        },
+        {
+          "concurrency": 16,
+          "window_sec": 1,
+          "ok": 167,
+          "pushes": 167,
+          "cancelled": 0,
+          "other_errors": 0,
+          "cas_failures": 0,
+          "ops_per_sec": 167,
+          "p50_ms": 84.383,
+          "p95_ms": 163.648,
+          "p99_ms": 182.478,
+          "receives": 275,
+          "storage": {
+            "GET": 102,
+            "HEAD": 1,
+            "LIST": 2,
+            "PUT": 621,
+            "in_bytes": 5993643,
+            "out_bytes": 27463,
+            "puts_refs": 275,
+            "puts_cellar": 70,
+            "v2_PUT": 551,
+            "v2_GET": 19,
+            "tail_PUT": 1,
+            "tail_in_bytes": 814,
+            "tail_puts_cellar": 1,
+            "log_appends": {
+              "1": 100,
+              "12": 1,
+              "11": 3,
+              "5": 5,
+              "4": 5,
+              "7": 2,
+              "8": 2,
+              "2": 6,
+              "10": 1,
+              "6": 3,
+              "3": 5
+            },
+            "origin_batches": {
+              "1": 275
+            },
+            "storage_ms": [
+              14.127,
+              56.367,
+              78.8
+            ],
+            "publication_waits": {
+              "confirmed": 275
+            },
+            "total_requests": 727,
+            "total_puts": 622
+          },
+          "phases_ms": {
+            "append": [
+              34.918,
+              152.156,
+              240.161
+            ],
+            "origin": [
+              39.672,
+              114.236,
+              128.038
+            ],
+            "durability_wait": [
+              39.837,
+              114.417,
+              128.641
+            ]
+          }
+        }
+      ],
+      "offline": {
+        "target": "crab",
+        "offline_heads": 49,
+        "offline_fsck": true,
+        "offline_writer_commits": 581,
+        "superseded_writer_commits": 0
+      },
+      "server_events": {
+        "Git push authority expired": 6
+      },
+      "all_http_errors_including_auth_and_restart": {
+        "401": 3,
+        "502": 1
+      }
+    }
+  },
+  "blocked_ref": {
+    "before-gap": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 3,
+        "base": "4737f30f0130faa0aa45d2576d43c62488b1a531",
+        "independent_ms": 5147.326,
+        "blocked_by_other_ref": true,
+        "acknowledged": "4737f30f0130faa0aa45d2576d43c62488b1a531",
+        "offline_refs": {
+          "refs/heads/blocked": "823792c263a081d71eaaea62ab07796a53bd95b4",
+          "refs/heads/independent": "5711a4ef9331e262e0383b7b518fb3cbd2f4d43e",
+          "refs/heads/main": "4737f30f0130faa0aa45d2576d43c62488b1a531"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      }
+    ],
+    "minio_base": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 3,
+        "base": "56138f9d04febe03d1054b2530a20e10217f74f9",
+        "independent_ms": 5031.779,
+        "blocked_by_other_ref": true,
+        "acknowledged": "56138f9d04febe03d1054b2530a20e10217f74f9",
+        "offline_refs": {
+          "refs/heads/blocked": "6ddd428f87ecc140e5c341959da7a81fc7059c13",
+          "refs/heads/independent": "ea048dc1eabda8cc33ba4f66efd700f30be6425f",
+          "refs/heads/main": "56138f9d04febe03d1054b2530a20e10217f74f9"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      }
+    ],
+    "after-gap": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 2,
+        "base": "fac3055edba01813e87a77ce515a1f93f9331e47",
+        "independent_ms": 545.093,
+        "blocked_by_other_ref": false,
+        "acknowledged": "fac3055edba01813e87a77ce515a1f93f9331e47",
+        "offline_refs": {
+          "refs/heads/independent": "00c874b648014925679fb4d51430d62bd3e21bbd",
+          "refs/heads/main": "fac3055edba01813e87a77ce515a1f93f9331e47"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      },
+      {
+        "restored_refs": {
+          "refs/heads/blocked": "286477f3f7414b64f420101e77bc4f2fd606a347",
+          "refs/heads/independent": "00c874b648014925679fb4d51430d62bd3e21bbd",
+          "refs/heads/main": "fac3055edba01813e87a77ce515a1f93f9331e47"
+        },
+        "pending_replayed": true
+      }
+    ],
+    "minio-gap": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 3,
+        "base": "164444d62cab85443882d20b31a1337012c6a442",
+        "independent_ms": 5340.936,
+        "blocked_by_other_ref": true,
+        "acknowledged": "164444d62cab85443882d20b31a1337012c6a442",
+        "offline_refs": {
+          "refs/heads/blocked": "dc7ed4bb4c16a90141ee53c82b5348c2d50cbe21",
+          "refs/heads/independent": "640555a85fdbda7f7ef0177b59dde557ffc4c749",
+          "refs/heads/main": "164444d62cab85443882d20b31a1337012c6a442"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      }
+    ],
+    "trial1": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 3,
+        "base": "81f2e161f3a9a6af7ba93e1d7c7a8d7cda69c9e6",
+        "independent_ms": 5178.519,
+        "blocked_by_other_ref": true,
+        "acknowledged": "81f2e161f3a9a6af7ba93e1d7c7a8d7cda69c9e6",
+        "offline_refs": {
+          "refs/heads/blocked": "e9d6f1e55b72670e90da67cb859c63cb17569c78",
+          "refs/heads/independent": "e77b3dbcc7f9b576ccedde165c41f54b2a439d25",
+          "refs/heads/main": "81f2e161f3a9a6af7ba93e1d7c7a8d7cda69c9e6"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      }
+    ],
+    "trial2": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 3,
+        "base": "ef4adfccada80e35c7b75891c14d08481a6ce18c",
+        "independent_ms": 5172.803,
+        "blocked_by_other_ref": true,
+        "acknowledged": "ef4adfccada80e35c7b75891c14d08481a6ce18c",
+        "offline_refs": {
+          "refs/heads/blocked": "42f0d21b6916cfbe2faa9b5d3a2d634ff2e9d7c0",
+          "refs/heads/independent": "0d4a96304560c61dab988565377ae38511be2f2e",
+          "refs/heads/main": "ef4adfccada80e35c7b75891c14d08481a6ce18c"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      }
+    ],
+    "trial3": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 2,
+        "base": "c4bae3e5a46baf6f9b9a3189f45344f2ade611b7",
+        "independent_ms": 577.096,
+        "blocked_by_other_ref": false,
+        "acknowledged": "c4bae3e5a46baf6f9b9a3189f45344f2ade611b7",
+        "offline_refs": {
+          "refs/heads/independent": "21f786c3f982a754593bb8efc232cdfadf9a6e4f",
+          "refs/heads/main": "c4bae3e5a46baf6f9b9a3189f45344f2ade611b7"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      },
+      {
+        "restored_refs": {
+          "refs/heads/blocked": "eb7126f51fbb64b05f27f0ce757a84c551805250",
+          "refs/heads/independent": "21f786c3f982a754593bb8efc232cdfadf9a6e4f",
+          "refs/heads/main": "c4bae3e5a46baf6f9b9a3189f45344f2ade611b7"
+        },
+        "pending_replayed": true
+      }
+    ],
+    "minio_final": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 2,
+        "base": "8c5c4e5e7c701bff4af3f9913b3021d197cd6200",
+        "independent_ms": 84.642,
+        "blocked_by_other_ref": false,
+        "acknowledged": "8c5c4e5e7c701bff4af3f9913b3021d197cd6200",
+        "offline_refs": {
+          "refs/heads/independent": "f9d794825c2515405d9bd07cbe9e6ca31cbd33ab",
+          "refs/heads/main": "8c5c4e5e7c701bff4af3f9913b3021d197cd6200"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      },
+      {
+        "restored_refs": {
+          "refs/heads/blocked": "56bad38ee92b6998a8f3026a8a4275f2a651a045",
+          "refs/heads/independent": "f9d794825c2515405d9bd07cbe9e6ca31cbd33ab",
+          "refs/heads/main": "8c5c4e5e7c701bff4af3f9913b3021d197cd6200"
+        },
+        "pending_replayed": true
+      }
+    ],
+    "minio_repeat": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 2,
+        "base": "c21feec183fed88c7198bbe8e199d17d0ccfb224",
+        "independent_ms": 91.901,
+        "blocked_by_other_ref": false,
+        "acknowledged": "c21feec183fed88c7198bbe8e199d17d0ccfb224",
+        "offline_refs": {
+          "refs/heads/independent": "aadf55126af82720c4cdcb47de5aff38bb09e582",
+          "refs/heads/main": "c21feec183fed88c7198bbe8e199d17d0ccfb224"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      },
+      {
+        "restored_refs": {
+          "refs/heads/blocked": "0059606156b25092d65ff82dfda656162d3c14a7",
+          "refs/heads/independent": "aadf55126af82720c4cdcb47de5aff38bb09e582",
+          "refs/heads/main": "c21feec183fed88c7198bbe8e199d17d0ccfb224"
+        },
+        "pending_replayed": true
+      }
+    ],
+    "rustfs_final": [
+      {
+        "durability": "bucket",
+        "keep_disks": false,
+        "nodes": 3,
+        "pushes": 2,
+        "base": "0a1bb8bddc581c775a3d318898caaf581c3c815e",
+        "independent_ms": 345.916,
+        "blocked_by_other_ref": false,
+        "acknowledged": "0a1bb8bddc581c775a3d318898caaf581c3c815e",
+        "offline_refs": {
+          "refs/heads/independent": "2412c9fef641de5b9855b2a4bc80133230cb5460",
+          "refs/heads/main": "0a1bb8bddc581c775a3d318898caaf581c3c815e"
+        },
+        "offline_fsck": true,
+        "verified_payloads": 1
+      },
+      {
+        "restored_refs": {
+          "refs/heads/blocked": "263f7471793e6e9b54e399a43affa758fdc7da49",
+          "refs/heads/independent": "2412c9fef641de5b9855b2a4bc80133230cb5460",
+          "refs/heads/main": "0a1bb8bddc581c775a3d318898caaf581c3c815e"
+        },
+        "pending_replayed": true
+      }
+    ]
+  },
+  "stock_minio": [
+    {
+      "burst": 1,
+      "writers": 1,
+      "verified_push_ms": [
+        76.244
+      ]
+    },
+    {
+      "burst": 2,
+      "writers": 4,
+      "verified_push_ms": [
+        74.81,
+        74.719,
+        71.225,
+        74.749
+      ]
+    },
+    {
+      "burst": 3,
+      "writers": 8,
+      "verified_push_ms": [
+        87.262,
+        93.727,
+        101.782,
+        89.826,
+        96.386,
+        91.032,
+        95.32,
+        96.575
+      ]
+    },
+    {
+      "burst": 4,
+      "writers": 16,
+      "verified_push_ms": [
+        153.261,
+        147.295,
+        156.556,
+        142.554,
+        135.04,
+        145.681,
+        136.892,
+        147.497,
+        142.231,
+        140.942,
+        151.786,
+        152.365,
+        143.453,
+        138.282,
+        134.848,
+        152.451
+      ]
+    },
+    {
+      "burst": 5,
+      "writers": 16,
+      "verified_push_ms": [
+        161.668,
+        158.323,
+        148.948,
+        164.932,
+        145.298,
+        180.727,
+        160.504,
+        146.67,
+        164.119,
+        151.279,
+        156.205,
+        141.832,
+        155.058,
+        137.718,
+        147.368,
+        178.564
+      ]
+    },
+    {
+      "burst": 6,
+      "writers": 8,
+      "verified_push_ms": [
+        101.991,
+        105.437,
+        103.254,
+        98.11,
+        102.194,
+        100.081,
+        102.271,
+        103.424
+      ]
+    },
+    {
+      "burst": 7,
+      "writers": 4,
+      "verified_push_ms": [
+        85.382,
+        80.701,
+        85.287,
+        87.982
+      ]
+    },
+    {
+      "burst": 8,
+      "writers": 1,
+      "verified_push_ms": [
+        72.835
+      ]
+    },
+    {
+      "target": "crab",
+      "offline_heads": 59,
+      "offline_fsck": true
+    },
+    {
+      "verified_branches": 59,
+      "publication_waits": {
+        "confirmed": 58
+      }
+    }
+  ],
+  "crash_final": [
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "offline_refs": {
+        "refs/heads/main": "8e00dcb5cce57ae32d43932ea032534820009e11"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 2,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "95917d35d4b55800953c3ec052c6f2671d44195e",
+      "offline_refs": {
+        "refs/heads/main": "95917d35d4b55800953c3ec052c6f2671d44195e"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 2
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 3,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+      "offline_refs": {
+        "refs/heads/main": "c2a75dbe8edcab1ae574b59045eb72d196282d1b"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 4,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+      "offline_refs": {
+        "refs/heads/main": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+        "refs/heads/temporary": "c2a75dbe8edcab1ae574b59045eb72d196282d1b"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 8,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+      "offline_refs": {
+        "refs/heads/main": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+        "refs/heads/temporary": "c2a75dbe8edcab1ae574b59045eb72d196282d1b",
+        "refs/heads/worker-0": "24f977f97dc44d8a0bfae16bd4ce7540b5497700",
+        "refs/heads/worker-1": "60dc111cd1908ba049d1975ccf60483362f0ec41",
+        "refs/heads/worker-2": "55e9376016e083b6af38ff8ac79e5dbe0e4b40aa",
+        "refs/heads/worker-3": "508f672474caf46b98be1b6001c5bb87729d6d3d"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 9,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "bb7ca29933ade26d9458273c81b825d21560cad1",
+      "offline_refs": {
+        "refs/heads/main": "bb7ca29933ade26d9458273c81b825d21560cad1",
+        "refs/heads/worker-0": "24f977f97dc44d8a0bfae16bd4ce7540b5497700",
+        "refs/heads/worker-1": "60dc111cd1908ba049d1975ccf60483362f0ec41",
+        "refs/heads/worker-2": "55e9376016e083b6af38ff8ac79e5dbe0e4b40aa",
+        "refs/heads/worker-3": "508f672474caf46b98be1b6001c5bb87729d6d3d",
+        "refs/tags/verified": "ed7e297da25b7067e3f2542a5585c795dbbafe0f"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 10,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "bb7ca29933ade26d9458273c81b825d21560cad1",
+      "offline_refs": {
+        "refs/heads/main": "bb7ca29933ade26d9458273c81b825d21560cad1",
+        "refs/heads/worker-0": "24f977f97dc44d8a0bfae16bd4ce7540b5497700",
+        "refs/heads/worker-1": "60dc111cd1908ba049d1975ccf60483362f0ec41",
+        "refs/heads/worker-2": "55e9376016e083b6af38ff8ac79e5dbe0e4b40aa",
+        "refs/heads/worker-3": "508f672474caf46b98be1b6001c5bb87729d6d3d",
+        "refs/notes/builds": "6eae98815214f6bb87f531116dba046fac4a9d97",
+        "refs/tags/verified": "ed7e297da25b7067e3f2542a5585c795dbbafe0f"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 10,
+      "base": "8e00dcb5cce57ae32d43932ea032534820009e11",
+      "acknowledged": "bb7ca29933ade26d9458273c81b825d21560cad1",
+      "offline_refs": {
+        "refs/heads/main": "bb7ca29933ade26d9458273c81b825d21560cad1",
+        "refs/heads/worker-0": "24f977f97dc44d8a0bfae16bd4ce7540b5497700",
+        "refs/heads/worker-1": "60dc111cd1908ba049d1975ccf60483362f0ec41",
+        "refs/heads/worker-2": "55e9376016e083b6af38ff8ac79e5dbe0e4b40aa",
+        "refs/heads/worker-3": "508f672474caf46b98be1b6001c5bb87729d6d3d",
+        "refs/notes/builds": "6eae98815214f6bb87f531116dba046fac4a9d97",
+        "refs/tags/verified": "ed7e297da25b7067e3f2542a5585c795dbbafe0f"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4,
+      "startup_ms": 1749.778,
+      "ack_to_clone_s": 12.158,
+      "restored_refs": {
+        "refs/heads/main": "bb7ca29933ade26d9458273c81b825d21560cad1",
+        "refs/heads/worker-0": "24f977f97dc44d8a0bfae16bd4ce7540b5497700",
+        "refs/heads/worker-1": "60dc111cd1908ba049d1975ccf60483362f0ec41",
+        "refs/heads/worker-2": "55e9376016e083b6af38ff8ac79e5dbe0e4b40aa",
+        "refs/heads/worker-3": "508f672474caf46b98be1b6001c5bb87729d6d3d",
+        "refs/tags/verified": "ed7e297da25b7067e3f2542a5585c795dbbafe0f",
+        "refs/notes/builds": "6eae98815214f6bb87f531116dba046fac4a9d97"
+      },
+      "issue_verified": true,
+      "fsck": [
+        "https",
+        "crab"
+      ],
+      "payload_sha256": "b9cef5b85eb5a9e27d341690375ee1be63812db4e9ebe6412ba89dcc3c7865dc"
+    }
+  ],
+  "crash_minio": [
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "f53f996b778c10e0ba9a9d92c43e0775e2759583",
+      "acknowledged": "f53f996b778c10e0ba9a9d92c43e0775e2759583",
+      "offline_refs": {
+        "refs/heads/main": "f53f996b778c10e0ba9a9d92c43e0775e2759583"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "f53f996b778c10e0ba9a9d92c43e0775e2759583",
+      "acknowledged": "f53f996b778c10e0ba9a9d92c43e0775e2759583",
+      "offline_refs": {
+        "refs/heads/main": "f53f996b778c10e0ba9a9d92c43e0775e2759583"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1,
+      "loss_records": 0,
+      "blocked_fleet_epochs": 0
+    }
+  ],
+  "minio_retry": [
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0",
+      "acknowledged": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0",
+      "offline_refs": {
+        "refs/heads/main": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0",
+      "acknowledged": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0",
+      "offline_refs": {
+        "refs/heads/main": "c1a48e5eae3534a4d4dd4e47c3039b72873896d0"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1,
+      "loss_records": 0,
+      "blocked_fleet_epochs": 0
+    }
+  ],
+  "counted_traffic": {
+    "GET": 2403,
+    "RANGE": 140,
+    "HEAD": 8,
+    "LIST": 579,
+    "PUT": 585,
+    "POST": 18,
+    "DELETE": 48,
+    "in_bytes": 3375605,
+    "out_bytes": 35896886
+  },
+  "counted": [
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 1,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "offline_refs": {
+        "refs/heads/main": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 1
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 2,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "1004e190c1b8247bdc16560277ebc8ef3a04b0de",
+      "offline_refs": {
+        "refs/heads/main": "1004e190c1b8247bdc16560277ebc8ef3a04b0de"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 2
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 3,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "3a5a19cf760676798d37ce036ca98918e98902b9",
+      "offline_refs": {
+        "refs/heads/main": "3a5a19cf760676798d37ce036ca98918e98902b9"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 4,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "3a5a19cf760676798d37ce036ca98918e98902b9",
+      "offline_refs": {
+        "refs/heads/main": "3a5a19cf760676798d37ce036ca98918e98902b9",
+        "refs/heads/temporary": "3a5a19cf760676798d37ce036ca98918e98902b9"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 8,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "3a5a19cf760676798d37ce036ca98918e98902b9",
+      "offline_refs": {
+        "refs/heads/main": "3a5a19cf760676798d37ce036ca98918e98902b9",
+        "refs/heads/temporary": "3a5a19cf760676798d37ce036ca98918e98902b9",
+        "refs/heads/worker-0": "e029bdedf3d495ea4a785a82883bd631507996b8",
+        "refs/heads/worker-1": "8e825d596513ccab738390d012263c2ca423b130",
+        "refs/heads/worker-2": "ddfe71a1387322ccfe0eb761b675053c6ca1ac1f",
+        "refs/heads/worker-3": "8e1ba4319661339237faf63a7bf6f03e3c8dd4c2"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 3
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 9,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+      "offline_refs": {
+        "refs/heads/main": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+        "refs/heads/worker-0": "e029bdedf3d495ea4a785a82883bd631507996b8",
+        "refs/heads/worker-1": "8e825d596513ccab738390d012263c2ca423b130",
+        "refs/heads/worker-2": "ddfe71a1387322ccfe0eb761b675053c6ca1ac1f",
+        "refs/heads/worker-3": "8e1ba4319661339237faf63a7bf6f03e3c8dd4c2",
+        "refs/tags/verified": "fd616a4a12ccf2da22582c2a2ac3f43b9a4e0595"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 10,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+      "offline_refs": {
+        "refs/heads/main": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+        "refs/heads/worker-0": "e029bdedf3d495ea4a785a82883bd631507996b8",
+        "refs/heads/worker-1": "8e825d596513ccab738390d012263c2ca423b130",
+        "refs/heads/worker-2": "ddfe71a1387322ccfe0eb761b675053c6ca1ac1f",
+        "refs/heads/worker-3": "8e1ba4319661339237faf63a7bf6f03e3c8dd4c2",
+        "refs/notes/builds": "9f6fd0e74139f87f6dc70b3bf904ab7862841156",
+        "refs/tags/verified": "fd616a4a12ccf2da22582c2a2ac3f43b9a4e0595"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4
+    },
+    {
+      "durability": "bucket",
+      "keep_disks": false,
+      "nodes": 3,
+      "pushes": 10,
+      "base": "ccda29ddb8dc8d1d9ac4f8e4e7ae9c34937d6251",
+      "acknowledged": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+      "offline_refs": {
+        "refs/heads/main": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+        "refs/heads/worker-0": "e029bdedf3d495ea4a785a82883bd631507996b8",
+        "refs/heads/worker-1": "8e825d596513ccab738390d012263c2ca423b130",
+        "refs/heads/worker-2": "ddfe71a1387322ccfe0eb761b675053c6ca1ac1f",
+        "refs/heads/worker-3": "8e1ba4319661339237faf63a7bf6f03e3c8dd4c2",
+        "refs/notes/builds": "9f6fd0e74139f87f6dc70b3bf904ab7862841156",
+        "refs/tags/verified": "fd616a4a12ccf2da22582c2a2ac3f43b9a4e0595"
+      },
+      "offline_fsck": true,
+      "verified_payloads": 4,
+      "startup_ms": 669.011,
+      "ack_to_clone_s": 10.985,
+      "restored_refs": {
+        "refs/heads/main": "ab915f254686b1178ffa41a8624fa73b0852ba57",
+        "refs/heads/worker-0": "e029bdedf3d495ea4a785a82883bd631507996b8",
+        "refs/heads/worker-1": "8e825d596513ccab738390d012263c2ca423b130",
+        "refs/heads/worker-2": "ddfe71a1387322ccfe0eb761b675053c6ca1ac1f",
+        "refs/heads/worker-3": "8e1ba4319661339237faf63a7bf6f03e3c8dd4c2",
+        "refs/tags/verified": "fd616a4a12ccf2da22582c2a2ac3f43b9a4e0595",
+        "refs/notes/builds": "9f6fd0e74139f87f6dc70b3bf904ab7862841156"
+      },
+      "issue_verified": true,
+      "fsck": [
+        "https",
+        "crab"
+      ],
+      "payload_sha256": "b9cef5b85eb5a9e27d341690375ee1be63812db4e9ebe6412ba89dcc3c7865dc"
+    }
+  ],
+  "exploratory": {
+    "before1": {
+      "retained": 34,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          4,
+          896.475
+        ],
+        [
+          4,
+          19,
+          1323.387
+        ]
+      ]
+    },
+    "before2": {
+      "retained": 6,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          0,
+          0
+        ],
+        [
+          4,
+          1,
+          2375.492
+        ]
+      ]
+    },
+    "before3": {
+      "retained": 33,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          11,
+          736.982
+        ],
+        [
+          4,
+          11,
+          1230.086
+        ]
+      ]
+    },
+    "after1": {
+      "retained": 51,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          19,
+          372.807
+        ],
+        [
+          4,
+          20,
+          1171.856
+        ]
+      ]
+    },
+    "after2": {
+      "retained": 55,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          19,
+          578.832
+        ],
+        [
+          4,
+          20,
+          1492.635
+        ]
+      ]
+    },
+    "after3": {
+      "retained": 59,
+      "superseded": 0,
+      "levels": [
+        [
+          1,
+          21,
+          438.77
+        ],
+        [
+          4,
+          23,
+          1272.18
+        ]
+      ]
+    },
+    "gitaly1": {
+      "retained": null,
+      "superseded": null,
+      "levels": [
+        [
+          1,
+          15,
+          355.289
+        ],
+        [
+          4,
+          30,
+          634.831
+        ]
+      ]
+    },
+    "gitaly2": {
+      "retained": null,
+      "superseded": null,
+      "levels": [
+        [
+          1,
+          12,
+          866.204
+        ],
+        [
+          4,
+          26,
+          746.042
+        ]
+      ]
+    },
+    "gitaly3": {
+      "retained": null,
+      "superseded": null,
+      "levels": [
+        [
+          1,
+          14,
+          812.74
+        ],
+        [
+          4,
+          28,
+          992.456
+        ]
+      ]
+    },
+    "beforeA": {
+      "retained": 480,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          109,
+          141.637
+        ],
+        [
+          16,
+          371,
+          97.835
+        ]
+      ]
+    },
+    "afterA": {
+      "retained": 784,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          267,
+          28.448
+        ],
+        [
+          16,
+          517,
+          48.18
+        ]
+      ]
+    },
+    "beforeB": {
+      "retained": 258,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          146,
+          56.511
+        ],
+        [
+          16,
+          112,
+          555.06
+        ]
+      ]
+    },
+    "afterB": {
+      "retained": 490,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          213,
+          38.825
+        ],
+        [
+          16,
+          277,
+          205.328
+        ]
+      ]
+    },
+    "three": {
+      "retained": 544,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          162,
+          50.492
+        ],
+        [
+          16,
+          382,
+          67.031
+        ]
+      ]
+    },
+    "gitalyA": {
+      "retained": null,
+      "superseded": null,
+      "levels": [
+        [
+          4,
+          76,
+          1312.666
+        ],
+        [
+          16,
+          121,
+          1717.483
+        ]
+      ]
+    },
+    "afterM1": {
+      "retained": 102,
+      "superseded": 1408,
+      "levels": [
+        [
+          1,
+          362,
+          18.269
+        ],
+        [
+          4,
+          768,
+          34.897
+        ]
+      ]
+    },
+    "beforeM2": {
+      "retained": 884,
+      "superseded": 0,
+      "levels": [
+        [
+          4,
+          180,
+          67.362
+        ],
+        [
+          16,
+          334,
+          71.224
+        ]
+      ]
+    },
+    "afterM2": {
+      "retained": 959,
+      "superseded": 384,
+      "levels": [
+        [
+          4,
+          264,
+          41.009
+        ],
+        [
+          16,
+          433,
+          119.689
+        ]
+      ]
+    },
+    "gitalyM2": {
+      "retained": null,
+      "superseded": null,
+      "levels": [
+        [
+          4,
+          6,
+          357.104
+        ],
+        [
+          16,
+          0,
+          0
+        ]
+      ]
+    }
+  }
+}

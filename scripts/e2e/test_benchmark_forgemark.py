@@ -14,7 +14,8 @@ from unittest.mock import patch
 import qualify_forgemark
 from benchmark_forgemark import (
     accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
-    receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
+    offline_branch_history, receive_slices, server_events, stock_sessions, storage_delay, successful_level,
+    verify_branch_progress,
 )
 from benchmark_hosted_git import Traffic
 from hosted_git import port
@@ -139,6 +140,25 @@ class PushCostsTest(unittest.TestCase):
         ])
         self.assertEqual(events["log_appends"], {1: 1, 3: 2})
 
+    def test_group_command_times_are_sampled_once_per_append(self):
+        events = server_events([
+            b"Git push log append committed count=2 queue_ms=7.5 command_ms=55",
+            b'Git receive phase completed phase="append" sequence=1 elapsed_ms=64',
+            b'Git receive phase completed phase="append" sequence=2 elapsed_ms=56',
+        ])
+        self.assertEqual(events["phase_ms"], {
+            "append_queue": [7.5] * 3, "append_command": [55] * 3, "append": [56, 64, 64],
+        })
+        self.assertEqual(events["phase_max_ms"], {"append_queue": 7.5, "append_command": 55, "append": 64})
+
+    def test_waiting_for_installation_counts_uncertain_outcomes_separately(self):
+        events = server_events([
+            b'Git receive phase completed phase="append" sequence=1 elapsed_ms=10',
+            b'Git receive phase completed phase="durability_wait" confirmed=true elapsed_ms=3 sequence=1',
+            b'Git receive phase completed phase="durability_wait" confirmed=false elapsed_ms=30000 sequence=2',
+        ])
+        self.assertEqual(events["publication_waits"], {"confirmed": 1, "uncertain": 1})
+
     def test_counts_retries_ranges_and_late_cleanup_without_double_counting_verbs(self):
         counts = dict(path_refs=1, path_ref_lock=1, path_transactions=1, path_pins=1,
                       PUT=2, RANGE=1, POST=1, preconditions=1, puts_refs=1, puts_ref_lock=1,
@@ -168,6 +188,23 @@ class BranchProgressTest(unittest.TestCase):
     def test_commit_numbers_span_orphan_resets_and_warmup(self):
         verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
 
+    def test_standalone_history_counts_only_reachable_generations(self):
+        def git(*args):
+            if args[-1].endswith("-a0"):
+                return b"agent 0 commit 128\n"
+            return b"agent 1 commit 0\nagent 1 commit 1\n"
+
+        tips = [f"oid\t{ref}".encode() for ref in self.subjects]
+        self.assertEqual(offline_branch_history(git, tips),
+                         dict(offline_writer_commits=3, superseded_writer_commits=128))
+
+    def test_standalone_history_rejects_a_gap_even_with_the_right_tip(self):
+        def git(*args):
+            return b"agent 1 commit 1\n"
+
+        with self.assertRaisesRegex(AssertionError, "Incomplete standalone history"):
+            offline_branch_history(git, [b"oid\trefs/heads/load2/fm1-c2-a1"])
+
     def test_one_missing_tip_update_can_hide_behind_warmup(self):
         self.subjects["refs/heads/load2/fm1-c2-a0"] = "agent 0 commit 127"
         with self.assertRaisesRegex(AssertionError, "130 attempts"):
@@ -186,6 +223,30 @@ class BranchProgressTest(unittest.TestCase):
 
 
 class GitControlTest(unittest.TestCase):
+    def test_lost_advertisement_requests_offline_proof_and_still_fails(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = SimpleNamespace(strategy="branch", seed_files=0, seed_bytes=0, writers=[1], seconds=1,
+                               warmup=1, nodes=1, verify_offline=True)
+        traffic = Traffic()
+        attempts = []
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "forgemark":
+                traffic.git_ms.extend([("git-receive-pack", 5, 1, 200)] * 2)
+                level = dict(ok=1, pushes=1, cancelled=0, strategy="branch")
+                Path(cmd[-1]).write_text(json.dumps(dict(run_id="fm1", levels=[level])))
+            if "ls-remote" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, b"", b"HTTP 502")
+            return subprocess.CompletedProcess(cmd, 0, b"seed\n", b"")
+
+        def restart(expected, **proof):
+            attempts.append((expected, proof))
+
+        with patch("benchmark_forgemark.subprocess.run", run), patch("benchmark_forgemark.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "ls-remote exited 128"):
+                benchmark(args, "crab", home, {}, "https://example.test/project", traffic=traffic, restart=restart)
+        self.assertEqual(attempts, [(None, dict(levels=[(1, "fm1", 1, 2)], seed=b"seed"))])
+
     def test_retries_and_auth_challenges_do_not_lower_successful_rpc_latency(self):
         requests = [("refs", 1, 0, 401), ("refs", 5, 1, 200), ("git-receive-pack", 2, 2, 503),
                     ("git-receive-pack", 8, 3, 200), ("git-upload-pack", 9, 4, 200)]

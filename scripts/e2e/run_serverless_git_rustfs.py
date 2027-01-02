@@ -237,7 +237,8 @@ def round_trip(root, env):
     assert run("git", "ls-remote", "origin", "refs/heads/main", cwd=writer).split()[0] == tip
 
 
-def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *, hosted=None, standalone=round_trip):
+def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client=subprocess.run, *,
+         hosted=None, standalone=round_trip, object_store="rustfs"):
     (root / "crab").symlink_to(binary)
     (root / "git-remote-crab").symlink_to(binary)
     data = root / "store"
@@ -254,10 +255,16 @@ def main(root, binary, hosted_server=None, moto=False, scenario=None, run_client
                AWS_SECRET_ACCESS_KEY=secrets.token_hex(16), AWS_ACCESS_KEY_ID=secrets.token_hex(8),
                AWS_ENDPOINT_URL=f"http://{address}", AWS_ENDPOINT_URL_S3=f"http://{address}",
                AWS_ALLOW_HTTP="true", AWS_EC2_METADATA_DISABLED="true", AWS_MAX_ATTEMPTS="1")
-    server_env = dict(env, RUSTFS_ACCESS_KEY=env["AWS_ACCESS_KEY_ID"],
-                      RUSTFS_SECRET_KEY=env["AWS_SECRET_ACCESS_KEY"], RUSTFS_CONSOLE_ENABLE="false")
-    storage = (["moto_server", "-H", "127.0.0.1", "-p", address.split(":")[1]] if moto else
-               ["rustfs", "server", "--address", address, str(data)])
+    server_env = env.copy()
+    storage = [object_store, "server", "--address", address, str(data)]
+    if moto:
+        storage = ["moto_server", "-H", "127.0.0.1", "-p", address.split(":")[1]]
+    elif object_store == "minio":
+        server_env.update(MINIO_ROOT_USER=env["AWS_ACCESS_KEY_ID"],
+                          MINIO_ROOT_PASSWORD=env["AWS_SECRET_ACCESS_KEY"], MINIO_BROWSER="off")
+    else:
+        server_env.update(RUSTFS_ACCESS_KEY=env["AWS_ACCESS_KEY_ID"],
+                          RUSTFS_SECRET_KEY=env["AWS_SECRET_ACCESS_KEY"], RUSTFS_CONSOLE_ENABLE="false")
     with subprocess.Popen(storage,
                           cwd=root, env=server_env, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL) as server:

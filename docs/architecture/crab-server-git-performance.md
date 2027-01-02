@@ -7,7 +7,8 @@ directory metadata between the UI and hosted CLI. The changes require
 no storage migration. See the [initial RustFS comparison](../benchmarks/hosted-git-rustfs.md)
 and [release measurements](../benchmarks/hosted-git-release-rustfs.md)
 for results and limits. Those measurements predate the concurrent Git
-changes below. Generated pack reuse remains a proposal.
+changes below. For the later clone cache, standalone recovery measurements
+and proposed delivery changes, see [Crab Server at Gitaly scale](crab-server-gitaly.md).
 
 ## Which requests reach the server?
 

@@ -17,6 +17,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -531,8 +532,6 @@ state_key_file = "{root}/state"
                 # to drain. Check every shutdown before accepting a restart.
                 exits = [node.wait(timeout=120) for node in servers]
                 expected = -signal.SIGKILL if abrupt else 0
-                if any(code != expected for code in exits):
-                    raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
                 if crash:
                     # Only the server received SIGKILL. Probe each private
                     # process group to catch workers that ignored parent loss.
@@ -544,12 +543,17 @@ state_key_file = "{root}/state"
                 if after_crash:
                     if not keep_disks:
                         # No surviving follower disk may help a bucket-only restore.
+                        lost = Path(tempfile.mkdtemp(prefix="lost-", dir=root))
                         for directory in [root / "cells", *(path.with_suffix("") for path, _ in peers)]:
-                            directory.rename(directory.with_suffix(".lost"))
+                            directory.rename(lost / directory.name)
                     # Let the old serving leases expire before reusing the peer addresses.
                     expires = time.monotonic() + 10
                     after_crash()
                     time.sleep(max(0, expires - time.monotonic()))
+                # A node may have already fenced itself. Collect the offline
+                # evidence with all processes stopped, but never pass that run.
+                if any(code != expected for code in exits):
+                    raise RuntimeError(f"Crab Server shutdown failed before restart: {exits}")
                 # A full-root copy needs a stopped writer set. Keep this
                 # interval outside the measured time to process readiness.
                 if offline and (destination := offline()):

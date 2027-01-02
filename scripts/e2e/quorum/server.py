@@ -182,7 +182,7 @@ def wait_for_origin(root, offsets, expected):
     return total
 
 
-def trial(binary, root, mode, writers, rounds, ack, cluster=None, *, warmup_rounds=0):
+def trial(binary, root, mode, writers, rounds, ack, cluster=None, *, warmup_rounds=0, cli=None):
     certificates(root)
     env = {
         "PATH": os.environ["PATH"],
@@ -338,6 +338,28 @@ peer_ca = "{root}/ca.crt"
             ["git", *args], cwd=root, env=env, timeout=90, text=True
         ).strip()
 
+    def verify_offline(name, expected):
+        # No peer, authentication endpoint or prior CLI cache can help this clone.
+        check(all(p.poll() is not None for p in processes.values()), "a voter is running")
+        fresh = root / name
+        fresh.mkdir()
+        for tool in ("crab", "git-remote-crab"):
+            (fresh / tool).symlink_to(cli)
+        direct = dict(env, HOME=str(fresh), AWS_ENDPOINT_URL=env["STORE_URL"],
+                      PATH=f"{fresh}{os.pathsep}{env['PATH']}", CRAB_NO_KEYCHAIN="1")
+        url = f"crab://trial/repositories/browser-repositories/{record['id']}"
+        subprocess.run(["crab", "clone", "--no-lazy", url, "copy"], cwd=fresh,
+                       env=direct, check=True, timeout=180, stdout=subprocess.DEVNULL)
+        path = fresh / "copy"
+        git("-C", path, "fsck", "--strict")
+        refs = git("-C", path, "for-each-ref", "--format=%(objectname)%09%(refname)",
+                   "refs/remotes/origin/", "refs/tags/")
+        actual = {line.replace("refs/remotes/origin/", "refs/heads/") for line in refs.splitlines()
+                  if not line.endswith("\trefs/remotes/origin/HEAD")}
+        check(actual == expected, "offline Git refs differ from acknowledged tips")
+        check((path / "proof").read_bytes() == original, "offline file differs")
+        return len(actual)
+
     with rustfs(env), stop_nodes(processes):
         env["AWS_ENDPOINT_URL_S3"] = env["STORE_URL"]
         start(True)
@@ -402,6 +424,9 @@ peer_ca = "{root}/ca.crt"
         )
         for n in NODES:
             crash(n)
+        tag = tip + "\trefs/tags/first"
+        if cli:
+            verify_offline("initial", {tip + "\trefs/heads/main", tag})
         time.sleep(7)
         start(False)
         git("clone", public[2] + path, "clone")
@@ -539,9 +564,16 @@ peer_ca = "{root}/ca.crt"
                 "expected the lone voter to refuse the push with HTTP 503",
             )
             crash(last)
+            expected = {*heads.splitlines(), observed}
+            if cli:
+                metrics["offline_refs"] = verify_offline("all-down", expected | {tag})
+                body = subprocess.check_output(
+                    ["git", "show", "origin/failover:proof"], cwd=root / "all-down/copy",
+                    env=env, timeout=30,
+                )
+                check(body == payload, "offline failover file differs")
             time.sleep(7)
             start(False)
-            expected = {*heads.splitlines(), observed}
             for remote in remotes:
                 actual = git("ls-remote", "--heads", remote)
                 check(set(actual.splitlines()) == expected, "unexpected recovered refs")
@@ -572,6 +604,11 @@ peer_ca = "{root}/ca.crt"
                 "expected a blank voter disk to be refused",
             )
             metrics["blank_disk_refused"] = True
+        elif cli:
+            expected = set(git("ls-remote", "--refs", remotes[0]).splitlines())
+            for n in NODES:
+                crash(n)
+            metrics["offline_refs"] = verify_offline("all-down", expected)
         print(
             json.dumps(
                 {
@@ -596,6 +633,7 @@ if __name__ == "__main__":
         required=True,
         help="expected Git success boundary of the server under test",
     )
+    parser.add_argument("--cli", type=Path, help="Verify acknowledged refs with all servers down")
     parser.add_argument("--writers", type=int, default=4)
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument(
@@ -626,4 +664,5 @@ if __name__ == "__main__":
             args.ack,
             nodes,
             warmup_rounds=args.warmup_rounds,
+            cli=args.cli.resolve(strict=True) if args.cli else None,
         )
