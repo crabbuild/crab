@@ -24,6 +24,24 @@ HTTP = {"http_read_timeout_recovery", "http_real_storage", "http_current_reposit
 BROWSER = {"browser_authored_plot_semantics", "browser_builtin_run_isolation", "browser_dvc_template_parity", "browser_large_matrix_counts", "browser_maximum_overlay_budget", "browser_missing_plot_gaps"}
 
 
+def application_digest(executable):
+    """Bind the native shell and the renderer and service files used by WebKit."""
+    resources = (executable.parents[1] / "Resources" if executable.parent.name == "MacOS"
+                 else executable.parent / "resources")
+    with executable.open("rb") as source:
+        digest = hashlib.sha256(hashlib.file_digest(source, "sha256").digest())
+    for entry in ("dist/index.html", "dist-services/main.cjs"):
+        if not (resources / entry).is_file():
+            raise ValueError(f"Missing packaged application entry point: {entry}")
+    for directory in ("dist", "dist-services"):
+        for file in sorted((resources / directory).rglob("*"), key=Path.as_posix):
+            if file.is_file():
+                digest.update(file.relative_to(resources).as_posix().encode() + b"\0")
+                with file.open("rb") as source:
+                    digest.update(hashlib.file_digest(source, "sha256").digest())
+    return digest.hexdigest()
+
+
 def verify_resources(report, processes):
     if not isinstance(report, dict) or report.get("schema") != 1 \
             or report.get("cycles") != 20 or report.get("warmup_cycles") != 5 \
@@ -117,7 +135,9 @@ def main():
     parser.add_argument("--browser", action="store_true", help="Require offline HTML report rendering proof")
     args = parser.parse_args()
     binaries = {}
-    for name in ("cli", "packaged_cli", "agent", "application"):
+    if args.application is not None:
+        binaries["application"] = application_digest(args.application)
+    for name in ("cli", "packaged_cli", "agent"):
         path = getattr(args, name)
         if path is not None:
             with path.open("rb") as source:
