@@ -938,11 +938,20 @@ mod transport_tests {
 
     #[test]
     fn the_reported_runtime_version_is_the_workspace_pin() {
-        let manifest = include_str!("../../../Cargo.toml");
-        let (_, revision) = crate::CELLAR_VERSION.split_once('+').unwrap();
-        let pin = format!(r#"crabbuild/cellar", rev = "{revision}"#);
-        let pins = manifest.matches(&pin).count();
-        assert_eq!(pins, 2, "one for the SDK and one for its container adapter");
+        let manifest: toml::Table = toml::from_str(include_str!("../../../Cargo.toml")).unwrap();
+        let dependencies = &manifest["workspace"]["dependencies"];
+        let revision = dependencies["cellule"]["rev"].as_str().unwrap();
+        let (_, reported) = crate::CELLAR_VERSION.split_once('+').unwrap();
+        assert_eq!(reported, &revision[..9]);
+        for name in ["cellule", "cellule-container", "cellule-native"] {
+            let dependency = &dependencies[name];
+            assert_eq!(
+                dependency["git"].as_str(),
+                Some("https://github.com/crabbuild/cellar"),
+                "{name}"
+            );
+            assert_eq!(dependency["rev"].as_str(), Some(revision), "{name}");
+        }
     }
 
     #[tokio::test]
