@@ -206,6 +206,8 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Reserve memory for the server test binary
+        run: bash scripts/ci-server-memory.sh
       - name: Set up Rust
         run: bash scripts/ci-rust.sh
 
