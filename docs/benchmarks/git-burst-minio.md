@@ -5,6 +5,9 @@ client p95 target. With the S3 counting proxy, 22 of 24 bursts and 10
 of 12 warmed windows met it. Stock Git also missed the target. The
 [records](git-burst-minio.json) include all stages and failures.
 
+See the [sustained sixteen-writer follow-up](git-sustained-minio.md)
+for minute-long runs and offline checks of every client commit.
+
 ## Release comparison
 
 The baseline matches the final binary hashes in the
