@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from hosted_git import hosted_round_trip, isolated_client
+from hosted_recovery import digest, verify
 from run_serverless_git_rustfs import main
 
 
@@ -41,10 +42,11 @@ def qualify(root, env, binary, *, scenario, run_client, durability, keep_disks):
             run("git", "-C", "writer", "commit", "-m", "Change payload")
             return run("git", "-C", "writer", "rev-parse", "HEAD").decode().strip()
 
-        base = commit(b"initial\n")
+        initial = b"initial\n"
+        base = commit(initial)
         run("git", "-C", "writer", "push", url, "main")
-        prefix = f"repositories/browser-repositories/{identity}"
-        remote = f"crab://crab-test/{prefix}"
+        prefix = f"browser-repositories/{identity}"
+        remote = f"crab://crab-test/repositories/{prefix}"
 
         def keys(path):
             listing = run("aws", "--endpoint-url", env["AWS_ENDPOINT_URL"], "s3api", "list-objects-v2",
@@ -55,16 +57,8 @@ def qualify(root, env, binary, *, scenario, run_client, durability, keep_disks):
             lines = run("git", "ls-remote", "--refs", remote, direct=True).decode().splitlines()
             return {name: oid for oid, name in (line.split() for line in lines)}
 
-        initial = {"refs/heads/main": base}
-        deadline = time.monotonic() + 30
-        while origin() != initial:
-            if time.monotonic() > deadline:
-                raise AssertionError("The seed never reached the direct remote")
-            time.sleep(0.2)
-
+        assert origin() == {"refs/heads/main": base}, "Seed missing at Git success"
         issue = cli("issue", "create", "-R", repo, "-t", "Recovery evidence")
-        capsules = keys(f"{prefix}/v2/capsules/")
-        assert capsules
         payload = random.Random(42).randbytes(65536)
         tip = commit(payload)
         expected = {"refs/heads/main": tip, "refs/tags/verified": tip}
@@ -72,12 +66,13 @@ def qualify(root, env, binary, *, scenario, run_client, durability, keep_disks):
                       base=base, acknowledged=tip)
 
         def offline():
-            # A ref that reached storage before SIGKILL cannot prove log replay.
-            observed = origin()
-            assert observed == initial, "Missed the interval before Git publication"
-            result["offline_refs"] = observed
-            result["new_capsules"] = len(keys(f"{prefix}/v2/capsules/") - capsules)
-            assert result["new_capsules"] == 0, "Git payload reached the origin before the crash"
+            # Verify the complete Git history before any Cell replay can mask
+            # missing publication. A service restart also needs the catalog.
+            result["offline_refs"] = origin()
+            assert result["offline_refs"] == expected, "Acknowledged refs missing before restart"
+            history = {oid: {"sha256": digest(body), "bytes": len(body)}
+                       for oid, body in ((base, initial), (tip, payload))}
+            result["offline_payload_bytes"] = verify(root, env, prefix, expected, history)
             print(json.dumps(result), flush=True)
 
         run("git", "-C", "writer", "push", "--atomic", url, "main", "HEAD:refs/tags/verified")

@@ -119,7 +119,7 @@ branch tip and tag with a 64 KiB payload. On Git success the probe kills
 all three processes with SIGKILL, moves every Cell data directory out of
 reach and checks the bucket before starting replacements.
 
-In **all four trials** the direct remote still had only the seed branch,
+In **all four historical trials** the direct remote still had only the seed branch,
 with no new Git capsule. This caught the interval between Git success and
 publication to the CLI-readable layout. The replacements had the original
 configuration, keys and addresses and the **entire** bucket, including the
@@ -228,10 +228,17 @@ done
 measure_pushes --durability fleet --writers 4 --seconds 15 --warmup 4 --trace-replication
 ```
 
-The recovery probe now starts replacements concurrently. Run each mode
-separately. A blocked fleet recovery prints the loss record count and
-returns a nonzero exit code. If publication wins the race, the probe
-rejects the sample. Repeat it with a fresh fixture.
+The historical trials above predate the
+[publication requirement](../../server/docs/git.md#git-storage-and-recovery).
+The current probe requires the seed at Git success. After killing all three
+nodes it checks the acknowledged branch and tag, then clones with a fresh
+Crab CLI home before starting any replacements. It checks both payloads,
+the exact reachable commits and strict Git integrity. A missing update
+fails the run.
+
+Run each mode separately. Replacements start concurrently. A blocked Fleet
+restart prints the loss record count and returns a nonzero exit code even
+when the independent Git recovery succeeded.
 
 ```sh
 python3 -B scripts/e2e/qualify_git_bucket_recovery.py --bin target/release --durability bucket
