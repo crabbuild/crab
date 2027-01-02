@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { call, packagedExecutable } from "./packaged-app";
+import { call, packagedExecutable, replaceEditorText } from "./packaged-app";
 
 for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive tab switching, close and reopening`, async () => {
   test.setTimeout(90_000);
@@ -51,9 +51,7 @@ for (const extension of ["txt", "md"]) test(`failed ${extension} edits survive t
       };
     }, file);
     await editor.click();
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-    await page.keyboard.insertText(value);
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+    await replaceEditorText(page, value);
     await expect(page.getByRole("button", { name: "Retry saving", exact: true })).toBeVisible();
     await page.locator('[role="treeitem"][data-item-path="other.txt"]').click();
     await expect(editor).toContainText("OTHER_FILE_CONTENT");

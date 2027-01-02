@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { isNativeAgentCommand, call, packagedExecutable } from "./packaged-app";
+import { isNativeAgentCommand, call, packagedExecutable, replaceEditorText } from "./packaged-app";
 
 test("local publication preserves the source on failure and retries without native services", async () => {
   test.skip(process.platform === "win32", "Requires POSIX modes and process enumeration");
@@ -144,9 +144,7 @@ test("local publication preserves the source on failure and retries without nati
     }, file);
     const value = "RETRY_COMPLETE_UTF8_🦀_café";
     await editor.click();
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
-    await page.keyboard.insertText(value);
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+S" : "Control+S");
+    await replaceEditorText(page, value);
     await expect.poll(() => application!.evaluate(() => (globalThis as typeof globalThis & { publicationFault: { hits: number } }).publicationFault.hits)).toBeGreaterThan(0);
     const temporary = readdirSync(source).filter(name => name.startsWith(".crab-write-") && name !== userTemporaryName);
     expect(temporary).toHaveLength(1);

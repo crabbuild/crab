@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, 
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { desktopApp } from "./native-app";
-import { call, closeFixtureDaemon, packagedExecutable } from "./packaged-app";
+import { call, closeFixtureDaemon, packagedExecutable, editorShortcut } from "./packaged-app";
 
 test("editor and managed agent share a terminal with live isolated changes", () => agentWorkspace(false));
 test("first launch from Explorer shows chat before the checkout finishes", () => agentWorkspace(true));
@@ -320,7 +320,7 @@ exit 1
     await expect(page.getByRole("dialog", { name: "New Agent" })).toBeVisible();
     await page.keyboard.press("Escape");
     await editor.click();
-    await page.keyboard.press(process.platform === "darwin" ? "Meta+A" : "Control+A");
+    await editorShortcut(page, "a");
     await editor.click({ button: "right", position: { x: 10, y: 8 } });
     // Monaco delays activating the mouseup handler to avoid accidental clicks.
     await page.getByRole("menuitem", { name: "Ask Agent", exact: true }).click({ delay: 400 });
