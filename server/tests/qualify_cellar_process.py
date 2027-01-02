@@ -21,6 +21,7 @@ import urllib.parse
 import uuid
 
 import large_files
+from cellar_runtime import verify_cellar_runtime
 
 parser = argparse.ArgumentParser(description=__doc__)
 executable = parser.add_mutually_exclusive_group(required=True)
@@ -689,7 +690,7 @@ with open(run / "commands.log", "w") as log:
             env=env,
         )
         runtime = json.loads(status)
-        assert runtime["runtime"] == "cellar" and runtime["version"] == "0.5.0+f104f9385"
+        verify_cellar_runtime(runtime)
         selected_runtime = json.loads(subprocess.check_output(
             server_command("cells", "runtime"), text=True, env=env
         ))
