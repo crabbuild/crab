@@ -97,8 +97,8 @@ copies of immutable objects. Clones of the store share it.
 | `range_get_immutable` of up to 1 MiB | Load whole blocks of 256 KiB, so later reads find the neighbours |
 | `range_get_immutable` of more | Answer only if they have all of it, and load nothing. If the caller's [`ReadAdmission::wants_copies`](../src/read_admission.rs) says so, load up to 8 MiB |
 | `load_local_blocks` | Load the named ranges in requests of up to 8 MiB, before anyone reads them |
-| `put_direct_capsule` | Take a copy of the acknowledged body |
-| `retain_local_blocks` | The same for a body that the caller uploaded in another way |
+| `put_direct_capsule` | After verification, queue a copy for bodies up to 256 KiB if read-ahead has room. Wait for larger copies |
+| `retain_local_blocks` | Wait for the local copy of an eligible body uploaded another way |
 
 - Readers of the same blocks share one load, also one that brings more than they need.
   If the one that loads gives up, the next one takes over. It reads its own range instead
@@ -110,6 +110,8 @@ copies of immutable objects. Clones of the store share it.
   `verify_and_retain` does so by itself.
 - A read block stays longer than one that nobody came back to, so a scan doesn't drive
   out what every push needs.
+- A queued upload copy holds one of the 64 read-ahead slots until the disk worker
+  finishes. A reader that arrives first can still fetch the bytes from the origin.
 - `load_local_blocks` takes the ranges in the order of the caller. It leaves one out once
   they fill a quarter of the file together. A request brings all blocks from the first
   missing one to the last, unless most between them are there. Its loads use 16 MiB of

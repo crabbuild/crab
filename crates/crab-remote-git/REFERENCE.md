@@ -273,7 +273,9 @@ read it from the response.
 A caller can pass a `PackFollower`. It gets a response of more than 8 MiB as a
 `GrowingPack` once the first part is written, or before the download of a stored pack
 starts. Any failure until then is an ordinary error, and a small pack goes out only
-when it is finished.
+when it is finished. Each reader of a cloned `GrowingPack` reopens the same
+file at offset zero. One reader can stop without changing another's cursor.
+The caller retains the build result to distinguish completion from a short file.
 
 | Rule | Reason |
 | --- | --- |

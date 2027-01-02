@@ -1240,20 +1240,19 @@ async fn plan_with_operation(
                 })
                 .map(|item| item.oid)
                 .collect::<Vec<_>>();
-            let metadata = operation.pinned_object_metadata(&known_blobs).await?;
-            if metadata.len() != known_blobs.len() {
+            // Lazy capsule indexes locate entries without their types. Resolve the
+            // authenticated pack kinds before falling back to reading blob bodies.
+            let kinds = operation.pinned_object_kinds(&known_blobs).await?;
+            if kinds.len() != known_blobs.len() {
                 return Err(RemoteGitError::InternalInvariant {
-                    invariant: "pinned blob metadata changed request cardinality",
+                    invariant: "pinned blob kinds changed request cardinality",
                 });
             }
-            // Authorized, proven blobs are leaves; size-independent filters already admitted
-            // them above. Reconstructing their bodies here duplicates the response producer's
-            // work. Missing proof and explicit roots retain bounded content reads.
-            deferred_blobs.extend(known_blobs.into_iter().zip(metadata).filter_map(
-                |(oid, metadata)| {
-                    (metadata.kind.map(gix_kind) == Some(gix_object::Kind::Blob)).then_some(oid)
-                },
-            ));
+            for (oid, kind) in known_blobs.into_iter().zip(kinds) {
+                if kind == Some(gix_object::Kind::Blob) {
+                    deferred_blobs.insert(oid);
+                }
+            }
             let deferred_count = batch
                 .iter()
                 .filter(|item| deferred_blobs.contains(&item.oid))

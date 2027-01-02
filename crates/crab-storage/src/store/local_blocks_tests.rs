@@ -392,6 +392,59 @@ async fn an_uploaded_body_needs_no_read() {
     );
 }
 
+#[test]
+fn a_verified_capsule_can_publish_while_the_disk_worker_is_busy() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let fixture = Fixture::new(8).await;
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || wait.blocking_recv());
+        let path = Path::from("repo/v2/capsules/first");
+        let bytes = Bytes::from_static(b"one");
+        let put = fixture.store.put_direct_capsule(&path, bytes.clone());
+        let result = tokio::time::timeout(Duration::from_secs(2), put).await;
+        drop(release);
+        let _ = busy.await.unwrap();
+        assert!(result.unwrap().unwrap());
+        assert_eq!(
+            fixture
+                .origin
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+            bytes
+        );
+        fixture.settled().await;
+        assert_eq!(fixture.blocks.room(), 7 * BLOCK_BYTES);
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_capsule_skips_the_disk_copy_when_read_ahead_is_full() {
+    let fixture = Fixture::new(8).await;
+    let ahead = &fixture.blocks.0.loading_ahead;
+    let full = ahead.acquire_many(LOADING_BLOCKS as u32).await.unwrap();
+    let path = Path::from("repo/v2/capsules/second");
+    let bytes = Bytes::from_static(b"two");
+    let put = fixture.store.put_direct_capsule(&path, bytes);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), put)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    drop(full);
+    fixture.settled().await;
+    assert_eq!(fixture.blocks.room(), 8 * BLOCK_BYTES);
+}
+
 #[tokio::test]
 async fn an_uploaded_body_never_replaces_most_blocks() {
     let fixture = Fixture::new(16).await;

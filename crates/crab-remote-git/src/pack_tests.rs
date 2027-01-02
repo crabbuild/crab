@@ -1691,10 +1691,11 @@ fn pack_writer_rejects_response_limit_before_writing_an_unbounded_temp_pack() {
         data: Bytes::from(vec![b'x'; 128]),
         chain: None,
     };
-    let written = writer.file.stream_position().expect("pack position");
+    let mut file = writer.file.as_file();
+    let written = file.stream_position().expect("pack position");
     let maximum = writer.max_bytes;
     let mut sink = HashingWriter {
-        file: writer.file.as_file_mut(),
+        file: &mut file,
         hash: &mut writer.hash,
         content_hash: &mut writer.content_hash,
         written,

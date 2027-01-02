@@ -1,10 +1,9 @@
 # Quorum qualification
 
 **Experimental. Use a new, isolated storage root.** Keep Bucket as the default
-when every server disk must be disposable. A logged push can return after a durable
-append, before installation in object storage. Cellule can also archive
-the corresponding Quorum metadata later. Retain all voter disks and the complete bucket.
-A bucket snapshot alone can omit acknowledged state.
+when every server disk must be disposable. Git success requires publication in
+object storage. Cellule can archive the corresponding Quorum metadata later. Retain all voter disks and the complete bucket.
+A bucket snapshot alone can omit acknowledged collaboration state.
 See the [local Git results and failure observations](../../docs/benchmarks/crab-server-quorum.md).
 
 ## Storage and enrollment
@@ -63,7 +62,7 @@ private test keys. Keep them out of source control.
 work=$(mktemp -d "$HOME/Workspace/quorum.XXXXXX")
 for mode in bucket fleet quorum; do
   python3 scripts/e2e/quorum/server.py target/release/crab-server \
-    "$work/$mode" --mode "$mode" --ack log || exit 1
+    "$work/$mode" --mode "$mode" --ack installation --cli target/release/crab || exit 1
 done
 ```
 
@@ -87,7 +86,7 @@ plus RustFS, images and logs. Use a local Linux image with the server at
 work=$(mktemp -d "$HOME/Workspace/quorum.XXXXXX")
 for mode in bucket fleet quorum; do
   python3 scripts/e2e/quorum/server.py crab-voter:local "$work/$mode" \
-    --colima q --mode "$mode" --ack log --writers 12 --rounds 8 || exit 1
+    --colima q --mode "$mode" --ack installation --writers 12 --rounds 8 || exit 1
 done
 ```
 
@@ -102,9 +101,8 @@ removes the test disks after each drill. All containers share a kernel, host
 and physical storage. Keep compiler jobs out of the measurement window.
 
 Each run saves `traffic.json` after verifying all timed pushes. Require one
-logged acceptance per push and zero direct uploads. Choose `--ack log` for
-this branch. The runner waits for the installer to drain outside the timer.
-Use `--ack installation` for builds that wait for installation before replying.
+logged acceptance per push and zero direct uploads. Use `--ack log` for a pre-change baseline
+that drains outside the timer. Use `--ack installation` for this build.
 That check requires a confirmation for every timed push. Neither flag
 changes server behavior. Compare only runs with the same acknowledgement.
 
@@ -120,7 +118,9 @@ See the [Fleet comparison](../../docs/benchmarks/crab-server-fleet-ab.md).
 `committed_groups` and `max_accepted_per_append` for batching. The percentiles
 in `sender_queue_ms` cover the sender of each accepted group.
 `append_command_ms` covers the Cell command through the durable reply.
-`installation_wait_ms` measures the wait for the installed prefix per push.
+`installation_wait_ms` measures the wait for each push’s own installed position.
+With `--cli`, a fresh standalone clone verifies the exact refs and runs
+`git fsck --strict` while every voter is down, before any recovery.
 
 The Quorum drill then kills the owner and checks all branch tips at both
 survivors. It records discovery 503s during election, attempts a single new

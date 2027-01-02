@@ -48,6 +48,8 @@ clap = { version = "4", features = ["derive"] }
 crab-read = { workspace = true, features = ["hydration"] }
 cellule = { workspace = true }
 cellule-container = { workspace = true }
+# Cellule exposes its conditional transport through the 0.12 trait.
+cellule-object-store = { package = "object_store", version = "0.12.5", default-features = false }
 crab-lfs = { workspace = true }
 crab-git = { workspace = true }
 crab-types = { workspace = true }

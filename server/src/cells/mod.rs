@@ -28,6 +28,7 @@ pub(crate) mod organization;
 pub(crate) mod package_registry;
 pub(crate) mod package_registry_catalog;
 pub(crate) mod planning;
+mod probe;
 mod quorum;
 pub(crate) mod recent;
 pub use quorum::provision_quorum;

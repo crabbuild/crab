@@ -108,14 +108,21 @@ pub(crate) fn bucket(config: &Config, app: &str) -> Result<Bucket> {
                     "Cellar requires path-style S3 with a custom endpoint and virtual-hosted S3 otherwise",
                 ));
             }
-            Bucket::open(
-                &format!("{scheme}://{bucket}/{prefix}"),
-                endpoint.as_deref(),
-                &region,
-                None,
-                Some(app),
-            )
-            .map_err(Error::sdk)
+            let spec = format!("{scheme}://{bucket}/{prefix}");
+            let mut storage = Bucket::open(&spec, endpoint.as_deref(), &region, None, Some(app))
+                .map_err(Error::sdk)?;
+            if let Some(endpoint) = endpoint {
+                let app = app.to_owned();
+                super::probe::isolate(&mut storage, move || {
+                    Bucket::open(&spec, Some(&endpoint), &region, None, Some(&app))
+                        .map(|bucket| bucket.cas_store)
+                        .map_err(|source| cellule_object_store::Error::Generic {
+                            store: "Cellar S3 probe",
+                            source: source.into(),
+                        })
+                });
+            }
+            Ok(storage)
         }
         crab_storage::StaticEnvStoreTarget::AzureAccountContainer { account, container } => {
             // Crab URLs own the account. Cellar takes it separately; preserve

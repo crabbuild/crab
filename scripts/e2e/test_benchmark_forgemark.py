@@ -14,7 +14,8 @@ from unittest.mock import patch
 import qualify_forgemark
 from benchmark_forgemark import (
     accepted_groups, backend, benchmark, failure_counts, git_http_metrics, hosted, push_costs, push_stock_branches, read_level,
-    receive_slices, server_events, stock_sessions, storage_delay, successful_level, verify_branch_progress,
+    offline_branch_history, receive_slices, server_events, stock_sessions, storage_delay, successful_level,
+    continuous_pushes, verify_branch_progress, verify_commits,
 )
 from benchmark_hosted_git import Traffic
 from hosted_git import port
@@ -32,13 +33,26 @@ class PushCostsTest(unittest.TestCase):
 
     def test_bucket_durability_reaches_a_three_node_fixture(self):
         args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
-                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None)
+                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket", storage_delay_ms=None,
+                               direct_storage=False)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip") as run,
         ):
             hosted(None, {}, None, scenario=None, run_client=None, args=args)
         self.assertEqual((run.call_args.kwargs["nodes"], run.call_args.kwargs["durability"]), (3, "bucket"))
+
+    def test_direct_storage_skips_only_the_storage_proxy(self):
+        args = SimpleNamespace(strategy="branch", append_requests=None, trace_replication=False,
+                               nodes=3, node_workers=2, cellar_disk_gib=20, durability="bucket",
+                               storage_delay_ms=None, direct_storage=True)
+        with (
+            patch("benchmark_forgemark.counted_storage") as storage,
+            patch("benchmark_forgemark.hosted_round_trip") as run,
+        ):
+            hosted(None, {}, None, scenario=None, run_client=None, args=args)
+        storage.assert_not_called()
+        self.assertTrue(callable(run.call_args.kwargs["observe"]))
 
     def test_push_intervals_keep_idle_time_and_exclude_warmup_and_partial_windows(self):
         requests = [("git-receive-pack", 3, end, 200) for end in (4.99, 5, 14.99, 25, 35)]
@@ -62,8 +76,22 @@ class PushCostsTest(unittest.TestCase):
                 self.assertEqual(args[2], "ls-remote")
                 return b"\n".join(oid + b"\t" + ref for ref, oid in heads.items())
 
-        verified = push_stock_branches(git, "test", [2, 2], refs_per_push=257)
+        verified = push_stock_branches(git, "test", [2, 2], set(), refs_per_push=257)
         self.assertEqual(len(set(verified)), 1 + 4 * 257)
+
+    def test_failed_burst_retains_each_successful_push_for_offline_recovery(self):
+        def git(*args):
+            if args[2] == "rev-parse":
+                return b"seed"
+            if args[2] == "commit-tree":
+                return args[-1].split("/")[-1].encode()
+            if args[2] == "push" and args[-1].startswith("topic-1-0:"):
+                raise RuntimeError("rejected")
+
+        commits = set()
+        with self.assertRaisesRegex(RuntimeError, "1/2 concurrent pushes failed"):
+            push_stock_branches(git, "test", [2], commits)
+        self.assertEqual(commits, {b"seed", b"topic-1-1"})
 
     def test_git_failures_distinguish_advertisement_and_receive_without_logging_paths(self):
         traffic = Traffic()
@@ -84,6 +112,16 @@ class PushCostsTest(unittest.TestCase):
                           "cell_overload_refused": 1})
         self.assertEqual(server_events(lines)["cell_saturation_events"], 1)
 
+    def test_failed_startup_distinguishes_transport_and_storage_contract_errors(self):
+        lines = [b"the conditional-write probe could not update its object in private",
+                 b"private connection closed before message completed",
+                 b"fleet storage contract is violated: private"]
+        self.assertEqual(failure_counts(lines), {
+            "the conditional-write probe could not": 1,
+            "connection closed before message completed": 1,
+            "fleet storage contract is violated": 1,
+        })
+
     def test_self_fences_preserve_the_lease_cause_without_node_details(self):
         for cause in ("node_lease_watchdog_fence", "node_lease_record_missing_fence",
                       "node_lease_record_mismatch_fence"):
@@ -102,12 +140,20 @@ class PushCostsTest(unittest.TestCase):
             "follower_fsync": [3.75] * 3, "follower_rtt": [7] * 3,
         })
 
+    def test_checkpoint_capture_is_separate_from_cell_capture_and_rebase(self):
+        events = server_events([
+            b'Git checkpoint phase completed phase="capture" elapsed_ms=190',
+            b"Git push log moved to the origin's current runs kept_bytes=120 elapsed_ms=300",
+        ])
+        self.assertEqual(events["phase_max_ms"], {"checkpoint_capture": 190, "rebase": 300})
+
     def test_a_successful_mirror_does_not_hide_a_fenced_replica(self):
         def round_trip(*args, server_stderr, **kwargs):
             server_stderr.write(b'event="node_lease_watchdog_fence" SELF-FENCE: halting\n')
 
         args = SimpleNamespace(strategy="clone", append_requests=None, trace_replication=False,
-                               nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None)
+                               nodes=3, node_workers=None, cellar_disk_gib=32, durability="bucket", storage_delay_ms=None,
+                               direct_storage=False)
         with (
             patch("benchmark_forgemark.counted_storage", return_value=nullcontext(Traffic())),
             patch("benchmark_forgemark.hosted_round_trip", round_trip),
@@ -139,6 +185,25 @@ class PushCostsTest(unittest.TestCase):
         ])
         self.assertEqual(events["log_appends"], {1: 1, 3: 2})
 
+    def test_group_command_times_are_sampled_once_per_append(self):
+        events = server_events([
+            b"Git push log append committed count=2 queue_ms=7.5 command_ms=55",
+            b'Git receive phase completed phase="append" sequence=1 elapsed_ms=64',
+            b'Git receive phase completed phase="append" sequence=2 elapsed_ms=56',
+        ])
+        self.assertEqual(events["phase_ms"], {
+            "append_queue": [7.5] * 3, "append_command": [55] * 3, "append": [56, 64, 64],
+        })
+        self.assertEqual(events["phase_max_ms"], {"append_queue": 7.5, "append_command": 55, "append": 64})
+
+    def test_waiting_for_installation_counts_uncertain_outcomes_separately(self):
+        events = server_events([
+            b'Git receive phase completed phase="append" sequence=1 elapsed_ms=10',
+            b'Git receive phase completed phase="durability_wait" confirmed=true elapsed_ms=3 sequence=1',
+            b'Git receive phase completed phase="durability_wait" confirmed=false elapsed_ms=30000 sequence=2',
+        ])
+        self.assertEqual(events["publication_waits"], {"confirmed": 1, "uncertain": 1})
+
     def test_counts_retries_ranges_and_late_cleanup_without_double_counting_verbs(self):
         counts = dict(path_refs=1, path_ref_lock=1, path_transactions=1, path_pins=1,
                       PUT=2, RANGE=1, POST=1, preconditions=1, puts_refs=1, puts_ref_lock=1,
@@ -160,6 +225,42 @@ class PushCostsTest(unittest.TestCase):
                               grouped_receives=7, group_commits=3))
 
 
+class ContinuousPushTest(unittest.TestCase):
+    def test_a_failed_writer_keeps_prior_acknowledgments_for_recovery(self):
+        def git(*cmd):
+            return b"seed"
+
+        class Client:
+            def push(self, parent):
+                if parent == b"seed":
+                    return b"first", time.monotonic()
+                raise RuntimeError("second push failed")
+
+            def close(self):
+                pass
+
+        tips, commits, metrics, error = continuous_pushes(git, "unused", 1, 0, 10, stream=lambda ref: Client())
+        self.assertRegex(str(error), "second push failed")
+        self.assertIn(b"first\trefs/heads/writer-0", tips)
+        self.assertEqual(commits, {b"seed", b"first"})
+        self.assertEqual(metrics["acknowledged"], 1)
+
+    def test_a_matching_tip_cannot_hide_a_missing_intermediate_commit(self):
+        with self.assertRaisesRegex(AssertionError, "lost 1"):
+            verify_commits(lambda *cmd: b"seed\ntip\n", {b"seed", b"middle", b"tip"})
+
+    def test_a_rejected_push_is_not_an_acknowledgment_even_with_http_200(self):
+        from git_push_stream import PushStream
+
+        with patch("git_push_stream.HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [b"report-status", b"000eunpack ok\n0018ng refs/heads/a bad\n0000"]
+            client = PushStream("https://localhost/repo", b"fixture", None, "refs/heads/a")
+            with self.assertRaisesRegex(RuntimeError, "successful report"):
+                client.push(b"0" * 40)
+
+
 class BranchProgressTest(unittest.TestCase):
     def setUp(self):
         self.subjects = {"refs/heads/load2/fm1-c2-a0": "agent 0 commit 128",
@@ -167,6 +268,23 @@ class BranchProgressTest(unittest.TestCase):
 
     def test_commit_numbers_span_orphan_resets_and_warmup(self):
         verify_branch_progress(self.subjects, [(2, "fm1", 100, 131)])
+
+    def test_standalone_history_counts_only_reachable_generations(self):
+        def git(*args):
+            if args[-1].endswith("-a0"):
+                return b"agent 0 commit 128\n"
+            return b"agent 1 commit 0\nagent 1 commit 1\n"
+
+        tips = [f"oid\t{ref}".encode() for ref in self.subjects]
+        self.assertEqual(offline_branch_history(git, tips),
+                         dict(offline_writer_commits=3, superseded_writer_commits=128))
+
+    def test_standalone_history_rejects_a_gap_even_with_the_right_tip(self):
+        def git(*args):
+            return b"agent 1 commit 1\n"
+
+        with self.assertRaisesRegex(AssertionError, "Incomplete standalone history"):
+            offline_branch_history(git, [b"oid\trefs/heads/load2/fm1-c2-a1"])
 
     def test_one_missing_tip_update_can_hide_behind_warmup(self):
         self.subjects["refs/heads/load2/fm1-c2-a0"] = "agent 0 commit 127"
@@ -186,6 +304,30 @@ class BranchProgressTest(unittest.TestCase):
 
 
 class GitControlTest(unittest.TestCase):
+    def test_lost_advertisement_requests_offline_proof_and_still_fails(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        args = SimpleNamespace(strategy="branch", seed_files=0, seed_bytes=0, writers=[1], seconds=1,
+                               warmup=1, nodes=1, verify_offline=True)
+        traffic = Traffic()
+        attempts = []
+
+        def run(cmd, **kwargs):
+            if cmd[0] == "forgemark":
+                traffic.git_ms.extend([("git-receive-pack", 5, 1, 200)] * 2)
+                level = dict(ok=1, pushes=1, cancelled=0, strategy="branch")
+                Path(cmd[-1]).write_text(json.dumps(dict(run_id="fm1", levels=[level])))
+            if "ls-remote" in cmd:
+                return subprocess.CompletedProcess(cmd, 128, b"", b"HTTP 502")
+            return subprocess.CompletedProcess(cmd, 0, b"seed\n", b"")
+
+        def restart(expected, **proof):
+            attempts.append((expected, proof))
+
+        with patch("benchmark_forgemark.subprocess.run", run), patch("benchmark_forgemark.time.sleep"):
+            with self.assertRaisesRegex(RuntimeError, "ls-remote exited 128"):
+                benchmark(args, "crab", home, {}, "https://example.test/project", traffic=traffic, restart=restart)
+        self.assertEqual(attempts, [(None, dict(levels=[(1, "fm1", 1, 2)], seed=b"seed"))])
+
     def test_retries_and_auth_challenges_do_not_lower_successful_rpc_latency(self):
         requests = [("refs", 1, 0, 401), ("refs", 5, 1, 200), ("git-receive-pack", 2, 2, 503),
                     ("git-receive-pack", 8, 3, 200), ("git-upload-pack", 9, 4, 200)]

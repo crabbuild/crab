@@ -1,6 +1,6 @@
 //! Sends packs as packets of sideband channel 1, also while the rest is still written.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use tempfile::NamedTempFile;
 use tokio::fs::File;
@@ -22,9 +22,11 @@ pub(crate) const SIDEBAND_BATCH: usize = SIDEBAND_PACKETS * (SIDEBAND_PAYLOAD + 
 /// A pack that its client can get while the rest is still written.
 ///
 /// Its bytes are not checked as a whole yet. So end the reply as a complete one only
-/// after the call that generates the pack has succeeded.
+/// after the call that generates the pack has succeeded. Each clone reads from
+/// the beginning and holds the same disk reservation until its file is closed.
+#[derive(Clone)]
 pub struct GrowingPack {
-    file: File,
+    file: Arc<NamedTempFile>,
     // Declared after the file: even a deleted one takes up space until it is closed.
     space: ResponseSpace,
     /// Changes whenever the file has grown. True once it is complete.
@@ -32,16 +34,16 @@ pub struct GrowingPack {
 }
 
 impl GrowingPack {
-    pub(crate) fn open(
-        file: &NamedTempFile,
+    pub(crate) fn new(
+        file: &Arc<NamedTempFile>,
         space: &ResponseSpace,
         progress: &watch::Sender<bool>,
-    ) -> Result<Self> {
-        Ok(Self {
-            file: file.reopen().map_err(io_error)?.into(),
+    ) -> Self {
+        Self {
+            file: Arc::clone(file),
             space: space.clone(),
             is_complete: progress.subscribe(),
-        })
+        }
     }
 
     /// Stream the pack through protocol-v2 sideband channel 1 as fast as it is written.
@@ -55,9 +57,19 @@ impl GrowingPack {
         quiet: Duration,
         cancellation: &CancellationToken,
     ) -> Result<()> {
-        // The space is free again once the file is closed.
-        let _space = self.space;
-        send(self.file, self.is_complete, quiet, writer, cancellation).await
+        // A duplicated descriptor would share its cursor with the writer and other
+        // clients. Reopen the same file independently for each reader.
+        let Self {
+            file,
+            space,
+            is_complete,
+        } = self;
+        let (reader, _space) =
+            tokio::task::spawn_blocking(move || file.reopen().map(|reader| (reader, space)))
+                .await
+                .map_err(|source| Error::DecodeTask { source })?
+                .map_err(io_error)?;
+        send(reader.into(), is_complete, quiet, writer, cancellation).await
     }
 }
 

@@ -3,7 +3,7 @@
 //! A repository's Cell runs one request after another. Each costs a transaction and a
 //! round to the followers, whether it commits one push or many.
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use crab_git::receive_wire::MAX_COMMANDS;
 use tokio::sync::{
@@ -29,6 +29,7 @@ pub(super) const REF_BYTES: usize = GROUP_BYTES / MAX_COMMANDS;
 
 pub(super) struct Appends<T> {
     requests: Semaphore,
+    coalesce: bool,
     waiting: Mutex<Waiting<T>>,
 }
 
@@ -55,6 +56,7 @@ impl<T> Appends<T> {
         };
         Self {
             requests: Semaphore::new(requests),
+            coalesce: mode == crate::CellDurabilityMode::Bucket,
             waiting: Mutex::new(Waiting {
                 next: 0,
                 pushes: Vec::new(),
@@ -79,6 +81,15 @@ impl<T> Appends<T> {
         };
         let (answer, mut answered) = oneshot::channel();
         let number = lock(&self.waiting).add(push, bytes, answer);
+        // A single yield misses writers on other HTTP connections. Overlap a
+        // short gathering window with an outstanding Bucket commit. Neither
+        // the idle path nor an already full pipeline needs an extra wait.
+        if self.coalesce && (1..REQUESTS).contains(&self.requests.available_permits()) {
+            tokio::select! {
+                answer = &mut answered => return answer.map_err(unknown),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
+        }
         let request = tokio::select! {
             biased;
             answer = &mut answered => return answer.map_err(unknown),
@@ -189,6 +200,25 @@ mod tests {
         let reply = async { replies.add_permits(1_000) };
         let (answers, ()) = tokio::join!(join_all(commits), reply);
         (answers, groups.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_idle_bucket_accepts_a_single_writer_without_waiting() {
+        use futures_util::FutureExt;
+
+        let appends = Appends::new(crate::CellDurabilityMode::Bucket);
+        let sent = appends.commit(0, 1, async |_| Ok(vec![accepted(0)]));
+        assert_eq!(sent.now_or_never().unwrap().unwrap(), Some(accepted(0)));
+    }
+
+    #[tokio::test]
+    async fn bucket_groups_ready_writers_while_the_first_command_is_in_flight() {
+        let pushes = (0..4).map(|push| (push, 1)).collect();
+        let (answers, groups) = commit(crate::CellDurabilityMode::Bucket, pushes, |_| Ok(())).await;
+        assert_eq!(groups, [vec![0], vec![1, 2, 3]]);
+        for (sequence, answer) in (0..).zip(answers) {
+            assert_eq!(answer.unwrap(), Some(accepted(sequence)));
+        }
     }
 
     #[tokio::test]

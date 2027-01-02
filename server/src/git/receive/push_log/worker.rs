@@ -1,6 +1,6 @@
 //! Moves accepted pushes from the Cell log to the origin.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use crab_coordination::PublicationPin;
 use crab_metadata::capsule_protocol::{CapsuleRun, RepositoryRoot};
@@ -11,11 +11,11 @@ use crab_write::capsule_protocol::{
     InstalledHeads, LogEntry, OriginWrites, install_logged, open_root,
 };
 use futures_util::future::OptionFuture;
-use tokio::time::Instant;
+use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{Accepted, KeptRun, PushLog, ROOM_BYTES, Session, VIEW_BYTES, lock};
+use super::{Accepted, KeptRun, PushLog, Session, VIEW_BYTES, lock};
 use crate::{
     cells::{
         CellClient,
@@ -28,15 +28,6 @@ use crate::{
     repository::views::{LastViews, Opened},
 };
 
-/// Collects pushes, so that several share a run and a conditional head write.
-///
-/// Until then only the nodes of the log hold them. That is the case anyway until the
-/// Cell flushes to object storage, which takes longer.
-const LINGER: Duration = Duration::from_secs(1);
-/// Enough pushes to install without waiting for more. The rest of the room takes those
-/// that arrive meanwhile.
-const BATCH: usize = 256;
-const BATCH_BYTES: usize = ROOM_BYTES / 4;
 /// Time without a push after which the log ends, and without a Git read after which
 /// reads no longer keep the session open.
 pub(super) const IDLE: Duration = Duration::from_secs(10);
@@ -48,6 +39,9 @@ pub(super) const IDLE: Duration = Duration::from_secs(10);
 const AFTER_PUSH: Duration = Duration::from_secs(300);
 /// Longest time that an open session can delay garbage collection unnoticed.
 const GATE_POLL: Duration = Duration::from_secs(10);
+/// Bound live installations per repository. OriginWrites limits the actual
+/// uploads and conditional writes across repositories, including multi-ref pushes.
+const INSTALLS: usize = 32;
 const RETRY: Duration = Duration::from_millis(250);
 const RETRY_MAX: Duration = Duration::from_secs(5);
 /// Shutdown leaves the rest of the log to the next owner.
@@ -149,6 +143,27 @@ impl Installer {
         }
     }
 
+    fn for_push(&mut self, push: &Accepted) -> Self {
+        Self {
+            log: Arc::clone(&self.log),
+            client: Arc::clone(&self.client),
+            repository: self.repository,
+            placement: self.placement,
+            epoch: self.epoch,
+            heads: self.heads.take_for(&push.entry.accepted),
+            writes: Arc::clone(&self.writes),
+        }
+    }
+
+    /// A transient fault backs off only this push. Keep an atomic ref set together.
+    async fn publish(mut self, root: &RepositoryRoot, push: &Accepted) -> Result<InstalledHeads> {
+        let mut retry = Retry(RETRY);
+        while let Err(error) = self.install(root, [push]).await {
+            retry.pause(&self, error).await?;
+        }
+        Ok(self.heads)
+    }
+
     /// Show successive entries at the origin.
     async fn install(
         &mut self,
@@ -174,7 +189,11 @@ fn accepted(entry: Entry, leaf: Option<Leaf>) -> Result<Accepted> {
         Ok::<_, ReceiveError>(KeptRun { run, bytes })
     });
     let leaf = leaf.transpose()?;
-    Ok(Accepted { entry, leaf })
+    Ok(Accepted {
+        entry,
+        leaf,
+        replaces: false,
+    })
 }
 
 /// Backoff between failed attempts to write the origin.
@@ -218,7 +237,6 @@ pub(super) struct Worker {
     /// Cancelled once the repository's Cell is unloaded.
     unloaded: Option<CancellationToken>,
     shutdown: CancellationToken,
-    gate_poll: Instant,
     /// When the origin got the latest push.
     pushed: Option<Instant>,
 }
@@ -237,15 +255,38 @@ impl Worker {
             views,
             unloaded,
             shutdown,
-            gate_poll: Instant::now() + GATE_POLL,
             pushed: None,
         }
     }
 
     pub(super) async fn run(mut self) {
         let shutdown = self.shutdown.clone();
+        let session = Arc::clone(&self.session);
+        // A slow gate read must not stop origin writes. The pin still protects
+        // every admitted push until the session has drained its turns.
+        let watch_gates = async {
+            loop {
+                tokio::time::sleep(GATE_POLL).await;
+                if session.progress.borrow().closing {
+                    return;
+                }
+                match session.pin.blocks_gate().await {
+                    Ok(true) => {
+                        session.retire(false);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Git push log could not read its GC gates")
+                    }
+                }
+            }
+        };
         let expired = async {
-            shutdown.cancelled().await;
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = watch_gates => shutdown.cancelled().await,
+            }
             tokio::time::sleep(SHUTDOWN_BUDGET).await;
         };
         let settled = tokio::select! {
@@ -312,10 +353,7 @@ impl Worker {
     async fn serve(&mut self) -> Result<()> {
         while let Some(step) = self.next().await {
             match step {
-                Step::Install => {
-                    self.linger().await;
-                    self.install_accepted().await?;
-                }
+                Step::Install => self.install_accepted().await?,
                 Step::Rebase(root) => {
                     if let Err(error) = self.rebase(VIEW_BYTES).await {
                         // The current view stays valid. It only counts more leaves.
@@ -354,7 +392,7 @@ impl Worker {
         let mut idle = Instant::now() + IDLE;
         loop {
             // Steady pushes never reach the timers below, so check these first.
-            if self.shutdown.is_cancelled() || self.is_abandoned() || self.blocks_gate().await {
+            if self.shutdown.is_cancelled() || self.is_abandoned() {
                 session.retire(false);
             }
             let is_unused = {
@@ -392,7 +430,6 @@ impl Worker {
                         has_no_push
                     });
                 }
-                () = tokio::time::sleep_until(self.gate_poll) => {}
                 Some(()) = OptionFuture::from(unloaded), if is_unused => {}
                 () = self.shutdown.cancelled() => {}
             }
@@ -465,59 +502,99 @@ impl Worker {
         }
     }
 
-    /// Whether a sweep or handoff waits for this session's pin.
-    async fn blocks_gate(&mut self) -> bool {
-        if Instant::now() < self.gate_poll {
-            return false;
-        }
-        let blocks = self.session.pin.blocks_gate().await;
-        self.gate_poll = Instant::now() + GATE_POLL;
-        blocks.unwrap_or_else(|error| {
-            tracing::warn!(%error, "Git push log could not read its GC gates");
-            false
-        })
-    }
-
-    async fn linger(&self) {
-        let mut changes = self.session.progress.subscribe();
-        let enough = changes.wait_for(|progress| {
-            progress.closing
-                || progress.wanted > progress.applied
-                || progress.rebased < progress.roots
-                || progress.entries.len() >= BATCH
-                || progress.bytes >= BATCH_BYTES
-        });
-        let _ = tokio::time::timeout(LINGER, enough).await;
-    }
-
-    /// Install the entries accepted so far. Only this worker removes them.
+    /// Live pushes hold their ref, namespace and lender guards through confirmation.
+    /// They can only build on an already published view. Replay lacks these guards
+    /// and must still compute dependencies across the entire log.
     async fn install_accepted(&mut self) -> Result<()> {
-        let mut batch = BTreeMap::new();
-        // Pushes that wait for room take the places of these.
-        self.session.progress.send_if_modified(|progress| {
-            batch = progress.start_install();
-            !batch.is_empty()
-        });
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let started = Instant::now();
-        let view = self.session.view();
-        let root = view.root_snapshot().record().root();
-        let mut retry = Retry(RETRY);
+        // Confirmations extend one shared view in order of completion. Drive
+        // unrelated PUTs even while the worker awaits a view update.
+        let mut active = JoinSet::new();
+        let mut changes = self.session.progress.subscribe();
+        let mut failure = None;
+        let mut rebase_after = None;
         loop {
-            let entries = batch.values().map(Arc::as_ref);
-            let Err(error) = self.installer.install(root, entries).await else {
-                break;
+            let (closing, rebase, waiting) = {
+                let p = changes.borrow_and_update();
+                // Maintenance can finish while an older PUT retries. Keep serving
+                // independent refs across that gap, but freeze the cutoff so a
+                // steady stream cannot postpone the root refresh indefinitely.
+                let refresh = p.rebased < p.roots
+                    && p.applied >= *rebase_after.get_or_insert_with(|| p.newest());
+                (
+                    p.closing,
+                    refresh || p.kept >= VIEW_BYTES,
+                    !p.waiting.is_empty(),
+                )
             };
-            retry.pause(&self.installer, error).await?;
+            // Drain before replacing the root. A closing session must also finish
+            // any accepted entries that arrived while it waited for its slots.
+            let admit = failure.is_none() && (closing || !rebase) && active.len() < INSTALLS;
+            if admit && waiting {
+                let mut batch = Vec::new();
+                self.session.progress.send_if_modified(|p| {
+                    let full = !p.has_room();
+                    batch = p.start_install(INSTALLS - active.len());
+                    // A dequeue can only unblock producers waiting on room.
+                    full && p.has_room()
+                });
+                let view = self.session.view();
+                for (sequence, push) in batch {
+                    let installer = self.installer.for_push(&push);
+                    let view = Arc::clone(&view);
+                    active.spawn(async move {
+                        let started = Instant::now();
+                        let root = view.root_snapshot().record().root();
+                        let heads = installer.publish(root, &push).await?;
+                        Ok::<_, ReceiveError>((sequence, push, heads, started))
+                    });
+                }
+            }
+            if active.is_empty() {
+                return failure.map_or(Ok(()), Err);
+            }
+            let completed = tokio::select! {
+                Some(done) = active.join_next() => done.map_err(ReceiveError::from).and_then(|r| r),
+                _ = changes.changed(), if admit && active.len() < INSTALLS => continue,
+                () = self.shutdown.cancelled(), if !closing => {
+                    self.session.retire(false);
+                    continue;
+                }
+            };
+            // Do not abandon conditional writes on a peer's failure. Recovery
+            // reconciles the remaining positions once all issued calls return.
+            let result = match completed {
+                Ok((sequence, push, heads, started)) => {
+                    self.installer.heads.remember(heads);
+                    self.confirm(sequence, &push, started).await
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                self.session.retire(true);
+                failure.get_or_insert(error);
+            }
         }
-        let progress = &self.session.progress;
-        progress.send_modify(|progress| progress.install(batch.keys()));
+    }
+
+    /// Extend the latest view, including any disjoint push that finished first.
+    async fn confirm(&mut self, sequence: u64, push: &Accepted, started: Instant) -> Result<()> {
+        let view = self.session.view();
+        if push.replaces
+            && let Ok(before) = self.session.git_view().await
+        {
+            self.installer.log.replace(before.view);
+        }
+        push.show_leaf(&view).await?;
+        let published = view.with_accepted([&push.entry.accepted]).await?;
+        *lock(&self.session.view) = Arc::new(published);
+        self.session
+            .progress
+            .send_modify(|p| p.install(sequence, push.bytes()));
         self.pushed = Some(Instant::now());
         tracing::info!(
             repository = %self.installer.repository,
-            entries = batch.len(),
+            entries = 1,
+            sequence,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "accepted Git pushes reached the origin"
         );
@@ -543,27 +620,14 @@ impl Worker {
         // Open the history before pushes have to wait. The next view continues it.
         let (views, identity) = &self.views;
         let view = views.open(identity, origin).await?;
-        let _swap = session.swap.lock().await;
-        // This worker has removed none of these since the capture began, so every
-        // accepted push is either in the capture or here.
-        let accepted = session.progress.borrow().entries.clone();
-        for accepted in accepted.values() {
-            accepted.show_leaf(&refs).await?;
-        }
-        let next = if accepted.is_empty() {
-            // The next push then finds this view instead of opening another one.
-            Arc::clone(&refs)
-        } else {
-            let entries = accepted.values().map(|accepted| &accepted.entry.accepted);
-            Arc::new(refs.with_accepted(entries).await?)
-        };
+        // Entries still queued here have no origin proof. Only the installer
+        // can expose them, even when maintenance replaces the root.
         let mut git_view = session.git_view.lock().await;
+        *lock(&session.view) = Arc::clone(&refs);
         *git_view = Some(Opened { refs, view });
-        *lock(&session.view) = next;
         session.progress.send_modify(|progress| progress.kept = 0);
         tracing::info!(
             repository = %self.installer.repository,
-            entries = accepted.len(),
             kept_bytes = kept,
             elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
             "Git push log moved to the origin's current runs"

@@ -294,6 +294,25 @@ impl Command {
         }
     }
 
+    /// Serve the synchronous Git credential protocol if this is a helper invocation.
+    pub fn git_credential(&self) -> Option<crate::core::error::Result<()>> {
+        let Self::Auth {
+            options,
+            action:
+                Auth::GitCredential {
+                    operation,
+                    generation,
+                },
+        } = self
+        else {
+            return None;
+        };
+        Some(
+            git::credential(options.hostname.as_deref(), *generation, operation)
+                .map_err(Into::into),
+        )
+    }
+
     pub async fn run(self, cancel: &CancellationToken) -> crate::core::error::Result<()> {
         tokio::select! {
             biased;
@@ -303,6 +322,9 @@ impl Command {
     }
 
     async fn execute(self) -> crate::core::error::Result<()> {
+        if let Some(result) = self.git_credential() {
+            return result;
+        }
         let schema = self.schema();
         match self {
             Self::Auth { options, action } => action.run(&options, schema).await,
@@ -341,13 +363,6 @@ impl Auth {
                 return Err(Error::Access("Login changed before Xet upload").into());
             }
             return Ok(xet::run(host, &repo, login).await?);
-        }
-        if let Self::GitCredential {
-            operation,
-            generation,
-        } = self
-        {
-            return Ok(git::credential(hostname, generation, &operation)?);
         }
         if let Self::Switch { user } = self {
             let host = hostname.ok_or(Error::Input("Specify --hostname HOST"))?;

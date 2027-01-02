@@ -60,10 +60,9 @@ SDK runs one native Cell per repository, plus Cells for organizations and the
 account directory. Cellar owns Cell execution, leases, routing, SQLite/LTX
 persistence, and output durability.
 
-Most pushes commit in the repository's Cell and reach object storage shortly
-after the reply. Run at least two nodes to benefit from this: a single node
-waits for one object-storage write per push. See
-[the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
+Crab Server reports Git success once the refs and their objects are readable
+from storage. A standalone Crab CLI can then clone the repository without
+a running server. See [the push log](DESIGN.md#log-branch-and-tag-pushes-in-the-cell).
 
 Git objects stay in their Crab storage paths. Catalog shards persist through Cellar. Issues, pull
 requests, reviews, checks and releases live in the repository's Cell. Peer servers talk over private mutual TLS.

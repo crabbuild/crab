@@ -2883,6 +2883,15 @@ fn run(
     let command = cli.as_ref().and_then(|cli| cli.cmd.as_ref());
     let mode = command.map_or(OutputMode::Text, Cmd::output_mode);
     let schema = command.map_or("error", Cmd::schema_name);
+    // Git starts one process per credential lookup. The helper only reads
+    // stdin and local storage, before any checkout environment or async work.
+    if let Some(Cmd::Hosted(command)) = command
+        && let Some(result) = command.git_credential()
+    {
+        return result
+            .map(|()| ExitCode::SUCCESS)
+            .map_err(|error| (mode, schema, error));
+    }
     let direct = match command {
         Some(Cmd::Push(args)) => crab::cmd::push::PushTarget::direct(args),
         _ => None,
@@ -2950,17 +2959,7 @@ fn run(
 
     let cancel = CancellationToken::new();
 
-    let worker_threads = if matches!(
-        command,
-        Some(Cmd::Hosted(crab::cmd::hosted::Command::Auth {
-            action: crab::cmd::hosted::Auth::GitCredential { .. },
-            ..
-        }))
-    ) {
-        // Each HTTPS client starts a helper for a synchronous login lookup.
-        // Keep the multithread runtime for block_in_place without a pool per CPU.
-        1
-    } else if is_remote_helper || direct.is_some() {
+    let worker_threads = if is_remote_helper || direct.is_some() {
         // Each push or Git helper owns its process. Pack and visibility work use
         // blocking workers; bound async workers to avoid multiplying CPU-sized pools.
         2

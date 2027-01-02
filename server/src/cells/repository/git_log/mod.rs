@@ -421,7 +421,7 @@ fn repeated(
 
 /// Commit pushes, and tell the outcome of each in order.
 ///
-/// The owner may show an accepted push as soon as this succeeds. An error commits none.
+/// This decides the push. Only installation at the origin makes it visible to Git.
 pub(crate) struct Append;
 
 impl Mutation for Append {

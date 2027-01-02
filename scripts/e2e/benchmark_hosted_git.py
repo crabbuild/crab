@@ -37,6 +37,7 @@ class Traffic:
         self.http_errors = Counter()
         self.git_server_errors = Counter()
         self.storage_ms = []
+        self.put_ms = {"capsule": [], "ref": [], "ltx": []}
         self.storage_at = []
         self.git_ms = []
         self.thread = None
@@ -109,6 +110,8 @@ http://{address} {{
             if trace:
                 trace.storage(event, method)
             counts[method] += 1
+            if event["status"] >= 500:
+                counts["storage_5xx"] += 1
             # Classify LISTs by prefix and other requests by path. Retain only
             # fixed category names, never provider keys or query strings.
             key = parse_qs(uri.query).get("prefix", [""])[0] if method == "LIST" else unquote(uri.path)
@@ -155,6 +158,14 @@ http://{address} {{
             if "/v2/" in unquote(request["uri"]):
                 counts[f"v2_{method}"] += 1
             if method == "PUT":
+                # Keep application data, head activation and Cell log writes
+                # separate. A fast GET population can mask a slow PUT tail.
+                if "/v2/capsules/" in key:
+                    traffic.put_ms["capsule"].append(1000 * event["duration"])
+                elif category == "refs":
+                    traffic.put_ms["ref"].append(1000 * event["duration"])
+                elif category == "cellar" and "/ltx/" in key:
+                    traffic.put_ms["ltx"].append(1000 * event["duration"])
                 # Distinguish application transactions from SDK maintenance.
                 # Only fixed labels leave the proxy, including in idle samples.
                 if category == "cellar":

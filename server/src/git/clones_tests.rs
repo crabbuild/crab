@@ -186,17 +186,21 @@ async fn read_until(reply: &mut BodyDataStream, read: &mut Vec<u8>, bytes: usize
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_reads_its_pack_while_the_rest_of_it_is_awaited() {
+async fn another_client_reads_the_same_growing_pack_and_outlives_the_first() {
     let parts = Parts::new().await;
     parts.requests.hold_reads(parts.last);
-    let (first, _) = parts.read_along().await;
-    // Another client waits for the finished pack. Once the first one has left, it reads
-    // along with a pack of its own.
-    let next = clone(&parts.server, &parts.tip, "").await;
+    let (first, prefix) = parts.read_along().await;
+    // This client needs the packfile line before any data and starts at byte zero
+    // even though the first client's cursor is already part way through the file.
+    let next = plain_clone(&parts.server, &parts.tip, "").await;
     let mut next = next.into_body().into_data_stream();
-    drop(first);
     let mut read = Vec::new();
     read_until(&mut next, &mut read, LARGE).await;
+    assert!(read.starts_with(b"000dpackfile\n"));
+    for bytes in [&prefix, &read] {
+        assert!(bytes.windows(32).any(|window| window == &parts.pack[..32]));
+    }
+    drop(first);
     parts.requests.release();
     read_until(&mut next, &mut read, usize::MAX).await;
     assert!(pack_in(&read) == parts.pack);
@@ -204,20 +208,43 @@ async fn a_client_reads_its_pack_while_the_rest_of_it_is_awaited() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_client_that_reads_along_hears_that_its_pack_failed() {
+async fn the_last_reader_leaving_cancels_a_shared_pack_and_returns_its_space() {
+    let parts = Parts::new().await;
+    let disk = parts.server.local_staging.available_bytes();
+    let slots = &parts.server.transfer_admission;
+    parts.requests.hold_reads(parts.last);
+    let first = parts.read_along().await;
+    let second = parts.read_along().await;
+    assert_eq!(slots.available_permits(), slots.local_capacity() - 1);
+    drop(first);
+    drop(second);
+    eventually(|| {
+        slots.available_permits() == slots.local_capacity()
+            && parts.server.local_staging.available_bytes() == disk
+    })
+    .await;
+    parts.requests.release();
+    parts.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_reader_of_a_growing_pack_hears_that_it_failed() {
     let parts = Parts::new().await;
     let (bucket, last) = (parts.requests.bucket(), Path::from(parts.last));
     let (stored, _) = bucket.get_with_etag(&last).await.unwrap();
     parts.requests.hold_reads(parts.last);
-    let (mut reply, mut read) = parts.read_along().await;
+    let first = parts.read_along().await;
+    let second = parts.read_along().await;
     bucket.delete(&last).await.unwrap();
     parts.requests.release();
-    read_until(&mut reply, &mut read, usize::MAX).await;
-    let failure = String::from_utf8(channel(&read, 3)).unwrap();
-    assert!(
-        failure.starts_with("Repository transfer failed"),
-        "{failure}"
-    );
+    for (mut reply, mut read) in [first, second] {
+        read_until(&mut reply, &mut read, usize::MAX).await;
+        let failure = String::from_utf8(channel(&read, 3)).unwrap();
+        assert!(
+            failure.starts_with("Repository transfer failed"),
+            "{failure}"
+        );
+    }
     // The next client starts over.
     bucket.put(&last, stored).await.unwrap();
     let again = pack(clone(&parts.server, &parts.tip, "").await).await;
@@ -597,7 +624,7 @@ async fn a_clone_waits_only_briefly_before_its_reply_starts() {
     let (clones, metrics) = (Arc::new(Clones::default()), Metrics::new().unwrap());
     let [first, second] = std::array::from_fn(|_| clones.join(key(), &metrics));
     let began = Instant::now();
-    assert!(!second.is_built_within(SILENCE).await);
+    assert!(!second.is_ready_within(SILENCE).await);
     assert_eq!(began.elapsed(), SILENCE);
 
     let build = async {
@@ -606,6 +633,6 @@ async fn a_clone_waits_only_briefly_before_its_reply_starts() {
     };
     let open = CancellationToken::new();
     let (result, is_built) =
-        tokio::join!(first.pack(&open, build), second.is_built_within(SILENCE),);
+        tokio::join!(first.pack(&open, build), second.is_ready_within(SILENCE),);
     assert!(matches!(result, Err(GitError::Shared(_))) && is_built);
 }

@@ -128,7 +128,7 @@ impl Fixture {
         assert!(!refused.status.success());
     }
 
-    /// Tip that Alice's server shows, whether or not the origin has it.
+    /// Published tip in the owner's live view.
     fn tip(&self, name: &str) -> Option<String> {
         let shown = self.repo.push_log.capture().unwrap().unwrap();
         shown.ref_view().unwrap().refs().get(name).cloned()
@@ -167,12 +167,12 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread")]
 async fn members_push_through_the_log_until_their_organization_objects() {
     let fixture = Fixture::start().await;
-    fixture.requests.hold("/v2/capsules/");
     let second = fixture.commit("second").await;
     fixture.push("HEAD:refs/heads/main").await;
     assert_eq!(fixture.tip(MAIN), Some(second.clone()));
     let origin = fixture.requests.refs(&fixture.repo).await;
-    assert_ne!(origin.get(MAIN), Some(&second));
+    assert_eq!(origin.get(MAIN), Some(&second));
+    assert!(fixture.repo.push_log.is_open());
 
     // The next push already obeys a rule that lives in another Cell.
     fixture.forbid_new_branches().await;
@@ -186,7 +186,6 @@ async fn members_push_through_the_log_until_their_organization_objects() {
     fixture.refused("HEAD:refs/heads/main").await;
     assert_eq!(fixture.tip(MAIN), Some(third));
     assert_eq!(fixture.tip(TOPIC), None);
-    fixture.requests.release();
     fixture.close().await;
 }
 

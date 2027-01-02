@@ -512,11 +512,11 @@ end the sharing.
 - Clients with shallow or partial history, or that name refs to leave out,
   always get a pack of their own.
 
-A client whose own request builds a pack of more than 8 MiB gets it
-[while the rest is written](../crates/crab-remote-git/REFERENCE.md#send-a-large-pack-while-it-is-written).
-If the build fails halfway, the reply ends with the reason. Clients that share the pack
-wait until it is finished. If the first client leaves or stops reading, the next one
-starts over and then reads along itself.
+For packs over 8 MiB, eligible clients follow the
+[same file as it grows](../crates/crab-remote-git/REFERENCE.md#send-a-large-pack-while-it-is-written).
+Each starts at byte zero with its own offset and shallow boundary. Disconnecting
+one reader leaves the build running for the rest. A failed build fails every
+reader of its prefix. Later requests can start a new build.
 
 A reply starts after two seconds even if its pack is not there yet. Stock Git
 then gets empty packets until it is. Clients without `sideband-all`, such as
@@ -1082,7 +1082,7 @@ Managed branch moves leave optional run folding to background checkpoints.
 still enforces the 64-segment limit and uploads each recovery leaf.
 
 The object store remains authoritative for committed Git refs, Xet and LFS.
-Logged pushes reach it shortly after their reply.
+Every successful Git push has reached it before the final Git status.
 Retain the full storage root including shared Xet objects. Pending decisions
 and collaboration still require durable Cellar data. A copy of the Git prefix
 alone cannot restore a managed service.
@@ -1097,28 +1097,31 @@ in place of a ref name. Mixed peers reject mismatched command inputs.
 
 ### Log branch and tag pushes in the Cell
 
-[The push log](src/git/receive/push_log/mod.rs) commits a push in the
-Repository Cell before publishing its Git refs and capsules. By default,
-Cellule stores the transaction in the bucket before Git gets its answer.
+[The push log](src/git/receive/push_log/mod.rs) records the decision and
+side effects. In every Cell durability mode the owner also waits for Git
+publication. A direct reader needs the storage prefix and bucket credentials.
+It never has to open the Cell log.
 
 ```text
 git push
-  → validate, then prepare one leaf and note the refs it moves
-  → append both to the Repository Cell with the push's side effects
-  → show the push in the owner's live view
-  → reply to Git
-       ⋮  up to a second later, for all pushes accepted by then
-  → worker stores successive pushes of a branch as one run,
-    then moves each ref head once
+  → validate and prepare the leaf under the ref locks
+  → append the decision and side effects to the Repository Cell
+  → store the run, conditional heads and any atomic activation
+  → advance the owner's view and confirm the installed positions
+  → return Git success
 ```
 
-An open log makes no storage request for refs, leases, GC checks or policy
-before the reply. Only Cellar's own durability remains.
+The installer can finish disjoint log positions out of order. Each writer
+waits for its own position in the same session, or for the contiguous
+installed prefix to cover it. Closing a session alone proves neither.
+If confirmation takes longer than the 30-second ref update budget,
+the owner retires the session and returns an uncertain outcome.
+The installer or the next owner must still finish the decision.
 
-| `cells.durability` | What proves the push before the reply |
-| --- | --- |
-| `bucket` (default), or a node without followers | One Cellule group commit in object storage, shared by concurrent pushes |
-| `fleet` with followers | The required follower flushes or bucket publication |
+A warm single-ref push normally needs one capsule PUT and one conditional
+head PUT in addition to Cell durability. A provider without verified
+upload checksums also needs a readback of the new capsule. A large leaf
+is already stored before the append.
 
 #### Choose the path
 
@@ -1161,8 +1164,8 @@ need the tip's closure to understand it. They keep closures of current tips only
 
 | Who | Keeps the tip readable by |
 | --- | --- |
-| The push | Appending while the other branch still has that tip. It holds a lock that moves of the branch need |
-| The worker | Writing the head of the other branch at that tip first, then the new one, then the next move |
+| The push | Checking the published tip before append and holding the lender's read lock until installation |
+| Recovery | Installing the lender at that tip first, then the new branch, then the lender's next move |
 | A checkpoint | Folding whatever prefix the origin shows. That order makes every prefix complete |
 
 If the branch moves while a push is prepared, the push starts over. A quick one
@@ -1172,7 +1175,9 @@ its full closure, because holding a busy branch that long would stop its pushes.
 #### Keep object storage usable after every write
 
 The worker can stop after any write, and other nodes read object storage at any
-time. Independent branches become visible in any order. These pushes wait:
+time. Live pushes build on a published view. They hold the names they create,
+the refs they change and the tips they borrow through confirmation. A new
+owner recovers the log without those locks and restores the following order.
 
 | A push that | Becomes visible after |
 | --- | --- |
@@ -1188,8 +1193,9 @@ which list what a push packs and what its refs show. See
 #### Share appends
 
 A Cell runs one request after another, and each has to become durable. The owner
-keeps up to four [appends](src/git/receive/push_log/appends.rs) on their way.
-Pushes that find all four taken go together in the next one, up to 32 pushes and
+keeps up to four [appends](src/git/receive/push_log/appends.rs) in flight
+in Bucket and Fleet modes and one in Quorum.
+Pushes that find all slots taken go together in the next one, up to 32 pushes and
 2 MiB. Each ref counts as 2 KiB beside the leaves, so an append changes at most
 1,024 refs, which is what one push can name.
 
@@ -1231,22 +1237,33 @@ behind it. They are then checked again, but the append keeps what it filed.
 | A client that repeats its request | In the log's rows, then in the receipts |
 | The next owner | In the log's rows. It installs what the origin lacks |
 
-#### Share storage writes
+#### Publish independent branches
 
-The worker collects pushes for up to a second. It starts sooner once 256 pushes
-or 8 MiB wait, or when a direct publication or maintenance needs them.
+One worker drives up to 32 live installations per repository. A new
+independent push can start while earlier requests wait on storage or retry.
+Each installation takes the cached predecessors for just its refs. It
+returns the resulting conditional versions before those refs unlock.
+One push with several refs still needs a single atomic activation.
+
+Ref publication waits for verified capsule storage. For capsules up to
+256 KiB the optional [local copy](../crates/crab-storage/docs/transport.md#keep-copies-on-the-local-disk)
+uses spare read-ahead capacity and can finish after acknowledgment.
+
+The worker applies each successful result to the latest view and signals
+only that position's writer. Drains still see every outstanding position,
+even if its client disconnects. A gap holds back log retirement. When maintenance
+requests a refresh during installation, the worker records the latest
+known position. Independent refs can keep publishing while a gap remains
+through that position. Once it closes, the worker drains active writes
+before switching roots. The 32 MiB view limit can force an earlier drain.
+On handoff, replay can combine successive entries from an interrupted log.
 
 | Waiting pushes | Writes to object storage |
 | --- | --- |
-| Up to 64 pushes of one branch, up to 896 KiB of leaves | One run and one head |
+| Replay of up to 64 pushes of one branch, up to 896 KiB of leaves | One run and one head |
 | One push to each of several branches | One leaf and one head per branch |
 | A push that moves several refs | One run, one group commit and one head per ref |
 | A leaf above 1 MiB | Stored before the append. After 24 of them in a row on one ref the next push goes direct |
-
-Branches that move in separate pushes share nothing, so the worker writes many of
-them at a time. It takes the next pushes once all writes of these have ended.
-Until then up to 4,096 more can gather. A branch gets one run and one head for
-all of its pushes that gathered, so these hardly take longer than fewer would.
 
 All repositories of a node share these writes: 32 at a time at first, up to 128
 while storage answers within half a second, and fewer when it takes longer. A
@@ -1392,7 +1409,7 @@ rules and the auto-merge setting, and the append compares both.
 | --- | --- |
 | The Cell refuses an append | Nothing committed. The push is checked again and retried, or published directly |
 | An append gets no answer | The session ends. Its worker installs what committed, and the receipt answers the push |
-| Object storage fails after replies | Pushes keep committing until 4,096 of them, or 32 MiB of their leaves, wait for the worker besides those that it is writing. Later pushes then wait up to 30 seconds for room |
+| Storage stalls after append | A writer that lacks proof after 30 seconds retires its session and returns an uncertain outcome. Recovery still owes the installation |
 | The owner stops or crashes | The next owner reads the whole log from the Cell, finds which of its heads the origin shows, and installs the rest |
 | A head differs from the log | The worker keeps the push, retries and logs it. It never drops an acknowledged push |
 

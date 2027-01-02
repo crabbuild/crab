@@ -1,9 +1,9 @@
 //! Native pushes that the Repository Cell commits before the origin has them.
 //!
 //! The repository's owner keeps one session while pushes arrive. A push appends its
-//! leaf and the refs it moves to the Cell log, and the session's view shows it at once.
-//! Pushes that arrive together share one append.
-//! A worker brings both to the origin afterwards, where successive pushes share a run.
+//! leaf and the refs it moves to the Cell log. Pushes can share an append. The
+//! worker installs them at the origin, then advances the view and wakes their
+//! callers. This also keeps discovery from reporting a pending push as up to date.
 //! A publication that writes the origin directly settles the log first, so the two
 //! never build on different refs.
 //!
@@ -39,7 +39,7 @@ use crab_storage::{PendingObjects, Store, StoreLayout};
 use crab_write::capsule_protocol::LoggedPublication;
 use tokio::sync::{
     OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock,
-    RwLockReadGuard, Semaphore, watch,
+    RwLockReadGuard, Semaphore, oneshot, watch,
 };
 use tokio_util::{
     sync::CancellationToken,
@@ -176,6 +176,7 @@ struct Accepted {
     entry: Entry,
     /// Nothing if the push stored its leaf at the origin before it entered the log.
     leaf: Option<KeptRun>,
+    replaces: bool,
 }
 
 /// A leaf that waits for the origin.
@@ -247,10 +248,10 @@ struct Progress {
     id: Uuid,
     /// First log position under this name.
     opened: u64,
-    /// Accepted entries that the worker has not installed, by log position.
-    entries: BTreeMap<u64, Arc<Accepted>>,
-    /// How many of these no install has taken yet.
-    waiting: usize,
+    /// Only the writer of this position needs to wake when its refs land.
+    /// Keep in-flight positions here so drains still see them.
+    entries: BTreeMap<u64, oneshot::Sender<()>>,
+    waiting: VecDeque<(u64, Arc<Accepted>)>,
     /// Their leaf bytes.
     bytes: usize,
     /// Leaf bytes that the view keeps in memory although the origin has them. A leaf
@@ -262,8 +263,6 @@ struct Progress {
     applied: u64,
     /// Latest `applied` that the Cell has recorded.
     recorded: u64,
-    /// Position that someone waits for the origin to have.
-    wanted: u64,
     /// Appends that have not reported their outcome.
     appending: usize,
     /// The worker ends the log. Appends wait until the next one starts.
@@ -299,7 +298,7 @@ impl Progress {
     fn has_room(&self) -> bool {
         // The Cell also counts what the origin got before an earlier push.
         let logged = self.newest() - self.applied;
-        self.waiting + self.appending < ROOM
+        self.waiting.len() + self.appending < ROOM
             && logged + (self.appending as u64) < git_log::MAX_PENDING
             && self.bytes < ROOM_BYTES
     }
@@ -311,32 +310,31 @@ impl Progress {
         pending.max(installed).unwrap_or(0).max(self.applied)
     }
 
-    fn accept(&mut self, sequence: u64, accepted: Arc<Accepted>) {
-        self.waiting += 1;
-        self.bytes += accepted.bytes();
-        self.entries.insert(sequence, accepted);
+    fn accept(&mut self, sequence: u64, push: Arc<Accepted>, confirmed: oneshot::Sender<()>) {
+        self.bytes += push.bytes();
+        self.waiting.push_back((sequence, push));
+        self.entries.insert(sequence, confirmed);
     }
 
-    /// Hand every accepted entry to the worker.
-    ///
-    /// That makes room at once. An install hardly takes longer if each of its branches
-    /// got more pushes, so these gather for the next one while the worker writes.
-    fn start_install(&mut self) -> BTreeMap<u64, Arc<Accepted>> {
-        self.waiting = 0;
-        self.bytes = 0;
-        self.entries.clone()
+    /// Admit each position once, even when append replies arrive out of order.
+    fn start_install(&mut self, limit: usize) -> Vec<(u64, Arc<Accepted>)> {
+        let count = limit.min(self.waiting.len());
+        self.waiting
+            .drain(..count)
+            .inspect(|(_, push)| self.bytes -= push.bytes())
+            .collect()
     }
 
-    /// Note entries that the origin has by now.
-    fn install<'a>(&mut self, sequences: impl IntoIterator<Item = &'a u64>) {
-        for sequence in sequences {
-            if let Some(accepted) = self.entries.remove(sequence) {
-                self.kept += accepted.bytes().max(1);
-            }
-            self.installed.insert(*sequence);
-        }
+    /// Confirm this position even if an earlier one still holds back log retirement.
+    fn install(&mut self, sequence: u64, bytes: usize) {
+        self.kept += bytes.max(1);
+        self.installed.insert(sequence);
         while self.installed.remove(&(self.applied + 1)) {
             self.applied += 1;
+        }
+        if let Some(confirmed) = self.entries.remove(&sequence) {
+            // A disconnected writer cannot undo a completed publication.
+            let _ = confirmed.send(());
         }
     }
 }
@@ -353,8 +351,6 @@ struct Session {
     /// Pushes that rely on `pin` for objects they upload or build on.
     turns: TaskTracker,
     view: Mutex<Arc<CapsuleRepositoryCapture>>,
-    /// Serializes replacements of `view`.
-    swap: tokio::sync::Mutex<()>,
     /// The latest Git view of `view`, which the next one continues.
     git_view: tokio::sync::Mutex<Option<Opened>>,
     appends: Appends<Submission>,
@@ -740,7 +736,7 @@ impl PushLog {
         });
     }
 
-    /// An alarm can deliver an event after Append commits but before Slot::accept
+    /// An alarm can deliver an event after Append commits but before the worker
     /// updates the owner's view. Wait for that writer before checking ownership
     /// and recovering any uninstalled entries left by a handoff.
     pub(crate) async fn published(
@@ -1133,7 +1129,6 @@ impl PushLog {
             pin,
             turns: TaskTracker::new(),
             view: Mutex::new(Arc::clone(&opened.refs)),
-            swap: tokio::sync::Mutex::default(),
             git_view: tokio::sync::Mutex::new(Some(opened)),
             appends: Appends::new(client.durability),
             progress: watch::Sender::new(progress),
@@ -1180,9 +1175,6 @@ impl PushLog {
         let mut progress = session.progress.subscribe();
         let last = progress.borrow().entries.last_key_value().map(|(k, _)| *k);
         let Some(last) = last else { return };
-        session
-            .progress
-            .send_modify(|progress| progress.wanted = progress.wanted.max(last));
         tokio::select! {
             _ = progress.wait_for(|progress| progress.applied >= last) => {}
             () = session.closed.cancelled() => {}
@@ -1575,17 +1567,30 @@ impl Turn {
             };
             match outcome {
                 Outcome::Accepted { sequence, delivers } => {
-                    let accepted = Accepted { entry, leaf };
-                    slot.accept(&self.log, sequence, accepted, replaces).await;
-                    if delivers {
-                        webhooks::wake(server, repo);
-                    }
                     tracing::info!(
                         phase = "append",
                         sequence,
                         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
                         "Git receive phase completed"
                     );
+                    let accepted = Accepted {
+                        entry,
+                        leaf,
+                        replaces,
+                    };
+                    let started = Instant::now();
+                    let installed = slot.accept(sequence, accepted).await;
+                    tracing::info!(
+                        phase = "durability_wait",
+                        confirmed = installed.is_ok(),
+                        elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                        sequence,
+                        "Git receive phase completed"
+                    );
+                    installed?;
+                    if delivers {
+                        webhooks::wake(server, repo);
+                    }
                     return Ok(Commit::Accepted);
                 }
                 Outcome::ReleaseLocked => return Err(ReceiveError::RefRule(super::RELEASE_LOCKED)),
@@ -1678,33 +1683,24 @@ async fn pack(leaf: Bytes) -> Result<Leaf> {
 }
 
 impl Slot {
-    /// Show the push that committed here to later reads and hand it to the worker.
-    async fn accept(self, log: &Arc<PushLog>, sequence: u64, accepted: Accepted, replaces: bool) {
+    /// Keep the turn's ref locks until the worker publishes this exact position.
+    async fn accept(self, sequence: u64, accepted: Accepted) -> Result<()> {
         let session = Arc::clone(&self.0);
-        let accepted = Arc::new(accepted);
-        let shown = async {
-            // A replacement of the view takes over the leaves of all entries.
-            let _swap = session.swap.lock().await;
-            let progress = &session.progress;
-            progress.send_modify(|progress| progress.accept(sequence, Arc::clone(&accepted)));
-            if replaces && let Ok(before) = session.git_view().await {
-                log.replace(before.view);
-            }
-            let view = session.view();
-            accepted.show_leaf(&view).await?;
-            let view = view.with_accepted([&accepted.entry.accepted]).await?;
-            *lock(&session.view) = Arc::new(view);
-            Ok::<_, ReceiveError>(())
-        }
-        .await;
+        let (confirmed, installed) = oneshot::channel();
+        session
+            .progress
+            .send_modify(|p| p.accept(sequence, Arc::new(accepted), confirmed));
+        // A closing worker drains its remaining entries only after every slot drops.
         drop(self);
-        if let Err(error) = shown {
-            // The push is durable but this view lacks it. Acknowledge it once the
-            // closed session has left it at the origin.
-            tracing::error!(?error, sequence, "accepted Git push needs a new session");
-            session.retire(true);
-            let _ = wait(session.closed.cancelled(), None).await;
+        tokio::select! {
+            biased;
+            Ok(_) = installed => return Ok(()),
+            () = session.closed.cancelled() => {}
+            () = tokio::time::sleep(REF_UPDATE_BUDGET) => session.retire(false),
         }
+        // Closure and a timeout are not publication proofs. The decision survives
+        // this request and the worker or next owner must finish it before retry.
+        Err(unavailable())
     }
 }
 
@@ -1756,22 +1752,40 @@ mod tests {
                 },
             },
             leaf: None,
+            replaces: false,
         });
         let before = *newest;
         while progress.has_room() {
             *newest += 1;
-            progress.accept(*newest, Arc::clone(&push));
+            progress.accept(*newest, Arc::clone(&push), oneshot::channel().0);
         }
         (*newest - before) as usize
+    }
+
+    #[test]
+    fn an_install_only_confirms_its_own_positions_until_the_gap_closes() {
+        let mut progress = Progress::default();
+        let (first, mut early) = oneshot::channel();
+        let (second, mut late) = oneshot::channel();
+        progress.entries.extend([(1, first), (2, second)]);
+        progress.install(2, 1);
+        assert_eq!(late.try_recv(), Ok(()));
+        assert_eq!(early.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(progress.applied, 0);
+        progress.install(1, 1);
+        assert_eq!(early.try_recv(), Ok(()));
+        assert_eq!(progress.applied, 2);
     }
 
     #[test]
     fn pushes_gather_for_the_next_install_while_the_worker_writes_others() {
         let (mut progress, mut newest) = (Progress::default(), 0);
         let waiting = fill(&mut progress, &mut newest);
-        let batch = progress.start_install();
+        let batch = progress.start_install(ROOM);
         let gathered = fill(&mut progress, &mut newest);
-        progress.install(batch.keys());
+        for (sequence, push) in batch {
+            progress.install(sequence, push.bytes());
+        }
         let more = fill(&mut progress, &mut newest);
         assert_eq!([waiting, gathered, more], [ROOM, ROOM, 0]);
     }
@@ -1782,9 +1796,11 @@ mod tests {
         let (mut progress, mut newest) = (Progress::default(), 1);
         progress.appending = 1;
         for _ in 0..4 {
-            let batch = progress.start_install();
+            let batch = progress.start_install(ROOM);
             fill(&mut progress, &mut newest);
-            progress.install(batch.keys());
+            for (sequence, push) in batch {
+                progress.install(sequence, push.bytes());
+            }
         }
         assert!(newest <= git_log::MAX_PENDING, "{newest}");
     }

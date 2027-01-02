@@ -129,6 +129,22 @@ fn ref_changed(router: &StoreLayout<Store>, name: &str) -> WriteError {
 #[derive(Default)]
 pub struct InstalledHeads(BTreeMap<String, RefHeadSnapshot>);
 
+impl InstalledHeads {
+    /// Give a concurrent installer only the predecessors of the refs it owns.
+    pub fn take_for(&mut self, publication: &AcceptedPublication) -> Self {
+        let moved = publication.refs.iter();
+        Self(moved.filter_map(|r| self.0.remove_entry(&r.name)).collect())
+    }
+
+    /// Return the exact conditional write results before another push takes these refs.
+    pub fn remember(&mut self, heads: Self) {
+        if self.0.len() + heads.0.len() > KNOWN_HEADS {
+            self.0.clear();
+        }
+        self.0.extend(heads.0);
+    }
+}
+
 /// One accepted publication to install.
 #[derive(Clone, Copy)]
 pub struct LogEntry<'a> {

@@ -1,5 +1,7 @@
 # Git push durability on three Crab Server nodes
 
+These historical measurements predate [synchronous Git publication and the all-down recovery drill](git-publish-rustfs.md).
+
 **Choose `cells.durability = "bucket"` when every acknowledged push must
 survive the loss of all server disks.** With local RustFS and no added proxy
 it also delivered higher throughput and lower p50, p95 and p99 than

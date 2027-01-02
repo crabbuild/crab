@@ -774,7 +774,7 @@ impl Store {
     pub async fn put_direct_capsule(&self, path: &Path, bytes: Bytes) -> Result<bool> {
         let created = self.verified_create(path, bytes.clone(), true).await?;
         self.retain_uploaded_capsule(path, &bytes);
-        self.retain_local_blocks(path, &bytes).await;
+        self.cache_capsule_blocks(path, &bytes).await;
         Ok(created)
     }
 
