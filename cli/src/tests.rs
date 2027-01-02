@@ -257,6 +257,24 @@ fn extract_symlink_subcmd(argv0: &str) -> Option<String> {
 }
 
 #[test]
+fn only_credential_operations_finish_without_an_async_runtime() {
+    for (args, helper) in [
+        (vec!["crab", "auth", "git-credential", "store"], true),
+        (vec!["crab", "auth", "git-credential", "erase"], true),
+        (vec!["crab", "auth", "status"], false),
+    ] {
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Some(Cmd::Hosted(command)) = cli.cmd else {
+            panic!("expected a hosted command");
+        };
+        assert_eq!(
+            command.git_credential().transpose().unwrap().is_some(),
+            helper
+        );
+    }
+}
+
+#[test]
 fn symlink_gc_dispatches() {
     assert_eq!(extract_symlink_subcmd("crab-gc").as_deref(), Some("gc"));
 }

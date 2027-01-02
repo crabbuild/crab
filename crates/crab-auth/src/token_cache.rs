@@ -520,7 +520,7 @@ impl ServerLogins {
 
     /// Read active accounts without holding the lock during network requests.
     pub fn snapshot(&self) -> Result<BTreeMap<String, ServerLogin>> {
-        let _lock = lock_dir(&self.0.cache_dir)?;
+        let _lock = read_lock_dir(&self.0.cache_dir)?;
         Ok(self
             .read_locked()?
             .into_iter()
@@ -530,7 +530,7 @@ impl ServerLogins {
 
     /// Read one saved credential and the active generation to compare after verification.
     pub fn candidate(&self, host: &str, user: &str) -> Result<Option<(uuid::Uuid, ServerLogin)>> {
-        let _lock = lock_dir(&self.0.cache_dir)?;
+        let _lock = read_lock_dir(&self.0.cache_dir)?;
         let Some(accounts) = self.read_locked()?.remove(host) else {
             return Ok(None);
         };
@@ -722,10 +722,16 @@ fn hex_to_key(hex: &str) -> Result<[u8; 32]> {
 fn file_based_key() -> Result<[u8; 32]> {
     let key_dir = dirs_key_dir()?;
     fs::create_dir_all(&key_dir)?;
-    let _lock = lock_dir(&key_dir)?;
     let key_path = key_dir.join(".token-key");
-
-    if key_path.exists() {
+    {
+        let _lock = read_lock_dir(&key_dir)?;
+        if key_path.try_exists()? {
+            return read_key_file(&key_path);
+        }
+    }
+    // A competing initializer can publish between locks. Its key wins.
+    let _lock = lock_dir(&key_dir)?;
+    if key_path.try_exists()? {
         return read_key_file(&key_path);
     }
 
@@ -786,13 +792,25 @@ fn dirs_key_dir() -> Result<PathBuf> {
 // File-level locking
 // ---------------------------------------------------------------------------
 
-/// Holds the exclusive cache lock until the file handle closes.
-fn lock_dir(dir: &Path) -> Result<fs::File> {
-    let file = fs::OpenOptions::new()
+fn directory_lock_file(dir: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(".lock"))?;
+        .open(dir.join(".lock"))?)
+}
+
+// Concurrent HTTPS helpers can read together. Replacement and logout still
+// need the exclusive lock on this same file.
+fn read_lock_dir(dir: &Path) -> Result<fs::File> {
+    let file = directory_lock_file(dir)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+fn lock_dir(dir: &Path) -> Result<fs::File> {
+    let file = directory_lock_file(dir)?;
     file.lock()?;
     Ok(file)
 }

@@ -536,6 +536,26 @@ fn server_login() -> ServerLogin {
 }
 
 #[test]
+fn simultaneous_login_readers_exclude_replacement_until_both_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = read_lock_dir(dir.path()).unwrap();
+    let second = directory_lock_file(dir.path()).unwrap();
+    second.try_lock_shared().unwrap();
+    let writer = directory_lock_file(dir.path()).unwrap();
+    assert!(matches!(
+        writer.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(first);
+    assert!(matches!(
+        writer.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(second);
+    writer.try_lock().unwrap();
+}
+
+#[test]
 fn server_logout_and_rotation_cannot_overwrite_a_newer_selection() {
     let dir = tempfile::tempdir().unwrap();
     let store = ServerLogins(TokenCache {
