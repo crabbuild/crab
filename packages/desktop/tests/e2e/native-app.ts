@@ -1,4 +1,4 @@
-import { webkit } from "@playwright/test";
+import { webkit, type BrowserType } from "@playwright/test";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync } from "node:fs";
@@ -25,15 +25,19 @@ export async function buildTerminalFixture(root: string) {
   copyFileSync(path.join(desktop, "dist-services/bridge.js"), path.join(outDir, "bridge.js"));
 }
 
-type Options = { executablePath: string; args?: string[]; env?: NodeJS.ProcessEnv; fixtureRoot?: string };
-async function launch({ executablePath, args = [], env = process.env, fixtureRoot }: Options) {
+type Host = typeof import("../../services/host");
+// service-test.cjs exposes the registered callbacks only to the test process.
+type TestHost = Host & { registrations: Map<string, Parameters<Host["ipcMain"]["handle"]>[1]> };
+
+type Options = { executablePath: string; args?: string[]; env?: NodeJS.ProcessEnv; fixtureRoot?: string; browserType?: BrowserType };
+async function launch({ executablePath, args = [], env = process.env, fixtureRoot, browserType = webkit }: Options) {
   const profile = fixtureRoot ? path.join(fixtureRoot, "profile") : args.find(a => a.startsWith("--user-data-dir="))?.slice(16);
   if (!profile) throw new Error("An isolated user-data directory is required");
   mkdirSync(profile, { recursive: true });
   const resources = fixtureRoot ? desktop : path.resolve(path.dirname(executablePath), process.platform === "darwin" ? "../Resources" : "resources");
   const main = fixtureRoot ? path.join(fixture, "main.cjs") : path.join(resources, "dist-services/main.cjs");
   if (!existsSync(main)) throw new Error("Build Crab Desktop before running integration tests");
-  const browser = await webkit.launch();
+  const browser = await browserType.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
   if (fixtureRoot) await page.addInitScript(() => {
     // Ghostty rasterizes glyphs on an offscreen canvas. Observe the font
@@ -77,7 +81,7 @@ async function launch({ executablePath, args = [], env = process.env, fixtureRoo
     firstWindow: async () => page,
     windows: () => page.isClosed() ? [] : [page],
     waitForEvent: (_event: "close") => exit,
-    evaluate<T, A>(fn: (host: typeof import("../../services/host"), arg: A) => T, arg?: A) {
+    evaluate<T, A>(fn: (host: TestHost, arg: A) => T, arg?: A) {
       const id = ++sequence;
       return new Promise<Awaited<T>>((resolve, reject) => {
         const closed = () => { clear(); reject(new Error("Service exited")); };

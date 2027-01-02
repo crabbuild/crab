@@ -187,7 +187,7 @@ test("complex trained Results remain interactive through native restart and cold
   const close = async (phase: string) => {
     const pid = app!.process().pid;
     record(phase + ".close.start", pid);
-    await app!.close();
+    await app!.close({ persist: true });
     record(phase + ".close.end", pid);
     app = undefined;
   };

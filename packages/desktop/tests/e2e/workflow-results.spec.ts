@@ -1,6 +1,7 @@
 import { desktopApp, type NativeApplication } from "./native-app";
 import { chooseSelect } from "../helpers/select";
 import {
+  chromium,
   test,
   expect,
   type Page,
@@ -181,6 +182,8 @@ test("Results retains an actual comparison after restart and cold remote report 
   const launch = async () => {
     recordLifecycle("launch.start", undefined);
     app = await desktopApp.launch({
+      // The lifecycle check measures renderer heap through Chromium’s CDP session.
+      browserType: chromium,
       executablePath: packagedExecutable(),
       args: [`--user-data-dir=${path.join(root, "profile")}`],
       env: {
@@ -229,7 +232,7 @@ test("Results retains an actual comparison after restart and cold remote report 
     await test.step(`Close desktop: ${phase}`, async () => {
       const pid = app!.process().pid;
       recordLifecycle(`${phase}.close.start`, pid);
-      await app!.close();
+      await app!.close({ persist: true });
       recordLifecycle(`${phase}.close.end`, pid);
     });
     app = undefined;
@@ -533,7 +536,8 @@ test("Results retains an actual comparison after restart and cold remote report 
         "crab:rpc",
         async (event, method, params) => {
           const reply = await original(event, method, params);
-          if (method !== "workflow_exp_list" || params.repo_id !== repo)
+          if (method !== "workflow_exp_list" || !params || typeof params !== "object" ||
+              !("repo_id" in params) || params.repo_id !== repo)
             return reply;
           const rows = (reply as { value?: { experiments?: unknown[] } }).value
             ?.experiments;
