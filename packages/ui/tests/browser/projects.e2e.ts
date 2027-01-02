@@ -392,7 +392,13 @@ test("templates, linked issue and PR items, board moves, roadmap dates, saved se
   await page
     .getByRole("button", { name: "Save project settings", exact: true })
     .click();
+  // Reloading before the save is acknowledged leaves a pending command
+  // and makes the project read-only until the user resolves it.
+  await expect(
+    page.getByRole("dialog", { name: "Project settings" }),
+  ).toBeHidden();
   await page.reload();
+  await expect(page.getByText("Template", { exact: true })).toBeVisible();
   await expect(
     page.getByRole("heading", { name: "Release planning", exact: true }),
   ).toBeVisible();
