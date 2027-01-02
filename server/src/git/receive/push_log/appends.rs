@@ -3,7 +3,7 @@
 //! A repository's Cell runs one request after another. Each costs a transaction and a
 //! round to the followers, whether it commits one push or many.
 
-use std::sync::Mutex;
+use std::{sync::Mutex, time::Duration};
 
 use crab_git::receive_wire::MAX_COMMANDS;
 use tokio::sync::{
@@ -81,11 +81,14 @@ impl<T> Appends<T> {
         };
         let (answer, mut answered) = oneshot::channel();
         let number = lock(&self.waiting).add(push, bytes, answer);
-        // Keep the first Bucket append immediate. While a command is in
-        // flight, let other ready writers join this one without waiting for
-        // a timer or a reply. A full queue already groups its waiters.
+        // A single yield misses writers on other HTTP connections. Overlap a
+        // short gathering window with an outstanding Bucket commit. Neither
+        // the idle path nor an already full pipeline needs an extra wait.
         if self.coalesce && (1..REQUESTS).contains(&self.requests.available_permits()) {
-            tokio::task::yield_now().await;
+            tokio::select! {
+                answer = &mut answered => return answer.map_err(unknown),
+                () = tokio::time::sleep(Duration::from_millis(1)) => {}
+            }
         }
         let request = tokio::select! {
             biased;
@@ -197,6 +200,15 @@ mod tests {
         let reply = async { replies.add_permits(1_000) };
         let (answers, ()) = tokio::join!(join_all(commits), reply);
         (answers, groups.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn an_idle_bucket_accepts_a_single_writer_without_waiting() {
+        use futures_util::FutureExt;
+
+        let appends = Appends::new(crate::CellDurabilityMode::Bucket);
+        let sent = appends.commit(0, 1, async |_| Ok(vec![accepted(0)]));
+        assert_eq!(sent.now_or_never().unwrap().unwrap(), Some(accepted(0)));
     }
 
     #[tokio::test]
