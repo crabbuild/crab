@@ -29,6 +29,7 @@ pub(super) const REF_BYTES: usize = GROUP_BYTES / MAX_COMMANDS;
 
 pub(super) struct Appends<T> {
     requests: Semaphore,
+    coalesce: bool,
     waiting: Mutex<Waiting<T>>,
 }
 
@@ -55,6 +56,7 @@ impl<T> Appends<T> {
         };
         Self {
             requests: Semaphore::new(requests),
+            coalesce: mode == crate::CellDurabilityMode::Bucket,
             waiting: Mutex::new(Waiting {
                 next: 0,
                 pushes: Vec::new(),
@@ -79,6 +81,12 @@ impl<T> Appends<T> {
         };
         let (answer, mut answered) = oneshot::channel();
         let number = lock(&self.waiting).add(push, bytes, answer);
+        // Keep the first Bucket append immediate. While a command is in
+        // flight, let other ready writers join this one without waiting for
+        // a timer or a reply. A full queue already groups its waiters.
+        if self.coalesce && (1..REQUESTS).contains(&self.requests.available_permits()) {
+            tokio::task::yield_now().await;
+        }
         let request = tokio::select! {
             biased;
             answer = &mut answered => return answer.map_err(unknown),
@@ -189,6 +197,16 @@ mod tests {
         let reply = async { replies.add_permits(1_000) };
         let (answers, ()) = tokio::join!(join_all(commits), reply);
         (answers, groups.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn bucket_groups_ready_writers_while_the_first_command_is_in_flight() {
+        let pushes = (0..4).map(|push| (push, 1)).collect();
+        let (answers, groups) = commit(crate::CellDurabilityMode::Bucket, pushes, |_| Ok(())).await;
+        assert_eq!(groups, [vec![0], vec![1, 2, 3]]);
+        for (sequence, answer) in (0..).zip(answers) {
+            assert_eq!(answer.unwrap(), Some(accepted(sequence)));
+        }
     }
 
     #[tokio::test]

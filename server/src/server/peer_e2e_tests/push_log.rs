@@ -3186,6 +3186,30 @@ async fn a_quiet_session_ends_once_its_cell_is_unloaded() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_slow_gate_poll_does_not_block_publication_under_the_pin() {
+    let fleet = Fleet::new();
+    let requests = Arc::new(Requests::default());
+    let host = fleet.start("owner", &requests).await;
+    let (repo, path) = fleet.repository(&host).await;
+    let maintenance = pause_maintenance(&host, &repo).await;
+    let tip = commit(&path, "second").await;
+    let gate = "/internal/gc-fence/state";
+    requests.take();
+    requests.hold_reads(gate);
+    let poll = tokio::time::timeout(Duration::from_secs(15), requests.arrival("GET", gate)).await;
+    let push = tokio::time::timeout(Duration::from_secs(5), async {
+        success(&path, &["push", &url(&host), "main"]).await;
+        wait_for_origin(&requests, &repo, "refs/heads/main", &tip).await;
+    })
+    .await;
+    requests.release();
+    drop(maintenance);
+    host.stop(ShutdownMode::Preserve).await;
+    poll.expect("the worker never checked for a sweep");
+    push.expect("the gate read stalled a pinned push");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_idle_log_releases_its_garbage_collection_pins() {
     let fleet = Fleet::new();
     let requests = Arc::new(Requests::default());

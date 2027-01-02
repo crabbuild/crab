@@ -10,8 +10,8 @@ use crab_remote_git::RepositoryIdentity;
 use crab_write::capsule_protocol::{
     InstalledHeads, LogEntry, OriginWrites, install_logged, open_root,
 };
-use futures_util::{StreamExt, future::OptionFuture, stream::FuturesUnordered};
-use tokio::time::Instant;
+use futures_util::future::OptionFuture;
+use tokio::{task::JoinSet, time::Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -237,7 +237,6 @@ pub(super) struct Worker {
     /// Cancelled once the repository's Cell is unloaded.
     unloaded: Option<CancellationToken>,
     shutdown: CancellationToken,
-    gate_poll: Instant,
     /// When the origin got the latest push.
     pushed: Option<Instant>,
 }
@@ -256,15 +255,38 @@ impl Worker {
             views,
             unloaded,
             shutdown,
-            gate_poll: Instant::now() + GATE_POLL,
             pushed: None,
         }
     }
 
     pub(super) async fn run(mut self) {
         let shutdown = self.shutdown.clone();
+        let session = Arc::clone(&self.session);
+        // A slow gate read must not stop origin writes. The pin still protects
+        // every admitted push until the session has drained its turns.
+        let watch_gates = async {
+            loop {
+                tokio::time::sleep(GATE_POLL).await;
+                if session.progress.borrow().closing {
+                    return;
+                }
+                match session.pin.blocks_gate().await {
+                    Ok(true) => {
+                        session.retire(false);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Git push log could not read its GC gates")
+                    }
+                }
+            }
+        };
         let expired = async {
-            shutdown.cancelled().await;
+            tokio::select! {
+                () = shutdown.cancelled() => {}
+                () = watch_gates => shutdown.cancelled().await,
+            }
             tokio::time::sleep(SHUTDOWN_BUDGET).await;
         };
         let settled = tokio::select! {
@@ -370,7 +392,7 @@ impl Worker {
         let mut idle = Instant::now() + IDLE;
         loop {
             // Steady pushes never reach the timers below, so check these first.
-            if self.shutdown.is_cancelled() || self.is_abandoned() || self.blocks_gate().await {
+            if self.shutdown.is_cancelled() || self.is_abandoned() {
                 session.retire(false);
             }
             let is_unused = {
@@ -408,7 +430,6 @@ impl Worker {
                         has_no_push
                     });
                 }
-                () = tokio::time::sleep_until(self.gate_poll) => {}
                 Some(()) = OptionFuture::from(unloaded), if is_unused => {}
                 () = self.shutdown.cancelled() => {}
             }
@@ -481,24 +502,13 @@ impl Worker {
         }
     }
 
-    /// Whether a sweep or handoff waits for this session's pin.
-    async fn blocks_gate(&mut self) -> bool {
-        if Instant::now() < self.gate_poll {
-            return false;
-        }
-        let blocks = self.session.pin.blocks_gate().await;
-        self.gate_poll = Instant::now() + GATE_POLL;
-        blocks.unwrap_or_else(|error| {
-            tracing::warn!(%error, "Git push log could not read its GC gates");
-            false
-        })
-    }
-
     /// Live pushes hold their ref, namespace and lender guards through confirmation.
     /// They can only build on an already published view. Replay lacks these guards
     /// and must still compute dependencies across the entire log.
     async fn install_accepted(&mut self) -> Result<()> {
-        let mut active = FuturesUnordered::new();
+        // Confirmations extend one shared view in order of completion. Drive
+        // unrelated PUTs even while the worker awaits a view update.
+        let mut active = JoinSet::new();
         let mut changes = self.session.progress.subscribe();
         let mut failure = None;
         let mut rebase_after = None;
@@ -531,7 +541,7 @@ impl Worker {
                 for (sequence, push) in batch {
                     let installer = self.installer.for_push(&push);
                     let view = Arc::clone(&view);
-                    active.push(async move {
+                    active.spawn(async move {
                         let started = Instant::now();
                         let root = view.root_snapshot().record().root();
                         let heads = installer.publish(root, &push).await?;
@@ -543,14 +553,8 @@ impl Worker {
                 return failure.map_or(Ok(()), Err);
             }
             let completed = tokio::select! {
-                Some(done) = active.next() => done,
+                Some(done) = active.join_next() => done.map_err(ReceiveError::from).and_then(|r| r),
                 _ = changes.changed(), if admit && active.len() < INSTALLS => continue,
-                () = tokio::time::sleep_until(self.gate_poll), if !closing => {
-                    if self.blocks_gate().await {
-                        self.session.retire(false);
-                    }
-                    continue;
-                }
                 () = self.shutdown.cancelled(), if !closing => {
                     self.session.retire(false);
                     continue;
