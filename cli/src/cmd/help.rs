@@ -1,5 +1,7 @@
 //! Task-oriented root help for the Crab CLI.
 
+use std::fmt::Write;
+
 use clap::Command;
 
 use crate::core::output::OutputMode;
@@ -135,7 +137,7 @@ fn render_at_width(command: &Command, columns: usize) -> String {
         ("crab storage status", "Check local file hydration"),
         ("crab configure", "Set up a storage remote"),
     ] {
-        output.push_str(&format!("  {example:<21} {purpose}\n"));
+        let _ = writeln!(output, "  {example:<21} {purpose}");
     }
 
     for (heading, names) in COMMAND_SECTIONS {
@@ -146,12 +148,15 @@ fn render_at_width(command: &Command, columns: usize) -> String {
             let description = command
                 .find_subcommand(name)
                 .and_then(Command::get_about)
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            output.push_str(&format!("  {name:width$} "));
+                .map_or_else(String::new, ToString::to_string);
+            let _ = write!(output, "  {name:width$} ");
             let mut used = width + 3;
             for word in description.split_whitespace() {
-                let len = console::measure_text_width(word);
+                let len = if word.is_ascii() {
+                    word.len()
+                } else {
+                    console::measure_text_width(word)
+                };
                 if used + 1 + len > columns {
                     output.push_str("\n    ");
                     used = 4;

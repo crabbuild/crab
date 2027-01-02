@@ -106,7 +106,13 @@ pub fn compare_terms(
         Vec::new()
     };
 
-    let segment_details = build_segment_details(old_terms, &old_status, new_terms, &new_status);
+    let segment_details = build_segment_details(
+        old_terms,
+        &old_status,
+        new_terms,
+        &new_status,
+        added_segments,
+    );
 
     ChunkDiffReport {
         path: path.to_owned(),
@@ -183,8 +189,9 @@ fn build_segment_details(
     old_status: &[SegmentStatus],
     new_terms: &[FileDataSequenceEntry],
     new_status: &[SegmentStatus],
+    added_segments: u32,
 ) -> Vec<SegmentDiff> {
-    let mut details = Vec::new();
+    let mut details = Vec::with_capacity(old_terms.len() + added_segments as usize);
     let mut old_idx = 0;
     let mut new_idx = 0;
 
@@ -226,11 +233,13 @@ fn build_segment_details(
         if old_idx < old_terms.len() && new_idx < new_terms.len() {
             let old_e = &old_terms[old_idx];
             let new_e = &new_terms[new_idx];
+            // Matched terms have equal hashes even when their byte counts differ.
+            let hash = old_e.xorb_hash.to_string();
             details.push(SegmentDiff {
                 index: new_idx as u32,
                 status: SegmentStatus::Unchanged,
-                old_xorb_hash: Some(old_e.xorb_hash.to_string()),
-                new_xorb_hash: Some(new_e.xorb_hash.to_string()),
+                old_xorb_hash: Some(hash.clone()),
+                new_xorb_hash: Some(hash),
                 old_chunk_range: Some((old_e.chunk_index_start, old_e.chunk_index_end)),
                 new_chunk_range: Some((new_e.chunk_index_start, new_e.chunk_index_end)),
                 bytes: u64::from(new_e.unpacked_segment_bytes),

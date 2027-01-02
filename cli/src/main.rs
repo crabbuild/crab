@@ -2959,34 +2959,46 @@ fn run(
 
     let cancel = CancellationToken::new();
 
-    let worker_threads = if metadata {
-        1
-    } else if matches!(
-        command,
-        Some(Cmd::Hosted(crab::cmd::hosted::Command::Auth {
-            action: crab::cmd::hosted::Auth::GitCredential { .. },
-            ..
-        }))
-    ) {
-        // Each HTTPS client starts a helper for a synchronous login lookup.
-        // Keep the multithread runtime for block_in_place without a pool per CPU.
-        1
-    } else if is_remote_helper || direct.is_some() {
-        // Each push or Git helper owns its process. Pack and visibility work use
-        // blocking workers; bound async workers to avoid multiplying CPU-sized pools.
-        2
+    // These commands perform synchronous reads only. Keep the shared dispatch
+    // and error handling without starting a pool or installing async signal hooks.
+    let synchronous = metadata
+        || matches!(
+            command,
+            Some(Cmd::LsFiles { .. } | Cmd::Why { .. } | Cmd::Storage(StorageCmd::Status { .. }))
+        );
+    let mut builder = if synchronous {
+        tokio::runtime::Builder::new_current_thread()
     } else {
-        // FUSE/VFS hydration retains headroom while synchronous callbacks wait.
-        std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+        let worker_threads = if matches!(
+            command,
+            Some(Cmd::Hosted(crab::cmd::hosted::Command::Auth {
+                action: crab::cmd::hosted::Auth::GitCredential { .. },
+                ..
+            }))
+        ) {
+            // Each HTTPS client starts a helper for a synchronous login lookup.
+            // Keep the multithread runtime for block_in_place without a pool per CPU.
+            1
+        } else if is_remote_helper || direct.is_some() {
+            // Each push or Git helper owns its process. Pack and visibility work use
+            // blocking workers; bound async workers to avoid multiplying CPU-sized pools.
+            2
+        } else {
+            // FUSE/VFS hydration retains headroom while synchronous callbacks wait.
+            std::thread::available_parallelism().map_or(4, |n| n.get().max(4))
+        };
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.worker_threads(worker_threads).enable_all();
+        builder
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads)
-        .enable_all()
+    let runtime = builder
         .build()
         .map_err(|e| (OutputMode::Text, "error", CrabError::from(e)))?;
 
     runtime.block_on(async move {
-        spawn_signal_handler(cancel.clone());
+        if !synchronous {
+            spawn_signal_handler(cancel.clone());
+        }
 
         if let Some(cli) = cli {
             if !hosted {

@@ -27,6 +27,21 @@ fn identical_lists_report_zero_changes() {
 }
 
 #[test]
+fn repeated_term_details_pair_the_last_occurrence_with_the_new_size() {
+    let old = [make_entry(7, 0, 1, 10), make_entry(7, 0, 1, 15)];
+    let new = [make_entry(7, 0, 1, 20)];
+    let report = compare_terms("test.bin", &old, &new, 25, 20);
+    let hash = new[0].xorb_hash.to_string();
+    let details = &report.segment_details;
+    assert_eq!(details[0].status, SegmentStatus::Removed);
+    assert_eq!(details[0].bytes, 10);
+    assert_eq!(details[1].status, SegmentStatus::Unchanged);
+    assert_eq!(details[1].old_xorb_hash.as_ref(), Some(&hash));
+    assert_eq!(details[1].new_xorb_hash.as_ref(), Some(&hash));
+    assert_eq!(details[1].bytes, 20);
+}
+
+#[test]
 fn large_duplicate_lists_preserve_occurrence_counts() {
     let old = vec![make_entry(1, 0, 1, 10); LCS_SEGMENT_CEILING / 2 + 1];
     let mut new = old.clone();
