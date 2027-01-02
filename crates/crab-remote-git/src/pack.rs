@@ -2323,13 +2323,13 @@ async fn try_reuse_exact_pack(
             .response_space(inventory.pack_size, cancellation)
             .await?;
         let started = Instant::now();
-        let file = space.file().map_err(io_error)?;
+        let file = Arc::new(space.file().map_err(io_error)?);
         let path = file.path().to_owned();
         let progress = watch::Sender::new(false);
         if inventory.pack_size > STREAMED_PART_BYTES
             && let Some(follow) = follower.take()
         {
-            follow(GrowingPack::open(&file, &space, &progress)?);
+            follow(GrowingPack::new(&file, &space, &progress));
         }
         let written = AtomicU64::new(0);
         let grown = |bytes| {
@@ -2387,7 +2387,7 @@ async fn try_reuse_exact_pack(
             "remote Git response pack reused"
         );
         return Ok(Some(GeneratedPack {
-            file: Arc::new(file),
+            file,
             space,
             size: inventory.pack_size,
             checksum: verified_identity.git_sha1,
@@ -2540,7 +2540,7 @@ async fn copy_packed_entries(
             }
             if let Some(follow) = follower.take() {
                 let (file, space) = (&writer.file, &writer.space);
-                follow(GrowingPack::open(file, space, &writer.progress)?);
+                follow(GrowingPack::new(file, space, &writer.progress));
             }
         }
         Ok(writer)
@@ -2763,7 +2763,7 @@ impl PackAssemblyStats {
 }
 
 struct PackWriter {
-    file: NamedTempFile,
+    file: Arc<NamedTempFile>,
     space: ResponseSpace,
     /// Tells whoever sends the file already that it has grown.
     progress: watch::Sender<bool>,
@@ -2801,7 +2801,7 @@ impl PackWriter {
             sink.written
         };
         Ok(Self {
-            file,
+            file: Arc::new(file),
             space,
             progress: watch::Sender::new(false),
             size,
@@ -2845,7 +2845,7 @@ impl PackWriter {
         cancellation: &CancellationToken,
     ) -> Result<(Self, PackAssemblyStats)> {
         // Batch small entries below the hash and response-size checks.
-        let mut output = io::BufWriter::with_capacity(256 * 1024, self.file.as_file_mut());
+        let mut output = io::BufWriter::with_capacity(256 * 1024, self.file.as_file());
         let mut sink = HashingWriter {
             file: &mut output,
             hash: &mut self.hash,
@@ -2909,13 +2909,11 @@ impl PackWriter {
         let checksum: [u8; 20] = self.hash.finalize().into();
         self.content_hash.update(&checksum);
         let content_hash = *self.content_hash.finalize().as_bytes();
-        let body_size = self.file.as_file().metadata().map_err(io_error)?.len();
-        self.file
-            .as_file_mut()
-            .write_all(&checksum)
-            .and_then(|_| self.file.as_file_mut().flush())
-            .map_err(io_error)?;
-        let size = self.file.as_file().metadata().map_err(io_error)?.len();
+        let mut file = self.file.as_file();
+        let body_size = file.metadata().map_err(io_error)?.len();
+        file.write_all(&checksum).map_err(io_error)?;
+        file.flush().map_err(io_error)?;
+        let size = file.metadata().map_err(io_error)?.len();
         if size > self.max_bytes || body_size.saturating_add(20) > self.max_bytes {
             return Err(Error::LimitExceeded {
                 limit: "pack response bytes",
@@ -2923,13 +2921,10 @@ impl PackWriter {
                 maximum: self.max_bytes,
             });
         }
-        self.file
-            .as_file_mut()
-            .seek(SeekFrom::Start(0))
-            .map_err(io_error)?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.space.shrink_to(size);
         let pack = GeneratedPack {
-            file: Arc::new(self.file),
+            file: self.file,
             space: self.space,
             size,
             checksum,

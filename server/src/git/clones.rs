@@ -16,10 +16,13 @@ use crab_remote_git::{
     RepositoryIdentity, RepositoryRefs,
 };
 use gix_hash::ObjectId;
-use tokio::{sync::OnceCell, time::Instant};
+use tokio::{
+    sync::{OnceCell, watch},
+    time::Instant,
+};
 use tokio_util::sync::CancellationToken;
 
-use super::GitError;
+use super::{GitError, Growing};
 use crate::metrics::Metrics;
 
 /// How long a pack stays for later clients.
@@ -127,6 +130,8 @@ pub(crate) struct Clones(Mutex<HashMap<Key, Arc<Shared>>>);
 
 struct Shared {
     pack: OnceCell<Result<GeneratedPack, Arc<GitError>>>,
+    /// Only the current build may publish a prefix. The final result stays in `pack`.
+    growing: watch::Sender<Option<Growing>>,
     opened: Instant,
     /// Done once the first client builds the pack or has left.
     first: CancellationToken,
@@ -172,6 +177,7 @@ impl Clones {
             }
             let shared = Arc::new(Shared {
                 pack: OnceCell::new(),
+                growing: watch::Sender::new(None),
                 opened: Instant::now(),
                 first: CancellationToken::new(),
                 built: CancellationToken::new(),
@@ -226,12 +232,22 @@ pub(super) struct Joined {
 }
 
 impl Joined {
-    /// Wait for the pack of another client, but no longer than `time`.
-    ///
-    /// Returns whether [`Self::pack`] now answers at once.
-    pub(super) async fn is_built_within(&self, time: Duration) -> bool {
-        let built = self.shared.built.cancelled();
-        !self.is_first && tokio::time::timeout(time, built).await.is_ok()
+    pub(super) fn stream(&self) -> watch::Sender<Option<Growing>> {
+        self.shared.growing.clone()
+    }
+
+    /// Clients without sideband-all need the shallow boundary before they can
+    /// start their reply. A growing pack already has it.
+    pub(super) async fn is_ready_within(&self, time: Duration) -> bool {
+        if self.is_first {
+            return false;
+        }
+        let mut growing = self.shared.growing.subscribe();
+        tokio::select! {
+            () = self.shared.built.cancelled() => true,
+            Ok(_) = growing.wait_for(Option::is_some) => true,
+            () = tokio::time::sleep(time) => false,
+        }
     }
 
     /// Wait for the pack, or run `build` if no other client builds it.
@@ -252,15 +268,22 @@ impl Joined {
                     self.expire();
                     Ok(Ok(pack))
                 }
-                // Only this client fails. The next one that waits starts over.
-                Err(error) if cancel.is_cancelled() || matches!(error, GitError::Busy) => {
+                // A retry can take over only before a prefix is visible. Otherwise it
+                // could make readers of an abandoned file report a successful transfer.
+                Err(error)
+                    if (cancel.is_cancelled() || matches!(error, GitError::Busy))
+                        && self.shared.growing.borrow().is_none() =>
+                {
                     Err(error)
                 }
                 Err(error) => Ok(Err(Arc::new(error))),
             }
         });
         let built = built.await?;
-        self.shared.built.cancel();
+        if !self.shared.built.is_cancelled() {
+            self.shared.built.cancel();
+            self.shared.growing.send_replace(None);
+        }
         built.clone().map_err(|error| {
             // Clients that come later try again.
             self.clones.forget(&Arc::downgrade(&self.shared));

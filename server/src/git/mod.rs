@@ -9,7 +9,14 @@ pub(crate) mod go_import;
 pub(crate) mod lfs;
 pub(crate) mod receive;
 
-use std::{io::Read, sync::Arc, time::Duration};
+use std::{
+    io::Read,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::{
     Extension,
@@ -29,7 +36,7 @@ use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use tokio::{
     io::AsyncWrite,
-    sync::{Semaphore, SemaphorePermit, oneshot},
+    sync::{Semaphore, SemaphorePermit, oneshot, watch},
 };
 use tokio_util::{
     io::ReaderStream,
@@ -524,7 +531,7 @@ async fn fetch(
         // This reply is multiplexed throughout, so it can carry empty packets while its
         // client waits for others.
         Some(_) if band.is_some() => None,
-        Some(clone) if clone.is_built_within(SILENCE).await => None,
+        Some(clone) if clone.is_ready_within(SILENCE).await => None,
         // Any other reply can carry them once it names the boundary of its pack.
         _ => {
             let _slot = match &permit {
@@ -596,11 +603,15 @@ async fn fetch(
     }
     let shared = clone.or(update);
     let is_shared = shared.is_some();
-    // Only the client whose own request builds the pack can read along. Others wait for
-    // the finished one, because the next of them starts over if that client leaves.
-    let (started, growing) = oneshot::channel();
-    let build = {
-        let (server, cancel) = (Arc::clone(&server), cancel.clone());
+    let started = shared
+        .as_ref()
+        .map_or_else(|| watch::Sender::new(None), clones::Joined::stream);
+    let mut growing = started.subscribe();
+    let (mut done, built) = oneshot::channel();
+    let produce = {
+        // Production belongs to all readers. The first client to leave must not
+        // cancel the file that another client is already streaming.
+        let (server, cancel) = (Arc::clone(&server), server.cancellation.child_token());
         async move {
             let build = async {
                 // A finished pack uses only disk, which it holds itself. The next
@@ -616,30 +627,60 @@ async fn fetch(
                         plan(&view, &repository, refs, &request, &cancel).await?
                     }
                 };
-                generate(&repository, &selection, &request, started, &cancel).await
+                generate(&repository, &selection, &request, &started, &cancel).await
             };
-            match &shared {
-                Some(shared) => shared.pack(&cancel, build).await,
-                None => build.await,
-            }
+            let producing = AtomicBool::new(false);
+            let run = async {
+                producing.store(true, Ordering::Relaxed);
+                tokio::pin!(build);
+                tokio::select! {
+                    result = &mut build => result,
+                    () = started.closed() => {
+                        cancel.cancel();
+                        build.await
+                    }
+                }
+            };
+            let result = match &shared {
+                Some(shared) => {
+                    let result = shared.pack(&cancel, run);
+                    tokio::pin!(result);
+                    tokio::select! {
+                        result = &mut result => result,
+                        // A disconnected waiter can release its view now. The producer
+                        // must finish for the other readers or drain cancellation.
+                        () = done.closed() => {
+                            if !producing.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            result.await
+                        }
+                    }
+                }
+                None => run.await,
+            };
+            let _ = done.send(result);
         }
     };
     let (whole, small) = oneshot::channel();
     let (complete, completed) = oneshot::channel::<()>();
     let (writer, reader) = tokio::io::duplex(128 * 1024);
     let mut writer = StallLimit::new(writer);
-    tokio::spawn(async move {
+    let reply = async move {
         let mut packfile_started = planned;
         // The reply starts as a stream once this is gone.
         let mut whole = Some(whole);
         let result = async {
+            let build = async { built.await.map_err(|_| GitError::Cancelled)? };
             tokio::pin!(build);
             let ready = {
                 let ready = async {
+                    let opening = async { growing.wait_for(Option::is_some).await.ok()?.clone() };
                     tokio::select! {
                         biased;
+                        () = cancel.cancelled() => Err(GitError::Cancelled),
                         pack = &mut build => pack.map(Ready::Finished),
-                        Ok((pack, boundary)) = growing => Ok(Ready::Growing(pack, boundary)),
+                        Some((pack, boundary)) = opening => Ok(Ready::Growing(pack, boundary)),
                     }
                 };
                 tokio::pin!(ready);
@@ -705,6 +746,7 @@ async fn fetch(
             Ok::<(), GitError>(())
         }
         .await;
+        drop(growing);
         let sent = match result {
             Err(error) if !cancel.is_cancelled() => {
                 tracing::warn!(error = ?error, "Git fetch ended without its complete pack");
@@ -725,6 +767,9 @@ async fn fetch(
         if sent.is_ok() {
             let _ = complete.send(());
         }
+    };
+    tokio::spawn(async move {
+        tokio::join!(produce, reply);
     });
     if let Ok(reply) = small.await {
         if let Some(tag) = reply.tag {
@@ -739,7 +784,7 @@ async fn fetch(
         end.is_err().then(|| Err(cut_off()))
     });
     let reply = ReaderStream::with_capacity(reader, 64 * 1024).chain(end);
-    // Dropping the HTTP body cancels pack production, including while it is awaiting storage.
+    // Dropping the last response cancels production, including while it awaits storage.
     let reply = reply.inspect(move |_| {
         let _ = &guard;
     });
@@ -750,13 +795,15 @@ async fn fetch(
 enum Ready {
     Finished(GeneratedPack),
     /// The rest of it is still written. Its shallow boundary comes with it.
-    Growing(GrowingPack, Vec<gix_hash::ObjectId>),
+    Growing(GrowingPack, Arc<[gix_hash::ObjectId]>),
 }
+
+type Growing = (GrowingPack, Arc<[gix_hash::ObjectId]>);
 
 /// Send `head` and then a pack while `build` writes the rest of it.
 ///
 /// If the build fails, this sends the packets that it completed first, so that a message
-/// can follow them. The build ends early if the client is gone.
+/// can follow them. A cancelled reader leaves other readers running.
 async fn send_growing(
     writer: &mut StallLimit<impl AsyncWrite + Unpin>,
     head: &[u8],
@@ -996,7 +1043,7 @@ async fn generate(
     repository: &RemoteGitRepository,
     selection: &FetchSelection,
     request: &wire::FetchRequest,
-    started: oneshot::Sender<(GrowingPack, Vec<gix_hash::ObjectId>)>,
+    started: &watch::Sender<Option<Growing>>,
     cancel: &CancellationToken,
 ) -> Result<GeneratedPack, GitError> {
     let pack = match selection {
@@ -1009,8 +1056,7 @@ async fn generate(
             let (objects, versions) = (&plan.object_ids, &plan.versions);
             let boundary = &plan.shallow;
             let follow = move |pack| {
-                // It fails only if the client is gone.
-                let _ = started.send((pack, boundary.clone()));
+                started.send_replace(Some((pack, Arc::from(boundary.as_slice()))));
             };
             let pack = repository.generate_pack_with_bases(
                 objects,

@@ -2259,8 +2259,7 @@ async fn candidate_git_packs_share_the_base_intake_limit() {
     assert!(matches!(error, ReadError::CapsuleReadLimit { .. }));
 }
 
-#[tokio::test]
-async fn dependency_verification_checks_large_blobs_in_a_bare_workspace() {
+async fn large_blob_repository() -> (StoreLayout<Store>, Vec<ObjectId>) {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
@@ -2396,6 +2395,58 @@ async fn dependency_verification_checks_large_blobs_in_a_bare_workspace() {
         .create_strict(&router.capsule_root_path(), root.bytes().clone())
         .await
         .unwrap();
+    (router, object_ids)
+}
+
+#[tokio::test]
+async fn shallow_plan_uses_capsule_kind_sidecars_without_inflating_blob_bodies() {
+    use crab_remote_git::{
+        OperationLimits, RemoteGitRuntime, RepositoryIdentity, RepositoryOptions,
+    };
+
+    let (router, mut expected) = large_blob_repository().await;
+    let root = load_root(&router).await.unwrap();
+    let view = open_git_view_from_root(&router, root, TEST_LIMITS)
+        .await
+        .unwrap();
+    let runtime = Arc::new(RemoteGitRuntime::default());
+    let cancel = CancellationToken::new();
+    // Enough for the tree and commit, too little for the 4 KiB blob.
+    let limits = OperationLimits {
+        max_inflated_bytes: 1024,
+        ..Default::default()
+    };
+    let repository = view
+        .git_repository_from_store(
+            router,
+            RepositoryIdentity::new("memory", "large-blob", 1).unwrap(),
+            runtime.clone(),
+            RepositoryOptions::new(Default::default(), limits).unwrap(),
+            TEST_LIMITS.max_frontier_bytes,
+            &cancel,
+            None,
+        )
+        .await
+        .unwrap();
+    let name = "refs/heads/main".to_owned();
+    let objects = expected.iter().map(ToString::to_string).collect();
+    let visibility = visibility_index(BTreeMap::from([(name.clone(), objects)]));
+    let request = crate::UploadPackRequest {
+        wants: vec![repository.refs().entries[0].target],
+        deepen: Some(1),
+        ..Default::default()
+    };
+    let plan = crate::plan_upload_pack(&repository, &visibility, &[name], &request, &cancel).await;
+    runtime.shutdown().await;
+    let mut selected = plan.unwrap().object_ids;
+    selected.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(selected, expected);
+}
+
+#[tokio::test]
+async fn dependency_verification_checks_large_blobs_in_a_bare_workspace() {
+    let (router, _) = large_blob_repository().await;
     let view = open_view(&router, TEST_LIMITS).await.unwrap();
     let proof = verify_reachable_dependencies(
         &router,
